@@ -97,14 +97,22 @@ final class LlamaCppVLM: @unchecked Sendable {
     private let usesQuantizedKV: Bool
     /// True when the text context uses a 4-bit (`GGML_TYPE_Q4_0`) K/V cache.
     let usesQ4KV: Bool
-    /// True when an embedded MTP draft context accelerates text generation.
-    let usesMTP: Bool
+    /// True once an embedded MTP draft context is initialized and ready.
+    var usesMTP: Bool {
+        tokenCacheLock.withLock { $0.mtpReady }
+    }
     /// Draft tokens per speculative round (0 = speculative decoding disabled).
-    let mtpDepth: Int
+    private(set) var mtpDepth: Int
     /// Row width (`n_embd`) of the MTP `h_nextn` state embeddings.
-    private let mtpEmbedDim: Int
+    private var mtpEmbedDim: Int
     /// Embedded MTP draft context (`LLAMA_CONTEXT_TYPE_MTP`), single layer.
     private var mtpCtx: OpaquePointer?
+    /// True when an MTP draft context is eligible and deferred until post-ready
+    /// background prewarm so "Preparing…" finishes as soon as the target is ready.
+    private var mtpDraftPendingInit = false
+    /// Target speculative depth and MoE cache budget for deferred MTP init.
+    private let mtpDraftTargetDepth: Int
+    private let mtpDraftMoECacheBytes: Int64
     /// Per-run degrade flag: cleared when the draft context cannot be kept
     /// aligned (e.g. a restored checkpoint predates draft-state capture).
     private var mtpRunAvailable = true
@@ -116,6 +124,8 @@ final class LlamaCppVLM: @unchecked Sendable {
     private var mtpSyncedTokens = 0
     /// Context window this runtime was created with.
     var contextSize: Int { Int(configuredContextSize) }
+    /// GPU layers requested by the caller before any placement step-down.
+    let requestedGPULayers: Int32
     /// False when Metal refused the placement and the load fell back to CPU.
     let usesGPU: Bool
     /// True when routed MoE experts (`ffn_*_exps.weight`) are streamed from
@@ -143,6 +153,8 @@ final class LlamaCppVLM: @unchecked Sendable {
         /// safe to call from any thread (e.g. MainActor `stopGeneration()`)
         /// without racing an in-flight `llama_process(mtpCtx, ...)`.
         var mtpNeedsReset: Bool = false
+        /// Thread-safe snapshot of whether the deferred MTP draft context is ready.
+        var mtpReady: Bool = false
     }
     private let tokenCacheLock = OSAllocatedUnfairLock(initialState: TokenCacheState())
 
@@ -296,10 +308,12 @@ final class LlamaCppVLM: @unchecked Sendable {
     /// value head sizes. Sliding-window layers count as full ones, so those
     /// models get a conservative (smaller) answer.
     private static func memorySizedContext(
-        model m: OpaquePointer, path: String, floor: UInt32, ceiling: UInt32, kvBudgetBytes: Int64
+        model m: OpaquePointer, path: String, floor: UInt32, ceiling: UInt32, kvBudgetBytes: Int64,
+        precomputedKVBytesPerToken: Double = 0
     ) -> UInt32 {
-        kvSizedContext(
-            perTokenBytes: kvBytesPerToken(path: path),
+        let perToken = precomputedKVBytesPerToken > 0 ? precomputedKVBytesPerToken : kvBytesPerToken(path: path)
+        return kvSizedContext(
+            perTokenBytes: perToken,
             kvBudgetBytes: kvBudgetBytes, floor: floor, ceiling: ceiling,
             trainedContext: llama_model_n_ctx_train(m))
     }
@@ -320,6 +334,10 @@ final class LlamaCppVLM: @unchecked Sendable {
             return 0
         }
         defer { gguf_free(gguf) }
+        return kvBytesPerToken(from: gguf)
+    }
+
+    private static func kvBytesPerToken(from gguf: OpaquePointer) -> Double {
         let archID = gguf_find_key(gguf, "general.architecture")
         guard archID >= 0, gguf_get_kv_type(gguf, archID) == GGUF_TYPE_STRING,
               let arch = gguf_get_val_str(gguf, archID).map({ String(cString: $0) })
@@ -428,6 +446,7 @@ final class LlamaCppVLM: @unchecked Sendable {
         var denseTensorBytes: Int64 = 0
         var tokenEmbeddingBytes: Int64 = 0
         var hasOutputHead = false
+        var kvBytesPerToken: Double = 0
         var inspectedAny = false
 
         for url in shardURLs {
@@ -436,6 +455,9 @@ final class LlamaCppVLM: @unchecked Sendable {
             }
             defer { gguf_free(gguf) }
             inspectedAny = true
+            if kvBytesPerToken == 0 {
+                kvBytesPerToken = Self.kvBytesPerToken(from: gguf)
+            }
             let count = gguf_get_n_tensors(gguf)
             for idx in 0..<count {
                 guard let namePtr = gguf_get_tensor_name(gguf, idx) else { continue }
@@ -470,12 +492,24 @@ final class LlamaCppVLM: @unchecked Sendable {
             lazyTensorBytes: lazyBytes,
             moeExpertBytes: moeExpertBytes,
             denseNonExpertBytes: denseBytes,
-            cpuInputEmbeddingBytes: hasOutputHead ? tokenEmbeddingBytes : 0
+            cpuInputEmbeddingBytes: hasOutputHead ? tokenEmbeddingBytes : 0,
+            kvBytesPerToken: kvBytesPerToken
         )
     }
 
     static func isRoutedMoEExpertTensorName(_ name: String) -> Bool {
         name.contains(".ffn_") && name.contains("_exps.")
+    }
+
+    private final class ModelLoadProgressBridge {
+        let onProgress: (@Sendable (Double) -> Void)?
+        let shouldCancel: (@Sendable () -> Bool)?
+        var lastReported: Float = -1
+
+        init(onProgress: (@Sendable (Double) -> Void)?, shouldCancel: (@Sendable () -> Bool)?) {
+            self.onProgress = onProgress
+            self.shouldCancel = shouldCancel
+        }
     }
 
     /// Loads the model (mmap, so iOS can page weights out under pressure) and
@@ -486,8 +520,11 @@ final class LlamaCppVLM: @unchecked Sendable {
         maxContextSize: UInt32?, kvBudgetBytes: Int64, quantizedKV wantsQuantizedKV: Bool,
         enableAudio: Bool, streamMoEExpertsFromStorage: Bool, lazyModeOn: Bool,
         moeCacheBytes: Int64, loadMTP: Bool = false, q4KV: Bool = false,
-        nRsSeq: Int32 = 0
+        nRsSeq: Int32 = 0, precomputedKVBytesPerToken: Double = 0,
+        onProgress: (@Sendable (Double) -> Void)? = nil,
+        shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws -> (model: OpaquePointer, ctx: OpaquePointer, nCtx: UInt32, nBatch: UInt32, quantizedKV: Bool, usedQ4KV: Bool) {
+        if shouldCancel?() == true { throw LlamaCppError.cancelled }
         var modelParams = llama_model_default_params()
         modelParams.load_mode = LLAMA_LOAD_MODE_MMAP
         modelParams.lazy_mode = lazyModeOn ? LLAMA_LAZY_MODE_ON : LLAMA_LAZY_MODE_AUTO
@@ -502,11 +539,28 @@ final class LlamaCppVLM: @unchecked Sendable {
             modelParams.use_extra_bufts = false
             modelParams.no_host = true
         }
+        let progressBridge = (onProgress != nil || shouldCancel != nil)
+            ? ModelLoadProgressBridge(onProgress: onProgress, shouldCancel: shouldCancel)
+            : nil
+        if let progressBridge {
+            modelParams.progress_callback_user_data = Unmanaged.passUnretained(progressBridge).toOpaque()
+            modelParams.progress_callback = { progress, userData -> Bool in
+                guard let userData else { return true }
+                let bridge = Unmanaged<ModelLoadProgressBridge>.fromOpaque(userData).takeUnretainedValue()
+                if bridge.shouldCancel?() == true { return false }
+                let clamped = min(max(progress, 0), 1)
+                if clamped >= 1 || clamped - bridge.lastReported >= 0.02 {
+                    bridge.lastReported = clamped
+                    bridge.onProgress?(Double(clamped) * 0.85)
+                }
+                return true
+            }
+        }
         let loadedModel: OpaquePointer?
         if streamMoEExpertsFromStorage && gpuLayers > 0 {
             let pattern = strdup(#"\.ffn_(gate|up|down|gate_up)_exps\.weight$"#)
             defer { free(pattern) }
-            var overrides = [
+            let overrides = [
                 llama_model_tensor_buft_override(
                     pattern: pattern,
                     buft: ggml_backend_cpu_buffer_type()
@@ -520,9 +574,14 @@ final class LlamaCppVLM: @unchecked Sendable {
         } else {
             loadedModel = llama_model_load_from_file(llmPath, modelParams)
         }
+        if shouldCancel?() == true {
+            if let m = loadedModel { llama_model_free(m) }
+            throw LlamaCppError.cancelled
+        }
         guard let m = loadedModel else {
             throw LlamaCppError.modelLoadFailed(llmPath)
         }
+        onProgress?(0.88)
         if let arch = metaString(m, "general.architecture"),
            LocalModelFileValidator.isNonStandaloneGGUFArchitecture(arch) {
             llama_model_free(m)
@@ -539,7 +598,8 @@ final class LlamaCppVLM: @unchecked Sendable {
         var nCtx = contextSize
         if quantizedKV, let maxContextSize {
             nCtx = memorySizedContext(model: m, path: llmPath, floor: contextSize,
-                                      ceiling: maxContextSize, kvBudgetBytes: kvBudgetBytes)
+                                      ceiling: maxContextSize, kvBudgetBytes: kvBudgetBytes,
+                                      precomputedKVBytesPerToken: precomputedKVBytesPerToken)
         }
         let activeMoECache = (streamMoEExpertsFromStorage && gpuLayers > 0) ? moeCacheBytes : 0
         let effectiveBatch = min(
@@ -594,10 +654,12 @@ final class LlamaCppVLM: @unchecked Sendable {
     }
 
     /// Runs one token through every weight, KV and compute buffer, which is
-    /// when Metal makes them resident, then clears the cache again. Metal
-    /// reports a residency failure asynchronously: ggml sees it at the next
-    /// synchronize and then fails every later decode on that context, so
-    /// decode, wait, and decode again.
+    /// when Metal makes them resident, then verifies the backend isn't in
+    /// error state (`ctx->has_error` set by `ggml_metal_synchronize`). Reusing
+    /// the exact same `(bos, pos = 0)` token with `logits = 0` on the check
+    /// pass hits 100% hot MoE cache on SSD-streamed models instead of faulting
+    /// a second cold set of experts from flash, while failing immediately if
+    /// pass 1 tripped Metal residency.
     private static func decodesOneToken(ctx: OpaquePointer, model: OpaquePointer) -> Bool {
         var batch = llama_batch_init(1, 0, 1)
         defer { llama_batch_free(batch) }
@@ -608,12 +670,15 @@ final class LlamaCppVLM: @unchecked Sendable {
         batch.seq_id[0]?.pointee = 0
         batch.logits[0] = 1
         var ok = llama_decode(ctx, batch) == 0
+        let mem = llama_get_memory(ctx)
         if ok {
             llama_synchronize(ctx)
-            batch.pos[0] = 1
+            llama_memory_clear(mem, false)
+            batch.pos[0] = 0
+            batch.logits[0] = 0
             ok = llama_decode(ctx, batch) == 0
         }
-        llama_memory_clear(llama_get_memory(ctx), true)
+        llama_memory_clear(mem, false)
         return ok
     }
 
@@ -631,14 +696,14 @@ final class LlamaCppVLM: @unchecked Sendable {
         var positions: [llama_pos] = [0]
         let ok = zeros.withUnsafeMutableBufferPointer { state -> Bool in
             guard llama_batch_ext_add_token(batch, 0, bos) >= 0 else { return false }
-            var embd = llama_embd(data: state.baseAddress, n_rows: 1, n_embd: embedDim)
+            let embd = llama_embd(data: state.baseAddress, n_rows: 1, n_embd: embedDim)
             guard llama_batch_ext_set_embd_state(batch, 0, embd) else { return false }
             guard llama_batch_ext_set_pos(batch, 0, positions) else { return false }
             llama_batch_ext_set_output_logits(batch, 0, true)
             guard llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0 else { return false }
             return llama_get_logits_ith(ctx, 0) != nil
         }
-        llama_memory_clear(llama_get_memory(ctx), true)
+        llama_memory_clear(llama_get_memory(ctx), false)
         return ok
     }
 
@@ -659,7 +724,10 @@ final class LlamaCppVLM: @unchecked Sendable {
         kvBudgetBytes: Int64 = 0,
         streamMoEExpertsFromStorage: Bool = false,
         lazyModeOn: Bool = false,
-        moeCacheBytes: Int64 = 0
+        moeCacheBytes: Int64 = 0,
+        precomputedLayout: GGUFWeightLayout? = nil,
+        onLoadProgress: (@Sendable (Double) -> Void)? = nil,
+        shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws {
         let resolvedBatchThreads = max(nThreads, nThreadsBatch ?? nThreads)
         self.configuredThreads = nThreads
@@ -670,7 +738,7 @@ final class LlamaCppVLM: @unchecked Sendable {
         var layers = gpuLayers
         var streamMoE = streamMoEExpertsFromStorage
         var moeCache = moeCacheBytes
-        let weightLayout = Self.inspectWeightLayout(llmPath: llmPath)
+        let weightLayout = precomputedLayout ?? Self.inspectWeightLayout(llmPath: llmPath)
         let useLazyOn = lazyModeOn || weightLayout.hasLazyTables
         #if targetEnvironment(simulator)
         // The simulator's Metal driver traps while llama.cpp sets up the
@@ -702,7 +770,10 @@ final class LlamaCppVLM: @unchecked Sendable {
                 q4KV: GGUFLoadPolicy.prefersQ4KV(
                     streamMoEExpertsFromStorage: streamMoE && layers > 0,
                     quantizedKV: wantsQuantizedKV),
-                nRsSeq: textEligible ? 1 : 0)
+                nRsSeq: textEligible ? 1 : 0,
+                precomputedKVBytesPerToken: weightLayout.kvBytesPerToken,
+                onProgress: onLoadProgress,
+                shouldCancel: shouldCancel)
         }
         func stepDownPlacement(grownContext: Bool, usedBatch: UInt32 = 512) -> Bool {
             if usedBatch > 512 && batchOverride == nil {
@@ -738,6 +809,7 @@ final class LlamaCppVLM: @unchecked Sendable {
         while true {
             do {
                 let candidate = try load()
+                onLoadProgress?(0.93)
                 if layers == 0 || Self.decodesOneToken(ctx: candidate.ctx, model: candidate.model) {
                     loaded = candidate
                     break
@@ -760,77 +832,38 @@ final class LlamaCppVLM: @unchecked Sendable {
         }
         let m = loaded.model
         let c = loaded.ctx
+        self.requestedGPULayers = gpuLayers
         self.usesGPU = layers > 0
         self.streamsMoEExpertsFromStorage = layers > 0 && streamMoE
         self.configuredContextSize = loaded.nCtx
         self.configuredBatchSize = loaded.nBatch
         self.usesQuantizedKV = loaded.quantizedKV
         self.usesQ4KV = loaded.usedQ4KV
-        // Embedded MTP speculative draft (single-head NextN models such as
-        // Qwen 4, text-only GPU contexts): enable the target's unmasked
-        // h_nextn rows and create the one-layer LLAMA_CONTEXT_TYPE_MTP
-        // context. Any failure here only disables speculation — the target
-        // context is already proven by its warmup decode.
+        // Record MTP eligibility now, but defer `LLAMA_CONTEXT_TYPE_MTP`
+        // creation + 192 MiB cache allocation + Layer-40 warmup until the
+        // post-ready background prewarm so "Preparing…" finishes as soon as
+        // the target context is proven ready.
         var resolvedDepth = 0
-        var draftContext: OpaquePointer?
+        var draftMoECache: Int64 = 0
         if mmprojPath == nil, !enableAudio, maxContextSize != nil, layers > 0 {
             resolvedDepth = GGUFLoadPolicy.mtpDraftDepth(
                 nLayerNextN: Int(llama_model_n_layer_nextn(m)),
                 usesGPU: true,
                 spareMemoryBytes: MemoryAdvisor.availableMemoryForModel - 600_000_000
             )
-        }
-        if resolvedDepth > 0 {
-            let draftMoECache = GGUFLoadPolicy.mtpMoECacheBudget(
-                mainMoECacheBytes: (streamMoE && layers > 0) ? moeCache : 0,
-                streamMoEExpertsFromStorage: streamMoE && layers > 0
-            )
-            llama_set_embeddings_nextn(c, true, false)
-            var draftParams = llama_context_default_params()
-            draftParams.ctx_type = LLAMA_CONTEXT_TYPE_MTP
-            draftParams.n_ctx = loaded.nCtx
-            draftParams.n_batch = 512
-            draftParams.n_ubatch = 512
-            draftParams.n_threads = configuredThreads
-            draftParams.n_threads_batch = configuredBatchThreads
-            draftParams.n_rs_seq = 0
-            if loaded.quantizedKV {
-                draftParams.type_k = loaded.usedQ4KV ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0
-                draftParams.type_v = draftParams.type_k
-                draftParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
-            }
-            draftParams.moe_cache_size = Int(draftMoECache)
-            if let draft = llama_init_from_model(m, draftParams) {
-                llama_set_embeddings_nextn(draft, true, false)
-                if Self.mtpDraftWarmup(model: m, ctx: draft,
-                                       embedDim: Int(llama_model_n_embd_out(m))) {
-                    draftContext = draft
-                } else {
-                    llama_free(draft)
-                    resolvedDepth = 0
-                    Diagnostics.shared.breadcrumb(
-                        "GGUF MTP draft warmup failed · falling back to standard decoding",
-                        category: "assistant"
-                    )
-                }
-            } else {
-                resolvedDepth = 0
-                Diagnostics.shared.breadcrumb(
-                    "GGUF MTP draft context unavailable · falling back to standard decoding",
-                    category: "assistant"
-                )
-            }
-            if draftContext != nil {
-                Diagnostics.shared.breadcrumb(
-                    "GGUF MTP draft ready · depth=\(resolvedDepth) · q4kv=\(loaded.usedQ4KV) · moeCache=\(draftMoECache)",
-                    category: "assistant"
+            if resolvedDepth > 0 {
+                draftMoECache = GGUFLoadPolicy.mtpMoECacheBudget(
+                    mainMoECacheBytes: (streamMoE && layers > 0) ? moeCache : 0,
+                    streamMoEExpertsFromStorage: streamMoE && layers > 0
                 )
             }
         }
-        self.mtpCtx = draftContext
-        self.usesMTP = draftContext != nil
-        self.mtpDepth = resolvedDepth
-        self.mtpEmbedDim = draftContext != nil ? Int(llama_model_n_embd_out(m)) : 0
+        self.mtpCtx = nil
+        self.mtpDepth = 0
+        self.mtpEmbedDim = 0
+        self.mtpDraftTargetDepth = resolvedDepth
+        self.mtpDraftMoECacheBytes = draftMoECache
+        self.mtpDraftPendingInit = resolvedDepth > 0
         self.model = m
         self.ctx = c
         self.usesLFM3VisionTemplate = Self.isLFM3VisionIdentity(llmPath)
@@ -853,8 +886,11 @@ final class LlamaCppVLM: @unchecked Sendable {
             llama_sampler_chain_add(chain, llama_sampler_init_top_p(0.9, 1))
             llama_sampler_chain_add(chain, llama_sampler_init_dist(UInt32.random(in: 1...UInt32.max)))
             self.sampler = chain
+            onLoadProgress?(1.0)
             return
         }
+
+        onLoadProgress?(0.95)
 
         // 3. Load the multimodal projector. mtmd_init_from_file
         //    binds it to the LLM and returns a context that
@@ -879,6 +915,7 @@ final class LlamaCppVLM: @unchecked Sendable {
             throw LlamaCppError.mmprojLoadFailed(mmprojPath)
         }
         self.mtmdCtx = mc
+        onLoadProgress?(1.0)
 
         // 4. Vision-support sanity check — catches the case where
         //    the user paired a wrong mmproj (e.g. audio) with the
@@ -1002,12 +1039,63 @@ final class LlamaCppVLM: @unchecked Sendable {
         }
     }
 
+    /// Initializes the optional embedded MTP draft context on the exclusive
+    /// decode thread (after `state = .ready`), keeping initial model load fast.
+    private func prepareMTPDraftIfNeeded() {
+        guard mtpDraftPendingInit, mtpCtx == nil, mtmdCtx == nil,
+              let m = model, let c = ctx, mtpDraftTargetDepth > 0 else { return }
+        if Task.isCancelled || prewarmCancelFlag.withLock({ $0 }) || cancelFlag.withLock({ $0 }) {
+            return
+        }
+        mtpDraftPendingInit = false
+        var draftParams = llama_context_default_params()
+        draftParams.ctx_type = LLAMA_CONTEXT_TYPE_MTP
+        draftParams.n_ctx = configuredContextSize
+        draftParams.n_batch = 512
+        draftParams.n_ubatch = 512
+        draftParams.n_threads = configuredThreads
+        draftParams.n_threads_batch = configuredBatchThreads
+        draftParams.n_rs_seq = 0
+        if usesQuantizedKV {
+            draftParams.type_k = usesQ4KV ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0
+            draftParams.type_v = draftParams.type_k
+            draftParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+        }
+        draftParams.moe_cache_size = Int(mtpDraftMoECacheBytes)
+        guard let draft = llama_init_from_model(m, draftParams) else {
+            Diagnostics.shared.breadcrumb(
+                "GGUF MTP draft context unavailable · falling back to standard decoding",
+                category: "assistant"
+            )
+            return
+        }
+        llama_set_embeddings_nextn(draft, true, false)
+        let embedDim = Int(llama_model_n_embd_out(m))
+        if Self.mtpDraftWarmup(model: m, ctx: draft, embedDim: embedDim) {
+            llama_set_embeddings_nextn(c, true, false)
+            mtpCtx = draft
+            mtpDepth = mtpDraftTargetDepth
+            mtpEmbedDim = embedDim
+            tokenCacheLock.withLock { $0.mtpReady = true }
+            Diagnostics.shared.breadcrumb(
+                "GGUF MTP draft ready · depth=\(mtpDraftTargetDepth) · q4kv=\(usesQ4KV) · moeCache=\(mtpDraftMoECacheBytes)",
+                category: "assistant"
+            )
+        } else {
+            llama_free(draft)
+            Diagnostics.shared.breadcrumb(
+                "GGUF MTP draft warmup failed · falling back to standard decoding",
+                category: "assistant"
+            )
+        }
+    }
+
     /// Pre-prefills a static prompt prefix (e.g. the system prompt) in the
     /// background right after model load so Turn 1 only evaluates the user's
-    /// tokens. Cooperatively yields on `cancelPrewarm()` while preserving any
-    /// chunks already decoded into the context.
+    /// tokens. Also initializes the deferred MTP draft context first so the
+    /// warmed prefix populates both target and draft in one pass.
     func prewarmPrefix(_ prefixPrompt: String) {
-        guard mtmdCtx == nil, let m = model, let c = ctx, !prefixPrompt.isEmpty else { return }
+        guard mtmdCtx == nil, let m = model, let c = ctx else { return }
         let acquired = textGenerationActive.withLock { active -> Bool in
             guard !active else { return false }
             active = true
@@ -1016,6 +1104,11 @@ final class LlamaCppVLM: @unchecked Sendable {
         guard acquired else { return }
         defer { textGenerationActive.withLock { $0 = false } }
         prewarmCancelFlag.withLock { $0 = false }
+        if Task.isCancelled || prewarmCancelFlag.withLock({ $0 }) || cancelFlag.withLock({ $0 }) {
+            return
+        }
+        prepareMTPDraftIfNeeded()
+        guard !prefixPrompt.isEmpty else { return }
         if Task.isCancelled || prewarmCancelFlag.withLock({ $0 }) || cancelFlag.withLock({ $0 }) {
             return
         }

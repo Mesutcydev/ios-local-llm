@@ -469,6 +469,9 @@ final class FastVLMService: ObservableObject {
     }
 
     func unload() {
+        guard modelContainer != nil || generationTask != nil || activeLoadID != nil || isGenerating else {
+            return
+        }
         // Same drain-before-clear pattern as CodingAssistantService.unload():
         // flushing the MLX buffer pool while a generation task is mid-Metal
         // command-buffer races the completion handler into

@@ -859,14 +859,22 @@ final class CodingAssistantService: ObservableObject {
             return
         }
 
-        // Assistant is a single-runtime surface. Drain every visual backend,
-        // including llama.cpp/mtmd (which does not share the MLX gate), before
-        // measuring or loading the chat model. This makes rapid Lens →
-        // Assistant and Visual → Code-mode changes deterministic.
-        MLXVisionService.shared.unload()
+        // Assistant is a single-runtime surface. Drain any resident visual
+        // backend before measuring or loading the chat model. Skip MLX GPU
+        // cache clearing when loading a GGUF with no MLX runtime resident so
+        // cold GGUF loads never bootstrap the MLX Metal runtime unnecessarily.
+        let hadMLXVisual = MLXVisionService.shared.state != .unloaded
+        if hadMLXVisual {
+            MLXVisionService.shared.unload(clearGPUCache: false)
+        }
         FastVLMService.shared.unload()
-        await LlamaCppVLMService.shared.unloadAndWaitForCleanup()
-        await MLXGenerationGate.shared.clearCacheWhenIdle()
+        if LlamaCppVLMService.shared.state != .unloaded {
+            await LlamaCppVLMService.shared.unloadAndWaitForCleanup()
+        }
+        let shouldClearMLXCache = activeModel.runtime == .mlx || hadMLXVisual || container != nil
+        if shouldClearMLXCache {
+            await MLXGenerationGate.shared.clearCacheWhenIdle()
+        }
 
         // Combined device-safety gate — covers RAM, live free memory, thermal
         // state, and low-power mode. Refuses outright when unsafe.
@@ -907,7 +915,8 @@ final class CodingAssistantService: ObservableObject {
         // brief "Preparing" before "Downloading" on a true cold fetch,
         // which reads correctly because preparation IS the first phase
         // of any network download.
-        let probedWarm = Self.isModelCachedLocally(activeModel)
+        let stagedDirectory = installedDirectory ?? Self.preStagedDirectory(for: activeModel)
+        let probedWarm = stagedDirectory != nil
 
         // Pre-flight DISK check for the download path. When nothing usable is
         // staged, the id-based load fetches the weights via HubApi. On a
@@ -950,8 +959,7 @@ final class CodingAssistantService: ObservableObject {
         }
 
         if activeModel.runtime == .llamaCpp {
-            guard let directory = Self.preStagedDirectory(for: activeModel),
-                  let modelURL = LocalModelFileValidator.ggufLLM(in: directory, allowedFiles: activeModel.downloadFiles) else {
+            guard let directory = stagedDirectory else {
                 state = .failed("The imported GGUF file could not be found on disk.")
                 return
             }
@@ -966,78 +974,81 @@ final class CodingAssistantService: ObservableObject {
             }
             let loadID = UUID()
             activeLoadID = loadID
+            let loadingModel = activeModel
+            let profile = ggufProfile
+            let pagingEnabled = AppSettings.shared.largeModelLowMemoryEnabled
+            let cacheOverrideGiB = AppSettings.shared.moeCacheOverrideGiB
+            let contextCap = UInt32(Self.deviceContextCap)
             do {
-                // Recurrent Gemma 4 E4B uses a 512-token compact context;
-                // every other imported GGUF gets a bounded 4K window. Native
-                // audio needs a wider window because 30 s of 16 kHz audio is
-                // about 4.5K audio tokens before the system prompt and reply.
-                let audioModel = activeModel.supportsNativeAudio
+                // Keep all shard/header I/O (`ggufLLM`, `inspectWeightLayout`)
+                // and native model loading off `@MainActor` so "Preparing…"
+                // renders immediately with live progress and cooperative cancel.
+                let audioModel = loadingModel.supportsNativeAudio
                 let context = UInt32(audioModel
-                    ? max(ggufProfile.contextTokens, 8_192)
-                    : ggufProfile.contextTokens)
-                let projectorURL = audioModel
-                    ? LocalModelFileValidator.ggufProjector(in: directory, allowedFiles: activeModel.downloadFiles)
-                    : nil
-                if audioModel && projectorURL == nil { throw LlamaCppError.mmprojLoadFailed(directory.path) }
-                let weightLayout = LlamaCppVLM.inspectWeightLayout(
-                    llmPath: modelURL.path,
-                    extraFiles: [projectorURL].compactMap { $0 }
-                )
-                let available = MemoryAdvisor.availableMemoryForModel
-                let highMemoryDevice = ProcessInfo.processInfo.physicalMemory >= 11_000_000_000
-                let loadPolicy = GGUFLoadPolicy.resolve(
-                    layout: weightLayout,
-                    pagingEnabled: AppSettings.shared.largeModelLowMemoryEnabled,
-                    allowsAutomaticMoEStreaming: highMemoryDevice && weightLayout.hasMoEExperts
-                )
-                let minimumNeeded = max(loadPolicy.minimumAvailableBytes, audioModel ? activeModel.approxRAMBytes : 0)
-                guard loadPolicy.admits(availableBytes: available), available >= minimumNeeded else {
-                    throw RuntimeError.modelLoadBlocked(reason: String(
-                        format: "This GGUF needs about %.1f GB available in the selected loading mode; the app currently has %.1f GB. Close other apps, enable storage-backed paging, or use a smaller quantization.",
-                        Double(minimumNeeded) / 1_000_000_000,
-                        Double(available) / 1_000_000_000
-                    ))
-                }
-                let gpuLayers = loadPolicy.gpuLayers
-                let gpuWeightBytes = loadPolicy.gpuResidentWeightBytes(for: weightLayout)
-                let spareMetalBeforeCache = loadPolicy.storageBacked && gpuLayers > 0
-                    ? max(0, GGUFLoadPolicy.metalBudget - gpuWeightBytes) : 0
-                // `llama_moe_cache` allocates and zero-fills dirty GPU memory
-                // (charged directly against iOS's Jetsam ceiling), so bound it
-                // by BOTH spare Metal budget AND live dirty headroom above
-                // `minimumNeeded`, then deduct it before sizing KV growth.
-                let liveSpareDirty = max(0, available - minimumNeeded)
-                let moeCacheBytes: Int64 = {
-                    guard loadPolicy.streamMoEExpertsFromStorage && gpuLayers > 0 else { return 0 }
-                    if let overridden = GGUFLoadPolicy.moeCacheOverride(
-                        overrideGiB: AppSettings.shared.moeCacheOverrideGiB,
-                        available: available, minimumNeeded: minimumNeeded,
-                        gpuWeightBytes: gpuWeightBytes,
-                        metalBudget: GGUFLoadPolicy.metalBudget
-                    ) {
-                        return overridden
+                    ? max(profile.contextTokens, 8_192)
+                    : profile.contextTokens)
+                let loadTask = Task.detached(priority: .userInitiated) { [weak self] () throws -> LlamaCppVLM in
+                    try Task.checkCancellation()
+                    guard let modelURL = LocalModelFileValidator.ggufLLM(
+                        in: directory,
+                        allowedFiles: loadingModel.downloadFiles
+                    ) else {
+                        throw RuntimeError.modelLoadBlocked(reason: "The imported GGUF file could not be found on disk.")
                     }
-                    let metalBound = GGUFLoadPolicy.moeCacheBudget(spareMetal: spareMetalBeforeCache)
-                    let dirtyBound = GGUFLoadPolicy.moeCacheBudget(spareMetal: liveSpareDirty)
-                    return min(metalBound, dirtyBound)
-                }()
-                // Standard text GGUFs grow past the 4K floor into whatever the
-                // admission check leaves over (8-bit KV, see LlamaCppVLM).
-                let maxContext: UInt32? = (audioModel || ggufProfile == .compact)
-                    ? nil : UInt32(Self.deviceContextCap)
-                let kvBudget = GGUFLoadPolicy.kvBudget(
-                    spareMemory: max(0, liveSpareDirty - moeCacheBytes),
-                    // Both full-Metal and hybrid MoE SSD-streaming keep GPU
-                    // weights inside the Metal budget; subtract GPU weights
-                    // and any MoE LRU cache before sizing KV.
-                    spareMetal: loadPolicy.storageBacked && gpuLayers > 0
-                        ? spareMetalBeforeCache - moeCacheBytes : nil)
-                let threads = GGUFLoadPolicy.threadCounts()
-                Diagnostics.shared.breadcrumb(
-                    "GGUF assistant load · \(modelURL.lastPathComponent) · bytes=\(weightLayout.totalFileBytes) · lazy=\(weightLayout.lazyTensorBytes) · moe=\(weightLayout.moeExpertBytes) · dense=\(weightLayout.denseNonExpertBytes) · embdCPU=\(weightLayout.cpuInputEmbeddingBytes) · available=\(available) · gpuLayers=\(gpuLayers) · storageBacked=\(loadPolicy.storageBacked) · moeStream=\(loadPolicy.streamMoEExpertsFromStorage) · moeCache=\(moeCacheBytes) · cacheOverride=\(AppSettings.shared.moeCacheOverrideGiB)GiB · kvBudget=\(kvBudget) · threads=\(threads.decode)/\(threads.batch)",
-                    category: "assistant")
-                let loadTask = Task.detached(priority: .userInitiated) {
-                    try LlamaCppVLM(
+                    let projectorURL = audioModel
+                        ? LocalModelFileValidator.ggufProjector(in: directory, allowedFiles: loadingModel.downloadFiles)
+                        : nil
+                    if audioModel && projectorURL == nil { throw LlamaCppError.mmprojLoadFailed(directory.path) }
+                    let weightLayout = LlamaCppVLM.inspectWeightLayout(
+                        llmPath: modelURL.path,
+                        extraFiles: [projectorURL].compactMap { $0 }
+                    )
+                    try Task.checkCancellation()
+                    let available = MemoryAdvisor.availableMemoryForModel
+                    let highMemoryDevice = ProcessInfo.processInfo.physicalMemory >= 11_000_000_000
+                    let loadPolicy = GGUFLoadPolicy.resolve(
+                        layout: weightLayout,
+                        pagingEnabled: pagingEnabled,
+                        allowsAutomaticMoEStreaming: highMemoryDevice && weightLayout.hasMoEExperts
+                    )
+                    let minimumNeeded = max(loadPolicy.minimumAvailableBytes, audioModel ? loadingModel.approxRAMBytes : 0)
+                    guard loadPolicy.admits(availableBytes: available), available >= minimumNeeded else {
+                        throw RuntimeError.modelLoadBlocked(reason: String(
+                            format: "This GGUF needs about %.1f GB available in the selected loading mode; the app currently has %.1f GB. Close other apps, enable storage-backed paging, or use a smaller quantization.",
+                            Double(minimumNeeded) / 1_000_000_000,
+                            Double(available) / 1_000_000_000
+                        ))
+                    }
+                    let gpuLayers = loadPolicy.gpuLayers
+                    let gpuWeightBytes = loadPolicy.gpuResidentWeightBytes(for: weightLayout)
+                    let spareMetalBeforeCache = loadPolicy.storageBacked && gpuLayers > 0
+                        ? max(0, GGUFLoadPolicy.metalBudget - gpuWeightBytes) : 0
+                    let liveSpareDirty = max(0, available - minimumNeeded)
+                    let moeCacheBytes: Int64 = {
+                        guard loadPolicy.streamMoEExpertsFromStorage && gpuLayers > 0 else { return 0 }
+                        if let overridden = GGUFLoadPolicy.moeCacheOverride(
+                            overrideGiB: cacheOverrideGiB,
+                            available: available, minimumNeeded: minimumNeeded,
+                            gpuWeightBytes: gpuWeightBytes,
+                            metalBudget: GGUFLoadPolicy.metalBudget
+                        ) {
+                            return overridden
+                        }
+                        let metalBound = GGUFLoadPolicy.moeCacheBudget(spareMetal: spareMetalBeforeCache)
+                        let dirtyBound = GGUFLoadPolicy.moeCacheBudget(spareMetal: liveSpareDirty)
+                        return min(metalBound, dirtyBound)
+                    }()
+                    let maxContext: UInt32? = (audioModel || profile == .compact) ? nil : contextCap
+                    let kvBudget = GGUFLoadPolicy.kvBudget(
+                        spareMemory: max(0, liveSpareDirty - moeCacheBytes),
+                        spareMetal: loadPolicy.storageBacked && gpuLayers > 0
+                            ? spareMetalBeforeCache - moeCacheBytes : nil)
+                    let threads = GGUFLoadPolicy.threadCounts()
+                    Diagnostics.shared.breadcrumb(
+                        "GGUF assistant load · \(modelURL.lastPathComponent) · bytes=\(weightLayout.totalFileBytes) · lazy=\(weightLayout.lazyTensorBytes) · moe=\(weightLayout.moeExpertBytes) · dense=\(weightLayout.denseNonExpertBytes) · embdCPU=\(weightLayout.cpuInputEmbeddingBytes) · available=\(available) · gpuLayers=\(gpuLayers) · storageBacked=\(loadPolicy.storageBacked) · moeStream=\(loadPolicy.streamMoEExpertsFromStorage) · moeCache=\(moeCacheBytes) · cacheOverride=\(cacheOverrideGiB)GiB · kvBudget=\(kvBudget) · threads=\(threads.decode)/\(threads.batch)",
+                        category: "assistant")
+                    let weakSelf = self
+                    let loaded = try LlamaCppVLM(
                         llmPath: modelURL.path,
                         mmprojPath: projectorURL?.path,
                         nThreads: threads.decode,
@@ -1049,8 +1060,21 @@ final class CodingAssistantService: ObservableObject {
                         kvBudgetBytes: kvBudget,
                         streamMoEExpertsFromStorage: loadPolicy.streamMoEExpertsFromStorage,
                         lazyModeOn: loadPolicy.lazyModeOn,
-                        moeCacheBytes: moeCacheBytes
+                        moeCacheBytes: moeCacheBytes,
+                        precomputedLayout: weightLayout,
+                        onLoadProgress: { fraction in
+                            let pct = Int((fraction * 100).rounded())
+                            Task { @MainActor [weakSelf, loadID, fraction, pct] in
+                                guard let weakSelf,
+                                      weakSelf.activeLoadID == loadID,
+                                      fraction >= weakSelf.loadProgressFraction else { return }
+                                weakSelf.loadProgressFraction = fraction
+                                weakSelf.state = .loading("Preparing \(pct)%")
+                            }
+                        },
+                        shouldCancel: { Task.isCancelled }
                     )
+                    return loaded
                 }
                 ggufLoadTask = loadTask
                 let loadedGGUF = try await loadTask.value
@@ -1065,13 +1089,13 @@ final class CodingAssistantService: ObservableObject {
                 }
                 ggufModel = loadedGGUF
                 Diagnostics.shared.breadcrumb(
-                    "GGUF assistant loaded · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel) · gpuLayers=\(gpuLayers) · usesGPU=\(ggufModel?.usesGPU ?? false) · context=\(ggufModel?.contextSize ?? 0) · mtp=\(ggufModel?.usesMTP ?? false) · q4kv=\(ggufModel?.usesQ4KV ?? false)",
+                    "GGUF assistant loaded · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel) · usesGPU=\(ggufModel?.usesGPU ?? false) · context=\(ggufModel?.contextSize ?? 0) · mtp=\(ggufModel?.usesMTP ?? false) · q4kv=\(ggufModel?.usesQ4KV ?? false)",
                     category: "assistant"
                 )
                 state = .ready
                 // `stepDownPlacement` ends in a CPU retry when Metal refuses
                 // every GPU placement. That works, but is far slower; say so.
-                if gpuLayers > 0 && !loadedGGUF.usesGPU {
+                if loadedGGUF.requestedGPULayers > 0 && !loadedGGUF.usesGPU {
                     ToastCenter.shared.info(
                         "Running on CPU",
                         detail: "The GPU didn't have enough memory for this model, so replies will be slower.",
@@ -1095,6 +1119,11 @@ final class CodingAssistantService: ObservableObject {
                 if activeLoadID == loadID { ggufLoadTask = nil }
                 guard activeLoadID == loadID else { return }
                 ggufModel = nil
+                if error is CancellationError || (error as? LlamaCppError) == .cancelled {
+                    state = .unloaded
+                    loadProgressFraction = 0
+                    return
+                }
                 state = .failed(error.localizedDescription)
                 Diagnostics.shared.error(
                     "GGUF assistant load failed · \(error.localizedDescription)",
@@ -1170,7 +1199,7 @@ final class CodingAssistantService: ObservableObject {
         do {
             // Snapshot self-derived values up here so the gate's @Sendable
             // closure doesn't have to capture self for them.
-            let modelConfig = installedDirectory.map {
+            let modelConfig = stagedDirectory.map {
                 ModelConfiguration(directory: $0, defaultPrompt: "Hello", extraEOSTokens: ["<|im_end|>"])
             } ?? Self.modelConfig(for: loadingModel)
             let lowMemoryPolicy = MLXLowMemoryPolicy.resolve(
@@ -1193,7 +1222,6 @@ final class CodingAssistantService: ObservableObject {
                     MLX.Memory.memoryLimit = previousMemoryLimit
                     MLX.Memory.cacheLimit = previousCacheLimit
                 }
-                mlxClearCache()
                 // Bind the weak self into a `let` here so the inner Task
                 // captures an immutable binding, not the outer closure's
                 // implicitly-mutable `[weak self]` slot. Without this
@@ -2920,8 +2948,7 @@ final class CodingAssistantService: ObservableObject {
         let systemMessages = ConsumerContentPolicy.messagesWithSafetyInstructions([
             ChatMessage(role: .system, content: prompt)
         ])
-        guard let prefix = template.formatSystemPrefix(messages: systemMessages, enableThinking: thinkingEnabled()),
-              !prefix.isEmpty else { return }
+        let prefix = template.formatSystemPrefix(messages: systemMessages, enableThinking: thinkingEnabled()) ?? ""
         ggufPrewarmTask = Task.detached(priority: .utility) {
             model.prewarmPrefix(prefix)
         }

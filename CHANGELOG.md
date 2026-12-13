@@ -3,6 +3,24 @@
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and intends to use semantic version tags for source releases.
 
+## [3.9.3] - Build 203 (faster model preparation)
+
+- Faster GGUF "Preparing…" startup: collapsed triple shard-header parsing into
+  one pass (capturing `kvBytesPerToken` inside `GGUFWeightLayout`) and moved
+  shard discovery, header inspection, and policy checks off `@MainActor`.
+- Deferred MTP draft context allocation & warmup: optional `LLAMA_CONTEXT_TYPE_MTP`
+  setup and Layer-40 warmup now run at the start of post-ready background
+  prewarm rather than blocking initial model readiness.
+- Faster Metal residency proof: `decodesOneToken` now verifies `ctx->has_error`
+  against hot cached experts on `(bos, pos = 0)` with metadata-only KV clear,
+  avoiding a second cold-flash MoE expert sweep during startup.
+- Eliminated cold MLX Metal bootstrap on GGUF-only loads: idle
+  `FastVLMService.unload()` returns early without touching `MLXGenerationGate`,
+  and GGUF loads only flush MLX cache when an MLX runtime was resident.
+- Live GGUF load progress & cooperative cancellation: wired llama.cpp's
+  `progress_callback` to surface live `Preparing 0%…100%` progress and abort
+  mid-shard when cancelled or switching models.
+
 ## [3.9.3] - Build 202 (audit follow-up & regression fixes)
 
 - Catalog & storage: `AssistantModelCatalog.storageDirectoryName` now

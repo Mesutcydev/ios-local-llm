@@ -253,6 +253,10 @@ struct GGUFWeightLayout: Equatable, Sendable {
     /// so it is inside `denseNonExpertBytes` but never on Metal. A tied
     /// embedding doubles as the GPU output head, so it stays 0 then.
     var cpuInputEmbeddingBytes: Int64 = 0
+    /// 8-bit KV cache bytes per context token extracted from shard 1's header
+    /// during `inspectWeightLayout`, avoiding a redundant second header open
+    /// when sizing context growth in `memorySizedContext`.
+    var kvBytesPerToken: Double = 0
 
     /// Weight bytes that stay resident outside on-demand lazy tables.
     var residentWeightBytes: Int64 {
