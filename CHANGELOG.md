@@ -3,7 +3,7 @@
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and intends to use semantic version tags for source releases.
 
-## [3.9.2] - Build 202 (audit follow-up & regression fixes)
+## [3.9.3] - Build 202 (audit follow-up & regression fixes)
 
 - Catalog & storage: `AssistantModelCatalog.storageDirectoryName` now
   disambiguates only when distinct repos share a tail (not sibling presets of

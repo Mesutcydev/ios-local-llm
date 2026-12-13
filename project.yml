@@ -160,7 +160,7 @@ targets:
         # writes these into the generated Info.plist files on every run,
         # so hand-edits to those plists get reverted next regen — always
         # bump HERE first, then `xcodegen` to propagate.
-        CFBundleShortVersionString: "3.9.2"
+        CFBundleShortVersionString: "3.9.3"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         # OpenMono (SIL OFL 1.1, anomalyco/openmono) — bundled monospace used
         # by the mono() typography helper. Files copy flat to the bundle root.
@@ -431,7 +431,7 @@ targets:
         CFBundleDisplayName: OnDevice LLM
         # Must match the main target's version above — App Store rejects
         # extension targets with mismatched marketing versions.
-        CFBundleShortVersionString: "3.9.2"
+        CFBundleShortVersionString: "3.9.3"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         ITSAppUsesNonExemptEncryption: false
         NSExtension:
