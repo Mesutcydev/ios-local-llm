@@ -7,6 +7,15 @@ import Foundation
 /// unchanged.
 enum AssistantOutputSanitizer {
     static func clean(_ output: String) -> String {
+        // Some converted local models emit the chat template's special tokens
+        // as literal text (a Nemotron GGUF rendered a trailing <|im_end|>
+        // inside the answer). Strip only the chat-control family — never the
+        // `<think>` / `</think>` markers: parseBlocks splits on those downstream.
+        let output = output
+            .replacingOccurrences(of: "<|im_end|>", with: "")
+            .replacingOccurrences(of: "<|im_start|>", with: "")
+            .replacingOccurrences(of: "<|end|>", with: "")
+            .replacingOccurrences(of: "<|eot_id|>", with: "")
         var lines = output
             .replacingOccurrences(of: "\r\n", with: "\n")
             .components(separatedBy: "\n")
@@ -16,6 +25,71 @@ enum AssistantOutputSanitizer {
             let lowered = trimmed.lowercased()
             return lowered == "assistant: off."
                 || lowered == "assistant: off"
+        }
+
+        // Some small models leak the chat template's role boundaries as bare
+        // lowercase lines ("user", "assistant", "system") after a completed
+        // block and then answer their own turn (observed on Nemotron 2B after
+        // a component block). Keep the heuristic strict so legitimate prose,
+        // capitalized headings ("User" / "System"), or plain role lists
+        // ("system\nuser\nassistant") are never truncated.
+        func isFenceMarker(_ line: String) -> (marker: Character, length: Int)? {
+            let indent = line.prefix(while: { $0 == " " }).count
+            guard indent <= 3 else { return nil }
+            let trimmed = line.dropFirst(indent)
+            guard let marker = trimmed.first, marker == "`" || marker == "~" else { return nil }
+            let length = trimmed.prefix(while: { $0 == marker }).count
+            return length >= 3 ? (marker, length) : nil
+        }
+        func isBareRoleLine(_ trimmed: String) -> Bool {
+            trimmed == "user" || trimmed == "assistant" || trimmed == "system"
+        }
+        var cutAt: Array<String>.Index? = nil
+        var fenceMarker: Character? = nil
+        var fenceLength = 0
+        var hasContentBefore = false
+        var prevWasBoundary = false
+        for (offset, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if let marker = fenceMarker {
+                if let close = isFenceMarker(line),
+                   close.marker == marker, close.length >= fenceLength,
+                   trimmed.count == close.length {
+                    fenceMarker = nil
+                    fenceLength = 0
+                    prevWasBoundary = true
+                }
+                continue
+            }
+            if let open = isFenceMarker(line) {
+                fenceMarker = open.marker
+                fenceLength = open.length
+                hasContentBefore = true
+                prevWasBoundary = false
+                continue
+            }
+            if trimmed.isEmpty {
+                prevWasBoundary = true
+                continue
+            }
+            if hasContentBefore, prevWasBoundary, isBareRoleLine(trimmed) {
+                let nextNonEmpty = lines[(offset + 1)...]
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .first { !$0.isEmpty }
+                // Don't cut a list of role names like "system\nuser\nassistant".
+                if nextNonEmpty == nil || !isBareRoleLine(nextNonEmpty!) {
+                    cutAt = lines.index(lines.startIndex, offsetBy: offset)
+                    break
+                }
+            }
+            hasContentBefore = true
+            prevWasBoundary = false
+        }
+        if let cutIndex = cutAt {
+            lines.removeSubrange(cutIndex...)
+            while lines.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+                lines.removeLast()
+            }
         }
 
         while lines.first?.trimmingCharacters(in: .whitespaces).isEmpty == true {
@@ -247,7 +321,7 @@ enum ImageGroundingSanitizer {
 // control tokens and formatting conventions.
 
 struct ChatTemplate: Codable, Hashable {
-    /// Template format identifier: "chatml", "qwen35", "lfm3", "lfm3_audio", "llama3", "gemma", "phi", "custom"
+    /// Template format identifier: "chatml", "qwen35", "qwen4", "minicpm5", "lfm3", "lfm3_audio", "llama3", "gemma", "phi", "custom"
     let format: String
     /// Opening tag for a system message turn (e.g. "<|im_start|>system\n")
     let systemPrefix: String
@@ -294,6 +368,45 @@ struct ChatTemplate: Codable, Hashable {
     /// this tokenizer contract even though its repository name omits Qwen.
     static let qwen35 = ChatTemplate(
         format: "qwen35",
+        systemPrefix: "<|im_start|>system\n",
+        systemSuffix: "<|im_end|>\n",
+        userPrefix: "<|im_start|>user\n",
+        userSuffix: "<|im_end|>\n",
+        assistantPrefix: "<|im_start|>assistant\n",
+        assistantSuffix: "<|im_end|>\n",
+        generationPrompt: "<|im_start|>assistant\n",
+        supportsThinking: true,
+        noThinkTag: "<think>\n\n</think>\n\n",
+        thinkTag: "<think>\n",
+        extraEOSTokens: ["<|im_end|>"]
+    )
+
+    /// Qwen 4 hybrid-attention / MoE models use ChatML turns with compact
+    /// reasoning delimiters (`<think>` / `<think></think>`, no extra newlines)
+    /// and a dedicated `<|im_start|>tool` role, matching llama.cpp's
+    /// `Qwen4-35B-A3B.jinja`.
+    static let qwen4 = ChatTemplate(
+        format: "qwen4",
+        systemPrefix: "<|im_start|>system\n",
+        systemSuffix: "<|im_end|>\n",
+        userPrefix: "<|im_start|>user\n",
+        userSuffix: "<|im_end|>\n",
+        assistantPrefix: "<|im_start|>assistant\n",
+        assistantSuffix: "<|im_end|>\n",
+        generationPrompt: "<|im_start|>assistant\n",
+        supportsThinking: true,
+        noThinkTag: "<think></think>",
+        thinkTag: "<think>",
+        extraEOSTokens: ["<|im_end|>"]
+    )
+
+    /// MiniCPM5-15B-A2.5B (`minicpm5_moe`) uses ChatML turns with spaced
+    /// reasoning delimiters (`<think>\n` / `<think>\n\n</think>\n\n`) and
+    /// `<tool_response>` user turns matching OpenBMB's `chat_template.jinja`.
+    /// Official GGUFs set `tokenizer.ggml.add_bos_token = true`, so `<s>` is
+    /// added by llama.cpp tokenization rather than prefixed here.
+    static let minicpm5 = ChatTemplate(
+        format: "minicpm5",
         systemPrefix: "<|im_start|>system\n",
         systemSuffix: "<|im_end|>\n",
         userPrefix: "<|im_start|>user\n",
@@ -418,6 +531,12 @@ struct ChatTemplate: Codable, Hashable {
         if lower.contains("lfm3-audio") { return .lfm3Audio }
         if lower.contains("lfm3-omni") { return .lfm3Omni }
         if lower.contains("lfm3") { return .lfm3 }
+        if lower.contains("qwen4") || lower.contains("qwen-4") || lower.contains("qwen_4") {
+            return .qwen4
+        }
+        if lower.contains("minicpm5") || lower.contains("minicpm-5") || lower.contains("minicpm_5") {
+            return .minicpm5
+        }
         if lower.contains("qwen3.5") || lower.contains("qwen3_5")
             || lower.contains("ornith")
             || (lower.contains("bonsai") && lower.contains("27b")) {
@@ -432,6 +551,27 @@ struct ChatTemplate: Codable, Hashable {
         return .generic
     }
 
+    /// Whether the chat template shipped in `directory` reads
+    /// `enable_thinking`. Returns `nil` when the folder carries no JSON/Jinja
+    /// template (e.g. standalone GGUF or Core AI packs).
+    static func readsThinkingSwitch(in directory: URL) -> Bool? {
+        var templates: [String] = []
+        if let jinja = try? String(contentsOf: directory.appendingPathComponent("chat_template.jinja"), encoding: .utf8) {
+            templates.append(jinja)
+        }
+        for name in ["tokenizer_config.json", "chat_template.json"] {
+            guard let data = try? Data(contentsOf: directory.appendingPathComponent(name)),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { continue }
+            if let template = json["chat_template"] as? String {
+                templates.append(template)
+            } else if let named = json["chat_template"] as? [[String: Any]] {
+                templates += named.compactMap { $0["template"] as? String }
+            }
+        }
+        return templates.isEmpty ? nil : templates.contains { $0.contains("enable_thinking") }
+    }
+
     // MARK: - Formatting
 
     /// Format an array of ChatMessage into the model's prompt format.
@@ -441,7 +581,10 @@ struct ChatTemplate: Codable, Hashable {
         leaveLastAssistantOpen: Bool = false
     ) -> String {
         let isLFM3 = format.hasPrefix("lfm3")
-        var parts: [String] = isLFM3 ? ["<|startoftext|>"] : []
+        let isQwen4 = format == "qwen4"
+        let isMiniCPM5 = format == "minicpm5"
+        var parts: [String] = isLFM3 ? ["<|startoftext|>"]
+            : isQwen4 ? [Self.qwen4EffortTurn(thinking: supportsThinking && enableThinking)] : []
         var pendingSystem: [String] = []
 
         func flushPendingSystem(into userContent: String) -> String {
@@ -506,11 +649,19 @@ struct ChatTemplate: Codable, Hashable {
                     emitUserTurn(flushPendingSystem(into: ""))
                 }
                 let rawContent = isLFM3 ? LFM3ToolCodec.historyContent(msg.contentForModel) : AssistantOutputSanitizer.clean(msg.contentForModel)
-                // LFM3's text and Omni templates give every assistant turn a
-                // reasoning cue; Audio's template has none.
+                // LFM3 (text/Omni) and Qwen 4 give every assistant turn a
+                // compact `<think>...</think>` cue; MiniCPM5 uses spaced
+                // `<think>\n...\n</think>\n\n` cues; LFM3 Audio has none.
                 let content: String
-                if isLFM3, format != "lfm3_audio" {
-                    content = Self.lfm3HistoryContent(
+                if (isLFM3 && format != "lfm3_audio") || isQwen4 {
+                    content = Self.compactThinkHistoryContent(
+                        rawContent,
+                        beforeLatestUser: lastUserIndex.map { index < $0 } ?? false,
+                        openReasoning: openLastAssistant && index == lastIndex
+                            && supportsThinking && enableThinking
+                    )
+                } else if isMiniCPM5 {
+                    content = Self.spacedThinkHistoryContent(
                         rawContent,
                         beforeLatestUser: lastUserIndex.map { index < $0 } ?? false,
                         openReasoning: openLastAssistant && index == lastIndex
@@ -527,6 +678,10 @@ struct ChatTemplate: Codable, Hashable {
             case .tool:
                 if isLFM3 {
                     emitLFM3ToolResponse(msg, at: index)
+                } else if isQwen4 {
+                    parts.append("<|im_start|>tool\n\(msg.contentForModel)\n<|im_end|>\n")
+                } else if isMiniCPM5 {
+                    parts.append("<|im_start|>user\n<tool_response>\n\(msg.contentForModel)\n</tool_response><|im_end|>\n")
                 } else {
                     emitUserTurn(flushPendingSystem(into: "Tool result:\n\(msg.contentForModel)"))
                 }
@@ -552,12 +707,40 @@ struct ChatTemplate: Codable, Hashable {
         return parts.joined()
     }
 
-    /// Matches the released LFM3 template's assistant replay. Turns before the
-    /// latest user turn drop stored reasoning behind `<think></think>`. Later
-    /// turns (tool-call steps, the continuation target) keep their reasoning,
-    /// restoring the `<think>` the prompt prefilled; a turn without reasoning
-    /// gets the cue it was generated after.
-    private static func lfm3HistoryContent(_ content: String, beforeLatestUser: Bool, openReasoning: Bool) -> String {
+    /// Formats only the leading system message(s) (with no generation cue) so
+    /// a GGUF runtime can pre-warm the static system prompt right after load
+    /// and match the exact leading token prefix of Turn 1. Returns nil for
+    /// templates without a dedicated system role (e.g. Gemma).
+    func formatSystemPrefix(messages: [ChatMessage], enableThinking: Bool = false) -> String? {
+        guard !systemPrefix.isEmpty else { return nil }
+        let isLFM3 = format.hasPrefix("lfm3")
+        let lfm3Start = ["<|", "startoftext", "|>"].joined()
+        var parts: [String] = isLFM3 ? [lfm3Start]
+            : format == "qwen4" ? [Self.qwen4EffortTurn(thinking: supportsThinking && enableThinking)] : []
+        var emittedSystem = false
+        for msg in messages {
+            guard msg.role == .system else { break }
+            let content = isLFM3 ? msg.contentForModel.replacingOccurrences(
+                of: ToolRunner.systemPromptAddendum,
+                with: LFM3ToolCodec.instructions(tools: LFM3ToolCodec.localTools)
+            ) : msg.contentForModel
+            parts.append("\(systemPrefix)\(content)\(systemSuffix)")
+            emittedSystem = true
+        }
+        return emittedSystem ? parts.joined() : nil
+    }
+
+    /// Qwen 4's official template always opens with this system turn. Without
+    /// "off" the model ignores the `<think></think>` prefill and reasons anyway.
+    private static func qwen4EffortTurn(thinking: Bool) -> String {
+        "<|im_start|>system\nReasoning effort is set to \(thinking ? "high" : "off").<|im_end|>\n"
+    }
+
+    /// Matches the compact-think assistant replay used by LFM3 and Qwen 4.
+    /// Turns before the latest user turn drop stored reasoning behind
+    /// `<think></think>`. Later turns (tool-call steps, continuation targets)
+    /// keep their reasoning, restoring the `<think>` the prompt prefilled.
+    private static func compactThinkHistoryContent(_ content: String, beforeLatestUser: Bool, openReasoning: Bool) -> String {
         if let end = content.range(of: "</think>", options: .backwards) {
             if beforeLatestUser {
                 return "<think></think>" + content[end.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -565,6 +748,24 @@ struct ChatTemplate: Codable, Hashable {
             return content.hasPrefix("<think>") ? content : "<think>" + content
         }
         return (openReasoning ? "<think>" : "<think></think>") + content
+    }
+
+    /// Matches OpenBMB's `MiniCPM5-15B-A2.5B` `chat_template.jinja` assistant
+    /// replay: prior turns drop stored reasoning behind `<think>\n\n</think>\n\n`,
+    /// while in-flight multi-step turns retain their `<think>\n...\n</think>\n\n`.
+    private static func spacedThinkHistoryContent(_ content: String, beforeLatestUser: Bool, openReasoning: Bool) -> String {
+        if let end = content.range(of: "</think>", options: .backwards) {
+            let answer = content[end.upperBound...].trimmingCharacters(in: .newlines)
+            if beforeLatestUser {
+                return "<think>\n\n</think>\n\n" + answer
+            }
+            let reasoning = content[..<end.lowerBound]
+                .replacingOccurrences(of: "<think>", with: "")
+                .trimmingCharacters(in: .newlines)
+            return "<think>\n\(reasoning)\n</think>\n\n\(answer)"
+        }
+        let cleaned = content.trimmingCharacters(in: .newlines)
+        return (openReasoning ? "<think>\n" : "<think>\n\n</think>\n\n") + cleaned
     }
 }
 

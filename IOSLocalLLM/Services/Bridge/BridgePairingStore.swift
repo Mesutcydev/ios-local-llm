@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Security
 
 // Stores bearer tokens for paired Mac clients in the Keychain.
@@ -72,12 +73,29 @@ final class BridgePairingStore {
 
     /// Removes the row for a single token. Used by per-client revoke and
     /// by `isValid` when a row has expired.
+    /// Stores a SHA-256 hash of the bearer token in Keychain `kSecAttrAccount`
+    /// so the raw secret lives solely inside encrypted `kSecValueData`.
+    private static func accountKey(for token: String) -> String {
+        let digest = SHA256.hash(data: Data(token.utf8))
+        return "sha256:" + digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func tokensMatch(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(SHA256.hash(data: Data(lhs.utf8)))
+        let b = Array(SHA256.hash(data: Data(rhs.utf8)))
+        var diff: UInt8 = 0
+        for (x, y) in zip(a, b) { diff |= x ^ y }
+        return diff == 0
+    }
+
     func remove(token: String) {
-        SecItemDelete([
-            kSecClass:       kSecClassGenericPassword,
-            kSecAttrService: BridgePairingStore.service,
-            kSecAttrAccount: token
-        ] as CFDictionary)
+        for account in [Self.accountKey(for: token), token] {
+            SecItemDelete([
+                kSecClass:       kSecClassGenericPassword,
+                kSecAttrService: BridgePairingStore.service,
+                kSecAttrAccount: account
+            ] as CFDictionary)
+        }
         touchLock.lock()
         lastTouchWrite[token] = nil
         touchLock.unlock()
@@ -85,14 +103,25 @@ final class BridgePairingStore {
 
     private func persist(_ client: Client) throws {
         let data = try JSONEncoder().encode(client)
+        let hashedAccount = Self.accountKey(for: client.token)
+        // Clean up any legacy raw-token account row if migrating.
+        SecItemDelete([
+            kSecClass:       kSecClassGenericPassword,
+            kSecAttrService: BridgePairingStore.service,
+            kSecAttrAccount: client.token
+        ] as CFDictionary)
         let attrs: [CFString: Any] = [
             kSecClass:          kSecClassGenericPassword,
             kSecAttrService:    BridgePairingStore.service,
-            kSecAttrAccount:    client.token,
+            kSecAttrAccount:    hashedAccount,
             kSecValueData:      data,
             kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
-        SecItemDelete(attrs as CFDictionary)
+        SecItemDelete([
+            kSecClass:       kSecClassGenericPassword,
+            kSecAttrService: BridgePairingStore.service,
+            kSecAttrAccount: hashedAccount
+        ] as CFDictionary)
         let status = SecItemAdd(attrs as CFDictionary, nil)
         guard status == errSecSuccess else { throw PairingError.saveFailed(status) }
     }
@@ -101,11 +130,7 @@ final class BridgePairingStore {
     /// Used by `save` to keep one row per paired Mac.
     private func deleteAll(matchingClientName name: String) {
         for client in clients() where client.clientName == name {
-            SecItemDelete([
-                kSecClass:       kSecClassGenericPassword,
-                kSecAttrService: BridgePairingStore.service,
-                kSecAttrAccount: client.token
-            ] as CFDictionary)
+            remove(token: client.token)
         }
     }
 
@@ -131,26 +156,40 @@ final class BridgePairingStore {
     // MARK: - Read
 
     func isValid(token: String) -> Bool {
-        let query: [CFString: Any] = [
+        guard !token.isEmpty else { return false }
+        let hashedAccount = Self.accountKey(for: token)
+        var result: AnyObject?
+        var matchedLegacy = false
+        let hashedStatus = SecItemCopyMatching([
             kSecClass:       kSecClassGenericPassword,
             kSecAttrService: BridgePairingStore.service,
-            kSecAttrAccount: token,
+            kSecAttrAccount: hashedAccount,
             kSecReturnData:  true,
             kSecMatchLimit:  kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else {
-            return false
+        ] as CFDictionary, &result)
+        if hashedStatus != errSecSuccess {
+            let legacyStatus = SecItemCopyMatching([
+                kSecClass:       kSecClassGenericPassword,
+                kSecAttrService: BridgePairingStore.service,
+                kSecAttrAccount: token,
+                kSecReturnData:  true,
+                kSecMatchLimit:  kSecMatchLimitOne
+            ] as CFDictionary, &result)
+            guard legacyStatus == errSecSuccess else { return false }
+            matchedLegacy = true
         }
         guard let data = result as? Data,
-              let client = try? JSONDecoder().decode(Client.self, from: data) else {
-            // Undecodable legacy row — preserve the prior "exists == valid"
-            // behavior rather than locking a paired Mac out.
-            return true
+              let client = try? JSONDecoder().decode(Client.self, from: data),
+              Self.tokensMatch(client.token, token) else {
+            return false
         }
         if let expiresAt = client.expiresAt, expiresAt <= Date() {
             remove(token: token)
             return false
+        }
+        if matchedLegacy {
+            // Migrate legacy raw-token account key to hashed account key.
+            try? persist(client)
         }
         touch(token: token, client: client)
         return true

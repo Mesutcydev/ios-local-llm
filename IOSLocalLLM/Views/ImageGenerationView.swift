@@ -19,6 +19,7 @@ struct ImageGenerationView: View {
     @State private var steps: Double = 0          // 0 = use model default
     @State private var showAdvanced = false
     @State private var showModels = false
+    @State private var showQuickHelp = false
 
     private var model: ImageGenerationService.Model { svc.selectedModel }
 
@@ -29,6 +30,9 @@ struct ImageGenerationView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Space.cardGap) {
                         if parentalControls.canGenerate {
+                            InlineGuidanceBanner(screen: .imageGeneration) {
+                                showQuickHelp = true
+                            }
                             ImageGenerationSelectedModelCard {
                                 showModels = true
                             }
@@ -64,11 +68,21 @@ struct ImageGenerationView: View {
                     Button("Done", systemImage: "checkmark") { dismiss() }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    if parentalControls.canGenerate, let img = svc.image {
-                        ShareLink(item: Image(uiImage: img),
-                                  preview: SharePreview("Generated image",
-                                                        image: Image(uiImage: img))) {
-                            Image(systemName: "square.and.arrow.up")
+                    HStack(spacing: Space.xs) {
+                        Button {
+                            HapticManager.impact(.light)
+                            showQuickHelp = true
+                        } label: {
+                            Image(systemName: "questionmark.circle")
+                        }
+                        .accessibilityLabel("Image Generation guide")
+                        .accessibilityIdentifier("imageGeneration.help")
+                        if parentalControls.canGenerate, let img = svc.image {
+                            ShareLink(item: Image(uiImage: img),
+                                      preview: SharePreview("Generated image",
+                                                            image: Image(uiImage: img))) {
+                                Image(systemName: "square.and.arrow.up")
+                            }
                         }
                     }
                 }
@@ -77,6 +91,9 @@ struct ImageGenerationView: View {
         .sheet(isPresented: $showModels) {
             ImageGenerationModelsView()
                 .dynamicTypeSize(dynamicTypeSize)
+        }
+        .sheet(isPresented: $showQuickHelp) {
+            QuickHelpSheet(screen: .imageGeneration)
         }
     }
 

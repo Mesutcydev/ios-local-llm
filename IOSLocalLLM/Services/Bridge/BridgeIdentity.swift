@@ -163,6 +163,15 @@ final class BridgeIdentity {
         }
     }
 
+    /// Removes the stored TLS identity from Keychain and clears cached values.
+    /// Used by WipeAllDataService so a full privacy wipe rotates device identity.
+    func resetIdentity() {
+        purge()
+        identity = nil
+        fingerprint = ""
+        publicKeyPin = ""
+    }
+
     private func purge() {
         SecItemDelete([
             kSecClass:          kSecClassCertificate,

@@ -2,10 +2,10 @@
   "spdxVersion": "SPDX-2.3",
   "dataLicense": "CC0-1.0",
   "SPDXID": "SPDXRef-DOCUMENT",
-  "name": "ios-local-llm-3.4-source",
-  "documentNamespace": "https://github.com/Mesutcydev/ios-local-llm/sbom/3.4/2026-10-28",
+  "name": "ios-local-llm-3.9.2-source",
+  "documentNamespace": "https://github.com/Mesutcydev/ios-local-llm/sbom/3.9.2/2026-12-13",
   "creationInfo": {
-    "created": "2026-10-28T10:00:00Z",
+    "created": "2026-12-13T00:00:00Z",
     "creators": [
       "Tool: manual-lockfile-inventory",
       "Organization: iOS Local LLM contributors"
@@ -19,28 +19,29 @@
     {
       "name": "ios-local-llm",
       "SPDXID": "SPDXRef-Package-ios-local-llm",
-      "versionInfo": "3.5.6",
+      "versionInfo": "3.9.2",
       "downloadLocation": "git+https://github.com/Mesutcydev/ios-local-llm.git",
       "filesAnalyzed": false,
-      "licenseConcluded": "MIT AND LicenseRef-Apple-Sample-Code AND LicenseRef-CMUdict",
+      "licenseConcluded": "MIT AND OFL-1.1 AND LicenseRef-Apple-Sample-Code AND LicenseRef-CMUdict",
       "licenseDeclared": "MIT",
       "copyrightText": "Copyright 2026 Mesut and iOS Local LLM contributors"
     },
     {
       "name": "llama.cpp",
       "SPDXID": "SPDXRef-Package-llama-cpp",
-      "versionInfo": "1f3ea67fbf857bb831d3fb9e3a91c0f8ad3fbe78",
-      "downloadLocation": "git+https://github.com/ggml-org/llama.cpp.git@1f3ea67fbf857bb831d3fb9e3a91c0f8ad3fbe78",
+      "versionInfo": "88405c1afe4557e6e90e078650d94d61a3a568aa",
+      "downloadLocation": "git+https://github.com/ggml-org/llama.cpp.git@88405c1afe4557e6e90e078650d94d61a3a568aa",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT",
       "licenseDeclared": "MIT",
-      "copyrightText": "NOASSERTION"
+      "copyrightText": "NOASSERTION",
+      "comment": "Built with local patches Patches/llama.cpp-ptq1_0.patch (upstream PR #29672 + PrismML Metal PTQ1_0 kernels) and Patches/llama.cpp-qwen4-apple-perf.patch (Qwen4 + Apple Metal/MoE perf cherry-picks)."
     },
     {
       "name": "whisper.cpp",
       "SPDXID": "SPDXRef-Package-whisper-cpp",
       "versionInfo": "8443cf05e3fa8ce1b32348e1bcbcf8fc31f7f3ae",
-      "downloadLocation": "git+https://github.com/ggerganov/whisper.cpp.git@8443cf05e3fa8ce1b32348e1bcbcf8fc31f7f3ae",
+      "downloadLocation": "git+https://github.com/ggml-org/whisper.cpp.git@8443cf05e3fa8ce1b32348e1bcbcf8fc31f7f3ae",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT",
       "licenseDeclared": "MIT",
@@ -72,8 +73,8 @@
       "versionInfo": "0.2.0",
       "downloadLocation": "git+https://github.com/DePasqualeOrg/swift-transformers-mlx.git@a0315dec80a16825021baac238b8c0d51c7b444d",
       "filesAnalyzed": false,
-      "licenseConcluded": "MIT",
-      "licenseDeclared": "MIT",
+      "licenseConcluded": "Apache-2.0",
+      "licenseDeclared": "Apache-2.0",
       "copyrightText": "NOASSERTION"
     },
     {
@@ -89,7 +90,7 @@
     {
       "name": "VoiceAgentOrb",
       "SPDXID": "SPDXRef-Package-voice-agent-orb",
-      "versionInfo": "3.2.6",
+      "versionInfo": "3.9.2",
       "downloadLocation": "NOASSERTION",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT",
@@ -132,6 +133,26 @@
       "licenseConcluded": "Apache-2.0",
       "licenseDeclared": "Apache-2.0",
       "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "ml-stable-diffusion (vendored)",
+      "SPDXID": "SPDXRef-Package-ml-stable-diffusion",
+      "versionInfo": "vendored",
+      "downloadLocation": "https://github.com/apple/ml-stable-diffusion",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2022 Apple Inc."
+    },
+    {
+      "name": "CMU Pronouncing Dictionary (cmudict)",
+      "SPDXID": "SPDXRef-Package-cmudict",
+      "versionInfo": "trimmed-primary",
+      "downloadLocation": "https://github.com/cmusphinx/cmudict",
+      "filesAnalyzed": false,
+      "licenseConcluded": "LicenseRef-CMUdict",
+      "licenseDeclared": "LicenseRef-CMUdict",
+      "copyrightText": "Carnegie Mellon University"
     }
   ],
   "relationships": [
@@ -184,6 +205,16 @@
       "spdxElementId": "SPDXRef-Package-ios-local-llm",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-xgrammar"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-ios-local-llm",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-Package-ml-stable-diffusion"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-ios-local-llm",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-Package-cmudict"
     }
   ],
   "hasExtractedLicensingInfos": [

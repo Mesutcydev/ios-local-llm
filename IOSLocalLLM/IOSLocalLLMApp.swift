@@ -17,9 +17,7 @@ struct IOSLocalLLMApp: App {
                 ReleaseUITestFixtureView()
             } else if VoiceUITestLaunch.isActive {
                 VoiceUITestFixtureView()
-                    .koduTheme(KoduTheme.make(
-                        appearance: settings.appearance,
-                        accent: KoduTheme.appAccent))
+                    .appearanceTheme()
             } else {
                 appRoot
             }
@@ -109,10 +107,7 @@ struct IOSLocalLLMApp: App {
                 #endif
             }
         }
-        .koduTheme(KoduTheme.make(
-            appearance: settings.appearance,
-            accent: KoduTheme.appAccent))
-        .preferredColorScheme(settings.resolvedColorScheme)
+        .appearanceTheme()
         .environment(\.locale, localization.resolvedLocale)
         .environment(\.layoutDirection, localization.resolvedLayoutDirection)
         .koduScaledType()
@@ -124,6 +119,10 @@ struct IOSLocalLLMApp: App {
 final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        // Disable ONNX Runtime POSIX telemetry once at single-threaded app
+        // launch rather than calling setenv() concurrently from worker tasks.
+        setenv("ORT_DISABLE_TELEMETRY", "1", 1)
+
         // Install the crash reporter as early as possible so the signal /
         // exception handlers are armed before any heavy work, and so a prior
         // session's crash (incl. jetsam) is detected and surfaced.
@@ -158,12 +157,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
-        Task { @MainActor in
+        guard identifier == "com.codelens.background-downloads" else {
+            completionHandler()
+            return
+        }
+        // UIKit calls this delegate method on the main thread and requires the
+        // background URLSession to be recreated synchronously before returning.
+        MainActor.assumeIsolated {
             BackgroundDownloadCoordinator.shared.systemCompletionHandler = completionHandler
-            // Re-create the background URLSession (it's lazy) so its delegate
-            // is attached and the queued events actually deliver — without
-            // this, downloads that finished while the app was dead were
-            // never moved into place after relaunch.
             BackgroundDownloadCoordinator.shared.reattach()
         }
     }

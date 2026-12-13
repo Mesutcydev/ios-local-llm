@@ -31,26 +31,33 @@ final class BridgeAgentMode {
 
     /// Prefix tokens we recognise as "fetch Mac context first". `/mac`
     /// is the canonical form; `/m` is a power-user short. Whitespace-
-    /// or end-of-string-terminated so we don't match `/macros`.
-    private static let commandPrefixes = ["/mac ", "/mac", "/m ", "/m"]
+    /// or end-of-string-terminated so we don't match `/macros`, `/math`, etc.
+    private static let commandTokens = ["/mac", "/m"]
 
     func isMacCommand(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return Self.commandPrefixes.contains { trimmed == $0 || trimmed.hasPrefix($0 + " ") || trimmed.hasPrefix($0) }
+        return Self.commandTokens.contains { token in
+            trimmed == token
+                || trimmed.hasPrefix(token + " ")
+                || trimmed.hasPrefix(token + "\n")
+                || trimmed.hasPrefix(token + "\t")
+        }
     }
 
-    /// Strip the leading `/mac` prefix from a user message, returning
+    /// Strip the leading `/mac` or `/m` prefix from a user message, returning
     /// the bare prompt the LLM should actually see. Trims leftover
     /// whitespace.
     func stripCommand(from text: String) -> String {
-        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        for prefix in Self.commandPrefixes {
-            if t.hasPrefix(prefix) {
-                t = String(t.dropFirst(prefix.count))
-                break
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for token in Self.commandTokens {
+            if t == token {
+                return ""
+            }
+            if t.hasPrefix(token + " ") || t.hasPrefix(token + "\n") || t.hasPrefix(token + "\t") {
+                return String(t.dropFirst(token.count)).trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
-        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t
     }
 
     /// Build a "[Mac context: …]" preamble block by calling the

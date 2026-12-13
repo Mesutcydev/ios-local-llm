@@ -33,8 +33,8 @@ struct SettingsView: View {
     /// Keeping this nil makes the promo visible without exposing a dead link.
     private static let imageStudioAppStoreURL: URL? = nil
     private static let imageStudioWebsiteURL = URL(string: "https://mesut.uk/apps/ondeviceimage")!
-    private static let tokenAppStoreURL = URL(string: "https://apps.apple.com/app/id6774354746")!
-    private static let tokenAppName = "Token: Local AI & Code Studio" // brand name, not translated
+    private static let vampAppStoreURL = URL(string: "https://apps.apple.com/us/app/vamp-control-remote-desktop/id6762654508")!
+    private static let vampAppName = "Vamp Control: Remote Desktop" // brand name, not translated
 
     init(assistant: CodingAssistantService) {
         self.assistant = assistant
@@ -73,7 +73,7 @@ struct SettingsView: View {
                     }
 
                     if settingsSearch.isEmpty {
-                        tokenPromoCard
+                        vampPromoCard
                             .padding(.horizontal, Space.screenMargin)
                             .padding(.top, Space.l)
                     }
@@ -237,6 +237,11 @@ struct SettingsView: View {
 
     @ViewBuilder
     private func categoryDestination(_ cat: SettingsCategory) -> some View {
+        if cat == .userGuide {
+            UserGuideView()
+                .navigationTitle("")
+                .navigationBarTitleDisplayMode(.inline)
+        } else {
         ScrollView {
             VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: Space.xxs) {
@@ -250,7 +255,7 @@ struct SettingsView: View {
 
                 switch cat {
                 case .userGuide:
-                    UserGuideView()
+                    EmptyView()
                 case .capture:
                     analysisModeSection
                 case .modelsAI:
@@ -281,10 +286,11 @@ struct SettingsView: View {
         .background(LiquidPinkBackdrop())
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button(loc.t("Done"), systemImage: "checkmark") { dismiss() }
-                    .accessibilityIdentifier("settings.close")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(loc.t("Done"), systemImage: "checkmark") { dismiss() }
+                        .accessibilityIdentifier("settings.close")
+                }
             }
         }
     }
@@ -406,6 +412,15 @@ struct SettingsView: View {
                 KRow(label: "MLX low-cache / GGUF paging", trailing: {
                     KToggle(isOn: $settings.largeModelLowMemoryEnabled)
                 })
+                KRow(label: "Expert cache", trailing: {
+                    Picker("", selection: $settings.moeCacheOverrideGiB) {
+                        Text("Auto").tag(0)
+                        ForEach([2, 3, 4], id: \.self) { gib in
+                            Text("\(gib) GiB").tag(gib)
+                        }
+                    }
+                    .labelsHidden()
+                })
                 KRow(label: "Load timeout", trailing: {
                     HStack(spacing: Space.s) {
                         KMono(text: settings.modelLoadTimeoutSeconds == 0
@@ -460,7 +475,6 @@ struct SettingsView: View {
                             font: T.mono(13, .semibold),
                             color: T.ink
                         )
-                        .frame(height: 18)
                     }
                     Spacer()
                     assistantStatusBadge
@@ -496,7 +510,6 @@ struct SettingsView: View {
                             font: T.sans(13, .semibold),
                             color: T.ink
                         )
-                        .frame(height: 18)
                     }
                     Spacer()
                     voiceModelStatusBadge
@@ -567,12 +580,15 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $showAssistantModelPicker) {
             AssistantModelPickerView()
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
         .sheet(isPresented: $showVoiceModelPicker) {
             VoiceModelPickerView()
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
         .sheet(isPresented: $showPersonaPicker) {
             PersonaPickerView()
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
     }
 
@@ -682,7 +698,10 @@ struct SettingsView: View {
                 .buttonStyle(.plain)
             }
         }
-        .sheet(isPresented: $showSystemStatus) { SystemStatusView() }
+        .sheet(isPresented: $showSystemStatus) {
+            SystemStatusView()
+                .preferredColorScheme(settings.resolvedColorScheme)
+        }
     }
 
     @State private var settingsStatusSnap: SystemStatusService.Snapshot = .empty
@@ -995,7 +1014,6 @@ struct SettingsView: View {
                 KToggle(isOn: $settings.assistantThinking)
             })
 
-            Rectangle().fill(T.rule).frame(height: 1)
             // Lets the assistant emit `tool` JSON blocks (calculator,
             // datetime, web_search, file_read, describe_image) and have
             // them executed on-device. Off → the system prompt drops
@@ -1005,7 +1023,19 @@ struct SettingsView: View {
                 KToggle(isOn: $settings.toolsEnabled)
             })
 
-            Rectangle().fill(T.rule).frame(height: 1)
+            // Ask for a "table", "chart", "diagram", "checklist"… and the
+            // answer draws a native card. On-device turns include the card
+            // grammar only for those turns, so the context window is spared.
+            KRow(label: "Cards in answers", trailing: {
+                KToggle(isOn: $settings.answerCardsEnabled)
+            })
+
+            // Apple Private Cloud turns carry the fuller card grammar (with
+            // tappable choices and forms) on every such turn — opt-in.
+            KRow(label: "Cards via Private Cloud", trailing: {
+                KToggle(isOn: $settings.answerCardsHostedEnabled)
+            })
+
             VStack(alignment: .leading, spacing: Space.xs) {
                 KMono(text: "Response style", size: 11, color: T.ink3, mono: false)
                 Picker("", selection: Binding(
@@ -1017,6 +1047,7 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                .accessibilityLabel("Response style")
                 KMono(text: ResponseStyle.nearest(settings.assistantTemperature).hint, size: 10, color: T.ink3, mono: false)
             }
             .padding(.horizontal, Space.m)
@@ -1037,6 +1068,7 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                .accessibilityLabel("Response length")
                 KMono(text: ResponseLength.nearest(settings.assistantMaxTokens).hint, size: 10, color: T.ink3, mono: false)
             }
             .padding(.horizontal, Space.m)
@@ -1099,8 +1131,6 @@ struct SettingsView: View {
                 KToggle(isOn: $settings.voiceAutoRead)
             })
 
-            Rectangle().fill(T.rule).frame(height: 1)
-
             // Speech-to-text provider picker. Whisper option is disabled
             // when no whisper model is installed on disk so users can't
             // toggle into a broken state — tapping the segment when
@@ -1151,10 +1181,12 @@ struct SettingsView: View {
         return Button {
             guard !selected else { return }
             HapticManager.impact(.light)
+            let previousIcon = activeIconName
             activeIconName = name
             UIApplication.shared.setAlternateIconName(name) { error in
                 guard let error else { return }
                 Task { @MainActor in
+                    activeIconName = previousIcon
                     ToastCenter.shared.info(
                         "Couldn't change app icon",
                         detail: error.localizedDescription
@@ -1184,15 +1216,16 @@ struct SettingsView: View {
     #endif
 
     private var uiSection: some View {
-        KSection(title: loc.t("INTERFACE").lowercased(), tinted: true) {
-            KRow(label: loc.t("appearance"), trailing: {
+        KSection(title: "INTERFACE", tinted: true) {
+            KRow(label: "appearance", trailing: {
                 Picker("", selection: $settings.appearance) {
+                    Text(loc.t("system").sentenceCased).tag("system")
                     Text(loc.t("light").sentenceCased).tag("light")
                     Text(loc.t("dark").sentenceCased).tag("dark")
                     Text(loc.t("OLED")).tag("oled")
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 170)
+                .frame(minWidth: 220, maxWidth: 260)
             })
             #if !targetEnvironment(macCatalyst)
             if UIApplication.shared.supportsAlternateIcons {
@@ -1392,7 +1425,7 @@ struct SettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Deletes downloaded models, conversations, snippets, memories, saved API keys, Mac Bridge pairings, cache, and resets settings. iCloud sync is disabled; existing iCloud copies and the parental PIN are not deleted. Restart afterward. Cannot be undone.")
+            Text("Deletes downloaded models, conversations and their iCloud copies, snippets, memories, saved API keys, Mac Bridge pairings, cache, and resets settings. iCloud sync is turned off; the parental PIN is kept. Restart afterward. Cannot be undone.")
         }
     }
 
@@ -1451,21 +1484,28 @@ struct SettingsView: View {
             LegalDocumentView(title: "Privacy Policy",
                               markdown: LegalDocuments.privacyPolicy,
                               externalURL: LegalDocuments.privacyPolicyURL)
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
         .sheet(isPresented: $showEULA) {
             LegalDocumentView(title: "License & Safety",
                               markdown: LegalDocuments.eula,
                               externalURL: LegalDocuments.eulaURL)
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
         .sheet(isPresented: $showDisclaimer) {
             LegalDocumentView(title: "AI Disclaimer",
                               markdown: LegalDocuments.aiDisclaimer)
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
         .sheet(isPresented: $showDeviceSafety) {
             LegalDocumentView(title: "Device Safety",
                               markdown: LegalDocuments.deviceSafetyNotice)
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
-        .sheet(isPresented: $showAttributions) { AttributionsView() }
+        .sheet(isPresented: $showAttributions) {
+            AttributionsView()
+                .preferredColorScheme(settings.resolvedColorScheme)
+        }
     }
 
     @ViewBuilder
@@ -1571,13 +1611,13 @@ struct SettingsView: View {
     }
 
     // Whole card opens the live App Store listing.
-    private var tokenPromoCard: some View {
+    private var vampPromoCard: some View {
         Button {
-            openURL(Self.tokenAppStoreURL)
+            openURL(Self.vampAppStoreURL)
             HapticManager.impact(.light)
         } label: {
         HStack(spacing: Space.s) {
-            Image("token_app_icon")
+            Image("vamp_app_icon")
                 .resizable()
                 .scaledToFit()
                 .frame(width: Size.feature + Space.s, height: Size.feature + Space.s)
@@ -1590,12 +1630,12 @@ struct SettingsView: View {
 
             VStack(alignment: .leading, spacing: Space.hair) {
                 KCaption(text: "also by mesut")
-                Text(verbatim: Self.tokenAppName)
+                Text(verbatim: Self.vampAppName)
                     .font(.headline)
                     .foregroundStyle(T.ink)
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
-                Text(loc.t("Local AI, code, chat & images"))
+                Text(loc.t("Your Mac, within reach"))
                     .font(.subheadline)
                     .foregroundStyle(T.ink2)
                     .lineLimit(2)
@@ -1611,8 +1651,8 @@ struct SettingsView: View {
         .kGlass(cornerRadius: Radius.card, fallbackFill: T.surface, fallbackStroke: T.rule)
         }
         .buttonStyle(KTactileButtonStyle())
-        .accessibilityLabel(Text(verbatim: "\(loc.t("Get")) \(Self.tokenAppName)"))
-        .accessibilityIdentifier("settings.about.tokenPromo")
+        .accessibilityLabel(Text(verbatim: "\(loc.t("Get")) \(Self.vampAppName)"))
+        .accessibilityIdentifier("settings.about.vampPromo")
     }
 
     private func promoFeaturePill(icon: String, text: String) -> some View {
@@ -1788,13 +1828,16 @@ private struct WhisperSTTBlock: View {
                 Rectangle().fill(T.rule).frame(height: 1)
             }
             KRow(label: "Speech-to-text", trailing: {
-                Picker("", selection: $settings.sttProvider) {
+                Picker("", selection: Binding(
+                    get: { settings.sttProvider == "whisper" ? "whisper" : "system" },
+                    set: { settings.sttProvider = $0 }
+                )) {
                     Text("system").tag("system")
                     Text("whisper").tag("whisper")
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 140)
-                .disabled(!isInstalled)
+                .frame(minWidth: 140)
+                .disabled(!isInstalled || settings.sttProvider == "appleSpeech")
             }, last: !speaking && isInstalled && !observer.isActive)
 
             if !isInstalled {
@@ -1859,8 +1902,11 @@ private struct WhisperSTTBlock: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(.subheadline))
                         .foregroundColor(T.ink3)
+                        .frame(minWidth: Size.control, minHeight: Size.control)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Cancel download")
             }
             // Thin progress bar mirroring the Download Center.
             GeometryReader { geo in

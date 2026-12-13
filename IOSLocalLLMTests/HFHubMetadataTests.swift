@@ -246,6 +246,80 @@ final class HFDownloadReadinessTests: XCTestCase {
                        ["config.json", "model.safetensors"])
     }
 
+    @MainActor
+    func testGGUFVariantSelectionSkipsSpeculativeDraftersAndDuplicateSafetensors() {
+        typealias File = HFModelDownloadManager.HFFileMeta
+        func file(_ path: String, _ size: Int64) -> File {
+            File(path: path, name: URL(fileURLWithPath: path).lastPathComponent, size: size)
+        }
+        func picked(_ files: [File]) -> [String] {
+            HFModelDownloadManager.selectingOneGGUFVariant(from: files).map(\.path).sorted()
+        }
+
+        // Exact layout of vaultpls/LFM3-1.7B-Looped: ships a smaller DSpark
+        // speculative drafter alongside the looped 28-layer LLM AND raw PyTorch
+        // safetensors. Must select the real LLM GGUF and skip both the drafter
+        // and the duplicate safetensors weights.
+        XCTAssertEqual(picked([
+            file("README.md", 5_893),
+            file("config.json", 1_554),
+            file("tokenizer.json", 17_908_634),
+            file("model.safetensors", 3_944_435_160),
+            file("gguf/LFM3-1.7B-DSpark-loop-taps-Q8_0.gguf", 344_551_712),
+            file("gguf/LFM3-1.7B-loop-8-11-Q8_0.gguf", 2_105_032_704),
+        ]), ["README.md", "config.json", "gguf/LFM3-1.7B-loop-8-11-Q8_0.gguf", "tokenizer.json"])
+
+        // DFlash, EAGLE-3, LiliCorr, suffix mmproj, and imatrix.gguf are skipped.
+        XCTAssertEqual(picked([
+            file("Model-DFlash-Q8_0.gguf", 100),
+            file("Model-EAGLE3-Q8_0.gguf", 100),
+            file("Model-LiliCorr-Q8_0.gguf", 100),
+            file("Model-mmproj-Q8_0.gguf", 100),
+            file("imatrix.gguf", 10),
+            file("Model-Q8_0.gguf", 2_000),
+        ]), ["Model-Q8_0.gguf", "Model-mmproj-Q8_0.gguf"])
+
+        // Legitimate standalone models with similar tokens remain selectable.
+        XCTAssertEqual(picked([file("RWKV-5-Eagle-7B-Q4_K_M.gguf", 4_000)]),
+                       ["RWKV-5-Eagle-7B-Q4_K_M.gguf"])
+        XCTAssertEqual(picked([file("Model-imatrix-Q4_K_M.gguf", 4_000)]),
+                       ["Model-imatrix-Q4_K_M.gguf"])
+        XCTAssertEqual(picked([file("DraftWriter-7B-Q4_K_M.gguf", 4_000)]),
+                       ["DraftWriter-7B-Q4_K_M.gguf"])
+        // When a primary LLM coexists with a generic draft GGUF, primary wins.
+        XCTAssertEqual(picked([
+            file("Foo-draft-Q8_0.gguf", 200),
+            file("Foo-Q8_0.gguf", 2_000),
+        ]), ["Foo-Q8_0.gguf"])
+
+        // Drafter-only repository selects no GGUF model.
+        XCTAssertEqual(picked([
+            file("README.md", 100),
+            file("LFM3-1.7B-DSpark-loop-taps-Q8_0.gguf", 344_551_712),
+        ]), ["README.md"])
+
+        // Real ggml-org/Qwen4-35B-A3B-GGUF layout: selects all three Q4_K_M
+        // split shards + matching projector and drops mtp-* sidecars.
+        XCTAssertEqual(picked([
+            file("README.md", 1_259),
+            file("Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf", 10_948_256),
+            file("Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf", 23_459_811_904),
+            file("Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf", 4_393_913_760),
+            file("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", 10_948_032),
+            file("Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf", 27_989_660_224),
+            file("Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf", 4_897_230_240),
+            file("mmproj-Qwen4-35B-A3B-Q8_0.gguf", 614_194_208),
+            file("mtp-Qwen4-35B-A3B-Q4_0.gguf", 1_087_188_640),
+            file("mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_006_806_176),
+        ]), [
+            "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+            "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+            "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+            "README.md",
+            "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+        ])
+    }
+
     func testGGUFLoaderPrefersFourBitThenName() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -256,5 +330,103 @@ final class HFDownloadReadinessTests: XCTestCase {
         }
         XCTAssertEqual(LocalModelFileValidator.ggufLLM(in: dir)?.lastPathComponent, "m-Q4_K_M.gguf")
         XCTAssertEqual(LocalModelFileValidator.ggufProjector(in: dir)?.lastPathComponent, "mmproj-m-Q8_0.gguf")
+    }
+
+    func testResumeDataValidationRejectsCorruptAndExpiredXetBridgeURLs() throws {
+        let now = Date(timeIntervalSince1970: 1_796_580_000)
+        // Corrupt / non-plist bytes (cause of NSCocoaErrorDomain 259 in URLSession)
+        XCTAssertFalse(BackgroundDownloadCoordinator.isUsableResumeData(Data(), now: now))
+        XCTAssertFalse(BackgroundDownloadCoordinator.isUsableResumeData(Data("not a plist".utf8), now: now))
+
+        // Valid plist whose HF Xet-bridge signed redirect URL already expired
+        let expiredPlist = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "NSURLSessionDownloadURL": "https://us.aws.cdn.hf.co/xet-bridge-us/abc/def?Expires=1796579000&Signature=xyz",
+                "NSURLSessionResumeBytesReceived": 1024,
+            ],
+            format: .binary,
+            options: 0
+        )
+        XCTAssertFalse(BackgroundDownloadCoordinator.isUsableResumeData(expiredPlist, now: now))
+
+        // Valid plist whose HF Xet-bridge signed redirect URL is still fresh
+        let freshPlist = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "NSURLSessionDownloadURL": "https://us.aws.cdn.hf.co/xet-bridge-us/abc/def?Expires=1796583600&Signature=xyz",
+                "NSURLSessionResumeBytesReceived": 1024,
+            ],
+            format: .binary,
+            options: 0
+        )
+        XCTAssertTrue(BackgroundDownloadCoordinator.isUsableResumeData(freshPlist, now: now))
+
+        // storeResumeData / consumeResumeData drop corrupt blobs instead of feeding URLSession
+        let testURL = try XCTUnwrap(URL(string: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/test/UD-IQ1_S/shard.gguf"))
+        defer { BackgroundDownloadCoordinator.clearResumeData(for: testURL) }
+        BackgroundDownloadCoordinator.storeResumeData(Data("corrupt".utf8), for: testURL)
+        XCTAssertNil(BackgroundDownloadCoordinator.consumeResumeData(for: testURL))
+    }
+
+    @MainActor
+    func testDownloadManagerRetriesCorruptFormatErrorsAndAllowsNestedUnslothPaths() throws {
+        let cocoa259 = NSError(domain: NSCocoaErrorDomain, code: NSFileReadCorruptFileError)
+        let cocoa3840 = NSError(domain: NSCocoaErrorDomain, code: NSPropertyListReadCorruptError)
+        let decodingErr = NSError(domain: NSURLErrorDomain, code: NSURLErrorDownloadDecodingFailedToComplete)
+        let notFound = NSError(domain: "HFDownload", code: 404)
+        XCTAssertTrue(HFModelDownloadManager.isRetryable(cocoa259))
+        XCTAssertTrue(HFModelDownloadManager.isRetryable(cocoa3840))
+        XCTAssertTrue(HFModelDownloadManager.isRetryable(decodingErr))
+        XCTAssertFalse(HFModelDownloadManager.isRetryable(notFound))
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let nested = HFModelDownloadManager.containedDestination(
+            for: "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+            in: root
+        )
+        XCTAssertEqual(
+            nested?.standardizedFileURL.path,
+            root.appendingPathComponent("UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf").standardizedFileURL.path
+        )
+
+        // Two distinct repos sharing a tail get owner-prefixed folders, while
+        // sibling presets from the SAME repo keep the historical repo-tail layout
+        // so adding a sibling preset never relocates an existing 44 GB download.
+        let unsloth = try XCTUnwrap(AssistantModelCatalog.presets.first { $0.id == "qwen4-35b-a3b-iq1-gguf" })
+        let ggml = try XCTUnwrap(AssistantModelCatalog.presets.first { $0.id == "qwen4-35b-a3b-gguf" })
+        let nvfp4 = try XCTUnwrap(AssistantModelCatalog.presets.first { $0.id == "qwen4-35b-a3b-nvfp4-gguf" })
+        let nvfp4Fast = try XCTUnwrap(AssistantModelCatalog.presets.first { $0.id == "qwen4-35b-a3b-nvfp4-fast-gguf" })
+        let qwen3 = try XCTUnwrap(AssistantModelCatalog.presets.first { $0.id == "qwen3-4b-2507" })
+        XCTAssertEqual(AssistantModelCatalog.storageDirectoryName(for: unsloth), "unsloth_Qwen4-35B-A3B-GGUF")
+        XCTAssertEqual(AssistantModelCatalog.storageDirectoryName(for: ggml), "ggml-org_Qwen4-35B-A3B-GGUF")
+        XCTAssertEqual(AssistantModelCatalog.storageDirectoryName(for: nvfp4), "Qwen4-35B-A3B-NVFP4-GGUF")
+        XCTAssertEqual(AssistantModelCatalog.storageDirectoryName(for: nvfp4Fast), "Qwen4-35B-A3B-NVFP4-GGUF")
+        XCTAssertEqual(AssistantModelCatalog.storageDirectoryName(for: qwen3), "Qwen3-4B-Instruct-2507-4bit")
+
+        // Unsloth calibration file (`imatrix_unsloth.gguf_file.gguf`) is skipped as auxiliary
+        XCTAssertTrue(LocalModelFileValidator.isAuxiliaryGGUFName("imatrix_unsloth.gguf_file.gguf"))
+        XCTAssertFalse(LocalModelFileValidator.isAuxiliaryGGUFName("Model-imatrix-Q4_K_M.gguf"))
+
+        // NSKeyedArchiver-wrapped resume plist with expired Xet-bridge URL is also rejected
+        let now = Date(timeIntervalSince1970: 1_796_580_000)
+        let archivedExpired = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "$archiver": "NSKeyedArchiver",
+                "$version": 100000,
+                "$objects": [
+                    "$null",
+                    "https://us.aws.cdn.hf.co/xet-bridge-us/abc/def?Expires=1796579000&Signature=xyz",
+                ],
+            ],
+            format: .binary,
+            options: 0
+        )
+        XCTAssertFalse(BackgroundDownloadCoordinator.isUsableResumeData(archivedExpired, now: now))
+
+        // HFTokenStore only authorizes HTTPS Hugging Face hosts
+        XCTAssertTrue(HFTokenStore.isHuggingFaceURL(URL(string: "https://huggingface.co/api/models")))
+        XCTAssertTrue(HFTokenStore.isHuggingFaceURL(URL(string: "https://cdn-lfs.huggingface.co/blob")))
+        XCTAssertFalse(HFTokenStore.isHuggingFaceURL(URL(string: "http://huggingface.co/api/models")))
+        XCTAssertFalse(HFTokenStore.isHuggingFaceURL(URL(string: "https://evil-huggingface.co/api/models")))
+        XCTAssertFalse(HFTokenStore.isHuggingFaceURL(URL(string: "https://example.com/model")))
     }
 }

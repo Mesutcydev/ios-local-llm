@@ -10,11 +10,27 @@ path = [
   "!IOSLocalLLM/Vendor/StableDiffusion/**",
   "!IOSLocalLLM/Resources/Voice/cmudict.txt",
   "!IOSLocalLLM/Services/FastVLM.swift",
+  "!Packages/CoreAITextRuntime/**",
   "!LICENSES/**"
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Mesut and iOS Local LLM contributors"
 SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = [
+  "Packages/CoreAITextRuntime/**",
+  "!Packages/CoreAITextRuntime/Sources/lib/CXGrammar/include/dlpack/**"
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Apple Inc."
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "Packages/CoreAITextRuntime/Sources/lib/CXGrammar/include/dlpack/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "DLPack contributors"
+SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
 path = "IOSLocalLLM/Services/FastVLM.swift"
@@ -27,3 +43,12 @@ path = "IOSLocalLLM/Resources/Voice/cmudict.txt"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "Carnegie Mellon University"
 SPDX-License-Identifier = "LicenseRef-CMUdict"
+
+[[annotations]]
+path = [
+  "IOSLocalLLM/Resources/Fonts/**",
+  "LICENSES/OpenMono-SIL-OFL-1.1.txt"
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026, Anomaly (Renzhi Li, Ahmed Hatem)"
+SPDX-License-Identifier = "OFL-1.1"

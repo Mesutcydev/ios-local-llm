@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import UIKit
 import Darwin
 
@@ -92,7 +93,7 @@ final class BridgeManager: ObservableObject {
 
     /// Called by BridgeServer on the main actor during /v1/pair.
     func verifyAndConsumeNonce(_ nonce: String) -> Bool {
-        guard !currentNonce.isEmpty, nonce == currentNonce else { return false }
+        guard !currentNonce.isEmpty, Self.constantTimeEquals(nonce, currentNonce) else { return false }
         if let issued = nonceIssuedAt,
            Date().timeIntervalSince(issued) > Self.nonceTTL {
             currentNonce = ""
@@ -102,6 +103,14 @@ final class BridgeManager: ObservableObject {
         currentNonce = ""   // one-time use
         nonceIssuedAt = nil
         return true
+    }
+
+    private static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(SHA256.hash(data: Data(lhs.utf8)))
+        let b = Array(SHA256.hash(data: Data(rhs.utf8)))
+        var diff: UInt8 = 0
+        for (x, y) in zip(a, b) { diff |= x ^ y }
+        return diff == 0
     }
 
     // MARK: - Pairing Callback
@@ -179,7 +188,8 @@ final class BridgeManager: ObservableObject {
         guard let data = qrJSON.data(using: .utf8),
               let payload = try? JSONDecoder().decode(MacQRPayload.self, from: data),
               payload.v == 1,
-              Self.isValidMacHost(payload.macHost) else {
+              Self.isValidMacHost(payload.macHost),
+              payload.pairingPort >= 1024 else {
             pairingPhase = .failed("Unrecognised QR — scan an iOS Local LLM Mac QR.")
             return
         }
@@ -236,15 +246,27 @@ final class BridgeManager: ObservableObject {
                 // succeeds, the iPhone just can't initiate /v1/agent
                 // calls until that Mac updates.
                 let resp = (try? JSONDecoder().decode(MacPairResponse.self, from: data))
-                try? BridgePairingStore.shared.save(
-                    token:          token,
-                    clientName:     payload.macName,
-                    macBearerToken: resp?.macBearerToken,
-                    macHost:        payload.macHost,
-                    macAgentPort:   resp?.agentPort.map(UInt16.init)
-                        ?? payload.pairingPort,
-                    macCertFingerprint: payload.macCertFingerprint
-                )
+                let validatedAgentPort: UInt16
+                if let rawPort = resp?.agentPort,
+                   let exactPort = UInt16(exactly: rawPort),
+                   exactPort >= 1024 {
+                    validatedAgentPort = exactPort
+                } else {
+                    validatedAgentPort = payload.pairingPort
+                }
+                do {
+                    try BridgePairingStore.shared.save(
+                        token:          token,
+                        clientName:     payload.macName,
+                        macBearerToken: resp?.macBearerToken,
+                        macHost:        payload.macHost,
+                        macAgentPort:   validatedAgentPort,
+                        macCertFingerprint: payload.macCertFingerprint
+                    )
+                } catch {
+                    pairingPhase = .failed("Could not store pairing credentials in Keychain.")
+                    return
+                }
                 refreshPairedClients()
                 onPaired(clientName: payload.macName)
                 pairingPhase = .paired(macName: payload.macName)
@@ -319,13 +341,34 @@ extension BridgeManager {
         )
     }
 
-    /// Hostnames/IPs only — rejects anything that could inject a path,
-    /// port, or credentials into the pairing URL.
+    /// Restrict pairing targets to local-network addresses (`.local` mDNS,
+    /// RFC1918 private IPv4, link-local IPv4, CGNAT/Tailscale `100.64.0.0/10`,
+    /// or localhost) so a crafted QR cannot post device details and a newly
+    /// minted bearer token to an arbitrary public internet host.
     static func isValidMacHost(_ host: String) -> Bool {
         guard !host.isEmpty, host.count <= 253 else { return false }
         let allowed = CharacterSet(charactersIn:
             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
-        return host.unicodeScalars.allSatisfy { allowed.contains($0) }
+        guard host.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return false }
+        let lower = host.lowercased()
+        if lower == "localhost" { return true }
+        if lower.hasSuffix(".local"), lower.count > 6, !lower.hasPrefix(".") {
+            return true
+        }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, lower, &addr4) == 1 {
+            let ip = UInt32(bigEndian: addr4.s_addr)
+            let a = (ip >> 24) & 0xFF
+            let b = (ip >> 16) & 0xFF
+            if a == 10 { return true }                            // 10.0.0.0/8
+            if a == 172 && (16...31).contains(b) { return true }  // 172.16.0.0/12
+            if a == 192 && b == 168 { return true }               // 192.168.0.0/16
+            if a == 169 && b == 254 { return true }               // 169.254.0.0/16
+            if a == 100 && (64...127).contains(b) { return true } // 100.64.0.0/10 (Tailscale/CGNAT)
+            if a == 127 { return true }                           // loopback
+            return false
+        }
+        return false
     }
 }
 

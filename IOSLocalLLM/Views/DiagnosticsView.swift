@@ -19,7 +19,6 @@ struct DiagnosticsView: View {
     @StateObject private var analyzer = DiagnosticsAnalyzer()
 
     private let crash = CrashReporter.shared.lastCrash
-    private let refreshTimer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
         List {
@@ -36,6 +35,7 @@ struct DiagnosticsView: View {
                 ShareLink(item: Diagnostics.shared.exportText()) {
                     Image(systemName: "square.and.arrow.up")
                 }
+                .accessibilityLabel("Share")
             }
             ToolbarItem(placement: .topBarLeading) {
                 Menu {
@@ -46,10 +46,17 @@ struct DiagnosticsView: View {
                         metric.clear()
                     } label: { Label("Clear MetricKit", systemImage: "trash") }
                 } label: { Image(systemName: "ellipsis.circle") }
+                .accessibilityLabel("More options")
             }
         }
-        .onAppear(perform: refresh)
-        .onReceive(refreshTimer) { _ in refresh() }
+        .task {
+            refresh()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled else { return }
+                refresh()
+            }
+        }
     }
 
     private func refresh() {

@@ -39,6 +39,7 @@ struct CameraRootView: View {
     @State private var showHistory = false
     @State private var showDocumentScanner = false
     @State private var showVisualModelPicker = false
+    @State private var showQuickHelp = false
     @State private var didCopyCaption = false
     @State private var presetPickerSheet = false
     /// Redesigned Code Mode: tap-to-capture still → faithful OCR → code LLM.
@@ -453,11 +454,18 @@ struct CameraRootView: View {
             // viewfinder isn't fenced in by two separate panels. The strip
             // is tappable end-to-end and routes to the Models tab, taking
             // over the role the old model picker pill played on the right.
-            VStack {
+            VStack(spacing: Space.s) {
                 lensTopBar
                     .padding(.horizontal, Space.m)
                     .avoidingDisplayDivision()
                     .padding(.top, Space.s)
+                if camera.error == nil, lensPanelState == .collapsed, !liveMode {
+                    InlineGuidanceBanner(screen: .lens, cameraSafe: true) {
+                        showQuickHelp = true
+                    }
+                    .padding(.horizontal, Space.m)
+                    .avoidingDisplayDivision()
+                }
                 Spacer()
             }
 
@@ -531,6 +539,9 @@ struct CameraRootView: View {
         }
         .sheet(isPresented: $showVisualModelPicker) {
             VisualModelPickerView()
+        }
+        .sheet(isPresented: $showQuickHelp) {
+            QuickHelpSheet(screen: .lens)
         }
         .sheet(isPresented: $presetPickerSheet) {
             LensPromptPresetSheet()
@@ -1207,6 +1218,12 @@ struct CameraRootView: View {
                 Label(activeMode == .visual ? loc.t("switch to code") : loc.t("switch to visual"),
                       systemImage: activeMode.systemImage)
             }
+
+            Divider()
+
+            Button {
+                showQuickHelp = true; HapticManager.impact(.light)
+            } label: { Label(loc.t("Lens guide"), systemImage: "questionmark.circle") }
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(.subheadline, weight: .semibold))
@@ -1285,7 +1302,7 @@ struct CameraRootView: View {
                     Text(loc.t(m.label))
                         .font(T.sans(13, on ? .semibold : .medium))
                         .foregroundColor(.white.opacity(on ? 0.96 : 0.72))
-                        .padding(.horizontal, on ? 18 : 15)
+                        .padding(.horizontal, on ? Space.m : Space.s)
                         .padding(.vertical, Space.s)
                         .background(
                             ZStack {

@@ -30,7 +30,7 @@ dependencies are included in this design adaptation.
 
 | Component | Upstream | License |
 | --- | --- | --- |
-| llama.cpp b12662 (`1f3ea67fbf857bb831d3fb9e3a91c0f8ad3fbe78`) | <https://github.com/ggml-org/llama.cpp> | MIT |
+| llama.cpp b13032 (`845648f8a0a74c018feeb2209df046b16cb7522a`) | <https://github.com/ggml-org/llama.cpp> | MIT |
 | whisper.cpp | <https://github.com/ggerganov/whisper.cpp> | MIT |
 
 Each submodule retains its upstream notices and license.
@@ -45,11 +45,23 @@ CocoaPods. Their source and license files are not copied into this repository.
 | MLX Swift (PrismML fork) | <https://github.com/PrismML-Eng/mlx-swift> | MIT |
 | MLX Swift LM | <https://github.com/ml-explore/mlx-swift-lm> | MIT |
 | swift-transformers-mlx 0.2.0 | <https://github.com/DePasqualeOrg/swift-transformers-mlx> | Apache-2.0 |
-| ONNX Runtime 1.29.0 | <https://github.com/microsoft/onnxruntime> | MIT |
+| ONNX Runtime 1.23.0 | <https://github.com/microsoft/onnxruntime> | MIT |
 
 Transitive packages are recorded in `Package.resolved` and retain their own
 licenses in their source distributions. The source-distribution inventory is
 also recorded in [SBOM.spdx.json](SBOM.spdx.json).
+
+## Bundled fonts
+
+| Component | Location | License |
+| --- | --- | --- |
+| OpenMono monospace family (Regular, Medium, SemiBold, Bold) | `IOSLocalLLM/Resources/Fonts/` | [SIL Open Font License 1.1](LICENSES/OpenMono-SIL-OFL-1.1.txt) |
+
+OpenMono v1.001 ([anomalyco/openmono](https://github.com/anomalyco/openmono)) is
+the monospace typeface used across the app's technical and data surfaces. It is
+redistributed in the iOS bundle under the SIL Open Font License 1.1 with the
+reserved font name intact; the full license text ships with the app and is
+linked from the in-app Attributions screen (Settings → Legal → Attributions).
 
 ## App artwork
 
@@ -80,14 +92,51 @@ licenses of every model and binary they add.
 
 - Publisher: [PrismML](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF),
   revision `f71afa90d5f8f07f0518b6105eaf9b50e2c6d210`.
-- The Mac-only text preset selects `Ternary-Bonsai-2.5-27B-Q2_0.gguf`
-  (7,673,194,848 bytes), `LICENSE` and `NOTICE.txt` at that revision.
+- The text preset selects `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf`
+  (5,993,834,848 bytes), `LICENSE` and `NOTICE.txt` at that revision.
 - License: [Apache-2.0](LICENSES/Models/PrismML-Bonsai-2.5-27B-GGUF/LICENSE).
   The verbatim [publisher notice](LICENSES/Models/PrismML-Bonsai-2.5-27B-GGUF/NOTICE.txt)
   retains the Qwen3.8-27B and MTP-head provenance. Both are bundled in the
   in-app notices. Model weights remain outside Git.
-- The existing upstream llama.cpp runtime loads Q2_0. This integration does not
-  include the publisher's Python runtime or a PTQ1_0 fork.
+- PTQ1_0 loads through `Patches/llama.cpp-ptq1_0.patch` (MIT), applied to the
+  pinned llama.cpp before the native build: upstream llama.cpp PR #29672
+  (PTQ1_0 format and CPU) plus the Metal kernels from PrismML's MIT-licensed
+  llama.cpp fork (`PrismML-Eng/llama.cpp`, branch `prism`). This integration
+  does not include the publisher's Python runtime.
+
+### Qwen4-35B-A3B (optional GGUF downloads)
+
+- Compact preset (`qwen4-35b-a3b-iq1-gguf`, high-memory iPhone/iPad & Mac):
+  Publisher [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
+  (quantized from [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)),
+  revision `85a51187d937d87d799be9a10fa30732ee31432c`. Selects the two-shard
+  `UD-IQ1_S` package (`UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf`,
+  `UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf`, and `LICENSE`,
+  21,272,346,168 bytes total) at that revision.
+- High-precision Mac preset (`qwen4-35b-a3b-gguf`, Mac only):
+  Publisher [ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF)
+  (quantized from [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)),
+  revision `d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e`. Selects the three-shard
+  `Q4_K_M` package (`Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf` through
+  `00003-of-00003.gguf`, 32,897,838,496 bytes total) at that revision.
+- License: [Apache-2.0](LICENSES/Apache-2.0.txt). Model weights remain outside
+  Git.
+- Runtime: native Qwen 4 (`qwen4exp`, `qwen4` pre-tokenizer, lazy PLE, and
+  `qwen3vl_merger` vision projector) support ships directly in the pinned
+  `ThirdParty/llama.cpp` submodule (`b13032`).
+
+### MiniCPM5-15B-A2.5B (optional GGUF download)
+
+- Preset (`minicpm5-15b-a2.5b-gguf`, high-memory iPhone/iPad & Mac):
+  Publisher [OpenBMB](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF)
+  (quantized from [openbmb/MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)),
+  revision `9f0e57b2c67d789c4d746ea10090653fa37886c9`. Selects
+  `MiniCPM5-15B-A2.5B-Q4_K_M.gguf` (9,115,883,936 bytes) at that revision.
+- License: [Apache-2.0](LICENSES/Apache-2.0.txt). Model weights remain outside
+  Git.
+- Runtime: native MiniCPM5 MoE (`minicpm5_moe`, `minicpm5` pre-tokenizer)
+  support ships directly in the pinned `ThirdParty/llama.cpp` submodule
+  (`b13032`).
 
 ### Official KittenTTS 0.8 variants
 
@@ -179,7 +228,7 @@ python3 scripts/generate_bundle_notices.py --package-checkouts /path/to/SourcePa
 The generator rejects package checkouts that do not match `Package.resolved`.
 It does not certify licenses of arbitrary user-downloaded models.
 
-ONNX Runtime 1.29.0 is resolved from the official `onnxruntime-objc` and
+ONNX Runtime 1.23.0 is resolved from the official `onnxruntime-objc` and
 `onnxruntime-c` CocoaPods (Microsoft, MIT). The runtime environment disables
 optional POSIX telemetry before initialization with `ORT_DISABLE_TELEMETRY=1`.
 The upstream license from the resolved pod is preserved in

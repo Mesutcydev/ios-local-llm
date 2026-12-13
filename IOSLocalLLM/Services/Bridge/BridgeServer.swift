@@ -25,17 +25,22 @@ actor BridgeServer {
     private static let maxFailedPairAttempts = 5
     private static let pairAttemptWindow: TimeInterval = 60
     private static let pairLockoutDuration: TimeInterval = 60
+    private static let maxConcurrentConnections = 32
+    private static let maxTrackedSources = 256
 
     static let port: NWEndpoint.Port = 8443
 
     // MARK: - Lifecycle
 
-    func start(identity: SecIdentity) throws {
+    func start(identity: SecIdentity, includePeerToPeer: Bool = false) throws {
         guard listener == nil else { return }
 
         let tlsOpts = NWProtocolTLS.Options()
-        let secID = sec_identity_create(identity)!
+        guard let secID = sec_identity_create(identity) else {
+            throw BridgeServerError.tlsIdentityUnavailable
+        }
         sec_protocol_options_set_local_identity(tlsOpts.securityProtocolOptions, secID)
+        sec_protocol_options_set_min_tls_protocol_version(tlsOpts.securityProtocolOptions, .TLSv12)
         sec_protocol_options_set_peer_authentication_required(tlsOpts.securityProtocolOptions, false)
 
         let tcpOpts = NWProtocolTCP.Options()
@@ -43,7 +48,7 @@ actor BridgeServer {
 
         let params = NWParameters(tls: tlsOpts, tcp: tcpOpts)
         params.allowLocalEndpointReuse = true
-        params.includePeerToPeer = true
+        params.includePeerToPeer = includePeerToPeer
 
         let l = try NWListener(using: params, on: Self.port)
         l.stateUpdateHandler = { [weak self] state in
@@ -66,7 +71,10 @@ actor BridgeServer {
     // MARK: - Connection
 
     private func handle(_ conn: NWConnection) async {
-        guard listener != nil else { conn.cancel(); return }
+        guard listener != nil, connections.count < Self.maxConcurrentConnections else {
+            conn.cancel()
+            return
+        }
         let id = UUID()
         connections[id] = conn
         defer { connections[id] = nil; conn.cancel() }
@@ -89,6 +97,7 @@ actor BridgeServer {
     /// Content-Length and drive the app to an OOM kill, since
     /// HTTPRequest(data:) returns nil until the whole body has arrived.
     private static let maxRequestBytes = 4 * 1024 * 1024  // 4 MiB
+    private static let maxUnauthenticatedRequestBytes = 64 * 1024  // 64 KiB
 
     /// Hard ceiling on how long a single request may take to ARRIVE in full.
     /// Without it, a peer who completed the TLS handshake can hold the
@@ -108,11 +117,31 @@ actor BridgeServer {
             let chunk = try await recv(conn, timeout: remaining)
             guard !chunk.isEmpty else { throw BridgeServerError.connectionClosed }
             buffer.append(chunk)
+            if buffer.count > Self.maxUnauthenticatedRequestBytes && !Self.requestPresentsValidBearer(buffer) {
+                throw BridgeServerError.requestTooLarge
+            }
             guard buffer.count <= Self.maxRequestBytes else {
                 throw BridgeServerError.requestTooLarge
             }
             if let req = HTTPRequest(data: buffer) { return req }
         }
+    }
+
+    private static func requestPresentsValidBearer(_ buffer: Data) -> Bool {
+        let sep = Data("\r\n\r\n".utf8)
+        guard let range = buffer.range(of: sep),
+              let headerSection = String(data: buffer[..<range.lowerBound], encoding: .utf8) else {
+            return false
+        }
+        for line in headerSection.components(separatedBy: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            guard name == "authorization" else { continue }
+            let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            guard val.hasPrefix("Bearer ") else { return false }
+            return BridgePairingStore.shared.isValid(token: String(val.dropFirst(7)))
+        }
+        return false
     }
 
     private func recv(_ conn: NWConnection, timeout: TimeInterval) async throws -> Data {
@@ -329,7 +358,15 @@ actor BridgeServer {
             attempts.removeAll()
         }
         failedPairAttempts[source] = attempts
-        failedPairAttempts = failedPairAttempts.filter { !$0.value.isEmpty }
+        // Prune expired attempts across ALL tracked sources so single-attempt
+        // probes from distinct IPs cannot accumulate unboundedly.
+        failedPairAttempts = failedPairAttempts.compactMapValues { dates in
+            let fresh = dates.filter { $0 > cutoff }
+            return fresh.isEmpty ? nil : fresh
+        }
+        if failedPairAttempts.count > Self.maxTrackedSources {
+            failedPairAttempts.removeAll(keepingCapacity: true)
+        }
         pairLockedUntil = pairLockedUntil.filter { $0.value > now }
     }
 
@@ -374,6 +411,7 @@ actor BridgeServer {
         case connectionClosed
         case requestTooLarge
         case requestTimedOut
+        case tlsIdentityUnavailable
     }
 }
 
@@ -447,10 +485,11 @@ struct HTTPRequest {
     let body: Data?
 
     init?(data: Data) {
-        guard let str = String(data: data, encoding: .utf8),
-              let sep = str.range(of: "\r\n\r\n") else { return nil }
-
-        let headerSection = String(str[str.startIndex..<sep.lowerBound])
+        let separator = Data("\r\n\r\n".utf8)
+        guard let sepRange = data.range(of: separator) else { return nil }
+        guard let headerSection = String(data: data[data.startIndex..<sepRange.lowerBound], encoding: .utf8) else {
+            return nil
+        }
         var lines = headerSection.components(separatedBy: "\r\n")
         guard !lines.isEmpty else { return nil }
 
@@ -462,20 +501,28 @@ struct HTTPRequest {
 
         var hdrs: [String: String] = [:]
         for line in lines {
-            if let colonRange = line.range(of: ": ") {
-                let key = String(line[line.startIndex..<colonRange.lowerBound]).lowercased()
-                let val = String(line[colonRange.upperBound...])
-                hdrs[key] = val
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            // Reject conflicting duplicate Content-Length headers (request smuggling).
+            if key == "content-length", let existing = hdrs[key], existing != val {
+                return nil
             }
+            hdrs[key] = val
         }
         headers = hdrs
 
-        let contentLength = Int(hdrs["content-length"] ?? "0") ?? 0
-        let headerByteCount = headerSection.utf8.count + 4   // 4 = "\r\n\r\n"
+        let contentLength: Int
+        if let rawCL = hdrs["content-length"] {
+            guard let parsed = Int(rawCL), parsed >= 0 else { return nil }
+            contentLength = parsed
+        } else {
+            contentLength = 0
+        }
+        let bodyStart = sepRange.upperBound
         if contentLength > 0 {
-            guard headerByteCount <= data.count,
-                  contentLength <= data.count - headerByteCount else { return nil }
-            body = data[headerByteCount..<(headerByteCount + contentLength)]
+            guard contentLength <= data.endIndex - bodyStart else { return nil }
+            body = data[bodyStart..<(bodyStart + contentLength)]
         } else {
             body = nil
         }

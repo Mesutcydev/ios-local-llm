@@ -16,6 +16,9 @@ final class DownloadableModel: ObservableObject, Identifiable {
     let sizeLabel: String
     let category: Category
     let isRequired: Bool
+    /// True for built-in catalog entries (presets, curated VLMs, voice/image
+    /// entries) that must remain listed for re-download after deletion.
+    let isCurated: Bool
     let docURL: String?
 
     // ── Catalog presentation metadata ───────────────────────────────
@@ -80,6 +83,7 @@ final class DownloadableModel: ObservableObject, Identifiable {
         sizeLabel: String,
         category: Category,
         isRequired: Bool = false,
+        isCurated: Bool = true,
         docURL: String? = nil,
         downloader: HFModelDownloadManager? = nil,
         // ── Catalog metadata (all optional) ─────────────────────────
@@ -103,6 +107,7 @@ final class DownloadableModel: ObservableObject, Identifiable {
         self.sizeLabel        = sizeLabel
         self.category         = category
         self.isRequired       = isRequired
+        self.isCurated        = isCurated
         self.docURL           = docURL
         self.downloader       = downloader
 
@@ -165,7 +170,18 @@ final class DownloadableModel: ObservableObject, Identifiable {
         }
 
         let footprint = approxRAMBytes ?? MemoryAdvisor.estimatedFootprint(for: id)
-        if footprint > 0, case .over = MemoryAdvisor.fit(forFootprint: footprint) {
+        // The 6 GB Bonsai 2.5 PTQ1_0 file runs only inside the GPU budget of a
+        // 12 GB iPhone; below it llama.cpp falls back to the CPU and thrashes.
+        // Qwen4-35B-A3B IQ1 and MiniCPM5-15B-A2.5B stream routed MoE experts
+        // from storage, which likewise requires a 12 GB+ device.
+        var wontFit = (sourceRepoID == "prism-ml/Ternary-Bonsai-2.5-27B-GGUF"
+            && GGUFLoadPolicy.metalBudget < 5_993_834_848)
+            || ((sourceRepoID == "unsloth/Qwen4-35B-A3B-GGUF"
+                || sourceRepoID == "Hugme06/Qwen4-35B-A3B-NVFP4-GGUF"
+                || sourceRepoID == "openbmb/MiniCPM5-15B-A2.5B-GGUF")
+                && ProcessInfo.processInfo.physicalMemory < 11_000_000_000)
+        if footprint > 0, case .over = MemoryAdvisor.fit(forFootprint: footprint, runtime: runtime) { wontFit = true }
+        if wontFit {
             ToastCenter.shared.error(
                 "Model won't run safely on this device",
                 detail: "This model needs more working memory than iOS can reliably provide. Choose a smaller model."
@@ -276,6 +292,11 @@ final class ModelDownloadCenter: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.scanCustomDownloads()
+            InstalledModelRegistry.shared.reconcileWithDisk()
+            // Check curated catalog readiness BEFORE reconciling the registry so
+            // already-installed curated presets/VLMs keep their pinned revisions
+            // and file allowlists instead of being replaced with unpinned ones.
+            for model in self.models { model.checkIfReady() }
             self.reconcileInstalledRegistry()
             self.repairInvalidRoleAssignments()
             self.refreshAllStates()
@@ -312,23 +333,18 @@ final class ModelDownloadCenter: ObservableObject {
         }
     }
 
-    /// One-time migration: mark every model-storage root as excluded from
-    /// iCloud/iTunes backup. Weights are re-downloadable and were silently
-    /// inflating user backups. Directory-level exclusion covers children,
-    /// so flagging the roots is enough for everything already on disk; new
-    /// downloads/imports set the flag on their own destination.
+    /// Mark every existing model-storage root as excluded from iCloud/iTunes
+    /// backups on launch. Fast and idempotent so roots created after first
+    /// launch (e.g. `Documents/huggingface` or `LLMModels`) are also excluded.
     private func migrateBackupExclusion() {
-        let key = "didExcludeModelStorageFromBackup"
-        guard !UserDefaults.standard.bool(forKey: key) else { return }
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let roots = ["HFModels", "LLMModels", "FastVLMModels", "GGUFModels",
-                     "VoiceModels", "huggingface"]
+                     "VoiceModels", "WhisperModels", "huggingface"]
             .map { docs.appendingPathComponent($0, isDirectory: true) }
         for root in roots where fm.fileExists(atPath: root.path) {
             FileManager.excludeFromBackup(root)
         }
-        UserDefaults.standard.set(true, forKey: key)
     }
 
     /// Older builds could let a voice repo masquerade as the active camera
@@ -394,6 +410,7 @@ final class ModelDownloadCenter: ObservableObject {
             sizeLabel: sizeLabel,
             category: category,
             isRequired: false,
+            isCurated: false,
             docURL: docURL,
             downloader: downloader,
             runtime: runtime
@@ -414,9 +431,15 @@ final class ModelDownloadCenter: ObservableObject {
         }
     }
 
-    /// Drops a custom model from the catalog (called after delete).
+    /// Drops a custom (non-curated) model from the catalog (called after delete).
     func unregisterCustom(repoID: String) {
-        models.removeAll { $0.id == repoID && !$0.isRequired && $0.id.contains("/") }
+        models.removeAll { $0.id == repoID && !$0.isCurated }
+    }
+
+    /// Removes all non-curated (HF-searched / locally imported) entries after a
+    /// full data wipe so wiped custom models don't linger in the UI.
+    func removeAllNonCuratedModels() {
+        models.removeAll { !$0.isCurated }
     }
 
     /// Returns the existing downloader for `repoID` if registered, or nil.
@@ -451,15 +474,26 @@ final class ModelDownloadCenter: ObservableObject {
                 $0.sourceRepoID.caseInsensitiveCompare(record.repoID) == .orderedSame
                     || $0.id.caseInsensitiveCompare(record.repoID) == .orderedSame
             }
-            if let existingIndex, updated[existingIndex].isReady {
-                continue
+            if let existingIndex {
+                let current = updated[existingIndex]
+                if current.isReady || current.state.isActive || current.isPaused {
+                    continue
+                }
             }
 
             let existing = existingIndex.map { updated[$0] }
-            let downloader = HFModelDownloadManager(
-                repoID: record.repoID,
-                destination: record.localURL
-            )
+            let downloader: HFModelDownloadManager
+            if let existingDownloader = existing?.downloader,
+               existingDownloader.destination.standardizedFileURL.path == record.localURL.standardizedFileURL.path {
+                downloader = existingDownloader
+            } else {
+                downloader = HFModelDownloadManager(
+                    repoID: record.repoID,
+                    destination: record.localURL,
+                    branch: existing?.downloader?.branch ?? "main",
+                    fileAllowlist: existing?.downloader?.fileAllowlist
+                )
+            }
             downloader.checkIfReady()
 
             let category = LocalModelRegistry.category(in: record.localURL)
@@ -477,6 +511,7 @@ final class ModelDownloadCenter: ObservableObject {
                     : existing?.sizeLabel ?? "—",
                 category: existing?.category ?? category,
                 isRequired: existing?.isRequired ?? false,
+                isCurated: existing?.isCurated ?? false,
                 docURL: existing?.docURL
                     ?? "https://huggingface.co/\(record.repoID)",
                 downloader: downloader,
@@ -574,6 +609,7 @@ final class ModelDownloadCenter: ObservableObject {
             // picker even though the files were on disk.
             category: LocalModelRegistry.category(in: directory),
             isRequired: false,
+            isCurated: false,
             docURL: "https://huggingface.co/\(repoID)",
             downloader: downloader,
             runtime: runtime
@@ -628,8 +664,7 @@ final class ModelDownloadCenter: ObservableObject {
         // Qwen2.5-Coder, etc.) had no way to pre-stage their model —
         // every cold launch re-downloaded silently via HubApi.
         for preset in AssistantModelCatalog.presets {
-            let dirName = preset.repoID.split(separator: "/").last.map(String.init)
-                ?? preset.repoID
+            let dirName = AssistantModelCatalog.storageDirectoryName(for: preset)
             let dest = docs.appendingPathComponent("LLMModels")
                 .appendingPathComponent(dirName)
             // Prefer a preset's published package size. Conventional 4-bit
@@ -1049,8 +1084,8 @@ final class ModelDownloadCenter: ObservableObject {
                 return
             }
             // Custom (HF-searched / imported) models also leave the catalog —
-            // built-in entries stay so the user can re-download.
-            if !model.isRequired {
+            // built-in curated entries stay so the user can re-download.
+            if !model.isCurated {
                 unregisterCustom(repoID: model.id)
             }
             InstalledModelRegistry.shared.remove(repoID: model.sourceRepoID)
@@ -1109,6 +1144,7 @@ final class ModelDownloadCenter: ObservableObject {
     // MARK: - Refresh
 
     func refreshAllStates() {
+        for model in models { model.checkIfReady() }
         reconcileInstalledRegistry()
         for model in models { model.checkIfReady() }
         // A download may have completed or a model been removed; drop the

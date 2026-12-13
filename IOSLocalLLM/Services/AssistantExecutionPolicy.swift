@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import MLX
 import MLXLMCommon
 
@@ -237,16 +238,70 @@ struct MLXLowMemoryPolicy: Equatable, Sendable {
     }
 }
 
-/// Chooses between the normal accelerated GGUF path and the opt-in,
-/// storage-backed path for models larger than the process memory ceiling.
+/// Header-derived tensor footprint breakdown for a GGUF model (single or split).
+/// Separates lazy lookup tables (such as Qwen 4's Per-Layer N-gram Embedding,
+/// which llama.cpp reads on demand from mmap'd storage) and routed MoE experts
+/// (which can stream from clean mmap'd host pages while dense layers stay on
+/// Metal) from dense backbone weights.
+struct GGUFWeightLayout: Equatable, Sendable {
+    let totalFileBytes: Int64
+    let lazyTensorBytes: Int64
+    let moeExpertBytes: Int64
+    let denseNonExpertBytes: Int64
+    /// `token_embd.weight` when the model has a separate `output.weight`:
+    /// llama.cpp always keeps the input layer on the CPU (clean mmap pages),
+    /// so it is inside `denseNonExpertBytes` but never on Metal. A tied
+    /// embedding doubles as the GPU output head, so it stays 0 then.
+    var cpuInputEmbeddingBytes: Int64 = 0
+
+    /// Weight bytes that stay resident outside on-demand lazy tables.
+    var residentWeightBytes: Int64 {
+        max(0, totalFileBytes - lazyTensorBytes)
+    }
+
+    var hasLazyTables: Bool { lazyTensorBytes > 0 }
+    var hasMoEExperts: Bool { moeExpertBytes > 0 }
+
+    static func denseOnly(fileBytes: Int64) -> Self {
+        .init(
+            totalFileBytes: max(0, fileBytes),
+            lazyTensorBytes: 0,
+            moeExpertBytes: 0,
+            denseNonExpertBytes: max(0, fileBytes)
+        )
+    }
+}
+
+/// Chooses between the normal accelerated GGUF path, hybrid Metal + SSD-streamed
+/// MoE expert offload, and the opt-in full storage-backed path for models larger
+/// than the process memory ceiling.
 ///
-/// llama.cpp memory-maps GGUF weights in both modes. Paging mode additionally
-/// keeps every transformer layer off Metal, allowing iOS to reclaim clean
-/// file-backed pages instead of retaining a second GPU copy of the weights.
+/// llama.cpp memory-maps GGUF weights in all modes. In MoE SSD-streaming mode,
+/// dense attention / recurrent / shared-expert layers stay on Metal while routed
+/// expert matrices (`ffn_*_exps.weight`) remain zero-copy clean mmap'd pages on
+/// CPU host storage and PLE tables stream lazily on demand. In full paging mode,
+/// every transformer layer stays off Metal so iOS can reclaim clean file-backed
+/// pages instead of retaining a GPU copy of the weights.
 struct GGUFLoadPolicy: Equatable, Sendable {
     let minimumAvailableBytes: Int64
     let gpuLayers: Int32
     let storageBacked: Bool
+    let streamMoEExpertsFromStorage: Bool
+    let lazyModeOn: Bool
+
+    init(
+        minimumAvailableBytes: Int64,
+        gpuLayers: Int32,
+        storageBacked: Bool,
+        streamMoEExpertsFromStorage: Bool = false,
+        lazyModeOn: Bool = false
+    ) {
+        self.minimumAvailableBytes = minimumAvailableBytes
+        self.gpuLayers = gpuLayers
+        self.storageBacked = storageBacked
+        self.streamMoEExpertsFromStorage = streamMoEExpertsFromStorage
+        self.lazyModeOn = lazyModeOn
+    }
 
     /// Runtime, KV cache, sampler, and a bounded window of file-backed pages.
     /// The full GGUF size is deliberately excluded in storage-backed mode:
@@ -258,28 +313,254 @@ struct GGUFLoadPolicy: Equatable, Sendable {
         availableBytes > 0 && availableBytes >= minimumAvailableBytes
     }
 
-    static func resolve(fileBytes: Int64, pagingEnabled: Bool) -> Self {
+    /// 0.85 × the reported GPU working set. On a 12 GB iPhone (8.0 GiB
+    /// reported) 6.84 GiB of Metal buffers ran and 7.75 GiB did not.
+    static let metalBudget =
+        Int64(Double(MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0) * 0.85)
+
+    /// Bytes the KV cache may take. With every layer on Metal the cache shares
+    /// the GPU budget with the weights: half of what the file leaves, the
+    /// rest being compute buffers. Sized from process memory alone, a grown
+    /// window pushed Metal past its residency cap, which only shows at the
+    /// first decode.
+    static func kvBudget(spareMemory: Int64, spareMetal: Int64?) -> Int64 {
+        max(0, min(spareMemory, (spareMetal ?? .max) / 2))
+    }
+
+    /// Bounded Metal LRU cache (`llama_context_params.moe_cache_size`) for
+    /// hot routed experts when MoE experts stream from clean mmap'd storage.
+    /// Takes up to three-quarters of remaining Metal/dirty headroom (capped
+    /// at 4 GiB) so hot routed experts stay resident on 12 GB+ iPhones while
+    /// leaving ~1.2 GB+ of headroom for KV cache, MTP draft context, and
+    /// compute buffers.
+    static func moeCacheBudget(spareMetal: Int64) -> Int64 {
+        // Floor 1.0 GiB: below this the 1/4 leftover share cannot hold the
+        // compute buffers. NVFP4's round-1 missing cache was an accounting
+        // bug (CPU-pinned embedding charged to Metal, see
+        // `gpuResidentWeightBytes`), not this floor.
+        guard spareMetal >= 1_000_000_000 else { return 0 }
+        // 4 GiB cap + 3/4 spare share (build 197): on-device NVFP4 round 2
+        // measured 10.29 tok/s with the cache RAM-bound at 2.88 GiB — both
+        // bounds left room, so the envelope grows for cache-starved tiers.
+        // Jetsam check at gen-end: footprint 4.44 GB + 0.7 GiB extra cache
+        // keeps >3 GB above the 8.5 GB 12 GB-tier ceiling.
+        let cap: Int64 = 4_294_967_296
+        return min((spareMetal * 3) / 4, cap)
+    }
+
+    /// User override (`Settings → Advanced → Expert cache`, GiB; 0 = Auto).
+    /// Replaces the 3/4-share auto formula with the user-chosen size, but the
+    /// same hard ceilings still apply: the cache never exceeds the dirty RAM
+    /// left after admission (`available − minimumNeeded`) nor the Metal budget
+    /// left after GPU-resident weights, each minus a small compute reserve.
+    /// Returns nil when there is no usable override (0 or clamped to 0).
+    static func moeCacheOverride(
+        overrideGiB: Int, available: Int64, minimumNeeded: Int64,
+        gpuWeightBytes: Int64, metalBudget: Int64
+    ) -> Int64? {
+        guard overrideGiB > 0 else { return nil }
+        let reserve: Int64 = 250_000_000
+        let dirtyCap = max(0, available - minimumNeeded - reserve)
+        let metalCap = max(0, metalBudget - gpuWeightBytes - reserve)
+        let clamped = min(Int64(overrideGiB) * 1_073_741_824, dirtyCap, metalCap)
+        return clamped > 0 ? clamped : nil
+    }
+
+    /// Use 4-bit quantized K/V (`GGML_TYPE_Q4_0`) for MoE-streaming contexts
+    /// with Flash Attention enabled: halves KV footprint vs `q8_0` with
+    /// negligible quality loss, freeing RAM for the Metal MoE expert cache
+    /// and embedded MTP draft context.
+    static func prefersQ4KV(streamMoEExpertsFromStorage: Bool, quantizedKV: Bool) -> Bool {
+        streamMoEExpertsFromStorage && quantizedKV
+    }
+
+    /// Embedded MTP speculative draft depth (`LLAMA_CONTEXT_TYPE_MTP`).
+    /// Enabled for single-head MTP models (e.g. Qwen 4) on GPU when spare
+    /// headroom comfortably covers the 1-layer draft context. Depth 1 was
+    /// the fastest configuration on Apple Metal in llama.cpp #33832
+    /// (depth 2/3 measured slower); it needs `n_rs_seq = 1` on the target
+    /// so a rejected draft rolls back with one recurrent-snapshot trim.
+    static func mtpDraftDepth(
+        nLayerNextN: Int,
+        usesGPU: Bool,
+        spareMemoryBytes: Int64
+    ) -> Int {
+        guard nLayerNextN == 1, usesGPU, spareMemoryBytes >= 1_800_000_000 else {
+            return 0
+        }
+        return 1
+    }
+
+    /// Bounded Metal LRU cache exclusively for the single MTP layer (Layer 40
+    /// on Qwen 4) when MoE experts stream from storage. Keeping ~192 MiB
+    /// resident avoids SSD faults on every draft step.
+    static func mtpMoECacheBudget(
+        mainMoECacheBytes: Int64,
+        streamMoEExpertsFromStorage: Bool
+    ) -> Int64 {
+        guard streamMoEExpertsFromStorage, mainMoECacheBytes >= 512 * 1024 * 1024 else {
+            return 0
+        }
+        let cap: Int64 = 192 * 1024 * 1024
+        return min(mainMoECacheBytes / 12, cap)
+    }
+
+    static var defaultIsMacCatalyst: Bool {
+        #if targetEnvironment(macCatalyst)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// Physical performance-core count (`hw.perflevel0.physicalcpu`), or nil
+    /// when unavailable on the host.
+    static func performanceCoreCount() -> Int? {
+        var count: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("hw.perflevel0.physicalcpu", &count, &size, nil, 0) == 0,
+              count > 0 else {
+            return nil
+        }
+        return Int(count)
+    }
+
+    /// Splits single-token decode threads from multi-token prefill batch
+    /// threads so CPU-side PLE/MoE prefill scales to performance cores without
+    /// oversubscribing decode on phones.
+    static func threadCounts(
+        activeProcessors: Int = ProcessInfo.processInfo.activeProcessorCount,
+        performanceCores: Int? = performanceCoreCount(),
+        isMacCatalyst: Bool = defaultIsMacCatalyst
+    ) -> (decode: Int32, batch: Int32) {
+        let active = max(1, activeProcessors)
+        let pCores = performanceCores.flatMap { $0 > 0 ? $0 : nil } ?? active
+        let decode: Int
+        let batch: Int
+        if isMacCatalyst {
+            decode = min(max(4, min(pCores, active)), 8)
+            batch = min(max(decode, min(pCores, active)), 12)
+        } else {
+            decode = min(4, active)
+            batch = min(max(decode, min(pCores, active)), 8)
+        }
+        return (Int32(decode), Int32(batch))
+    }
+
+    /// Logical/physical batch size (`n_batch`/`n_ubatch`) for standard GGUF
+    /// text contexts: 512 on iOS by default, or 1024 on Mac Catalyst and on
+    /// high-headroom iPhones streaming MoE experts from storage (where each
+    /// chunk pays a fixed multi-layer flash sweep, so doubling `n_ubatch` cuts
+    /// cold prefill chunks in half).
+    static func preferredBatchSize(
+        contextSize: UInt32,
+        streamMoEExpertsFromStorage: Bool = false,
+        spareMemoryBytes: Int64 = 0,
+        isMacCatalyst: Bool = defaultIsMacCatalyst
+    ) -> UInt32 {
+        let wants1024 = isMacCatalyst
+            || (streamMoEExpertsFromStorage && spareMemoryBytes >= 2_500_000_000)
+        let target: UInt32 = wants1024 ? 1_024 : 512
+        return max(64, min(contextSize, target))
+    }
+
+    /// Prefill chunk size for `LlamaCppVLM.generateText`. Aligns with the
+    /// load-time `n_ubatch` so CPU-offloaded MoE models avoid multiplying
+    /// routed-expert SSD sweeps across artificially tiny 128-token chunks.
+    /// Keeps 64 strictly for the compact recurrent Gemma recreate path.
+    static func prefillChunkSize(configuredBatch: UInt32, reuseContext: Bool) -> Int {
+        guard reuseContext else { return 64 }
+        return max(64, Int(configuredBatch))
+    }
+
+    /// Metal weight bytes expected on GPU under this policy.
+    func gpuResidentWeightBytes(for layout: GGUFWeightLayout) -> Int64 {
+        guard gpuLayers > 0 else { return 0 }
+        // Streaming mode only: full-Metal admission keeps its device-calibrated
+        // accounting. Counting the CPU-pinned BF16 input embedding of
+        // Qwen4-35B-A3B NVFP4 (1.02 GB) left 1.497 GB of spare Metal on a
+        // 12 GB iPhone, 3 MB under the hot-expert cache's floor, so every
+        // routed expert streamed from flash (1.5 tok/s).
+        return streamMoEExpertsFromStorage
+            ? max(0, layout.denseNonExpertBytes - layout.cpuInputEmbeddingBytes)
+            : layout.residentWeightBytes
+    }
+
+    static func resolve(fileBytes: Int64, pagingEnabled: Bool, metalBudget: Int64 = metalBudget) -> Self {
+        resolve(
+            layout: .denseOnly(fileBytes: fileBytes),
+            pagingEnabled: pagingEnabled,
+            allowsAutomaticMoEStreaming: false,
+            metalBudget: metalBudget
+        )
+    }
+
+    static func resolve(
+        layout: GGUFWeightLayout,
+        pagingEnabled: Bool,
+        allowsAutomaticMoEStreaming: Bool = false,
+        metalBudget: Int64 = metalBudget
+    ) -> Self {
+        let residentBytes = layout.residentWeightBytes
+        let lazyOn = layout.hasLazyTables
+        // 1. Entire resident backbone fits the GPU: every layer on Metal straight
+        // from the mmap'd file, with any lazy PLE tables streamed on demand.
+        // Clean file pages are not charged to the process footprint, so only
+        // KV, compute and runtime need headroom (OnDeviceMax's rule; it is
+        // what runs the 6 GB Bonsai 2.5 PTQ1_0 file on 12 GB iPhones).
+        if residentBytes > 0 && residentBytes <= metalBudget {
+            return .init(
+                minimumAvailableBytes: storageBackedHeadroom,
+                gpuLayers: 999,
+                storageBacked: true,
+                streamMoEExpertsFromStorage: false,
+                lazyModeOn: lazyOn
+            )
+        }
+        // 2. Hybrid Metal + SSD-streamed MoE experts: when the full MoE exceeds
+        // Metal's residency cap (e.g. Qwen4-35B-A3B on a 12 GB iPhone) but its
+        // dense attention / DeltaNet / shared-expert layers fit comfortably on
+        // Metal, keep routed experts (`ffn_*_exps`) cleanly mmap'd on host
+        // storage so iOS VM streams active experts from flash without blowing
+        // Metal's working-set limit or Jetsam dirty footprint.
+        if layout.hasMoEExperts,
+           layout.denseNonExpertBytes > 0,
+           layout.denseNonExpertBytes <= metalBudget,
+           pagingEnabled || allowsAutomaticMoEStreaming {
+            return .init(
+                minimumAvailableBytes: storageBackedHeadroom,
+                gpuLayers: 999,
+                storageBacked: true,
+                streamMoEExpertsFromStorage: true,
+                lazyModeOn: lazyOn
+            )
+        }
+        // 3. Full storage-backed CPU mmap paging.
         if pagingEnabled {
             return .init(
                 minimumAvailableBytes: storageBackedHeadroom,
                 gpuLayers: 0,
-                storageBacked: true
+                storageBacked: true,
+                streamMoEExpertsFromStorage: false,
+                lazyModeOn: lazyOn
             )
         }
 
-        let minimum = Int64(Double(fileBytes) * 1.15) + 500_000_000
+        let minimum = Int64(Double(residentBytes) * 1.15) + 500_000_000
         #if targetEnvironment(macCatalyst)
         // Mac Metal holds the whole model; 12 of 64 layers would leave a
         // 27B GGUF mostly on the CPU. The 12-layer cap is an iPhone limit.
         let gpuLayers: Int32 = 999
         #else
         let threeGiB = Int64(3 * 1_024 * 1_024 * 1_024)
-        let gpuLayers: Int32 = fileBytes > threeGiB ? 12 : 999
+        let gpuLayers: Int32 = residentBytes > threeGiB ? 12 : 999
         #endif
         return .init(
             minimumAvailableBytes: minimum,
             gpuLayers: gpuLayers,
-            storageBacked: false
+            storageBacked: false,
+            streamMoEExpertsFromStorage: false,
+            lazyModeOn: lazyOn
         )
     }
 }
@@ -308,9 +589,41 @@ enum GGUFPrefixCache {
 
     /// How many leading tokens of `next` are already in the KV cache.
     /// Compact / recreate runtimes always return 0 so they full-prefill.
+    /// When `next` strictly extends `cached`, returns `cached.count` with no
+    /// holdback (so hybrid recurrent models append without rollback). Only
+    /// holds back 1 token when `next` is identical to `cached` so the final
+    /// token's logits are freshly computed.
     static func reuseOffset<T: Equatable>(cached: [T], next: [T], reuseContext: Bool) -> Int {
         guard reuseContext, !cached.isEmpty, !next.isEmpty else { return 0 }
-        return commonPrefixLength(cached, next)
+        let shared = commonPrefixLength(cached, next)
+        if shared == next.count {
+            return max(0, shared - 1)
+        }
+        return shared
+    }
+
+    /// Selects the longest stored partial-state checkpoint whose token prefix
+    /// is still present in both the live attention KV (`cached`) and the new
+    /// prompt (`next`), leaving at least one token to decode for fresh logits.
+    static func bestCheckpointIndex<T: Equatable>(
+        checkpoints: [[T]],
+        cached: [T],
+        next: [T]
+    ) -> Int? {
+        guard !cached.isEmpty, next.count > 1 else { return nil }
+        var bestIndex: Int?
+        var bestLength = 0
+        for (idx, ckpt) in checkpoints.enumerated() {
+            let count = ckpt.count
+            guard count > bestLength,
+                  count < next.count,
+                  count <= cached.count,
+                  cached.starts(with: ckpt),
+                  next.starts(with: ckpt) else { continue }
+            bestIndex = idx
+            bestLength = count
+        }
+        return bestIndex
     }
 
     /// The first token sampled after a cached sequence is decoded at the
@@ -321,6 +634,13 @@ enum GGUFPrefixCache {
         generatedSinceResume: Int
     ) -> Int {
         max(0, cachedTokenCount + generatedSinceResume)
+    }
+
+    /// Prompt tokens the window keeps. The prompt is cut only when it would
+    /// leave the reply less than an eighth of the window (or less than the
+    /// caller asked for, when that is smaller).
+    static func promptTokenLimit(contextSize: Int, maxTokens: Int) -> Int {
+        max(1, contextSize - max(1, min(maxTokens, contextSize / 8)) - 1)
     }
 
     static func continuationLimit(

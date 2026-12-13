@@ -27,4 +27,37 @@ final class BridgePairingSecurityTests: XCTestCase {
         }
         XCTAssertTrue(message.contains("Encrypted pairing"))
     }
+
+    @MainActor
+    func testIsValidMacHostRejectsPublicInternetHostsAndAllowsLAN() {
+        XCTAssertTrue(BridgeManager.isValidMacHost("192.168.1.42"))
+        XCTAssertTrue(BridgeManager.isValidMacHost("10.0.0.5"))
+        XCTAssertTrue(BridgeManager.isValidMacHost("172.16.4.10"))
+        XCTAssertTrue(BridgeManager.isValidMacHost("100.80.12.4"))
+        XCTAssertTrue(BridgeManager.isValidMacHost("my-mac.local"))
+        XCTAssertTrue(BridgeManager.isValidMacHost("localhost"))
+
+        XCTAssertFalse(BridgeManager.isValidMacHost("evil.example.com"))
+        XCTAssertFalse(BridgeManager.isValidMacHost("8.8.8.8"))
+        XCTAssertFalse(BridgeManager.isValidMacHost("1.1.1.1"))
+        XCTAssertFalse(BridgeManager.isValidMacHost("172.32.0.1"))
+        XCTAssertFalse(BridgeManager.isValidMacHost(".local"))
+        XCTAssertFalse(BridgeManager.isValidMacHost("192.168.1.1:8443/path"))
+    }
+
+    @MainActor
+    func testBridgeAgentModeCommandBoundaryDoesNotMatchMacrosOrMath() {
+        let mode = BridgeAgentMode.shared
+        XCTAssertTrue(mode.isMacCommand("/mac"))
+        XCTAssertTrue(mode.isMacCommand("/mac summarize this"))
+        XCTAssertTrue(mode.isMacCommand("/m"))
+        XCTAssertTrue(mode.isMacCommand("/m check workspace"))
+        XCTAssertEqual(mode.stripCommand(from: "/m check workspace"), "check workspace")
+        XCTAssertEqual(mode.stripCommand(from: "/mac"), "")
+
+        XCTAssertFalse(mode.isMacCommand("/macros list"))
+        XCTAssertFalse(mode.isMacCommand("/math 2+2"))
+        XCTAssertFalse(mode.isMacCommand("/mnt/data"))
+        XCTAssertEqual(mode.stripCommand(from: "/macros list"), "/macros list")
+    }
 }

@@ -99,6 +99,7 @@ enum OnDeviceCompatibility {
     /// MLX VLM families that mlx-swift-examples' VLMModelFactory knows how to load.
     /// Keep in sync with that library's MLXVLM/Models/ folder.
     private static let supportedVLMFamilies: [String] = [
+        "qwen4", "qwen-4",
         "qwen2-vl", "qwen2.5-vl", "qwen2_5-vl", "qwen3-vl",
         "smolvlm", "smolvlm2",
         "paligemma",
@@ -106,8 +107,16 @@ enum OnDeviceCompatibility {
         "idefics3",
     ]
 
-    /// MLX LLM families known to load via LLMModelFactory.
+    /// LLM families known to load on-device (MLX or llama.cpp GGUF).
     private static let supportedLLMFamilies: [String] = [
+        "minicpm5", "minicpm-5",
+        // Nanbeige is a first-class MLX runtime here (NanbeigeMLXModel
+        // registers `model_type: nanbeige`) and GGUF variants load through
+        // llama.cpp. Without this entry every Nanbeige HF repo fell into
+        // the unknown-family gate and showed a bogus "tight fit" badge on
+        // 12 GB+ devices regardless of the actual RAM verdict.
+        "nanbeige",
+        "qwen4", "qwen-4",
         "qwen2", "qwen2.5", "qwen3",
         "llama-3", "llama-3.1", "llama-3.2", "llama-3.3",
         "phi-3", "phi-3.5",
@@ -265,6 +274,12 @@ enum OnDeviceCompatibility {
             // Could still work if a recognized family. Mark marginal.
             break
         case .mlx, .coreml:
+            if f == .mlx && contains(summary.id, anyOf: ["qwen4", "qwen-4"]) {
+                return .blocked(reason: "Qwen 4 requires llama.cpp GGUF in this build — mlx-swift-lm does not yet support qwen4_moe. Look for a GGUF version of this model.")
+            }
+            if f == .mlx && contains(summary.id, anyOf: ["minicpm5", "minicpm-5"]) {
+                return .blocked(reason: "MiniCPM 5 requires llama.cpp GGUF in this build — mlx-swift-lm does not yet support minicpm5_moe. Look for a GGUF version of this model.")
+            }
             break  // continue checks
         }
 
@@ -284,6 +299,17 @@ enum OnDeviceCompatibility {
                 // per-process cap can never actually load.
                 let budget = min(MemoryAdvisor.availableRAM, MemoryAdvisor.processMemoryCeiling)
                 if footprint > budget {
+                    // Qwen 4 GGUFs stream their lazy PLE table and routed MoE
+                    // experts from storage on 12 GB+ devices while keeping dense
+                    // layers on Metal, so warn instead of hard-blocking HF Search.
+                    if f == .gguf && (family == "qwen4" || family == "qwen-4")
+                        && ProcessInfo.processInfo.physicalMemory >= 11_000_000_000 {
+                        return .marginal(notes: "GGUF · qwen4 · streams MoE experts and PLE from storage on 12 GB+ devices. Choose an IQ1/IQ2 quant on iPhone.")
+                    }
+                    if f == .gguf && (family == "minicpm5" || family == "minicpm-5")
+                        && ProcessInfo.processInfo.physicalMemory >= 11_000_000_000 {
+                        return .marginal(notes: "GGUF · minicpm5 · streams MoE experts from storage on 12 GB+ devices. Choose Q4_K_M or IQ3/IQ2 on iPhone.")
+                    }
                     return .blocked(reason: "Needs ~\(footprint.formattedBytes) — this device only has ~\(budget.formattedBytes) available.")
                 }
                 if Double(footprint) / Double(budget) > 0.75 {

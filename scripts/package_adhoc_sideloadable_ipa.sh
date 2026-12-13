@@ -25,7 +25,7 @@ case "$app_path" in
 esac
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
-entitlements_path="${3:-$script_dir/sideload_entitlements.plist}"
+entitlements_path="${3:-$script_dir/../IOSLocalLLM/IOSLocalLLM.entitlements}"
 [[ -f "$entitlements_path" ]] || die "entitlements plist not found: $entitlements_path"
 
 extension_entitlements_path=""
@@ -125,13 +125,13 @@ fi
   zip -qry "$output_abs" Payload
 )
 
-# Materialize the listing before matching: piping `unzip -l` into `rg -q`
-# under `set -o pipefail` is racy — rg exits on the first match, unzip then
+# Materialize the listing before matching: piping `unzip -l` into `grep -q`
+# under `set -o pipefail` is racy — grep exits on the first match, unzip then
 # dies with SIGPIPE, and the pipeline reports failure on a healthy IPA.
 ipa_listing="$(unzip -l "$output_abs")"
-rg -q "Payload/$app_name/_CodeSignature/CodeResources" <<< "$ipa_listing" || die "IPA is missing the app CodeResources"
-rg -q "Payload/$app_name/PlugIns/.*\.appex/_CodeSignature/CodeResources" <<< "$ipa_listing" || die "IPA is missing the share extension CodeResources"
-if rg -q 'embedded\.mobileprovision' <<< "$ipa_listing"; then
+grep -Eq "Payload/$app_name/_CodeSignature/CodeResources" <<< "$ipa_listing" || die "IPA is missing the app CodeResources"
+grep -Eq "Payload/$app_name/PlugIns/.*\.appex/_CodeSignature/CodeResources" <<< "$ipa_listing" || die "IPA is missing the share extension CodeResources"
+if grep -Eq 'embedded\.mobileprovision' <<< "$ipa_listing"; then
   die "IPA unexpectedly contains a provisioning profile"
 fi
 

@@ -172,6 +172,7 @@ public actor URLSafetyValidator {
 
         // Non-public special-use ranges that must not be usable as SSRF
         // escape hatches.
+        if bytes[0...3].elementsEqual([0x20, 0x01, 0x00, 0x00]) { return true } // 2001::/32 Teredo
         if bytes[0...3].elementsEqual([0x20, 0x01, 0x0d, 0xb8]) { return true } // documentation
         if bytes[0...5].elementsEqual([0x20, 0x01, 0x00, 0x02, 0x00, 0x00]) { return true } // benchmark
         if bytes[0] == 0x3f, bytes[1] & 0xf0 == 0xf0 { return true }       // 3fff::/20 docs

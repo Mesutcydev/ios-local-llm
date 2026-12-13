@@ -85,6 +85,107 @@ final class LocalAIFoundationTests: XCTestCase {
         XCTAssertNil(LocalModelFileValidator.ggufProjector(in: dir, allowedFiles: allowed))
     }
 
+    func testGGUFValidatorSkipsAuxiliaryDraftersByNameAndHeader() throws {
+        func makeGGUFHeader(architecture: String, type: String = "model") -> Data {
+            var data = Data([0x47, 0x47, 0x55, 0x46]) // "GGUF"
+            func appendU32(_ v: UInt32) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+            }
+            func appendU64(_ v: UInt64) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+            }
+            func appendString(_ s: String) {
+                let utf8 = Data(s.utf8)
+                appendU64(UInt64(utf8.count))
+                data.append(utf8)
+            }
+            appendU32(3) // version 3
+            appendU64(0) // tensor count
+            appendU64(2) // kv count
+            appendString("general.architecture")
+            appendU32(8) // GGUF_TYPE_STRING
+            appendString(architecture)
+            appendString("general.type")
+            appendU32(8) // GGUF_TYPE_STRING
+            appendString(type)
+            return data
+        }
+
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Drafter alone is never accepted as a standalone text LLM (even if renamed).
+        let dspark = dir.appendingPathComponent("LFM3-1.7B-DSpark-loop-taps-Q8_0.gguf")
+        try makeGGUFHeader(architecture: "dflash").write(to: dspark)
+        XCTAssertNil(LocalModelFileValidator.ggufLLM(in: dir))
+        XCTAssertFalse(LocalModelFileValidator.hasValidGGUFTextModel(in: dir))
+
+        let renamedDraft = dir.appendingPathComponent("aaa-renamed-Q4_K_M.gguf")
+        try makeGGUFHeader(architecture: "dflash").write(to: renamedDraft)
+        XCTAssertNil(LocalModelFileValidator.ggufLLM(in: dir))
+        XCTAssertFalse(LocalModelFileValidator.hasValidGGUFTextModel(in: dir))
+
+        let loraAdapter = dir.appendingPathComponent("bbb-Q4_K_M.gguf")
+        try makeGGUFHeader(architecture: "lfm3", type: "adapter").write(to: loraAdapter)
+        XCTAssertNil(LocalModelFileValidator.ggufLLM(in: dir))
+
+        // Suffix-named mmproj resolves as projector, never as LLM.
+        let suffixProj = dir.appendingPathComponent("Bonsai-mmproj-Q8_0.gguf")
+        try makeGGUFHeader(architecture: "clip").write(to: suffixProj)
+        XCTAssertEqual(LocalModelFileValidator.ggufProjector(in: dir)?.lastPathComponent,
+                       "Bonsai-mmproj-Q8_0.gguf")
+        XCTAssertNil(LocalModelFileValidator.ggufLLM(in: dir))
+
+        // Adding the real looped LFM3 GGUF selects it even though DSpark sorts earlier.
+        let looped = dir.appendingPathComponent("LFM3-1.7B-loop-8-11-Q8_0.gguf")
+        try makeGGUFHeader(architecture: "lfm3").write(to: looped)
+        XCTAssertEqual(LocalModelFileValidator.ggufLLM(in: dir)?.lastPathComponent,
+                       "LFM3-1.7B-loop-8-11-Q8_0.gguf")
+        XCTAssertTrue(LocalModelFileValidator.hasValidGGUFTextModel(in: dir))
+    }
+
+    func testSplitGGUFRequiresAllShardsAndSkipsQwen4MTP() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let magic = Data([0x47, 0x47, 0x55, 0x46, 0x03, 0x00])
+
+        // Qwen4 MTP sidecars and imatrix files carry general.architecture=qwen4exp
+        // or standalone headers, so filename filtering keeps them from masquerading
+        // as standalone LLMs.
+        let mtp = dir.appendingPathComponent("mtp-Qwen4-35B-A3B-Q4_0.gguf")
+        let imatrix = dir.appendingPathComponent("Qwen4-35B-A3B-imatrix.gguf")
+        try magic.write(to: mtp)
+        try magic.write(to: imatrix)
+        XCTAssertNil(LocalModelFileValidator.ggufLLM(in: dir))
+        XCTAssertFalse(LocalModelFileValidator.hasValidGGUFTextModel(in: dir))
+
+        // Partial split GGUF (shard 1 of 3 only, or shard 2 without shard 1) is incomplete.
+        let shard1 = dir.appendingPathComponent("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf")
+        let shard2 = dir.appendingPathComponent("Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf")
+        let shard3 = dir.appendingPathComponent("Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf")
+        try magic.write(to: shard1)
+        XCTAssertNil(LocalModelFileValidator.ggufLLM(in: dir))
+
+        try magic.write(to: shard2)
+        XCTAssertNil(LocalModelFileValidator.ggufLLM(in: dir))
+
+        // Once all 3 shards are present and valid, shard 1 resolves as the entry point
+        // and ggufSplitShards enumerates all 3 shards for memory/disk sizing.
+        try magic.write(to: shard3)
+        XCTAssertEqual(LocalModelFileValidator.ggufLLM(in: dir)?.lastPathComponent, shard1.lastPathComponent)
+        XCTAssertTrue(LocalModelFileValidator.hasValidGGUFTextModel(in: dir))
+        XCTAssertEqual(
+            LocalModelFileValidator.ggufSplitShards(for: shard1).map(\.lastPathComponent),
+            [shard1.lastPathComponent, shard2.lastPathComponent, shard3.lastPathComponent]
+        )
+
+        // Removing shard 1 invalidates the split even when shards 2 and 3 remain.
+        try FileManager.default.removeItem(at: shard1)
+        XCTAssertNil(LocalModelFileValidator.ggufLLM(in: dir))
+    }
+
     func testShardedSafetensorsRequireEveryShard() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

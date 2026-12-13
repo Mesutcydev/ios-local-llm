@@ -228,6 +228,9 @@ final class DeviceSafetyMonitor: ObservableObject {
     /// fine but iOS hasn't dropped the .serious flag yet. Flips the effective
     /// state to .nominal until iOS reports a change.
     func clearThermalWarning() {
+        // `.critical` is an unconditional hardware safety stop and cannot be
+        // cleared manually while the OS still reports critical thermal state.
+        guard thermalState != .critical else { return }
         pendingTransition?.cancel()
         effectiveThermalState = .nominal
         // iOS only posts thermalStateDidChange on TRANSITIONS — if the
@@ -307,7 +310,7 @@ final class DeviceSafetyMonitor: ObservableObject {
         )
     }
 
-    @objc private func thermalStateChanged() {
+    @objc nonisolated private func thermalStateChanged() {
         let new = ProcessInfo.processInfo.thermalState
         Task { @MainActor [weak self] in
             self?.thermalState = new
@@ -334,6 +337,9 @@ final class DeviceSafetyMonitor: ObservableObject {
         if new == .critical {
             let before = effectiveThermalState
             effectiveThermalState = .critical
+            Task { @MainActor in
+                await BackgroundGPULeaseCoordinator.shared.revokeAllForSafety(reason: "critical_thermal")
+            }
             if before != .critical {
                 surfaceToast(for: .critical)
             }
@@ -372,21 +378,21 @@ final class DeviceSafetyMonitor: ObservableObject {
         }
     }
 
-    @objc private func powerModeChanged() {
+    @objc nonisolated private func powerModeChanged() {
         let isOn = ProcessInfo.processInfo.isLowPowerModeEnabled
         Task { @MainActor [weak self] in self?.lowPowerMode = isOn }
     }
 
-    @objc private func batteryChanged() {
-        let state = UIDevice.current.batteryState
-        let level = UIDevice.current.batteryLevel
+    @objc nonisolated private func batteryChanged() {
         Task { @MainActor [weak self] in
+            let state = UIDevice.current.batteryState
+            let level = UIDevice.current.batteryLevel
             self?.isCharging = (state == .charging || state == .full)
             self?.batteryLevel = level
         }
     }
 
-    @objc private func appDidEnterBackground() {
+    @objc nonisolated private func appDidEnterBackground() {
         // Force-clear the OS flag (keep the reasons set — the owners are
         // still logically active and re-arm on foreground). This makes it
         // impossible for a leaked keep-awake to outlive a backgrounding.
@@ -395,14 +401,14 @@ final class DeviceSafetyMonitor: ObservableObject {
         }
     }
 
-    @objc private func appWillEnterForeground() {
+    @objc nonisolated private func appWillEnterForeground() {
         Task { @MainActor [weak self] in
             guard let self else { return }
             UIApplication.shared.isIdleTimerDisabled = !self.keepAwakeReasons.isEmpty
         }
     }
 
-    @objc private func memoryWarning() {
+    @objc nonisolated private func memoryWarning() {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let now = Date()
@@ -516,26 +522,42 @@ final class MemoryPressureCoordinator {
     /// the cheap buffer pool, then re-check OUR headroom; only dump if we're
     /// genuinely the one in trouble.
     private func handleCritical() {
-        handleWarning()   // flush MLX/Metal pool + drop discardable caches
-        if MemoryAdvisor.availableMemoryForModel > Self.criticalDumpHeadroom {
-            return        // pressure is another app's — keep our model resident
-        }
-        unloadAllHeavyModels()
-        // Drain queued MLX gate bodies too — without this, work queued
-        // behind the gate still executes after the dump and re-allocates
-        // into the very pressure we just relieved.
-        Task { await MLXGenerationGate.shared.cancelAll() }
-        MemoryAdvisor.notePressureDump()
         NotificationCenter.default.post(name: .iosLocalLLMDropDiscardableCaches, object: nil)
-        ToastCenter.shared.error(
-            "Freed memory to stay running",
-            detail: "iOS was about to run out of memory, so models were unloaded. They'll reload automatically when you use them.")
+        // Fire-and-forget: the clear queues behind the gate tail, which holds
+        // an in-flight reply's whole token loop. Awaiting it here would delay
+        // the headroom check and the unload until the reply ends — exactly
+        // the window in which Jetsam strikes.
+        Task { await MLXGenerationGate.shared.clearCacheWhenIdle() }
+        Task { @MainActor in
+            #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst)
+            let headroom = MemoryAdvisor.processAvailableMemory
+            #else
+            let headroom = MemoryAdvisor.availableMemoryForModel
+            #endif
+            if headroom > Self.criticalDumpHeadroom {
+                return        // pressure is another app's — keep our model resident
+            }
+            await BackgroundGPULeaseCoordinator.shared.revokeAllForSafety(reason: "critical_memory")
+            self.unloadAllHeavyModels()
+            // Drain queued MLX gate bodies too — without this, work queued
+            // behind the gate still executes after the dump and re-allocates
+            // into the very pressure we just relieved.
+            await MLXGenerationGate.shared.cancelAll()
+            MemoryAdvisor.notePressureDump()
+            NotificationCenter.default.post(name: .iosLocalLLMDropDiscardableCaches, object: nil)
+            ToastCenter.shared.error(
+                "Freed memory to stay running",
+                detail: "iOS was about to run out of memory, so models were unloaded. They'll reload automatically when you use them.")
+        }
     }
 
     /// Backgrounded with little headroom → shed weights proactively. When we
     /// have plenty of room we leave the model resident so foregrounding is
     /// instant.
     private func handleBackground() {
+        // Respect an active iOS 26+ Background GPU continuation lease; its own
+        // expiration or critical pressure path triggers deferred cleanup.
+        guard !BackgroundGPULeaseCoordinator.shared.hasActiveLease else { return }
         // Compare the RAW kernel headroom, not the entitlement-fused
         // `availableMemoryForModel`: the entitlement fraction is a
         // FOREGROUND figure, and background jetsam limits sit far lower —

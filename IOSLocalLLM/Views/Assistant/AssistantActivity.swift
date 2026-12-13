@@ -205,11 +205,30 @@ enum AssistantActivity {
         let words = Set(lower.split { !$0.isLetter }.map(String.init))
         let authoring: Set<String> = ["write", "create", "build", "make", "code", "design",
                                       "draft", "implement", "compose", "generate"]
-        let liveData: Set<String> = ["search", "google", "lookup", "latest", "news", "today",
-                                     "tonight", "current", "currently", "recent", "price",
-                                     "prices", "weather"]
-        return !words.isDisjoint(with: authoring) && words.isDisjoint(with: liveData)
+        let searching: Set<String> = ["search", "google", "lookup"]
+        let liveData: Set<String> = ["latest", "news", "today", "tonight", "current", "currently",
+                                     "recent", "price", "prices", "weather"]
+        guard !words.isDisjoint(with: authoring), words.isDisjoint(with: searching) else { return false }
+        // In a code spec these words describe what is being built ("change
+        // weather conditions"), not data to fetch: one of them sent a
+        // build-this-page request to the web and the reply summarized the page.
+        return words.isDisjoint(with: liveData) || !words.isDisjoint(with: codeWords)
     }
+
+    /// True for a "build me X" request that names nothing to read. Models
+    /// call file_read for "create an index.html" because they want to save a
+    /// file; no tool does that, and the user got a file picker instead of code.
+    /// ponytail: keyword heuristic. A miss only shows the picker, as before.
+    static func isAuthoringRequestWithoutFile(_ text: String) -> Bool {
+        let words = Set(text.lowercased().split { !$0.isLetter }.map(String.init))
+        let existingFile: Set<String> = ["file", "files", "attached", "attachment", "attachments",
+                                         "document", "documents", "pdf", "upload", "uploaded",
+                                         "open", "read", "import"]
+        return isOfflineAuthoringRequest(text) && words.isDisjoint(with: existingFile)
+    }
+
+    private static let codeWords: Set<String> = ["html", "css", "javascript", "code", "website", "webpage",
+                                                 "script", "swift", "python", "function", "json", "sql", "svg"]
 
     /// True for a code request that never asks for a picture. Small models
     /// still call generate_image for "an HTML page with a pastel background";
@@ -217,8 +236,7 @@ enum AssistantActivity {
     /// ponytail: keyword heuristic. A miss only lets the image run, as before.
     static func isCodeRequestWithoutImage(_ text: String) -> Bool {
         let words = Set(text.lowercased().split { !$0.isLetter }.map(String.init))
-        let code: Set<String> = ["html", "css", "javascript", "code", "website", "webpage",
-                                 "script", "swift", "python", "function", "json", "sql", "svg"]
+        let code = codeWords
         let picture: Set<String> = ["image", "images", "picture", "pictures", "photo", "photos",
                                     "draw", "drawing", "paint", "painting", "illustration",
                                     "sketch", "wallpaper"]

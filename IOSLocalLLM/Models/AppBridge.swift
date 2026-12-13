@@ -157,14 +157,25 @@ final class AppBridge: ObservableObject {
             return
         }
         if let text = lookup["text"] {
-            handleIncomingText(text, kind: .text)
+            let capped = String(text.prefix(Self.maxInlineQueryCharacters))
+            handleIncomingText(capped, kind: .text)
             return
         }
         if let urlString = lookup["url"] {
-            handleIncomingText(urlString, kind: .url)
+            let capped = String(urlString.prefix(Self.maxInlineURLCharacters))
+            guard let parsed = URL(string: capped.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                ToastCenter.shared.error("Invalid shared file")
+                return
+            }
+            handleIncomingText(capped, kind: .url)
             return
         }
     }
+
+    private static let maxInlineQueryCharacters = 64 * 1024
+    private static let maxInlineURLCharacters = 4 * 1024
 
     /// Share extensions cannot launch their containing app. Pick up saved
     /// content when the user opens or returns to the app instead.
@@ -209,8 +220,10 @@ final class AppBridge: ObservableObject {
         }
         let dir = containerURL.appendingPathComponent(subdir, isDirectory: true)
         let url = dir.appendingPathComponent(filename)
-        // Defense in depth: the resolved path must still live inside `dir`.
-        guard url.standardizedFileURL.path.hasPrefix(dir.standardizedFileURL.path + "/") else {
+        // Defense in depth: resolve symlinks so a staged symlink cannot escape `dir`.
+        let resolvedDir = dir.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedURL = url.resolvingSymlinksInPath().standardizedFileURL.path
+        guard resolvedURL.hasPrefix(resolvedDir + "/") else {
             ToastCenter.shared.error("Invalid shared file")
             return nil
         }

@@ -5,7 +5,15 @@ project 'IOSLocalLLM.xcodeproj'
 target 'IOSLocalLLM' do
   # Native ONNX inference for the official KittenTTS 0.8 artifacts.
   # Pinned so a catalog download can never change the runtime ABI beneath it.
-  pod 'onnxruntime-objc', '1.29.0'
+  # Use the local gitignored vendored pods when present (offline fallback while
+  # Microsoft's download.onnxruntime.ai CDN certificate is unavailable).
+  local_ort_rel = './vendor/onnxruntime-1.23.0'
+  if File.exist?(File.expand_path("#{local_ort_rel}/onnxruntime-objc/onnxruntime-objc.podspec.json", __dir__))
+    pod 'onnxruntime-c',    :path => "#{local_ort_rel}/onnxruntime-c"
+    pod 'onnxruntime-objc', :path => "#{local_ort_rel}/onnxruntime-objc"
+  else
+    pod 'onnxruntime-objc', '1.29.0'
+  end
 
   target 'IOSLocalLLMTests' do
     inherit! :search_paths

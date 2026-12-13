@@ -68,11 +68,15 @@ final class EntitlementsProbeTests: XCTestCase {
 
     func testProfileParserReadsWrappedXMLAndRejectsMalformedData() throws {
         let xml = try PropertyListSerialization.data(fromPropertyList: [
-            "Entitlements": [EntitlementsProbe.increasedMemoryKey: true]
+            "Entitlements": [
+                EntitlementsProbe.increasedMemoryKey: true,
+                EntitlementsProbe.backgroundGPUKey: true
+            ]
         ], format: .xml, options: 0)
         let wrapped = Data([0x30, 0x82, 0, 0]) + xml + Data([0, 1])
         let profile = try XCTUnwrap(EntitlementsProbe.provisioningProfilePlist(in: wrapped))
         XCTAssertEqual((profile["Entitlements"] as? [String: Bool])?[EntitlementsProbe.increasedMemoryKey], true)
+        XCTAssertEqual((profile["Entitlements"] as? [String: Bool])?[EntitlementsProbe.backgroundGPUKey], true)
         XCTAssertNil(EntitlementsProbe.provisioningProfilePlist(in: Data("not a profile".utf8)))
         XCTAssertNil(EntitlementsProbe.provisioningProfilePlist(in: Data("<?xml><plist>".utf8)))
     }

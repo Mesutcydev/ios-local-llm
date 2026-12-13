@@ -66,6 +66,9 @@ enum WipeAllDataService {
         await WebToolService.shared.cancelAndWait()
         VoiceConversationService.shared.stop()
         for model in ModelDownloadCenter.shared.models { model.cancel() }
+        for model in ModelDownloadCenter.shared.models {
+            await model.downloader?.waitForCleanup()
+        }
         await BackgroundDownloadCoordinator.shared.cancelAllForWipe()
         defer { BackgroundDownloadCoordinator.shared.finishWipe() }
         BenchmarkService.shared.cancel()
@@ -73,10 +76,11 @@ enum WipeAllDataService {
         LensInferenceLoop.shared.suspendNewRequests()
         await CodingAssistantService.shared.cancelAndDrainInference()
         await CodingAssistantService.shared.unloadAndWaitForCleanup()
-        LensInferenceLoop.shared.unload()
-        FastVLMService.shared.unload()
+        await LensInferenceLoop.shared.unloadAndWaitForCleanup()
+        await FastVLMService.shared.unloadAndWaitForCleanup()
         await LlamaCppVLMService.shared.unloadAndWaitForCleanup()
         VoiceService.shared.unloadAll()
+        WhisperRuntime.shared.unload()
         let coreAIStore = CoreAIModelStore.shared
         r.bytesFreed += dirSize(at: coreAIStore.modelDirectory)
         r.modelsDeleted += coreAIStore.installations.count
@@ -92,6 +96,13 @@ enum WipeAllDataService {
                 r.modelsDeleted += count
                 remove(url)
             }
+        }
+
+        // Lens debug frames ("save last model input" in Settings) land in the
+        // Documents root, which the Files app shows.
+        for name in (try? fm.contentsOfDirectory(atPath: docs.path)) ?? []
+        where name.hasPrefix("lens-model-input-") && name.hasSuffix(".png") {
+            remove(docs.appendingPathComponent(name))
         }
 
         // 2. MLX HubApi cache. swift-transformers' HubApi defaults its
@@ -111,15 +122,23 @@ enum WipeAllDataService {
             remove(root)
         }
 
-        // 3. Conversations (ConversationStore writes JSON to Documents)
-        let conv = docs.appendingPathComponent("conversations.json")
-        if fm.fileExists(atPath: conv.path) {
-            // Count items first
+        // 3. Conversations (current location in Application Support + legacy Documents copy)
+        let appSupportRoot = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let convLocations = [
+            appSupportRoot.appendingPathComponent("Conversations/conversations.json"),
+            docs.appendingPathComponent("conversations.json")
+        ]
+        for conv in convLocations where fm.fileExists(atPath: conv.path) {
             if let data = try? Data(contentsOf: conv),
                let arr = try? JSONSerialization.jsonObject(with: data) as? [Any] {
-                r.conversationsDeleted = arr.count
+                r.conversationsDeleted += arr.count
             }
             remove(conv)
+        }
+        let convDir = appSupportRoot.appendingPathComponent("Conversations", isDirectory: true)
+        if fm.fileExists(atPath: convDir.path) {
+            r.bytesFreed += dirSize(at: convDir)
+            remove(convDir)
         }
         // Clear the in-memory store too (and cancel its pending debounced
         // save). Otherwise a later flush() on scene-phase background would
@@ -174,7 +193,7 @@ enum WipeAllDataService {
         //    the in-memory singletons would rewrite them, and the registry
         //    used to re-list wiped models on the refresh below.
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        for sub in ["Registry", "Recovery", "LocalAI", "KnowledgeBase"] {
+        for sub in ["Registry", "Recovery", "LocalAI", "KnowledgeBase", "WebActivity"] {
             r.bytesFreed += dirSize(at: appSupport.appendingPathComponent(sub, isDirectory: true))
             remove(appSupport.appendingPathComponent(sub, isDirectory: true))
         }
@@ -207,9 +226,11 @@ enum WipeAllDataService {
         r.keychainItemsCleared += webKeysBefore
         let bridgeClients = BridgePairingStore.shared.clients().count
         BridgePairingStore.shared.deleteAll()
-        r.keychainItemsCleared += bridgeClients
+        BridgeIdentity.shared.resetIdentity()
+        r.keychainItemsCleared += bridgeClients + 1
 
         // Refresh in-memory caches that mirror disk state
+        ModelDownloadCenter.shared.removeAllNonCuratedModels()
         ModelDownloadCenter.shared.refreshAllStates()
 
         return r

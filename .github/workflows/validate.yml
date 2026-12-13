@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Validate repository contents
         run: ./scripts/validate_open_source.sh
       - name: Validate App Store identity and privacy declarations
@@ -23,6 +25,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Test VoiceAgentOrb
         run: swift test --package-path Packages/VoiceAgentOrb
 
@@ -30,11 +34,14 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 120
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      # Prefer Xcode 27.1+ when installed on the runner (required for iOS 27 SDK APIs).
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      ALLOW_MISSING_IMAGE_SAFETY_MODEL_FOR_CI: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: recursive
+          persist-credentials: false
       - name: Check toolchain
         run: xcodebuild -version
       - name: Install build tools

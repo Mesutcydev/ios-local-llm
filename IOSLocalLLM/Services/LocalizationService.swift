@@ -292,6 +292,7 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
     private static let trEntries: [(String, String)] = [
         ("runs on this iPhone", "bu iPhone’da çalışır"),
         ("tight fit", "bellek sınırına yakın"),
+        ("may not load", "yüklenemeyebilir"),
         ("won't run on this iPhone", "bu iPhone’da çalışmaz"),
         ("incompatible", "uyumsuz"),
         // — Release safety and model-download screens

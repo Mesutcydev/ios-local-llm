@@ -14,7 +14,6 @@ build/
 *.xcscmblueprint
 *.moved-aside
 *.hmap
-*.ipa
 xcuserdata/
 *.xcuserstate
 *.xcsettings
@@ -76,6 +75,8 @@ XcodePublisher_Logs/
 # Local project/operator notes
 MEMORY.md
 CLAUDE.rtf
+APPSTORE-BUILDS-CHANGELOG.md
+GITHUB-AUDIT-AND-TIMELINE.md
 
 # Local binaries and installers
 *.pkg
@@ -102,6 +103,7 @@ tmp/
 /script*.js
 /styles*.css
 /site-assets/
+/fonts/
 
 # Local splash animation preview; the app uses source views and asset colors.
 /splash_preview.mp4
@@ -116,3 +118,12 @@ __pycache__/
 /scripts/render_header_video.py
 /scripts/render_safe_layout_video.py
 /scripts/prepare_app_store_public_pages.mjs
+.design-backups/
+
+# Local architecture diagrams, icon exploration, and ad-hoc screenshot tour (not part of source release)
+/Docs/architecture_layers*.html
+/Docs/layers/
+/Docs/layers7/
+/Docs/ondevice_llm_architecture.mp4
+/LogoVariations/
+/IOSLocalLLMUITests/ScreenshotTourUITests.swift

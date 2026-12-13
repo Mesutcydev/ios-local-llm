@@ -21,7 +21,7 @@ actor InferenceSessionActor {
     struct Cancelled: Error {}
 
     private var isRunning = false
-    private var waiters: [CheckedContinuation<Void, Error>] = []
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
     private var generation: UInt64 = 0
 
     func run<T>(_ body: () async throws -> T) async throws -> T {
@@ -37,14 +37,31 @@ actor InferenceSessionActor {
         let queued = waiters
         waiters.removeAll()
         for waiter in queued {
-            waiter.resume(throwing: Cancelled())
+            waiter.continuation.resume(throwing: Cancelled())
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: idx)
+            waiter.continuation.resume(throwing: CancellationError())
         }
     }
 
     private func acquire() async throws -> UInt64 {
         while isRunning {
-            try await withCheckedThrowingContinuation { continuation in
-                waiters.append(continuation)
+            try Task.checkCancellation()
+            let waiterID = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                    } else {
+                        waiters.append((id: waiterID, continuation: continuation))
+                    }
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(id: waiterID) }
             }
         }
         isRunning = true
@@ -55,6 +72,6 @@ actor InferenceSessionActor {
         isRunning = false
         guard !waiters.isEmpty else { return }
         let next = waiters.removeFirst()
-        next.resume()
+        next.continuation.resume()
     }
 }

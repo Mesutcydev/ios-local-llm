@@ -44,6 +44,8 @@ required_files=(
   IOSLocalLLM/Vendor/StableDiffusion/LICENSE
   IOSLocalLLM/Resources/Voice/LICENSE
   LICENSES/Apple-Sample-Code-License.txt
+  Patches/llama.cpp-ptq1_0.patch
+  Patches/llama.cpp-qwen4-apple-perf.patch
 )
 
 for required_file in "${required_files[@]}"; do
@@ -142,6 +144,13 @@ if root_package["versionInfo"] != version:
 changelog_text = Path("CHANGELOG.md").read_text(encoding="utf-8")
 if f"## [{version}]" not in changelog_text:
     raise SystemExit(f"error: CHANGELOG.md has no {version} release section")
+
+with Path("codemeta.json").open(encoding="utf-8") as codemeta_file:
+    codemeta = json.load(codemeta_file)
+if codemeta.get("version") != version:
+    raise SystemExit(
+        f"error: codemeta.json version {codemeta.get('version')!r} does not match {version}"
+    )
 PY
 
 unpinned_actions="$(
@@ -184,7 +193,15 @@ fi
 for executable_script in \
   scripts/build_native_frameworks.sh \
   scripts/native/build_catalyst_slice.sh \
-  scripts/native/build_whisper_ios.sh; do
+  scripts/native/build_whisper_ios.sh \
+  scripts/validate_app_release.sh \
+  scripts/validate_dco.sh \
+  scripts/validate_altstore_source.sh \
+  scripts/package_adhoc_sideloadable_ipa.sh \
+  scripts/package_sideloadable_ipa.sh \
+  scripts/download_voice_models.sh \
+  scripts/export_fastvlm_coreml.sh \
+  scripts/package_background_assets.sh; do
   if [[ ! -x "$executable_script" ]]; then
     echo "error: build script is not executable: $executable_script" >&2
     exit 1

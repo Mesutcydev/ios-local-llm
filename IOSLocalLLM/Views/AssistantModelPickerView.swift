@@ -20,7 +20,7 @@ struct AssistantModelPickerView: View {
 
     @State private var selectedID: String = AssistantModelCatalog.currentSelection().id
     @State private var customRepoID: String = ""
-    @State private var showLocalImport = false
+    @State private var localImportMode: LocalModelImportMode?
     @State private var showApplePrivateCloudDisclosure = false
     @State private var isImporting = false
     @State private var isActivating = false
@@ -254,13 +254,14 @@ struct AssistantModelPickerView: View {
                 }
                 .padding(.bottom, Space.l)
             }
-            .sheet(isPresented: $showLocalImport) {
+            .sheet(item: $localImportMode) { mode in
                 LocalModelDocumentPicker(
+                    mode: mode,
                     onPick: { url in
-                        showLocalImport = false
+                        localImportMode = nil
                         Task { await importLocal(url) }
                     },
-                    onCancel: { showLocalImport = false }
+                    onCancel: { localImportMode = nil }
                 )
             }
             .sheet(isPresented: $showApplePrivateCloudDisclosure) {
@@ -508,7 +509,7 @@ struct AssistantModelPickerView: View {
             guard model.platformCompatibility?.supportsCurrentPlatform ?? true else {
                 return false
             }
-            switch MemoryAdvisor.fit(forFootprint: MemoryAdvisor.estimatedFootprint(for: model.id)) {
+            switch MemoryAdvisor.fit(forFootprint: MemoryAdvisor.estimatedFootprint(for: model.id), runtime: model.runtime) {
             case .fits:  return true
             case .tight: return settings.showEdgeModels
             case .over:  return false
@@ -767,9 +768,19 @@ struct AssistantModelPickerView: View {
 
     private var importSection: some View {
         KSection(title: "from_files") {
-            Button {
-                showLocalImport = true
-                HapticManager.impact(.light)
+            Menu {
+                Button {
+                    localImportMode = .folder
+                    HapticManager.impact(.light)
+                } label: {
+                    Label(LocalizationService.shared.t("Import folder"), systemImage: "folder.badge.plus")
+                }
+                Button {
+                    localImportMode = .file
+                    HapticManager.impact(.light)
+                } label: {
+                    Label(LocalizationService.shared.t("Import file"), systemImage: "doc.badge.plus")
+                }
             } label: {
                 HStack(spacing: Space.s) {
                     Image(systemName: "tray.and.arrow.down")
@@ -1037,11 +1048,11 @@ private struct ApplePrivateCloudPickerSection: View {
 
     private var statusSymbol: String {
         switch status {
-        case .ready: return LocalizationService.shared.t("checkmark.circle.fill")
-        case .approachingLimit: return LocalizationService.shared.t("exclamationmark.circle.fill")
-        case .limitReached: return LocalizationService.shared.t("hourglass.circle.fill")
-        case .offline: return LocalizationService.shared.t("wifi.slash")
-        default: return LocalizationService.shared.t("info.circle.fill")
+        case .ready: return "checkmark.circle.fill"
+        case .approachingLimit: return "exclamationmark.circle.fill"
+        case .limitReached: return "hourglass.circle.fill"
+        case .offline: return "wifi.slash"
+        default: return "info.circle.fill"
         }
     }
 

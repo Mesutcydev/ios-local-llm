@@ -77,7 +77,10 @@ struct KoduTheme {
         accentSoft:   Color(red: 0.000, green: 0.478, blue: 1.000).opacity(0.10),
         accentSofter: Color(red: 0.000, green: 0.478, blue: 1.000).opacity(0.06),
         good:      Color(red: 0.110, green: 0.500, blue: 0.270),  // 4.7:1 on bg
-        warn:      Color(red: 0.620, green: 0.380, blue: 0.040),  // 4.8:1 on bg
+        // Burnt orange (#C2410C), 4.9:1 on bg. The previous value
+        // (0.62,0.38,0.04) was olive-brown — every amber surface (tight-fit
+        // badge, GGUF chip, in-flight download tint) read as muddy brown.
+        warn:      Color(red: 0.761, green: 0.255, blue: 0.047),
         bad:       Color(red: 0.784, green: 0.118, blue: 0.196),
         pad: 16, gap: 10,
         isDark: false,
@@ -113,18 +116,22 @@ struct KoduTheme {
     )
 
     // MARK: - OLED Dark
-    // Pure black canvas with opaque, subtly elevated neutral surfaces.
+    // Token AI parity (ODPageBackground): the PAGE goes true black; raised
+    // surfaces keep the dark-mode elevations so cards still read as cards.
+    // The earlier all-near-black OLED values (#101012 cards on #000 page,
+    // 9% hairlines) flattened the card/page distinction until surfaces were
+    // almost invisible on OLED panels.
     static let oled = KoduTheme(
         bg:        Color.black,                                      // true OLED black
-        surface:   Color(white: 0.065),                           // elevated card
-        surface2:  Color(white: 0.11),                            // controls and toolbars
-        surface3:  Color(white: 0.15),                            // nested surface
+        surface:   Color(white: 0.12),                            // elevated card — same as dark
+        surface2:  Color(white: 0.16),                            // controls and toolbars
+        surface3:  Color(white: 0.20),                            // nested surface
         ink:       Color(red: 0.929, green: 0.929, blue: 0.937),  // #EDEDEF off-white (not harsh pure white)
         ink2:      Color(red: 0.706, green: 0.706, blue: 0.729),  // #B4B4BA secondary
         ink3:      Color(white: 0.66),  // #828288 tertiary
         ink4:      Color(red: 0.337, green: 0.337, blue: 0.357),  // #56565B quaternary
-        rule:      Color.white.opacity(0.09),
-        rule2:     Color.white.opacity(0.16),
+        rule:      Color.white.opacity(0.15),
+        rule2:     Color.white.opacity(0.25),
         accent:    Color(red: 0.820, green: 0.190, blue: 0.540),  // magenta, 4.5:1 on black, 4.7:1 under white
         accentSoft:   Color(red: 0.643, green: 0.067, blue: 0.384).opacity(0.30),
         accentSofter: Color(red: 0.643, green: 0.067, blue: 0.384).opacity(0.16),
@@ -285,6 +292,21 @@ struct KoduTheme {
         )
     }
 
+    /// Theme for the STORED appearance string, with "system" resolved
+    /// against the live color scheme (Token AI `ODAppearancePreference`
+    /// parity). Use this from the root scene modifier, never `make` with
+    /// the raw string — "system" would fall through to light there.
+    static func make(resolved appearance: String, accent: KoduAccent,
+                     colorScheme: ColorScheme) -> KoduTheme {
+        switch appearance {
+        case "oled":  return make(appearance: "oled", accent: accent)
+        case "dark":  return make(appearance: "dark", accent: accent)
+        case "light": return make(appearance: "light", accent: accent)
+        default:      return make(appearance: colorScheme == .dark ? "dark" : "light",
+                                  accent: accent)
+        }
+    }
+
     // MARK: - Liquid Pink extras
     //
     // These extra colors aren't exposed via the original struct so existing
@@ -354,7 +376,50 @@ struct KoduTheme {
     }
 
     func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
-        .system(TextScale.style(for: size), design: .monospaced, weight: weight)
+        Self.openMono(size, weight) ?? .system(TextScale.style(for: size), design: .monospaced, weight: weight)
+    }
+
+    /// OpenMono (SIL OFL 1.1, anomalyco/openmono) — the app's bundled
+    /// monospace family for data/technical surfaces. Registered via
+    /// UIAppFonts; returns nil when registration failed so callers fall
+    /// back to the system monospaced design. Weights map to the shipped
+    /// static faces; SwiftUI's Font.custom scales with Dynamic Type.
+    private static func openMono(_ size: CGFloat, _ weight: Font.Weight) -> Font? {
+        let face: String
+        switch weight {
+        case .medium:                 face = "OpenMono-Medium"
+        case .semibold:               face = "OpenMono-SemiBold"
+        case .bold, .heavy, .black:   face = "OpenMono-Bold"
+        default:                      face = "OpenMono-Regular"
+        }
+        guard UIFont(name: face, size: size) != nil else { return nil }
+        return .custom(face, size: size)
+    }
+}
+
+// MARK: - Appearance-driven theme environment
+
+/// Applies the theme + color scheme from Settings → Appearance at the root
+/// scene. "system" resolves against the LIVE color scheme and leaves
+/// `preferredColorScheme` nil so the OS stays in charge; explicit choices
+/// pin light/dark (OLED pins dark with the true-black palette).
+struct AppearanceThemeModifier: ViewModifier {
+    @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.koduTheme, KoduTheme.make(
+                resolved: settings.appearance,
+                accent: KoduTheme.appAccent,
+                colorScheme: colorScheme))
+            .preferredColorScheme(settings.resolvedColorScheme)
+    }
+}
+
+extension View {
+    func appearanceTheme() -> some View {
+        modifier(AppearanceThemeModifier())
     }
 }
 

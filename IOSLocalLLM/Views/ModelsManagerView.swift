@@ -65,6 +65,7 @@ struct ModelsManagerView: View {
     @State private var isLibrary = true
     @State private var filterAllCategories = true
     @State private var showingGuidedSetup = false
+    @State private var showQuickHelp = false
     @State private var details: ModelDetails?
     @State private var afterDetailsDismiss: (() -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -86,7 +87,7 @@ struct ModelsManagerView: View {
     @State private var searchTask: Task<Void, Never>?
     @State private var pendingDelete: DownloadableModel?
     @State private var pendingImageDelete: ImageGenerationService.Model?
-    @State private var showImportPicker = false
+    @State private var importMode: LocalModelImportMode?
     @State private var importError: String?
     /// Installed model currently being copied to a user-selected Files
     /// location. The export picker works from the downloader's real directory,
@@ -150,30 +151,35 @@ struct ModelsManagerView: View {
 
     @Environment(\.koduTheme) private var T
 
+    /// Toggled by the header's search icon; reveals the search field.
+    @State private var searchToggled = false
+
     var body: some View {
         ZStack {
-            LiquidPinkBackdrop()
-                .allowsHitTesting(false)
+            WS.bg(oled: settings.appearance == "oled")
+                .ignoresSafeArea()
 
             ScrollView {
-                LazyVStack(spacing: Space.cardGap) {
-                    ModelsDestinationPicker(isLibrary: $isLibrary)
-                    // A short library needs no search or filters.
-                    if !isLibrary || installedItemCount > 5 {
+                LazyVStack(alignment: .leading, spacing: WS.sectionGap) {
+                    wsHeader
+                    WSSegmented(
+                        options: [loc.t("Installed"), loc.t("Catalog")],
+                        selection: Binding(
+                            get: { isLibrary ? 0 : 1 },
+                            set: { isLibrary = ($0 == 0) }))
+                        .accessibilityIdentifier("modelsDestinationPicker")
+                    storageSummary
+                    if activeDownloadCount > 0 || hasDownloadFailures {
+                        downloadsStatusRow
+                    }
+                    if searchToggled || isSearching {
                         searchBar
-                        ModelsCategoryFilter(selection: Binding(
-                            get: { filterAllCategories ? nil : selectedSection },
-                            set: { section in
-                                filterAllCategories = section == nil
-                                if let section { selectedSection = section }
-                            }
-                        ))
                     }
                     activeContent
                 }
-                .padding(.horizontal, Space.m)
-                .padding(.top, Space.s)
-                .padding(.bottom, Space.l)
+                .padding(.horizontal, WS.screenPadding)
+                .padding(.top, WS.rowGap)
+                .padding(.bottom, WS.blockGap)
                 .frame(maxWidth: AppLayout.readingWidth)
                 .frame(maxWidth: .infinity)
             }
@@ -182,29 +188,26 @@ struct ModelsManagerView: View {
             .accessibilityIdentifier("models.catalog.scroll")
         }
         .transaction { if reduceMotion { $0.animation = nil } }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            ModelsLibraryToolbar(
-                downloadCount: activeDownloadCount,
-                needsAttention: hasDownloadFailures,
-                onImport: { showImportPicker = true },
-                onDownloads: { showDownloads = true },
-                onStorage: { showStorageCleanup = true },
-                onGuidedSetup: { showingGuidedSetup = true }
-            )
-            .frame(maxWidth: AppLayout.readingWidth)
-            .frame(maxWidth: .infinity)
-            .background(T.bg)
-            .avoidingDisplayDivision()
-        }
         .onChange(of: coreAIStore.installations) { _, _ in
             center.refreshStorageStats()
         }
         .onChange(of: isLibrary) { _, _ in
             searchTask?.cancel()
             searchText = ""
+            filterAllCategories = true
             HapticManager.selection()
         }
-        .onDisappear { searchTask?.cancel() }
+        .onDisappear {
+            searchTask?.cancel()
+            assistantWatchdog?.cancel()
+            assistantWatchdog = nil
+            visionWatchdog?.cancel()
+            visionWatchdog = nil
+        }
+        .sheet(isPresented: $showQuickHelp) {
+            QuickHelpSheet(screen: .models)
+                .preferredColorScheme(settings.resolvedColorScheme)
+        }
         .sheet(isPresented: $showingGuidedSetup) {
             NavigationStack {
                 OnboardingModelPickerView { showingGuidedSetup = false }
@@ -292,13 +295,14 @@ struct ModelsManagerView: View {
         // Import-local picker + its alerts, formerly attached to the Installed
         // section. They now live on the page body so they work from the
         // utilities footer on every category page.
-        .sheet(isPresented: $showImportPicker) {
+        .sheet(item: $importMode) { mode in
             LocalModelDocumentPicker(
+                mode: mode,
                 onPick: { url in
-                    showImportPicker = false
+                    importMode = nil
                     Task { await importLocalModel(at: url) }
                 },
-                onCancel: { showImportPicker = false }
+                onCancel: { importMode = nil }
             )
         }
         .sheet(item: $exportingModel) { model in
@@ -367,6 +371,152 @@ struct ModelsManagerView: View {
         }
     }
 
+    // MARK: - Workspace header
+
+    /// Large title with the search and import icon buttons.
+    private var wsHeader: some View {
+        HStack(alignment: .center) {
+            Text(loc.t("Models"))
+                .wsFont(WS.largeTitleSize, .semibold, tracking: WS.titleKerning)
+                .foregroundStyle(WS.ink)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: WS.rowGap)
+            HStack(spacing: WS.rowGap) {
+                WSIconButton(systemName: "magnifyingglass",
+                             accessibilityLabel: loc.t("Search"),
+                             accessibilityIdentifier: "models.search.button") {
+                    searchToggled.toggle()
+                    if !searchToggled {
+                        searchTask?.cancel()
+                        searchText = ""
+                    }
+                }
+                importMenu
+                overflowMenu
+            }
+        }
+    }
+
+    /// Import keeps its folder/file choice: the plus button opens the same
+    /// menu the old toolbar's Import pill had.
+    private var importMenu: some View {
+        Menu {
+            Button {
+                importMode = .folder
+            } label: {
+                Label(loc.t("Import folder"), systemImage: "folder.badge.plus")
+            }
+            .accessibilityIdentifier("modelsImportFolderButton")
+            Button {
+                importMode = .file
+            } label: {
+                Label(loc.t("Import file"), systemImage: "doc.badge.plus")
+            }
+            .accessibilityIdentifier("modelsImportFileButton")
+        } label: {
+            Image(systemName: "plus")
+                .wsFont(WS.iconGlyphSize, .medium)
+                .foregroundStyle(WS.ink)
+                .frame(width: WS.iconSize, height: WS.iconSize)
+                .background(WS.surface,
+                            in: RoundedRectangle(cornerRadius: WS.buttonRadius,
+                                                 style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: WS.buttonRadius, style: .continuous)
+                        .strokeBorder(WS.cardBorder, lineWidth: WS.border))
+        }
+        .accessibilityLabel(loc.t("Import"))
+        .accessibilityIdentifier("modelsImportButton")
+    }
+
+    /// The old toolbar's overflow menu, kept verbatim so downloads, storage,
+    /// guided setup, the models guide and Edge mode stay reachable from the
+    /// header regardless of list state.
+    private var overflowMenu: some View {
+        Menu {
+            Button(action: { showDownloads = true }) {
+                Label(loc.t("Downloads")
+                      + (activeDownloadCount > 0 ? " (\(activeDownloadCount))" : ""),
+                      systemImage: "arrow.down.circle")
+            }
+            .accessibilityIdentifier("models.downloads")
+            Button(action: { showStorageCleanup = true }) {
+                Label(loc.t("Storage"), systemImage: "internaldrive")
+            }
+            .accessibilityIdentifier("models.storage")
+            Button(action: { showingGuidedSetup = true }) {
+                Label(loc.t("Guided model setup"), systemImage: "sparkles")
+            }
+            .accessibilityIdentifier("models.guided")
+            Button(action: { showQuickHelp = true }) {
+                Label(loc.t("Models guide"), systemImage: "questionmark.circle")
+            }
+            .accessibilityIdentifier("models.help")
+            Divider()
+            // Shows models that only just fit, everywhere in the tab.
+            Toggle(isOn: $settings.showEdgeModels) {
+                Label(loc.t("Edge / developer mode"), systemImage: "hammer")
+            }
+            .accessibilityIdentifier("models.edgeMode")
+        } label: {
+            Image(systemName: "ellipsis")
+                .wsFont(WS.iconGlyphSize, .medium)
+                .foregroundStyle(WS.ink)
+                .frame(width: WS.iconSize, height: WS.iconSize)
+                .background(WS.surface,
+                            in: RoundedRectangle(cornerRadius: WS.buttonRadius,
+                                                 style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: WS.buttonRadius, style: .continuous)
+                        .strokeBorder(WS.cardBorder, lineWidth: WS.border))
+        }
+        .accessibilityLabel(loc.t("Downloads and storage"))
+        .accessibilityValue(hasDownloadFailures
+            ? loc.t("Download needs attention")
+            : activeDownloadCount > 0
+                ? "\(activeDownloadCount) " + loc.t("Downloads") : "")
+        .accessibilityIdentifier("models.more")
+    }
+
+    /// One bordered bar for transfer state while anything is in flight.
+    private var downloadsStatusRow: some View {
+        Button {
+            HapticManager.impact(.light)
+            showDownloads = true
+        } label: {
+            HStack(spacing: WS.rowGap) {
+                Circle()
+                    .fill(WS.ink)
+                    .frame(width: WS.dot, height: WS.dot)
+                    .accessibilityHidden(true)
+                Text(hasDownloadFailures
+                     ? loc.t("Download needs attention")
+                     : "\(activeDownloadCount) " + loc.t("downloading"))
+                    .wsFont(WS.secondaryTextSize, .semibold)
+                    .foregroundStyle(WS.ink)
+                    .lineLimit(1)
+                Spacer(minLength: WS.hairGap)
+                Image(systemName: "chevron.forward")
+                    .wsFont(WS.chevronSize, .semibold)
+                    .foregroundStyle(WS.secondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, WS.cardPadding)
+            .frame(minHeight: WS.barHeight)
+            .background(WS.surface,
+                        in: RoundedRectangle(cornerRadius: WS.buttonRadius,
+                                             style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: WS.buttonRadius, style: .continuous)
+                    .strokeBorder(WS.cardBorder, lineWidth: WS.border))
+            .contentShape(RoundedRectangle(cornerRadius: WS.buttonRadius,
+                                           style: .continuous))
+        }
+        .buttonStyle(WSPressStyle())
+        .accessibilityIdentifier("models.downloads.row")
+        .accessibilityLabel(Text(loc.t("Downloads")))
+    }
+
     private func presentAfterDetails(_ action: @escaping () -> Void) {
         guard details != nil else { action(); return }
         afterDetailsDismiss = action
@@ -424,7 +574,7 @@ struct ModelsManagerView: View {
         ModelsListCard {
             detailInfoRow(loc.t("Size"), size)
             if compatible {
-                let fit = fitValue(modelFootprint(model))
+                let fit = fitValue(modelFootprint(model), runtime: model.runtime)
                 detailInfoRow(loc.t("Memory"), fit.text, valueColor: fit.color)
             }
             if let compatibility = model.platformCompatibility {
@@ -746,8 +896,8 @@ struct ModelsManagerView: View {
         .buttonStyle(.plain)
     }
 
-    private func fitValue(_ footprint: Int64) -> (text: String, color: Color) {
-        let fit = MemoryAdvisor.fit(forFootprint: footprint)
+    private func fitValue(_ footprint: Int64, runtime: ModelRuntime? = nil) -> (text: String, color: Color) {
+        let fit = MemoryAdvisor.fit(forFootprint: footprint, runtime: runtime)
         let color: Color = {
             switch fit {
             case .fits: return T.good
@@ -843,7 +993,7 @@ struct ModelsManagerView: View {
                             }
                         }
                         if !items.isEmpty {
-                            sectionLabel(loc.t("Active").uppercased(), glyph: "arrow.down.circle", tint: T.warn)
+                            sectionLabel(loc.t("Active").uppercased(), glyph: "arrow.down.circle", tint: T.accent)
                             ForEach(items) { m in
                                 if let dl = m.downloader {
                                     InstallingRow(model: m, downloader: dl, theme: T, loc: loc)
@@ -915,14 +1065,45 @@ struct ModelsManagerView: View {
     // MARK: - Search bar
 
     private var searchBar: some View {
-        KSearchField(
-            placeholder: isLibrary
-                ? loc.t("Search downloaded models…")
-                : loc.t("Search online · Hugging Face…"),
-            text: $searchText,
-            onClear: { searchTask?.cancel() },
-            onSubmit: runSearch
-        )
+        HStack(spacing: WS.rowGap) {
+            Image(systemName: "magnifyingglass")
+                .wsFont(WS.iconGlyphSize, .regular)
+                .foregroundStyle(WS.secondary)
+                .accessibilityHidden(true)
+            TextField(
+                loc.t(isLibrary
+                    ? "Search downloaded models…"
+                    : "Search online · Hugging Face…"),
+                text: $searchText)
+                .wsFont(WS.rowTextSize, .regular)
+                .foregroundStyle(WS.ink)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .submitLabel(.search)
+                .onSubmit(runSearch)
+            if !searchText.isEmpty {
+                Button {
+                    searchTask?.cancel()
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .wsFont(WS.iconGlyphSize, .regular)
+                        .foregroundStyle(WS.secondary)
+                        .frame(minWidth: WS.iconSize, minHeight: WS.iconSize)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(WSPressStyle())
+                .accessibilityLabel(loc.t("Clear search"))
+            }
+        }
+        .padding(.horizontal, WS.cardPadding)
+        .frame(minHeight: WS.barHeight)
+        .background(WS.surface,
+                    in: RoundedRectangle(cornerRadius: WS.buttonRadius,
+                                         style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: WS.buttonRadius, style: .continuous)
+                .strokeBorder(WS.cardBorder, lineWidth: WS.border))
         .accessibilityIdentifier("models.search")
         .onChange(of: searchText) { _, new in
             debouncedSearch(query: new)
@@ -959,217 +1140,328 @@ struct ModelsManagerView: View {
 
     @ViewBuilder
     private var activeContent: some View {
-        if isLibrary {
-            downloadedOnlyContent
-        } else {
-            VStack(spacing: Space.cardGap) {
-                if !isSearching && filterAllCategories {
-                    recommendedSetupsCard
-                }
-                if isSearching && filterAllCategories {
-                    scopedSearchResults()
-                } else if filterAllCategories {
-                    ForEach(Section.allCases) { section in
-                        categoryPage(for: section)
+        if !filterAllCategories {
+            HStack(spacing: WS.rowGap) {
+                Text(loc.t(selectedSection.rawValue))
+                    .wsFont(WS.captionTextSize, .semibold)
+                    .foregroundStyle(WS.ink)
+                Spacer(minLength: WS.hairGap)
+                Button {
+                    filterAllCategories = true
+                    HapticManager.selection()
+                } label: {
+                    HStack(spacing: WS.hairGap) {
+                        Text(loc.t("All"))
+                            .wsFont(WS.captionTextSize, .semibold)
+                        Image(systemName: "xmark.circle.fill")
+                            .wsFont(WS.captionTextSize, .medium)
+                            .accessibilityHidden(true)
                     }
-                } else {
-                    categoryPage(for: selectedSection)
+                    .foregroundStyle(WS.secondary)
+                    .frame(minHeight: WS.iconSize)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(WSPressStyle())
+                .accessibilityIdentifier("models.filter.clear")
             }
+            .padding(.horizontal, WS.cardPadding)
+            .background(WS.surface,
+                        in: RoundedRectangle(cornerRadius: WS.buttonRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: WS.buttonRadius, style: .continuous)
+                    .strokeBorder(WS.cardBorder, lineWidth: WS.border))
+        }
+        if isLibrary {
+            installedList
+        } else {
+            catalogList
         }
     }
 
-    /// Complete local inventory across every runtime family. Image-generation
-    /// models use their own service/catalog, so they are appended explicitly
-    /// rather than silently disappearing from the global count.
+    /// Complete local inventory as Workspace spec cards, loaded first.
+    /// Image-generation models use their own service/catalog, so they are
+    /// appended explicitly rather than silently disappearing from the count.
     @ViewBuilder
-    private var downloadedOnlyContent: some View {
+    private var installedList: some View {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         // Filters are hidden in a short library, so they must not apply there.
-        let filterAllCategories = self.filterAllCategories || installedItemCount <= 5
+        let filterAll = self.filterAllCategories || installedItemCount <= 5
         let downloaded = center.models.filter { model in
-            guard model.isReady, filterAllCategories || model.supportsCategory(selectedSection.category) else { return false }
+            guard model.isReady, filterAll || model.supportsCategory(selectedSection.category) else { return false }
             guard !query.isEmpty else { return true }
             return model.displayName.localizedCaseInsensitiveContains(query)
                 || model.subtitle.localizedCaseInsensitiveContains(query)
                 || model.sourceRepoID.localizedCaseInsensitiveContains(query)
         }
         let downloadedImages = ImageGenerationService.catalog.filter { model in
-            guard imageGen.isInstalled(model), filterAllCategories || selectedSection == .image else { return false }
+            guard imageGen.isInstalled(model), filterAll || selectedSection == .image else { return false }
             guard !query.isEmpty else { return true }
             return model.displayName.localizedCaseInsensitiveContains(query)
                 || model.subtitle.localizedCaseInsensitiveContains(query)
                 || model.id.localizedCaseInsensitiveContains(query)
         }
-
-        let showsCoreAI = filterAllCategories || selectedSection == .assistant
+        let showsCoreAI = filterAll || selectedSection == .assistant
         let hasCoreAI = showsCoreAI && coreAIStore.installations.contains(where: {
             $0.assistantModel != nil
                 && (query.isEmpty || $0.manifest.displayName.localizedCaseInsensitiveContains(query))
         })
 
         if downloaded.isEmpty && downloadedImages.isEmpty && !hasCoreAI {
-            if query.isEmpty && filterAllCategories {
-                emptyState(
-                    icon: "internaldrive",
-                    title: loc.t("No models downloaded yet"),
-                    subtitle: loc.t("Import a model from Files or discover a model to download.")
-                )
-                KPrimaryButton(label: loc.t("Guided model setup"), systemImage: "sparkles") {
+            installedEmptyState(query: query, filterAll: filterAll)
+        } else {
+            if query.isEmpty && filterAll {
+                inUseCard
+            }
+            // Loaded models surface first, then active-but-idle, then the rest.
+            let sorted = downloaded.sorted { a, b in
+                let ra = installedRank(a), rb = installedRank(b)
+                if ra != rb { return ra < rb }
+                return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
+            }
+            ForEach(sorted) { model in
+                installedCard(model, activationCategory: filterAll ? model.category : selectedSection.category)
+            }
+            ForEach(downloadedImages) { model in
+                imageCatalogCard(model, installed: true)
+            }
+            if showsCoreAI {
+                CoreAIModelsSectionView(showsCatalog: false, query: query)
+            }
+        }
+    }
+
+    private func installedRank(_ model: DownloadableModel) -> Int {
+        if isLoaded(model, role: model.category) { return 0 }
+        if isActiveModel(model, as: model.category) { return 1 }
+        return 2
+    }
+
+    @ViewBuilder
+    private func installedEmptyState(query: String, filterAll: Bool) -> some View {
+        WSSectionLabel(loc.t("Installed"))
+        if query.isEmpty && filterAll {
+            VStack(alignment: .leading, spacing: WS.rowGap) {
+                Text(loc.t("No models downloaded yet"))
+                    .wsFont(WS.rowTextSize, .semibold)
+                    .foregroundStyle(WS.ink)
+                Text(loc.t("Import a model from Files or discover a model to download."))
+                    .wsFont(WS.captionTextSize, .regular)
+                    .foregroundStyle(WS.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                WSPrimaryButton(title: loc.t("Guided model setup"), systemImage: "sparkles") {
                     showingGuidedSetup = true
                 }
                 .accessibilityIdentifier("models.guided.open")
-                Button(loc.t("Discover models")) { isLibrary = false }
-                    .glassButton()
-                    .controlSize(.large)
-                    .accessibilityIdentifier("models.discover.open")
-            } else {
-                emptyState(
-                    icon: query.isEmpty ? "internaldrive" : "magnifyingglass",
-                    title: query.isEmpty
-                        ? loc.t("No downloaded models in this category")
-                        : loc.t("No downloaded models found"),
-                    subtitle: query.isEmpty
-                        ? loc.t("Import a model from Files or discover a model to download.")
-                        : loc.t("Try a broader search.")
-                )
+                WSSecondaryButton(title: loc.t("Discover models")) {
+                    isLibrary = false
+                }
+                .accessibilityIdentifier("models.discover.open")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: WS.rowGap) {
+                Text(query.isEmpty
+                    ? loc.t("No downloaded models in this category")
+                    : loc.t("No downloaded models found"))
+                    .wsFont(WS.rowTextSize, .semibold)
+                    .foregroundStyle(WS.ink)
+                Text(query.isEmpty
+                    ? loc.t("Import a model from Files or discover a model to download.")
+                    : loc.t("Try a broader search."))
+                    .wsFont(WS.captionTextSize, .regular)
+                    .foregroundStyle(WS.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 if !query.isEmpty {
                     Button(loc.t("Clear search")) { searchText = "" }
-                        .frame(minHeight: 44)
+                        .wsFont(WS.captionTextSize, .semibold)
+                        .foregroundStyle(WS.ink)
+                        .frame(minHeight: WS.rowHeight, alignment: .leading)
                 }
             }
-        } else {
-            if query.isEmpty && filterAllCategories {
-                storageSummary
-                ModelsSectionHeader(title: loc.t("In use"))
-                inUseCard
-            }
-            ModelsSectionHeader(title: loc.t(DeviceCopy.onThisDeviceTitle))
-            ModelsListCard {
-                if showsCoreAI {
-                    CoreAIModelsSectionView(showsCatalog: false, query: query)
-                }
-                ForEach(downloaded) { model in
-                    if model.isRequired {
-                        installedRow(model, activationCategory: filterAllCategories ? model.category : selectedSection.category)
-                    } else {
-                        SwipeToDeleteContainer(onDelete: { pendingDelete = model }) {
-                            installedRow(model, activationCategory: filterAllCategories ? model.category : selectedSection.category)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// Loaded = resident for its role AND this is the active selection.
+    private func isLoaded(_ model: DownloadableModel,
+                          role: DownloadableModel.Category) -> Bool {
+        switch role {
+        case .assistant:
+            return (assistant.state == .ready || assistant.state == .generating)
+                && assistant.activeModel.repoID == model.sourceRepoID
+        case .vlm:
+            guard isActiveModel(model, as: role) else { return false }
+            if case .ready = visionLoadPhase { return true }
+            return false
+        case .voice:
+            guard isActiveModel(model, as: role) else { return false }
+            if case .ready = voiceLoadPhase { return true }
+            return false
+        case .imageGen:
+            return false
+        }
+    }
+
+    private func isLoading(_ model: DownloadableModel,
+                           role: DownloadableModel.Category) -> Bool {
+        guard isActiveModel(model, as: role) else { return false }
+        switch role {
+        case .assistant:
+            if case .loading = assistantLoadPhase { return true }
+            return false
+        case .vlm:
+            if case .loading = visionLoadPhase { return true }
+            return false
+        case .voice:
+            if case .loading = voiceLoadPhase { return true }
+            return false
+        case .imageGen:
+            return false
+        }
+    }
+
+    private func cancelLoadFor(_ role: DownloadableModel.Category) {
+        switch role {
+        case .assistant: cancelAssistantLoad()
+        case .vlm:       cancelVisionLoad()
+        case .voice:     unloadVoice()
+        case .imageGen:  break
+        }
+    }
+
+    private func loadFor(_ role: DownloadableModel.Category) {
+        switch role {
+        case .assistant: loadAssistant()
+        case .vlm:       loadVision()
+        case .voice:     loadVoice()
+        case .imageGen:  break
+        }
+    }
+
+    private func unloadFor(_ role: DownloadableModel.Category) {
+        switch role {
+        case .assistant: unloadAssistant()
+        case .vlm:       unloadVision()
+        case .voice:     unloadVoice()
+        case .imageGen:  break
+        }
+    }
+
+    /// One installed model as a bordered spec card. Loaded models show
+    /// "Loaded" (tap = unload); active-but-idle and inactive show "Load"
+    /// (tap = role load / set-active). Swipe to delete is preserved.
+    private func installedCard(
+        _ model: DownloadableModel,
+        activationCategory: DownloadableModel.Category? = nil
+    ) -> some View {
+        let role = activationCategory ?? model.category
+        let loaded = isLoaded(model, role: role)
+        let loading = isLoading(model, role: role)
+        let active = isActiveModel(model, as: role)
+        let subtitle = loc.t(sectionFor(role).rawValue)
+            + (active ? " · " + loc.t("in use") : "")
+        let card = WSSpecCard(
+            name: model.displayName,
+            subtitle: subtitle,
+            specs: WorkspaceModelSpec.cells(model: model),
+            onTap: { details = .model(model, role) },
+            trailing: {
+                if loading {
+                    WSMiniButton(title: loc.t("Cancel")) {
+                        cancelLoadFor(role)
+                    }
+                } else {
+                    WSMiniButton(title: loaded ? loc.t("Loaded") : loc.t("Load")) {
+                        if loaded {
+                            unloadFor(role)
+                        } else if active {
+                            loadFor(role)
+                        } else {
+                            setActive(model, as: role)
+                            if role == .assistant || role == .voice {
+                                loadFor(role)
+                            }
                         }
                     }
                 }
-                ForEach(downloadedImages) { model in
-                    imageModelRow(model)
+            })
+        return Group {
+            if model.isRequired {
+                card
+            } else {
+                SwipeToDeleteContainer(onDelete: { pendingDelete = model }) {
+                    card
                 }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("models.installed.\(model.id)")
     }
 
     /// Space the models take and what is left, like Settings › iPhone Storage.
     private var storageSummary: some View {
         let used = totalStorageBytes()
-        let free = HFModelDownloadManager.freeDiskBytes() ?? 0
+        let freeOptional = HFModelDownloadManager.freeDiskBytes()
+        let free = freeOptional ?? 0
+        let fraction = (freeOptional != nil && used + free > 0) ? Double(used) / Double(used + free) : 0
+        let summaryText = freeOptional != nil
+            ? loc.t("\(used.formattedBytes) used · \(free.formattedBytes) free")
+            : used.formattedBytes
+        let spokenSummary = freeOptional != nil
+            ? loc.t("\(used.formattedBytes) used, \(free.formattedBytes) free")
+            : used.formattedBytes
         return Button {
             HapticManager.impact(.light)
             showStorageCleanup = true
         } label: {
-            VStack(alignment: .leading, spacing: Space.s) {
-                HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-                    Text(loc.t("Storage"))
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(T.ink)
-                    Spacer(minLength: 0)
-                    Text(used.formattedBytes)
-                        .font(.body.monospacedDigit())
-                        .foregroundStyle(T.ink2)
-                    Image(systemName: "chevron.forward")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(T.ink3)
-                        .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: WS.rowGap) {
+                HStack(alignment: .firstTextBaseline) {
+                    WSSectionLabel(loc.t("Storage"))
+                    Spacer(minLength: WS.hairGap)
+                    Text(summaryText)
+                        .wsFont(WS.monoSmallSize, .regular, mono: true)
+                        .foregroundStyle(WS.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                 }
-                ProgressView(value: Double(used), total: Double(max(used + free, 1)))
-                    .tint(T.accent)
-                    .accessibilityHidden(true)
-                if free > 0 {
-                    Text("\(free.formattedBytes) \(loc.t("free"))")
-                        .font(.footnote.monospacedDigit())
-                        .foregroundStyle(T.ink2)
-                }
+                WSStorageBar(fraction: fraction)
             }
-            .padding(Space.m)
-            .background(T.surface, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+            .padding(.vertical, WS.hairGap)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WSPressStyle())
         .accessibilityIdentifier("models.storage.summary")
+        .accessibilityLabel(Text(spokenSummary))
     }
 
     /// Which model each feature runs on; a tap opens that feature's picker.
     private var inUseCard: some View {
-        ModelsListCard(dividerInset: Space.m + Size.control + Space.s) {
-            inUseRow(.assistant, model: assistant.activeModel.displayName,
-                     status: inUseStatus(assistantLoadPhase, installed: assistant.selectedModelIsInstalled)) {
-                showingAssistantPicker = true
-            }
-            let lensModel = center.models.first { $0.supportsCategory(.vlm) && isActiveModel($0, as: .vlm) }
-            inUseRow(.lens, model: lensModel?.displayName ?? visionDisplayName,
-                     status: inUseStatus(visionLoadPhase, installed: lensModel?.isReady ?? true)) {
-                showingVisualPicker = true
-            }
-            inUseRow(.voice, model: voiceDisplayName,
-                     status: currentVoiceEngine == .appleSystem ? "" : inUseStatus(voiceLoadPhase)) {
-                showingVoicePicker = true
-            }
+        VStack(alignment: .leading, spacing: WS.rowGap) {
+            WSSectionLabel(loc.t("In use"))
+            WSInsetList(rows: [
+                WSInsetRow(title: loc.t("Assistant"),
+                           value: assistant.activeModel.displayName,
+                           identifier: "models.inUse.Assistant") {
+                    showingAssistantPicker = true
+                },
+                WSInsetRow(title: loc.t("Lens"),
+                           value: lensInUseName,
+                           identifier: "models.inUse.Lens") {
+                    showingVisualPicker = true
+                },
+                WSInsetRow(title: loc.t("Voice"),
+                           value: voiceDisplayName,
+                           identifier: "models.inUse.Voice") {
+                    showingVoicePicker = true
+                },
+            ])
         }
     }
 
-    private func inUseStatus(_ phase: LoadPhase, installed: Bool = true) -> String {
-        switch phase {
-        case .ready: return loc.t("Loaded")
-        case .loading: return loc.t("Loading…")
-        case .failed: return loc.t("Not loaded")
-        case .unloaded: return installed ? "" : loc.t("Not downloaded")
-        }
-    }
-
-    private func inUseRow(_ section: Section, model: String, status: String,
-                          action: @escaping () -> Void) -> some View {
-        Button {
-            HapticManager.impact(.light)
-            action()
-        } label: {
-            HStack(spacing: Space.s) {
-                Image(systemName: section.glyph)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(T.ink2)
-                    .frame(width: Size.control, height: Size.control)
-                    .background(T.surface2, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-                VStack(alignment: .leading, spacing: Space.hair) {
-                    Text(loc.t(section.rawValue))
-                        .font(.subheadline)
-                        .foregroundStyle(T.ink2)
-                    Text(model)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(T.ink)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: Space.xs)
-                if !status.isEmpty {
-                    Text(status)
-                        .font(.subheadline)
-                        .foregroundStyle(T.ink2)
-                }
-                Image(systemName: "chevron.forward")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(T.ink3)
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, Space.m)
-            .padding(.vertical, Space.s)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("models.inUse.\(section.rawValue)")
+    private var lensInUseName: String {
+        center.models
+            .first { $0.supportsCategory(.vlm) && isActiveModel($0, as: .vlm) }?
+            .displayName ?? visionDisplayName
     }
 
     // MARK: - Discovery categories
@@ -1178,42 +1470,6 @@ struct ModelsManagerView: View {
     // controls live in each model's details; transfers stay in Downloads.
     /// In the All overview each category shows its top picks and a "See all"
     /// that switches the filter; a single category shows its full list.
-    @ViewBuilder
-    private func categoryPage(for section: Section) -> some View {
-        let category = section.category
-        let limit: Int? = filterAllCategories && !isSearching ? 3 : nil
-        VStack(spacing: Space.cardGap) {
-            ModelsSectionHeader(
-                title: loc.t(section.rawValue),
-                actionTitle: limit == nil ? nil : loc.t("See all"),
-                action: {
-                    HapticManager.selection()
-                    filterAllCategories = false
-                    selectedSection = section
-                }
-            )
-            if isSearching {
-                if section == .voice {
-                    voiceCatalogBlock(query: searchText)
-                }
-                scopedSearchResults(category)
-            } else if category == .imageGen {
-                imageSuggestionsBlock(limit: limit)
-            } else if section == .voice {
-                voiceCatalogBlock(query: "", limit: limit)
-            } else {
-                suggestedBlock(category, limit: limit)
-            }
-            if section == .assistant && limit == nil {
-                CoreAIModelsSectionView(query: searchText.trimmingCharacters(in: .whitespacesAndNewlines))
-            }
-        }
-    }
-
-    // MARK: - Active role header
-
-    // MARK: - Per-category model lists
-
     /// All not-installed candidates for a category, ranked so the best models
     /// that FIT this device surface first. Unfiltered — `suggestedModels`
     /// applies the safety/edge filter on top.
@@ -1224,7 +1480,7 @@ struct ModelsManagerView: View {
         func rank(_ m: DownloadableModel) -> Int {
             // Lower is better. Compatible + recommended float to the top.
             var score = 0
-            switch MemoryAdvisor.fit(forFootprint: modelFootprint(m)) {
+            switch MemoryAdvisor.fit(forFootprint: modelFootprint(m), runtime: m.runtime) {
             case .fits:  score += 0
             case .tight: score += 100
             case .over:  score += 1000
@@ -1260,7 +1516,7 @@ struct ModelsManagerView: View {
         guard model.platformCompatibility?.supportsCurrentPlatform ?? true else {
             return false
         }
-        switch MemoryAdvisor.fit(forFootprint: modelFootprint(model)) {
+        switch MemoryAdvisor.fit(forFootprint: modelFootprint(model), runtime: model.runtime) {
         case .fits:  return true
         case .tight: return settings.showEdgeModels
         case .over:  return false
@@ -1278,60 +1534,160 @@ struct ModelsManagerView: View {
         rankedCandidates(category).count - suggestedModels(category).count
     }
 
-    // MARK: - Suggested block
+    private func catalogStatus(_ model: DownloadableModel) -> String {
+        switch model.state {
+        case .ready: return loc.t("Installed")
+        case .failed: return loc.t("Download needs attention")
+        case .idle: return model.isPaused ? loc.t("Paused") : ""
+        case .downloading, .enumerating: return ""
+        }
+    }
+
+    /// One catalog candidate as a spec card with "Get" (same action as the
+    /// Download button in the details sheet) or live percent.
+    private func catalogCard(
+        _ model: DownloadableModel,
+        activationCategory: DownloadableModel.Category? = nil
+    ) -> some View {
+        let role = activationCategory ?? model.category
+        let status = catalogStatus(model)
+        return WSSpecCard(
+            name: model.displayName,
+            subtitle: loc.t(sectionFor(role).rawValue) + " · "
+                + ModelsCompactRow.localizedNumbers(model.sizeLabel),
+            specs: WorkspaceModelSpec.cells(model: model),
+            onTap: { details = .model(model, role) },
+            trailing: {
+                if let progress = downloadProgress(model) {
+                    Text(progress, format: .percent.precision(.fractionLength(0)))
+                        .wsFont(WS.captionTextSize, .semibold, mono: true)
+                        .foregroundStyle(WS.secondary)
+                        .padding(.horizontal, WS.cardPaddingV)
+                        .frame(minHeight: WS.miniButtonHeight)
+                } else if let action = getAction(model) {
+                    WSMiniButton(title: loc.t("Get")) { action() }
+                } else if !status.isEmpty {
+                    Text(status)
+                        .wsFont(WS.captionTextSize, .regular)
+                        .foregroundStyle(WS.secondary)
+                        .padding(.horizontal, WS.cardPaddingV)
+                        .frame(minHeight: WS.miniButtonHeight)
+                }
+            })
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("models.catalog.\(model.id)")
+    }
+
+    private func downloadProgress(_ model: DownloadableModel) -> Double? {
+        switch model.state {
+        case .downloading, .enumerating: return model.progress
+        default: return nil
+        }
+    }
+
+    /// The row's Get button: same action as Download in the details sheet.
+    private func getAction(_ model: DownloadableModel) -> (() -> Void)? {
+        guard case .idle = model.state, !model.isPaused,
+              model.platformCompatibility?.supportsCurrentPlatform ?? true else { return nil }
+        return {
+            HapticManager.impact(.medium)
+            model.start()
+        }
+    }
+
+    /// Catalog: the same suggested models, voice catalog and image models
+    /// the Discover pages listed, now as Workspace spec cards with "Get".
+    /// Runtime controls stay in each model's details; transfers stay in
+    /// Downloads.
+    @ViewBuilder
+    private var catalogList: some View {
+        if isSearching {
+            scopedSearchResults()
+        } else if filterAllCategories {
+            ForEach(Section.allCases) { section in
+                catalogSection(section)
+            }
+        } else {
+            catalogSection(selectedSection)
+        }
+    }
 
     @ViewBuilder
-    private func suggestedBlock(_ category: DownloadableModel.Category, limit: Int? = nil) -> some View {
+    private func catalogSection(_ section: Section) -> some View {
+        let category = section.category
+        VStack(alignment: .leading, spacing: WS.cardSpacing) {
+            WSSectionLabel(loc.t(section.rawValue))
+                .accessibilityIdentifier("models.section.\(section.rawValue)")
+            if isSearching && section == .voice {
+                voiceCatalogCards(query: searchText)
+            } else if isSearching {
+                scopedSearchResults(category)
+            } else if category == .imageGen {
+                imageCatalogCards()
+            } else if section == .voice {
+                voiceCatalogCards(query: "")
+            } else {
+                catalogCards(category)
+            }
+            if section == .assistant {
+                CoreAIModelsSectionView(query: searchText.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }
+    }
+
+    /// All fit-safe suggestions for a category, best first (same ranking and
+    /// safety filter as before).
+    @ViewBuilder
+    private func catalogCards(_ category: DownloadableModel.Category) -> some View {
         let suggested = suggestedModels(category)
         let hidden = hiddenCandidateCount(category)
         if suggested.isEmpty && hidden == 0 {
-            emptyState(
-                icon: selectedSection.glyph,
-                title: loc.t("Nothing to suggest yet"),
-                subtitle: loc.t("Search Hugging Face above to add a model.")
-            )
+            Text(loc.t("Search Hugging Face above to add a model."))
+                .wsFont(WS.captionTextSize, .regular)
+                .foregroundStyle(WS.secondary)
         } else {
-            if !suggested.isEmpty {
-                ModelsListCard {
-                    ForEach(limit.map { Array(suggested.prefix($0)) } ?? suggested) { model in
-                        catalogRow(model, activationCategory: category)
-                    }
-                }
+            ForEach(suggested) { model in
+                catalogCard(model, activationCategory: category)
             }
-            if limit == nil { edgeHiddenHint(hidden) }
+            edgeHiddenHint(hidden)
         }
     }
+
+    // MARK: - Suggested block
+
+    // The old suggestedBlock is folded into catalogCards(_:) above.
 
     // MARK: - Production voice catalog
 
     /// The authoritative catalog rendered by the Models tab's Voice section.
     /// Runtime availability affects the action, never whether the card exists.
+    /// The authoritative voice catalog as spec cards. Runtime availability
+    /// affects the action, never whether the card exists.
     @ViewBuilder
-    private func voiceCatalogBlock(query: String, limit: Int? = nil) -> some View {
+    private func voiceCatalogCards(query: String) -> some View {
         let entries = voiceCatalog.entries(query: query.trimmingCharacters(in: .whitespacesAndNewlines))
         let useful = entries.filter { $0.isDownloadEnabled || $0.id == "tts.apple.system" }
         let future = entries.filter { !$0.isDownloadEnabled && $0.id != "tts.apple.system" }
         if entries.isEmpty {
-            emptyState(icon: "magnifyingglass", title: loc.t("No voice models found"), subtitle: loc.t("Try a broader search."))
+            Text(loc.t("Try a broader search."))
+                .wsFont(WS.captionTextSize, .regular)
+                .foregroundStyle(WS.secondary)
         } else {
-            ModelsListCard {
-                ForEach(limit.map { Array(useful.prefix($0)) } ?? useful) { entry in
-                    voiceCatalogRow(entry)
-                }
+            ForEach(useful) { entry in
+                voiceCatalogCard(entry)
             }
             // Runtimes the app can't play yet are developer information.
-            if limit == nil, settings.showEdgeModels, !future.isEmpty {
+            if settings.showEdgeModels, !future.isEmpty {
                 DisclosureGroup(isExpanded: $showFutureVoiceIntegrations) {
-                    ModelsListCard {
-                        ForEach(future) { entry in voiceCatalogRow(entry) }
+                    VStack(alignment: .leading, spacing: WS.cardSpacing) {
+                        ForEach(future) { entry in voiceCatalogCard(entry) }
                     }
-                    .padding(.top, Space.s)
+                    .padding(.top, WS.rowGap)
                 } label: {
-                    Label("Future Runtime Integrations", systemImage: "shippingbox")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(T.ink2)
+                    Text("Future Runtime Integrations")
+                        .wsFont(WS.captionTextSize, .semibold)
+                        .foregroundStyle(WS.secondary)
                 }
-                .padding(.horizontal, Space.xxs)
             }
         }
     }
@@ -1343,7 +1699,7 @@ struct ModelsManagerView: View {
         return isActiveModel(model, as: .voice)
     }
 
-    private func voiceCatalogRow(_ entry: VoiceCatalogEntry) -> some View {
+    private func voiceCatalogCard(_ entry: VoiceCatalogEntry) -> some View {
         let model = entry.legacyDownloadID.flatMap { id in center.models.first { $0.id == id } }
         let status: String = {
             if isActiveVoiceEntry(entry) { return loc.t("In use") }
@@ -1351,51 +1707,70 @@ struct ModelsManagerView: View {
             // Built-in or not downloadable here: say why only when it isn't simply available.
             return entry.statusLabel == "Available" ? "" : loc.t(entry.statusLabel)
         }()
-        return ModelsCompactRow(
+        let subtitle = loc.t(entry.task == .textToSpeech ? "Text to Speech" : "Speech Recognition")
+            + (entry.sizeLabel.map { " · " + $0 } ?? "")
+        let specs: [WSSpec] = {
+            let id = entry.legacyDownloadID ?? entry.id
+            return [
+                WSSpec(label: "PARAMS",
+                       value: WorkspaceModelSpec.paramsLabel(forID: id) ?? "—"),
+                WSSpec(label: "QUANT",
+                       value: WorkspaceModelSpec.quantLabel(forID: id) ?? "—"),
+                WSSpec(label: "SIZE",
+                       value: entry.sizeLabel.map(ModelsCompactRow.localizedNumbers) ?? "—"),
+                WSSpec(label: "CONTEXT", value: "—"),
+            ]
+        }()
+        return WSSpecCard(
             name: entry.name,
-            subtitle: loc.t(entry.task == .textToSpeech ? "Text to Speech" : "Speech Recognition") + (entry.sizeLabel.map { " · " + $0 } ?? ""),
-            status: status,
-            actionTitle: loc.t("Review voice support and download options"),
-            identifier: "modelsVoiceCatalogCard.\(entry.id)",
-            progress: model.flatMap(downloadProgress),
-            onGet: entry.isDownloadEnabled ? model.flatMap(getAction) : nil,
-            action: { details = .voice(entry) }
-        )
+            subtitle: subtitle,
+            specs: specs,
+            onTap: { details = .voice(entry) },
+            trailing: {
+                if let model, let action = getAction(model), entry.isDownloadEnabled {
+                    WSMiniButton(title: loc.t("Get")) { action() }
+                } else if !status.isEmpty {
+                    Text(status)
+                        .wsFont(WS.captionTextSize, .regular)
+                        .foregroundStyle(WS.secondary)
+                        .padding(.horizontal, WS.cardPaddingV)
+                        .frame(minHeight: WS.miniButtonHeight)
+                }
+            })
+        .accessibilityIdentifier("modelsVoiceCatalogCard.\(entry.id)")
     }
 
-    /// Hint shown when the safety filter is hiding models. Only appears when
-    /// edge mode is off (when it's on, nothing fitting is hidden).
+    /// Hint shown when the safety filter is hiding models, with the same
+    /// Edge-mode toggle the old toolbar menu carried.
     @ViewBuilder
     private func edgeHiddenHint(_ count: Int) -> some View {
         if count > 0 && !settings.showEdgeModels {
-            HStack(alignment: .top, spacing: Space.xs) {
-                Image(systemName: "eye.slash")
-                    .font(.system(.caption2))
-                    .foregroundColor(T.ink3)
+            HStack(alignment: .top, spacing: WS.rowGap) {
                 Text("\(count) " + loc.t("model(s) hidden that won't safely fit this device. Turn on Edge mode to try them."))
-                    .font(.footnote)
-                    .foregroundColor(T.ink3)
+                    .wsFont(WS.captionTextSize, .regular)
+                    .foregroundStyle(WS.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
+                Toggle("", isOn: $settings.showEdgeModels)
+                    .labelsHidden()
+                    .accessibilityLabel(loc.t("Edge / developer mode"))
             }
-            .padding(.horizontal, Space.xxs)
         }
     }
 
+    /// Image models as spec cards: install state drives the trailing control.
     @ViewBuilder
-    private func imageSuggestionsBlock(limit: Int? = nil) -> some View {
+    private func imageCatalogCards() -> some View {
         let visible = ImageGenerationService.catalog.filter { m in
             imageGen.isInstalled(m) || passesImageSafetyFilter(m)
         }
         let hidden = ImageGenerationService.catalog.count - visible.count
         if !visible.isEmpty {
-            ModelsListCard {
-                ForEach(limit.map { Array(visible.prefix($0)) } ?? visible) { m in
-                    imageModelRow(m)
-                }
+            ForEach(visible) { m in
+                imageCatalogCard(m, installed: imageGen.isInstalled(m))
             }
         }
-        if limit == nil { edgeHiddenHint(hidden) }
+        edgeHiddenHint(hidden)
     }
 
     /// Image models live in their own catalog (not `center.models`), so they
@@ -1405,179 +1780,6 @@ struct ModelsManagerView: View {
         case .fits:  return true
         case .tight: return settings.showEdgeModels
         case .over:  return false
-        }
-    }
-
-    // MARK: - Recommended setups (model combinations)
-
-    /// Light / Medium / Heavy full-stack combos (assistant · vision · voice ·
-    /// image). Educational: a coherent set of models that work well together,
-    /// each with an honest device-fit badge based on the heaviest single model
-    /// — models load one at a time, so the largest pick is the binding limit.
-    private var recommendedSetupsCard: some View {
-        VStack(spacing: Space.s) {
-            Button {
-                withAnimation(.snappy(duration: 0.22)) { showRecommendedSetups.toggle() }
-                HapticManager.impact(.light)
-            } label: {
-                // Same header as the category sections below, plus a disclosure chevron.
-                HStack(spacing: Space.xs) {
-                    Text(loc.t("Recommended setups").uppercased())
-                        .font(T.sans(13, .semibold))
-                        .tracking(TextScale.capsTracking)
-                        .foregroundColor(T.ink2)
-                    Spacer(minLength: Space.s)
-                    Image(systemName: "chevron.down")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundColor(T.ink3)
-                        .rotationEffect(.degrees(showRecommendedSetups ? 180 : 0))
-                }
-                .padding(.horizontal, Space.xxs)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            if showRecommendedSetups {
-                ModelsListCard {
-                    ForEach(Self.modelCombos) { combo in
-                        comboCard(combo)
-                    }
-                }
-            }
-        }
-    }
-
-    /// One tier: name, tagline, total download, and a warning only when the
-    /// setup won't fit (free storage first, then the largest model's memory).
-    @ViewBuilder
-    private func comboCard(_ combo: ModelCombo) -> some View {
-        let expanded = expandedComboID == combo.id
-        let free = HFModelDownloadManager.freeDiskBytes() ?? .max
-        let ramFit = MemoryAdvisor.fit(forFootprint: combo.picks.map(\.approxRAM).max() ?? 0)
-        let warning: (text: String, color: Color)? = remainingDownloadBytes(combo) > free
-            ? (loc.t("Low disk space"), T.warn)
-            : ramFit == .over ? (loc.t(ramFit.label).sentenceCased, T.bad)
-            : ramFit == .tight ? (loc.t(ramFit.label).sentenceCased, T.warn)
-            : nil
-        VStack(spacing: 0) {
-            Button {
-                withAnimation(.snappy(duration: 0.22)) {
-                    expandedComboID = expanded ? nil : combo.id
-                }
-                HapticManager.impact(.light)
-            } label: {
-                HStack(spacing: Space.s) {
-                    VStack(alignment: .leading, spacing: Space.hair) {
-                        Text(loc.t(combo.tier))
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(T.ink)
-                        Text(loc.t(combo.tagline))
-                            .font(.subheadline)
-                            .foregroundStyle(T.ink2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: Space.s)
-                    VStack(alignment: .trailing, spacing: Space.hair) {
-                        Text(combo.totalDownload.formattedBytes)
-                            .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(T.ink2)
-                        if let warning {
-                            Text(warning.text)
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(warning.color)
-                        }
-                    }
-                    Image(systemName: "chevron.down")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(T.ink3)
-                        .rotationEffect(.degrees(expanded ? 180 : 0))
-                        .accessibilityHidden(true)
-                }
-                .padding(.horizontal, Space.m)
-                .padding(.vertical, Space.s)
-                .frame(minHeight: 60)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(expanded ? .isSelected : [])
-
-            if expanded {
-                ForEach(combo.picks) { pick in
-                    Divider().padding(.leading, Space.m)
-                    comboPickRow(pick)
-                }
-                if remainingDownloadBytes(combo) > 0 {
-                    KPrimaryButton(
-                        label: loc.t("Download all"),
-                        systemImage: "arrow.down.circle.fill",
-                        trailing: remainingDownloadBytes(combo).formattedBytes
-                    ) {
-                        startDownloads(for: combo)
-                    }
-                    .padding(Space.m)
-                }
-            }
-        }
-    }
-
-    /// The same rows Discover uses, so Get, progress and details behave alike.
-    @ViewBuilder
-    private func comboPickRow(_ pick: ComboPick) -> some View {
-        if pick.role == .imageGen, let model = ImageGenerationService.model(forID: pick.catalogID) {
-            imageModelRow(model)
-        } else if let model = comboDownloadableModel(for: pick) {
-            catalogRow(model, activationCategory: pick.role)
-        } else {
-            ModelsCompactRow(
-                name: pick.name,
-                subtitle: loc.t(sectionFor(pick.role).rawValue) + " · " + loc.t(pick.detail),
-                actionTitle: loc.t("See all"),
-                action: {
-                    filterAllCategories = false
-                    selectedSection = sectionFor(pick.role)
-                }
-            )
-        }
-    }
-
-    /// What is still left to download for this tier.
-    private func remainingDownloadBytes(_ combo: ModelCombo) -> Int64 {
-        combo.picks.reduce(0) { total, pick in
-            if pick.role == .imageGen, let model = ImageGenerationService.model(forID: pick.catalogID) {
-                return imageGen.isInstalled(model) ? total : total + pick.downloadBytes
-            }
-            return comboDownloadableModel(for: pick)?.isReady == true ? total : total + pick.downloadBytes
-        }
-    }
-
-    private func comboDownloadableModel(for pick: ComboPick) -> DownloadableModel? {
-        center.models.first { $0.id == pick.catalogID }
-    }
-
-    private func startDownloads(for combo: ModelCombo) {
-        var started = 0
-        for pick in combo.picks {
-            if pick.role == .imageGen,
-               let model = ImageGenerationService.model(forID: pick.catalogID) {
-                guard !imageGen.isInstalled(model), !imageGen.isDownloading(model) else { continue }
-                imageGen.startDownload(model)
-                started += 1
-            } else if let model = comboDownloadableModel(for: pick),
-                      !model.isReady,
-                      !model.state.isActive {
-                model.start()
-                started += 1
-            }
-        }
-
-        HapticManager.impact(.medium)
-        if started == 0 {
-            ToastCenter.shared.info("Setup already downloaded")
-        } else {
-            ToastCenter.shared.info(
-                "Downloading \(combo.tier) setup",
-                detail: "Models started: \(started)"
-            )
         }
     }
 
@@ -1843,6 +2045,9 @@ struct ModelsManagerView: View {
         // Immediate visual ack — flips the row into an indeterminate
         // progress state until the service publishes its own `.loading`
         // (or fails fast). See assistantLoadPhase for how this is read.
+        assistantLoadTask?.cancel()
+        assistantWatchdog?.cancel()
+        assistantWatchdog = nil
         assistantLoadStarting = true
         assistantLoadTask = Task {
             await assistant.load()
@@ -1891,6 +2096,9 @@ struct ModelsManagerView: View {
     }
     private func loadVision() {
         HapticManager.impact(.medium)
+        visionLoadTask?.cancel()
+        visionWatchdog?.cancel()
+        visionWatchdog = nil
         visionLoadStarting = true
         if LocalModelRegistry.isDefaultVisionSelection(
             LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
@@ -1998,31 +2206,6 @@ struct ModelsManagerView: View {
                 importError = error.localizedDescription
             }
         }
-    }
-
-    private func installedRow(
-        _ model: DownloadableModel,
-        activationCategory: DownloadableModel.Category? = nil
-    ) -> some View {
-        let role = activationCategory ?? model.category
-        let selected = isActiveModel(model, as: role)
-        let loaded: Bool = {
-            switch role {
-            case .assistant: return (assistant.state == .ready || assistant.state == .generating) && assistant.activeModel.repoID == model.sourceRepoID
-            case .vlm: guard selected else { return false }; if case .ready = visionLoadPhase { return true }; return false
-            case .voice: guard selected else { return false }; if case .ready = voiceLoadPhase { return true }; return false
-            case .imageGen: return false
-            }
-        }()
-        return ModelsCompactRow(
-            name: model.displayName,
-            subtitle: loc.t(sectionFor(role).rawValue) + " · " + model.sizeLabel,
-            status: loaded ? loc.t("Loaded") : selected ? loc.t("In use") : "",
-            runtime: LocalModelRegistry.descriptor(for: model).runtime,
-            actionTitle: loc.t("Details"),
-            identifier: "models.installed.\(model.id)",
-            action: { details = .model(model, role) }
-        )
     }
 
     /// True when the user has selected this catalog entry as the active
@@ -2158,125 +2341,62 @@ struct ModelsManagerView: View {
     // section lists the supported models with their install state and opens
     // the full generator sheet.
 
-    private func imageModelRow(_ model: ImageGenerationService.Model) -> some View {
-        let installed = imageGen.isInstalled(model)
+    /// One image-generation model as a spec card. Install state drives the
+    /// trailing control: "Open" when installed, "Get" when downloadable,
+    /// percent while transferring.
+    private func imageCatalogCard(
+        _ model: ImageGenerationService.Model,
+        installed: Bool
+    ) -> some View {
         let downloading = imageGen.isDownloading(model)
         let failed = imageGen.directDownloadErrors[model.id] != nil
         // Same gate as the Download button on the model page: the parental PIN
         // must allow image generation. When it doesn't, the row opens that page.
         let canGet = !installed && !downloading && !failed
             && ImageGenerationParentalControls.shared.canGenerate && !imageGen.isBusy
-        return ModelsCompactRow(
+        let status = failed ? loc.t("Download needs attention")
+            : installed ? loc.t("Installed") : ""
+        let specs: [WSSpec] = [
+            WSSpec(label: "PARAMS",
+                   value: WorkspaceModelSpec.paramsLabel(forID: model.id) ?? "—"),
+            WSSpec(label: "QUANT", value: "—"),
+            WSSpec(label: "SIZE", value: ModelsCompactRow.localizedNumbers(model.sizeLabel)),
+            WSSpec(label: "CONTEXT", value: "—"),
+        ]
+        return WSSpecCard(
             name: model.displayName,
-            subtitle: loc.t("Image") + " · " + model.sizeLabel,
-            status: failed ? loc.t("Download needs attention")
-                : installed && !isLibrary ? loc.t("Installed") : "",
-            runtime: .mlx,
-            actionTitle: loc.t("Model details"),
-            identifier: "models.image.\(model.id)",
-            progress: downloading ? imageGen.downloadProgress(for: model) : nil,
-            onGet: canGet ? {
-                HapticManager.impact(.medium)
-                imageGen.startDownload(model)
-            } : nil,
-            action: { details = .image(model) }
-        )
+            subtitle: loc.t("Image") + " · " + ModelsCompactRow.localizedNumbers(model.sizeLabel),
+            specs: specs,
+            onTap: { details = .image(model) },
+            trailing: {
+                if downloading {
+                    Text(imageGen.downloadProgress(for: model),
+                         format: .percent.precision(.fractionLength(0)))
+                        .wsFont(WS.captionTextSize, .semibold, mono: true)
+                        .foregroundStyle(WS.secondary)
+                        .padding(.horizontal, WS.cardPaddingV)
+                        .frame(minHeight: WS.miniButtonHeight)
+                } else if installed {
+                    WSMiniButton(title: loc.t("Open")) {
+                        imageGen.select(model.id)
+                        showImageGen = true
+                    }
+                } else if canGet {
+                    WSMiniButton(title: loc.t("Get")) {
+                        imageGen.startDownload(model)
+                    }
+                } else if !status.isEmpty {
+                    Text(status)
+                        .wsFont(WS.captionTextSize, .regular)
+                        .foregroundStyle(WS.secondary)
+                        .padding(.horizontal, WS.cardPaddingV)
+                        .frame(minHeight: WS.miniButtonHeight)
+                }
+            })
+        .accessibilityIdentifier("models.image.\(model.id)")
     }
 
-    // MARK: - Catalog section
-    //
-    // Layout language (matches the Choose-a-Model spec):
-    //   1. "Featured" eyebrow with 2–3 hero models — anything tagged
-    //      .recommended or .best.
-    //   2. Per-family groups, each with a header card (vendor thumb +
-    //      family name + capability pills + "N models · M downloaded")
-    //      followed by the variants as the existing rich cards
-    //      (progress / download / retry inline).
-    //
-    // The existing `catalogRow(_:)` still renders every individual
-    // model — we just present them in a tighter hierarchy than the
-    // flat list this replaced.
-
-    // MARK: - Family grouping
-
-    @MainActor
-    private struct FamilyGroup: Identifiable {
-        let id: String          // familyID
-        let displayName: String
-        let vendor: ModelVendor
-        let models: [DownloadableModel]
-        // `isReady` reads MainActor-isolated download state, so this
-        // computed prop has to be MainActor too. View body evaluation
-        // is already on MainActor, so the @MainActor on the struct
-        // costs nothing at call sites.
-        var downloadedCount: Int { models.filter { $0.isReady }.count }
-        /// Union of capabilities across all variants — what the family
-        /// card displays. Strip .gated / .recommended / .best since
-        /// those are individual-variant signals; the user wants to see
-        /// "Vision · Thinking" on the family row, not noise.
-        var displayCapabilities: Set<ModelCapability> {
-            var caps = models.reduce(into: Set<ModelCapability>()) { $0.formUnion($1.capabilities) }
-            caps.remove(.recommended)
-            caps.remove(.best)
-            caps.remove(.newRelease)
-            return caps
-        }
-        var anyGated: Bool {
-            models.contains(where: { $0.capabilities.contains(.gated) })
-        }
-        /// First non-nil long description across the variants — used as
-        /// the family card subtitle.
-        var description: String? {
-            models.compactMap { $0.longDescription }.first
-        }
-    }
-
-    // MARK: - Featured block
-
-    // MARK: - Family block
-
-    private func catalogStatus(_ model: DownloadableModel) -> String {
-        switch model.state {
-        case .ready: return loc.t("Installed")
-        case .failed: return loc.t("Download needs attention")
-        case .idle: return model.isPaused ? loc.t("Paused") : ""
-        case .downloading, .enumerating: return ""
-        }
-    }
-
-    private func downloadProgress(_ model: DownloadableModel) -> Double? {
-        switch model.state {
-        case .downloading, .enumerating: return model.progress
-        default: return nil
-        }
-    }
-
-    /// The row's Get button: same action as Download in the details sheet.
-    private func getAction(_ model: DownloadableModel) -> (() -> Void)? {
-        guard case .idle = model.state, !model.isPaused,
-              model.platformCompatibility?.supportsCurrentPlatform ?? true else { return nil }
-        return {
-            HapticManager.impact(.medium)
-            model.start()
-        }
-    }
-
-    private func catalogRow(
-        _ model: DownloadableModel,
-        activationCategory: DownloadableModel.Category? = nil
-    ) -> some View {
-        ModelsCompactRow(
-            name: model.displayName,
-            subtitle: loc.t(sectionFor(activationCategory ?? model.category).rawValue) + " · " + model.sizeLabel,
-            status: catalogStatus(model),
-            runtime: LocalModelRegistry.descriptor(for: model).runtime,
-            actionTitle: loc.t("Review compatibility and download options"),
-            identifier: "models.catalog.\(model.id)",
-            progress: downloadProgress(model),
-            onGet: getAction(model),
-            action: { details = .model(model, activationCategory ?? model.category) }
-        )
-    }
+    // MARK: - Download progress
 
     @ViewBuilder
     private func progressStrip(progress: Double, downloaded: Int64, total: Int64, file: String) -> some View {
@@ -2302,58 +2422,25 @@ struct ModelsManagerView: View {
 
     // MARK: - Reusable card primitives
 
-    private enum CardButtonKind { case primary, secondary, destructive, ghost }
-
-    @ViewBuilder
-    private func modelCardShell<Content: View>(
-        accent: Color,
-        prominence: Double,
-        padding: CGFloat = Space.cardPadding,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        // Native clear glass keeps large model lists airy while the restrained
-        // role tint preserves wayfinding. The same helper backs active,
-        // installed, catalog, recommendation, and utility cards.
-        content()
-            .padding(padding)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .kClearGlass(
-                in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous),
-                tint: accent.opacity(min(0.10, prominence * 0.55)),
-                fallbackFill: T.surface,
-                fallbackStroke: T.rule
-            )
-            // Pointer-device lift (iPad cursor, Stage Manager, Vision). No-op
-            // on touch — UIKit only resolves .lift for indirect pointers, so
-            // it costs nothing on iPhone while keeping the iPad affordance.
-            .hoverEffect(.lift)
-            .contentShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
-    }
-
-    /// Fixed display order for the per-category headers used in the Active,
-    /// Installed and Catalog sections, so a model always sits under the same
-    /// header regardless of which section it's viewed in.
-    private static let categoryOrder: [DownloadableModel.Category] =
-        [.assistant, .vlm, .imageGen, .voice]
-
-    @ViewBuilder
+    /// Quiet Workspace empty state: glyph, title, subtitle, centered.
     private func emptyState(icon: String, title: String, subtitle: String) -> some View {
-        modelCardShell(accent: T.accent, prominence: 0.06, padding: Space.l) {
-            VStack(spacing: Space.s) {
-                Image(systemName: icon)
-                    .font(.system(.title, weight: .light))
-                    .foregroundColor(T.ink3)
-                Text(loc.t(title))
-                    .font(T.sans(14, .semibold))
-                    .foregroundColor(T.ink2)
-                Text(loc.t(subtitle))
-                    .font(T.sans(12))
-                    .foregroundColor(T.ink3)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, Space.l)
+        VStack(spacing: WS.rowGap) {
+            Image(systemName: icon)
+                .wsFont(WS.emptyGlyphSize, .light)
+                .foregroundStyle(WS.secondary)
+                .accessibilityHidden(true)
+            Text(loc.t(title))
+                .wsFont(WS.rowTextSize, .semibold)
+                .foregroundStyle(WS.ink)
+                .multilineTextAlignment(.center)
+            Text(loc.t(subtitle))
+                .wsFont(WS.captionTextSize, .regular)
+                .foregroundStyle(WS.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, WS.blockGap)
     }
 }
 
@@ -2418,136 +2505,6 @@ extension ModelsManagerView {
             ]
         )
     ]
-}
-
-/// Persistent actions remain available even when the inventory is empty or filtered.
-private struct ModelsLibraryToolbar: View {
-    @ObservedObject private var localization = LocalizationService.shared
-    let downloadCount: Int
-    let needsAttention: Bool
-    let onImport: () -> Void
-    let onDownloads: () -> Void
-    let onStorage: () -> Void
-    let onGuidedSetup: () -> Void
-    @ObservedObject private var settings = AppSettings.shared
-    @Environment(\.koduTheme) private var theme
-
-    var body: some View {
-        KScreenHeader(
-            title: localization.t("Models"),
-            eyebrow: localization.t("Your model library")
-        ) {
-            HStack(spacing: Space.xxs) {
-                Button(action: onImport) {
-                    Label(localization.t("Import"), systemImage: "square.and.arrow.down")
-                        .font(.subheadline.weight(.medium))
-                        .padding(.horizontal, Space.s)
-                        .frame(minHeight: 44)
-                        .kClearGlass(in: Capsule(), interactive: true)
-                }
-                .accessibilityLabel(localization.t("Import"))
-                .accessibilityIdentifier("modelsImportButton")
-                Menu {
-                    Button(action: onDownloads) {
-                        Label(localization.t("Downloads") + (downloadCount > 0 ? " (\(downloadCount))" : ""), systemImage: "arrow.down.circle")
-                    }
-                    .accessibilityIdentifier("models.downloads")
-                    Button(action: onStorage) {
-                        Label(localization.t("Storage"), systemImage: "internaldrive")
-                    }
-                    .accessibilityIdentifier("models.storage")
-                    Button(action: onGuidedSetup) {
-                        Label(localization.t("Guided model setup"), systemImage: "sparkles")
-                    }
-                    .accessibilityIdentifier("models.guided")
-                    Divider()
-                    // Shows models that only just fit, everywhere in the tab.
-                    Toggle(isOn: $settings.showEdgeModels) {
-                        Label(localization.t("Edge / developer mode"), systemImage: "hammer")
-                    }
-                    .accessibilityIdentifier("models.edgeMode")
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .frame(width: Size.control, height: Size.control)
-                        .kClearGlass(in: Circle(), interactive: true)
-                        .overlay(alignment: .topTrailing) {
-                            if downloadCount > 0 || needsAttention {
-                                Circle().fill(needsAttention ? theme.warn : theme.accent).frame(width: 7, height: 7)
-                                    .padding(Space.xxs)
-                            }
-                        }
-                }
-                .accessibilityIdentifier("models.more")
-                .accessibilityLabel(localization.t("Downloads and storage"))
-                .accessibilityValue(needsAttention
-                    ? localization.t("Download needs attention")
-                    : downloadCount > 0 ? "\(downloadCount) " + localization.t("Downloads") : "")
-            }
-            .font(.body.weight(.medium))
-            .buttonStyle(.plain)
-            .foregroundStyle(theme.ink2)
-        }
-        .tint(theme.accent)
-        .padding(.horizontal, Space.m)
-        .padding(.top, Space.m)
-        .padding(.bottom, Space.s)
-        .background(theme.bg)
-    }
-}
-
-private struct ModelsDestinationPicker: View {
-    @ObservedObject private var localization = LocalizationService.shared
-    @Binding var isLibrary: Bool
-    @Environment(\.dynamicTypeSize) private var textSize
-
-    var body: some View {
-        if textSize.isAccessibilitySize {
-            destinations.pickerStyle(.menu)
-        } else {
-            destinations.pickerStyle(.segmented)
-        }
-    }
-
-    private var destinations: some View {
-        Picker(localization.t("Models"), selection: $isLibrary) {
-            Text(localization.t("My Models")).tag(true)
-            Text(localization.t("Discover")).tag(false)
-        }
-        .accessibilityIdentifier("modelsDestinationPicker")
-    }
-}
-
-private struct ModelsCategoryFilter: View {
-    @ObservedObject private var localization = LocalizationService.shared
-    @Binding var selection: ModelsManagerView.Section?
-    @Environment(\.dynamicTypeSize) private var textSize
-
-    var body: some View {
-        if textSize.isAccessibilitySize {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: Space.s)], alignment: .leading, spacing: Space.s) {
-                filters
-            }
-        } else {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: Space.s) { filters }
-            }
-        }
-    }
-
-    @ViewBuilder private var filters: some View {
-        KFilterChip(title: localization.t("All"), isSelected: selection == nil) {
-            HapticManager.selection()
-            selection = nil
-        }
-        .accessibilityIdentifier("modelsSection-All")
-        ForEach(ModelsManagerView.Section.allCases) { section in
-            KFilterChip(title: localization.t(section.rawValue), isSelected: selection == section) {
-                HapticManager.selection()
-                selection = section
-            }
-            .accessibilityIdentifier("modelsSection-\(section.rawValue)")
-        }
-    }
 }
 
 /// One model in a list: its name, then "Role · Runtime · Size". The trailing
@@ -2652,50 +2609,14 @@ struct ModelsListCard<Content: View>: View {
     }
 }
 
-/// Small-caps section title, the same as Home's "Recent", with an optional
-/// trailing action such as "See all".
-struct ModelsSectionHeader: View {
-    let title: String
-    var actionTitle: String? = nil
-    var action: (() -> Void)? = nil
-    @Environment(\.koduTheme) private var theme
+// MARK: - Previews
 
-    var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title.uppercased())
-                .font(theme.sans(13, .semibold))
-                .tracking(TextScale.capsTracking)
-                .foregroundColor(theme.ink2)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: Space.s)
-            if let actionTitle, let action {
-                Button(actionTitle, action: action)
-                    .font(.subheadline)
-                    .foregroundStyle(theme.accent)
-            }
-        }
-        .padding(.horizontal, Space.xxs)
-        .padding(.top, Space.m)
-    }
+#Preview("Models · Light") {
+    ModelsManagerView()
+        .preferredColorScheme(.light)
 }
 
-/// One quiet, consistent label separates runtime identity from install/load status.
-struct ModelRuntimeBadge: View {
-    @ObservedObject private var localization = LocalizationService.shared
-    let runtime: ModelRuntime
-    @Environment(\.koduTheme) private var theme
-
-    private var title: String {
-        runtime.label
-    }
-
-    var body: some View {
-        Text(title)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(theme.accent)
-            .fontDesign(.monospaced)
-            .padding(.vertical, Space.hair)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityLabel(localization.t("Runtime") + ": " + title)
-    }
+#Preview("Models · Dark") {
+    ModelsManagerView()
+        .preferredColorScheme(.dark)
 }

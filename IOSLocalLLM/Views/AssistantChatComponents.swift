@@ -13,6 +13,8 @@ struct AssistantComposer: View {
     let hasCustomSampling: Bool
     let modelName: String
     let hasAttachments: Bool
+    var thinking: Bool? = nil
+    var onThinking: ((Bool) -> Void)? = nil
     let onModel: () -> Void
     let onVoice: () -> Void
     let onAdd: () -> Void
@@ -26,9 +28,101 @@ struct AssistantComposer: View {
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ObservedObject private var localization = LocalizationService.shared
+    @State private var focusRestoreTask: Task<Void, Never>?
 
     private var offersVoice: Bool {
         text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !hasAttachments && !isGenerating
+    }
+
+    // MARK: Slash actions (IDE-style command popup)
+
+    struct SlashAction: Identifiable {
+        let command: String
+        /// nil for commands that are not card triggers (/mac).
+        let kind: String?
+        let glyph: String
+        let detail: String
+        var id: String { command }
+    }
+
+    /// Mirrors `CodingAssistantView.cardSlashCommand` — keep the two lists in
+    /// sync. /mac is listed too because it is a real slash command users
+    /// forget; every card command is guaranteed to draw a card.
+    static let slashActionsCatalog: [SlashAction] = [
+        .init(command: "/diagram", kind: "diagram", glyph: "arrow.triangle.branch", detail: "Node-and-edge flow diagram"),
+        .init(command: "/flowchart", kind: "diagram", glyph: "arrow.triangle.branch", detail: "Flowchart of a process"),
+        .init(command: "/mindmap", kind: "diagram", glyph: "brain", detail: "Mindmap branching from a topic"),
+        .init(command: "/graph", kind: "chart", glyph: "chart.bar.fill", detail: "Bar or line chart of figures"),
+        .init(command: "/chart", kind: "chart", glyph: "chart.line.uptrend.xyaxis", detail: "Chart of figures over labels"),
+        .init(command: "/table", kind: "table", glyph: "tablecells", detail: "Table with columns and rows"),
+        .init(command: "/timeline", kind: "timeline", glyph: "clock", detail: "Events ordered in time"),
+        .init(command: "/checklist", kind: "checklist", glyph: "list.checkmark", detail: "Tickable checklist"),
+        .init(command: "/compare", kind: "compare", glyph: "square.split.1x2", detail: "Two-sided comparison"),
+        .init(command: "/steps", kind: "steps", glyph: "list.number", detail: "Numbered how-to steps"),
+        .init(command: "/mac", kind: nil, glyph: "desktopcomputer", detail: "Run on a paired Mac"),
+    ]
+
+    /// Suggested actions while the user is typing a slash command: shown from
+    /// "/" until the command word is finished (a space means the prompt is
+    /// being typed and the popup steps aside).
+    private var slashSuggestions: [SlashAction]? {
+        guard text.hasPrefix("/"), !text.dropFirst().contains(" ") else { return nil }
+        let query = text.lowercased()
+        var actions = Self.slashActionsCatalog
+        if query != "/" {
+            actions = actions.filter { $0.command.hasPrefix(query) }
+        }
+        return actions.isEmpty ? nil : actions
+    }
+
+    private func slashStrip(_ actions: [SlashAction]) -> some View {
+        VStack(alignment: .leading, spacing: Space.hair) {
+            Text("Commands")
+                .font(theme.sans(10.5, .semibold))
+                .tracking(TextScale.capsTracking)
+                .textCase(.uppercase)
+                .foregroundColor(theme.ink3)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Space.xxs) {
+                    ForEach(actions) { action in
+                        Button {
+                            HapticManager.impact(.light)
+                            text = action.command + " "
+                        } label: {
+                            HStack(spacing: Space.xxs) {
+                                Image(systemName: action.glyph)
+                                    .scaledFont(size: 11, weight: .semibold)
+                                    .foregroundStyle(theme.accent)
+                                Text(verbatim: action.command)
+                                    .font(theme.mono(12, .medium))
+                                    .foregroundColor(theme.ink)
+                            }
+                            .padding(.horizontal, Space.xs)
+                            .padding(.vertical, Space.hair)
+                            .background(
+                                Capsule().fill(theme.accent.opacity(theme.isDark ? 0.18 : 0.10))
+                            )
+                            .overlay(
+                                Capsule().stroke(theme.accent.opacity(0.25), lineWidth: 0.5)
+                            )
+                            .frame(minHeight: Size.control)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(action.command), \(action.detail)")
+                    }
+                }
+                .padding(.vertical, Space.hair)
+            }
+            if let first = actions.first {
+                Text(first.detail)
+                    .font(theme.sans(10.5))
+                    .foregroundColor(theme.ink3)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.top, Space.xxs)
+        .accessibilityElement(children: .contain)
     }
 
     #if targetEnvironment(macCatalyst)
@@ -54,7 +148,8 @@ struct AssistantComposer: View {
                 accent: UIColor(theme.accent),
                 maximumLines: textSize.isAccessibilitySize ? 4 : 6,
                 canSend: canSend && !isGenerating,
-                onSend: onSend
+                onSend: onSend,
+                isFocused: $isFocused
             )
             .padding(.leading, Space.xs)
         }
@@ -92,6 +187,10 @@ struct AssistantComposer: View {
                 primaryAction
             }
 
+            if let actions = slashSuggestions {
+                slashStrip(actions)
+            }
+
             if textSize.isAccessibilitySize {
                 modelButton
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -117,7 +216,10 @@ struct AssistantComposer: View {
                 .accessibilityLabel("Add a prompt or attachment")
                 .accessibilityIdentifier("assistant.composer.add")
                 if !textSize.isAccessibilitySize { modelButton }
-                Spacer(minLength: 4)
+                Spacer(minLength: Space.hair)
+                if let thinking, let onThinking {
+                    thinkingButton(isOn: thinking, onToggle: onThinking)
+                }
                 MicDictationButton(text: $text, compact: true, composerStyle: true)
                     .frame(width: Size.control, height: Size.control)
                     .accessibilityIdentifier("assistant.composer.dictation")
@@ -140,6 +242,8 @@ struct AssistantComposer: View {
         .padding(.top, Space.s)
         .padding(.bottom, Space.xs)
         .onChange(of: verticalSizeClass) { _, height in
+            focusRestoreTask?.cancel()
+            focusRestoreTask = nil
             // ponytail: iOS 27.0 drops the keyboard inset when an iPhone turns
             // to landscape with the keyboard up, leaving this composer under
             // it. Showing the keyboard again once the turn has finished brings
@@ -148,10 +252,15 @@ struct AssistantComposer: View {
             guard height == .compact, isFocused else { return }
             isFocused = false
             KeyboardDismiss.now()
-            Task { @MainActor in
+            focusRestoreTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { return }
                 isFocused = true
             }
+        }
+        .onDisappear {
+            focusRestoreTask?.cancel()
+            focusRestoreTask = nil
         }
     }
 
@@ -196,6 +305,32 @@ struct AssistantComposer: View {
         .accessibilityHint("Choose a model")
         .accessibilityValue(localization.t(hasCustomSampling ? "Custom sampling settings" : "Default sampling settings"))
         .accessibilityIdentifier("assistant.composer.model")
+    }
+
+    /// Matches the composer's naked-glyph utility buttons (`+` and dictation):
+    /// a filled lightbulb with a subtle accent wash marks reasoning on, and the
+    /// control is omitted when the active model cannot switch reasoning.
+    private func thinkingButton(isOn: Bool, onToggle: @escaping (Bool) -> Void) -> some View {
+        Button {
+            HapticManager.impact(.light)
+            onToggle(!isOn)
+        } label: {
+            Image(systemName: isOn ? "lightbulb.fill" : "lightbulb")
+                .font(.system(.title3, weight: .medium))
+                .foregroundStyle(isOn ? theme.accent : theme.ink2)
+                .frame(width: Size.control, height: Size.control)
+                .background(isOn ? theme.accent.opacity(0.10) : .clear, in: Circle())
+                .contentShape(Circle())
+                .contentTransition(.symbolEffect(.replace))
+        }
+        .buttonStyle(.plain)
+        .disabled(isGenerating)
+        .opacity(isGenerating ? 0.45 : 1)
+        .accessibilityLabel(localization.t("Thinking"))
+        .accessibilityValue(localization.t(isOn ? "On" : "Off"))
+        .accessibilityHint(localization.t("Reason step by step before answering"))
+        .accessibilityAddTraits(.isToggle)
+        .accessibilityIdentifier("assistant.composer.thinking")
     }
 }
 
@@ -250,6 +385,9 @@ struct AssistantRuntimeDetailsSheet: View {
 
     private var quantization: String {
         let subtitle = model.subtitle.lowercased()
+        if subtitle.contains("ud-iq1_s") { return "UD-IQ1_S" }
+        if subtitle.contains("q4_k_m") { return "Q4_K_M" }
+        if subtitle.contains("1.75-bit") { return "1.75-bit" }
         if subtitle.contains("1-bit") { return "1-bit" }
         if subtitle.contains("2-bit") { return "2-bit" }
         if subtitle.contains("3-bit") { return "3-bit" }
@@ -400,7 +538,7 @@ struct AssistantModelSettingsView: View {
                 )
 
                 Section {
-                    Toggle("Customize this model", isOn: $isCustomized)
+                    Toggle("Customize this model", isOn: customizedBinding)
                 } footer: {
                     Text("Off uses the app-wide Assistant settings. Turn it on to save an independent profile for this model.")
                 }
@@ -420,6 +558,7 @@ struct AssistantModelSettingsView: View {
                     Section {
                         Button("Reset to app defaults", role: .destructive) {
                             isCustomized = false
+                            store.reset(repositoryID: target.repositoryID)
                             HapticManager.selection()
                         }
                     }
@@ -436,22 +575,29 @@ struct AssistantModelSettingsView: View {
         .task(id: target.id) {
             load()
         }
-        .onChange(of: isCustomized) { _, customized in
-            guard hasLoaded else { return }
-            if customized {
-                draft = .appDefaults(
-                    from: appSettings,
-                    supportsThinking: target.supportsThinking
-                )
-                saveDraft()
-            } else {
-                store.reset(repositoryID: target.repositoryID)
-            }
-        }
         .onChange(of: draft) { _, _ in
             guard hasLoaded, isCustomized else { return }
             saveDraft()
         }
+    }
+
+    private var customizedBinding: Binding<Bool> {
+        Binding(
+            get: { isCustomized },
+            set: { customized in
+                isCustomized = customized
+                guard hasLoaded else { return }
+                if customized {
+                    draft = .appDefaults(
+                        from: appSettings,
+                        supportsThinking: target.supportsThinking
+                    )
+                    saveDraft()
+                } else {
+                    store.reset(repositoryID: target.repositoryID)
+                }
+            }
+        )
     }
 
     private var displayedSettings: AssistantModelGenerationSettings {
@@ -628,6 +774,7 @@ struct MacComposerTextView: UIViewRepresentable {
     let maximumLines: Int
     let canSend: Bool
     let onSend: () -> Void
+    var isFocused: FocusState<Bool>.Binding? = nil
 
     func makeUIView(context: Context) -> ComposerUITextView {
         let view = ComposerUITextView()
@@ -653,6 +800,14 @@ struct MacComposerTextView: UIViewRepresentable {
         view.canSend = canSend
         view.tintColor = accent
         view.textColor = ink
+        // Mirror programmatic FocusState into UITextView first responder.
+        if let wantFocus = isFocused?.wrappedValue {
+            if wantFocus && !view.isFirstResponder && view.window != nil {
+                DispatchQueue.main.async { view.becomeFirstResponder() }
+            } else if !wantFocus && view.isFirstResponder {
+                DispatchQueue.main.async { view.resignFirstResponder() }
+            }
+        }
         // Snippets and dictation write through the binding; mirror them and
         // leave the caret at the end so the next keystroke appends.
         if view.text != text {
@@ -686,6 +841,18 @@ struct MacComposerTextView: UIViewRepresentable {
 
         init(_ parent: MacComposerTextView) { self.parent = parent }
 
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            if parent.isFocused?.wrappedValue == false {
+                parent.isFocused?.wrappedValue = true
+            }
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            if parent.isFocused?.wrappedValue == true {
+                parent.isFocused?.wrappedValue = false
+            }
+        }
+
         func textViewDidChange(_ textView: UITextView) {
             parent.text = textView.text
         }
@@ -695,6 +862,8 @@ struct MacComposerTextView: UIViewRepresentable {
             shouldChangeTextIn range: NSRange,
             replacementText replacement: String
         ) -> Bool {
+            // Never intercept Return while an IME (CJK / accented) composition is active.
+            guard textView.markedTextRange == nil else { return true }
             guard replacement == "\n" else { return true }
             guard let view = textView as? ComposerUITextView else { return true }
             // Shift/Option+Return is the explicit line break.
@@ -714,10 +883,15 @@ final class ComposerUITextView: UITextView {
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         if let key = presses.first?.key {
-            lastModifierFlags = key.modifierFlags
-            if key.keyCode == .keyboardReturnOrEnter,
-               !key.modifierFlags.contains(.shift),
-               !key.modifierFlags.contains(.alternate),
+            let flags = event?.modifierFlags ?? key.modifierFlags
+            lastModifierFlags = flags
+            // Never submit mid-IME composition or when modifier keys are held.
+            if markedTextRange == nil,
+               key.keyCode == .keyboardReturnOrEnter,
+               !flags.contains(.shift),
+               !flags.contains(.alternate),
+               !flags.contains(.command),
+               !flags.contains(.control),
                canSend {
                 onSend()
                 return
@@ -727,7 +901,7 @@ final class ComposerUITextView: UITextView {
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        lastModifierFlags = []
+        lastModifierFlags = event?.modifierFlags ?? []
         super.pressesEnded(presses, with: event)
     }
 }

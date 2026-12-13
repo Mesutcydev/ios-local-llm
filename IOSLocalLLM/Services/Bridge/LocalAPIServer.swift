@@ -683,20 +683,23 @@ enum LocalAPIToolCalling {
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
 
-        // LFM3 thinking turns may put a complete native call after the
-        // reasoning block. Keep buffering the turn until the reasoning closes
-        // and the post-reasoning prefix shows whether this is a tool call.
+        // Thinking models (LFM3, Qwen 3.5, Qwen 4) may emit a tool call after
+        // the reasoning block closes. Keep buffering until `</think>` arrives,
+        // then inspect the post-reasoning text against all tool-call prefixes.
+        let candidate: String
         if trimmed.hasPrefix("<think>") || "<think>".hasPrefix(trimmed) {
             guard let end = trimmed.range(of: "</think>") else { return true }
             let after = trimmed[end.upperBound...]
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if after.isEmpty { return true }
-            return after.hasPrefix("<tool_call") || "<tool_call".hasPrefix(after)
+            candidate = after
+        } else {
+            candidate = trimmed
         }
 
         let toolPrefixes = ["{", "<tool_call", "```json", "```"]
         let couldBeToolCall = toolPrefixes.contains {
-            trimmed.hasPrefix($0) || $0.hasPrefix(trimmed)
+            candidate.hasPrefix($0) || $0.hasPrefix(candidate)
         }
         guard couldBeToolCall else { return false }
 
@@ -704,7 +707,7 @@ enum LocalAPIToolCalling {
         // Once enough of the prefix is present to show that it is not using
         // our tool-call envelope, stream it as prose instead of buffering the
         // entire generation and making agent UIs appear frozen.
-        let decisionPrefix = String(trimmed.prefix(160))
+        let decisionPrefix = String(candidate.prefix(160))
         if decisionPrefix.count >= 64,
            !decisionPrefix.contains("\"tool_calls\""),
            !decisionPrefix.contains("\"name\""),
@@ -809,6 +812,25 @@ enum LocalAPIToolCalling {
         return result
     }
 
+    /// Strips closed `<think>...</think>` blocks before scanning for JSON tool
+    /// calls, and returns `nil` while a `<think>` block is still open so calls
+    /// drafted inside reasoning (Qwen 4 / Qwen 3.5 / LFM3) are never executed.
+    static func outsideReasoning(_ output: String) -> String? {
+        guard output.contains("<think>") else { return output }
+        var remaining = output
+        var outside = ""
+        while let open = remaining.range(of: "<think>") {
+            outside += remaining[..<open.lowerBound]
+            let afterOpen = remaining[open.upperBound...]
+            guard let close = afterOpen.range(of: "</think>") else {
+                return nil
+            }
+            remaining = String(afterOpen[close.upperBound...])
+        }
+        outside += remaining
+        return outside
+    }
+
     static func parse(
         _ output: String,
         tools: [LocalAPIToolDefinition],
@@ -825,8 +847,10 @@ enum LocalAPIToolCalling {
             return parallelToolCalls ? calls : Array(calls.prefix(1))
         }
 
+        guard let searchable = outsideReasoning(output) else { return [] }
+
         var parsedCalls: [LocalAPIToolCall] = []
-        for data in candidateJSONObjects(in: output) {
+        for data in candidateJSONObjects(in: searchable) {
             guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 continue
             }
@@ -1336,6 +1360,8 @@ actor LocalAPIServer {
         var timedOut = false
     }
     private var activeInference: ActiveInference?
+    private var activeEmbedRequests = 0
+    private let maxConcurrentEmbedRequests = 2
     private let maxRequestBytes = 4 * 1024 * 1024
     /// Requests that have not presented the API key are cut off at this size,
     /// so unauthenticated peers cannot make the phone buffer megabytes each.
@@ -1450,7 +1476,12 @@ actor LocalAPIServer {
             // Large bodies (images, long chats) are fine, but only for callers
             // that already sent the key in the headers; check once.
             if !keyChecked, buffer.count > maxUnauthenticatedRequestBytes {
+                let source = Self.sourceKey(for: connection)
+                if let lockedUntil = authLockedUntil[source], lockedUntil > Date() {
+                    throw LocalAPIProtocolError.malformed("Too many failed authentication attempts")
+                }
                 guard Self.requestPresentsKey(buffer, key: LocalAPIKeyStore.key()) else {
+                    recordFailedAuthAttempt(for: source)
                     throw LocalAPIProtocolError.malformed("Request too large before authentication")
                 }
                 keyChecked = true
@@ -1599,9 +1630,20 @@ actor LocalAPIServer {
             attempts.removeAll()
         }
         failedAuthAttempts[source] = attempts
-        // Opportunistic pruning keeps the dictionaries bounded under a
-        // spray of connections from many endpoints.
-        failedAuthAttempts = failedAuthAttempts.filter { !$0.value.isEmpty }
+        // Prune expired timestamps across ALL sources so single-attempt probes
+        // from distinct endpoints cannot accumulate unboundedly.
+        failedAuthAttempts = failedAuthAttempts.compactMapValues { dates in
+            let fresh = dates.filter { $0 > cutoff }
+            return fresh.isEmpty ? nil : fresh
+        }
+        if failedAuthAttempts.count > 256 {
+            // Evict the longest-idle sources. Clearing every entry would give
+            // a source that is mid-probe a fresh attempt budget.
+            let recent = failedAuthAttempts
+                .sorted { ($0.value.last ?? .distantPast) > ($1.value.last ?? .distantPast) }
+                .prefix(256)
+            failedAuthAttempts = Dictionary(uniqueKeysWithValues: recent.map { ($0.key, $0.value) })
+        }
         authLockedUntil = authLockedUntil.filter { $0.value > now }
     }
 
@@ -1713,10 +1755,11 @@ actor LocalAPIServer {
             let service = CodingAssistantService.shared
             return (service.activeModel.chatTemplate.format.hasPrefix("lfm3"), service.promptOpensReasoning())
         }
-        // An LFM3 thinking prompt ends with `<think>`, so the stream begins
-        // inside reasoning. Restore the tag before tool decisions so a call
-        // drafted in reasoning is never executed and clients get balanced tags.
-        let reasoningPrefix = nativeLFM3 && opensReasoning ? "<think>" : ""
+        // Thinking prompts that prefill `<think>` (LFM3, Qwen 3.5, Qwen 4)
+        // start the stream inside reasoning. Restore the opening tag before
+        // tool decisions so a call drafted in reasoning is never executed and
+        // clients receive balanced tags.
+        let reasoningPrefix = opensReasoning ? "<think>" : ""
         let inferenceMessages = LocalAPIToolCalling.messages(
             from: decoded.messages,
             tools: decoded.tools,
@@ -1952,6 +1995,7 @@ actor LocalAPIServer {
             var streamedOutput = ""
             var sentLength = 0
             var stopTriggered = false
+            var emittedReasoningPrefix = reasoningPrefix.isEmpty
             func payload(for text: String) -> Data {
                 switch dialect {
                 case .openAIChat:
@@ -1978,7 +2022,14 @@ actor LocalAPIServer {
             }
             for await token in stream {
                 streamBudget.noteConsume()
-                streamedOutput += token
+                let chunk: String
+                if !emittedReasoningPrefix {
+                    emittedReasoningPrefix = true
+                    chunk = reasoningPrefix + token
+                } else {
+                    chunk = token
+                }
+                streamedOutput += chunk
                 if let cut = Self.stopCutIndex(in: streamedOutput, sequences: decoded.stopSequences) {
                     // Emit only the text before the stop sequence, then end
                     // the turn without the delimiter, mirroring hosted APIs.
@@ -1999,9 +2050,9 @@ actor LocalAPIServer {
                     }
                     break
                 }
-                do { try await send(connection, payload(for: token)) }
+                do { try await send(connection, payload(for: chunk)) }
                 catch { await cancelInference(); connection.cancel(); return }
-                sentLength += token.count
+                sentLength += chunk.count
             }
             if let failure = inferenceSignal.failure {
                 try? await sendFinal(
@@ -2405,6 +2456,12 @@ actor LocalAPIServer {
             await error(connection, status: 415, message: "Content-Type must be application/json", dialect: dialect, corsOrigin: corsOrigin)
             return
         }
+        guard activeEmbedRequests < maxConcurrentEmbedRequests else {
+            await error(connection, status: 503, message: "Embedding worker busy; retry shortly", dialect: dialect, corsOrigin: corsOrigin)
+            return
+        }
+        activeEmbedRequests += 1
+        defer { activeEmbedRequests = max(0, activeEmbedRequests - 1) }
         do {
             let decoded = try LocalAPIEmbeddings.decode(request.body ?? Data())
             let vectors = try await Task.detached { try LocalAPIEmbeddings.embed(decoded.inputs) }.value

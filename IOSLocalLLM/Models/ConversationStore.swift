@@ -15,27 +15,55 @@ final class ConversationStore: ObservableObject {
     /// saved over the file until a load succeeds.
     private var loadBlocked = false
 
-    private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    private let ioQueue = DispatchQueue(label: "com.codelens.conversation-store.io", qos: .utility)
+    private let stateLock = NSLock()
+    private var saveGeneration: UInt64 = 0
     private var saveTask: Task<Void, Never>?
     private var persistRetryCount = 0
-    private let retryLock = NSLock()
+    private var observerTokens: [NSObjectProtocol] = []
+
+    private static var defaultFileURL: URL {
+        let appSupport = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Conversations", isDirectory: true)
+        try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        return appSupport.appendingPathComponent("conversations.json")
+    }
 
     init(fileURL: URL? = nil) {
-        self.fileURL = fileURL ?? FileManager.default
-            .urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("conversations.json")
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
+        if let fileURL {
+            self.fileURL = fileURL
+        } else {
+            let target = Self.defaultFileURL
+            // One-time migration out of Documents/ (which is visible in Files
+            // via UIFileSharingEnabled) into Application Support/Conversations/.
+            let legacy = FileManager.default
+                .urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("conversations.json")
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: target.path), fm.fileExists(atPath: legacy.path) {
+                try? fm.moveItem(at: legacy, to: target)
+            }
+            self.fileURL = target
+        }
         decoder.dateDecodingStrategy = .iso8601
         load()
         // Retry a blocked load once the file can be read again.
         for name in [UIApplication.protectedDataDidBecomeAvailableNotification,
                      UIApplication.didBecomeActiveNotification] {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            let token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 guard let self, self.loadBlocked else { return }
                 self.load()
             }
+            observerTokens.append(token)
+        }
+    }
+
+    deinit {
+        saveTask?.cancel()
+        for token in observerTokens {
+            NotificationCenter.default.removeObserver(token)
         }
     }
 
@@ -77,13 +105,15 @@ final class ConversationStore: ObservableObject {
         contextMemory: ConversationContextMemory? = nil,
         assistantModelID: String? = nil
     ) {
-        if conversations.contains(where: { $0.id == id }) {
-            update(id: id, messages: messages)
-            if let idx = conversations.firstIndex(where: { $0.id == id }) {
-                conversations[idx].contextMemory = contextMemory
-                if let assistantModelID {
-                    conversations[idx].assistantModelID = assistantModelID
-                }
+        if let idx = conversations.firstIndex(where: { $0.id == id }) {
+            conversations[idx].messages = messages.map(StoredMessage.init)
+            conversations[idx].updatedAt = .now
+            if conversations[idx].title == "New Chat", let first = messages.first(where: { $0.role == .user }) {
+                conversations[idx].title = String(first.content.prefix(40))
+            }
+            conversations[idx].contextMemory = contextMemory
+            if let assistantModelID {
+                conversations[idx].assistantModelID = assistantModelID
             }
         } else {
             var conv = StoredConversation()
@@ -184,48 +214,72 @@ final class ConversationStore: ObservableObject {
         return s.isEmpty ? "Chat" : String(s.prefix(60))
     }
 
+    private func nextSaveGeneration() -> UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        saveGeneration &+= 1
+        return saveGeneration
+    }
+
+    private func isCurrentGeneration(_ gen: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return saveGeneration == gen
+    }
+
     private func scheduleSave() {
         guard !loadBlocked else { return }
+        let gen = nextSaveGeneration()
         saveTask?.cancel()
-        // Snapshot NOW, on the caller (the main actor, where every create/
-        // update/delete/setTitle mutation happens). The debounced write then
-        // encodes this immutable copy off-main instead of reading the live
-        // @Published `conversations` array — which previously raced concurrent
-        // main-actor mutations (a non-Sendable Array read+write data race that
-        // can corrupt the COW buffer / crash). Each new mutation re-snapshots
-        // and cancels the prior task, so the latest state still wins.
         let snapshot = conversations
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled else { return }
-            self?.persist(snapshot)
+            guard !Task.isCancelled, let self, self.isCurrentGeneration(gen) else { return }
+            self.enqueuePersist(snapshot, generation: gen)
         }
     }
 
-    private func persist(_ snapshot: [StoredConversation]) {
+    private func enqueuePersist(_ snapshot: [StoredConversation], generation: UInt64) {
+        ioQueue.async { [weak self] in
+            self?.persistLocked(snapshot, generation: generation)
+        }
+    }
+
+    private func persistLocked(_ snapshot: [StoredConversation], generation: UInt64) {
+        // Discard stale writes or writes superseded by `flush()` / `clearAllForWipe()`.
+        guard isCurrentGeneration(generation) else { return }
         do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(snapshot)
+            guard isCurrentGeneration(generation) else { return }
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
             // At-rest encryption: .completeUnlessOpen means the file is encrypted
             // until first unlock after boot, then stays accessible while the
-            // device is unlocked. Best compromise between background access
-            // (we need to read at launch even from sleep) and protection.
+            // device is unlocked.
             try data.write(to: fileURL, options: [.atomic, .completeFileProtectionUnlessOpen])
-            retryLock.lock(); persistRetryCount = 0; retryLock.unlock()
+            stateLock.lock(); persistRetryCount = 0; stateLock.unlock()
+            guard isCurrentGeneration(generation) else { return }
             SpotlightIndexer.reindexAll(snapshot)
         } catch {
+            guard isCurrentGeneration(generation) else { return }
             Diagnostics.shared.error(
                 "conversation persist failed: \(error.localizedDescription)",
                 category: "conversations"
             )
-            retryLock.lock()
+            stateLock.lock()
             let canRetry = persistRetryCount < 2
             if canRetry { persistRetryCount += 1 } else { persistRetryCount = 0 }
-            retryLock.unlock()
+            stateLock.unlock()
             if canRetry {
-                saveTask = Task { [weak self] in
+                Task { [weak self] in
                     try? await Task.sleep(for: .milliseconds(750))
-                    guard !Task.isCancelled else { return }
-                    self?.persist(snapshot)
+                    guard !Task.isCancelled, let self, self.isCurrentGeneration(generation) else { return }
+                    self.enqueuePersist(snapshot, generation: generation)
                 }
             } else {
                 DispatchQueue.main.async {
@@ -243,18 +297,25 @@ final class ConversationStore: ObservableObject {
     /// suspended/terminated within the 500 ms save window.
     func flush() {
         guard !loadBlocked else { return }
+        let gen = nextSaveGeneration()
         saveTask?.cancel()
-        persist(conversations)
+        saveTask = nil
+        let snapshot = conversations
+        ioQueue.sync {
+            persistLocked(snapshot, generation: gen)
+        }
     }
 
-    /// Clear all in-memory conversations for a privacy wipe. Cancels any
-    /// pending debounced save so a stray flush()/scheduleSave can't rewrite
-    /// conversations.json — or rebuild the Spotlight index — from memory after
-    /// WipeAllDataService has deleted the file and the index on disk.
+    /// Clear all in-memory conversations for a privacy wipe. Advances the
+    /// generation counter and drains the serial I/O queue so no in-flight
+    /// debounced save can rewrite conversations.json or rebuild Spotlight
+    /// after WipeAllDataService deletes them.
     func clearAllForWipe() {
+        _ = nextSaveGeneration()
         saveTask?.cancel()
         saveTask = nil
         conversations = []
+        ioQueue.sync { }
     }
 
     /// Public title update — used by ConversationTitler.
@@ -331,13 +392,18 @@ struct StoredConversation: Identifiable, Codable {
 
     // MARK: - Export
 
+    private static let markdownDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateStyle = .medium
+        df.timeStyle = .short
+        return df
+    }()
+
     /// Plain markdown export — pastes nicely into Notes, Obsidian, GitHub, etc.
     var markdownExport: String {
         var out = "# \(title)\n\n"
-        let df = DateFormatter()
-        df.dateStyle = .medium; df.timeStyle = .short
-        out += "_Created \(df.string(from: createdAt)) · "
-        out += "Last updated \(df.string(from: updatedAt))_\n\n---\n\n"
+        out += "_Created \(Self.markdownDateFormatter.string(from: createdAt)) · "
+        out += "Last updated \(Self.markdownDateFormatter.string(from: updatedAt))_\n\n---\n\n"
         for m in messages where m.role != "system" {
             let heading = m.role == "user" ? "### You" : "### Assistant"
             out += "\(heading)\n\n\(m.content)\n\n"
@@ -379,6 +445,15 @@ struct StoredMessage: Codable {
     /// The reply was stopped, or was still streaming when it was saved.
     /// Optional keeps conversations written by older builds decodable.
     var wasInterrupted: Bool?
+    /// Native tool-call payload for template replay (LFM3). Optional for
+    /// backward compatibility with older conversation files.
+    var toolCallJSON: String?
+    /// Whether this reply used structured JSON output mode.
+    var isJSONMode: Bool?
+    /// Compressed thumbnail(s) attached to the turn. Optional for backward
+    /// compatibility.
+    var imageThumbnailData: Data?
+    var imageThumbnails: [ChatMessage.ImageAttachment]?
 
     init(_ msg: ChatMessage) {
         self.id = msg.id
@@ -392,6 +467,10 @@ struct StoredMessage: Codable {
         self.generationExecutionLocation = msg.generationExecutionLocation
         self.hitTokenLimit = msg.hitTokenLimit
         self.wasInterrupted = (msg.wasInterrupted || msg.isStreaming) ? true : nil
+        self.toolCallJSON = msg.toolCallJSON
+        self.isJSONMode = msg.isJSONMode ? true : nil
+        self.imageThumbnailData = msg.imageThumbnailData
+        self.imageThumbnails = msg.imageThumbnails.isEmpty ? nil : msg.imageThumbnails
     }
 
     var chatMessage: ChatMessage {
@@ -402,11 +481,15 @@ struct StoredMessage: Codable {
             modelContent: modelContent,
             timestamp: timestamp,
             wasInterrupted: wasInterrupted ?? false,
+            imageThumbnailData: imageThumbnailData,
+            imageThumbnails: imageThumbnails ?? [],
+            isJSONMode: isJSONMode ?? false,
             generationTokensPerSecond: generationTokensPerSecond,
             generationDuration: generationDuration,
             generationModelID: generationModelID,
             generationExecutionLocation: generationExecutionLocation,
-            hitTokenLimit: hitTokenLimit
+            hitTokenLimit: hitTokenLimit,
+            toolCallJSON: toolCallJSON
         )
     }
 }

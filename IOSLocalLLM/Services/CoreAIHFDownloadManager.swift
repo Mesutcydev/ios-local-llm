@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import CryptoKit
+import os
 
 /// Foreground-only Hugging Face pack downloader for Core AI.
 ///
@@ -736,23 +737,25 @@ final class CoreAIHFDownloadManager: ObservableObject, Identifiable {
 /// Avoids background URLSession, which frequently never resumes continuations
 /// in ad-hoc / TrollStore sideloads.
 final class CoreAIForegroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private var continuation: CheckedContinuation<URL, Error>?
-    private var progressHandler: ((Int64, Int64) -> Void)?
-    private var destination: URL?
-    private var expectedSize: Int64 = 0
-    private var task: URLSessionDownloadTask?
-    private var session: URLSession?
-    private var lastProgressAt = Date()
-    private var watchdog: Task<Void, Never>?
+    private struct TransferState {
+        var continuation: CheckedContinuation<URL, Error>?
+        var progressHandler: ((Int64, Int64) -> Void)?
+        var destination: URL?
+        var expectedSize: Int64 = 0
+        var task: URLSessionDownloadTask?
+        var session: URLSession?
+        var lastProgressAt = Date()
+        var watchdog: Task<Void, Never>?
+        var cancelled = false
+    }
+
+    private let stateLock = OSAllocatedUnfairLock(initialState: TransferState())
 
     func download(
         from url: URL,
         to destination: URL,
         progress: @escaping (Int64, Int64) -> Void
     ) async throws -> URL {
-        self.destination = destination
-        self.progressHandler = progress
-
         let wifiOnly = await MainActor.run { AppSettings.shared.wifiOnlyDownloads }
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 60
@@ -763,12 +766,11 @@ final class CoreAIForegroundTransfer: NSObject, URLSessionDownloadDelegate, @unc
         cfg.allowsExpensiveNetworkAccess = !wifiOnly
 
         let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-        self.session = session
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 60
         request.setValue(
-            "IOSLocalLLM/3.3.3 (iOS; Core AI pack download)",
+            "IOSLocalLLM/3.6.2 (iOS; Core AI pack download)",
             forHTTPHeaderField: "User-Agent"
         )
         if let host = url.host?.lowercased(),
@@ -778,14 +780,28 @@ final class CoreAIForegroundTransfer: NSObject, URLSessionDownloadDelegate, @unc
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
-                self.continuation = cont
-                let task = session.downloadTask(with: request)
-                self.task = task
-                self.lastProgressAt = Date()
-                self.watchdog = Task { [weak self] in
-                    await self?.watchForStall()
+                let shouldStart = stateLock.withLock { s -> URLSessionDownloadTask? in
+                    if s.cancelled {
+                        return nil
+                    }
+                    s.destination = destination
+                    s.progressHandler = progress
+                    s.session = session
+                    s.continuation = cont
+                    s.lastProgressAt = Date()
+                    let task = session.downloadTask(with: request)
+                    s.task = task
+                    s.watchdog = Task { [weak self] in
+                        await self?.watchForStall()
+                    }
+                    return task
                 }
-                task.resume()
+                if let task = shouldStart {
+                    task.resume()
+                } else {
+                    session.invalidateAndCancel()
+                    cont.resume(throwing: CancellationError())
+                }
             }
         } onCancel: { [weak self] in
             self?.cancel()
@@ -793,34 +809,48 @@ final class CoreAIForegroundTransfer: NSObject, URLSessionDownloadDelegate, @unc
     }
 
     func cancel() {
-        watchdog?.cancel()
-        watchdog = nil
-        task?.cancel()
-        task = nil
-        session?.invalidateAndCancel()
-        session = nil
-        if let cont = continuation {
-            continuation = nil
-            cont.resume(throwing: CancellationError())
+        let (watchdog, task, session, cont) = stateLock.withLock {
+            s -> (Task<Void, Never>?, URLSessionDownloadTask?, URLSession?, CheckedContinuation<URL, Error>?) in
+            s.cancelled = true
+            let w = s.watchdog; s.watchdog = nil
+            let t = s.task; s.task = nil
+            let sess = s.session; s.session = nil
+            let c = s.continuation; s.continuation = nil
+            s.progressHandler = nil
+            s.destination = nil
+            return (w, t, sess, c)
         }
-        progressHandler = nil
-        destination = nil
+        watchdog?.cancel()
+        task?.cancel()
+        session?.invalidateAndCancel()
+        cont?.resume(throwing: CancellationError())
     }
 
     private func watchForStall() async {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 20 * 1_000_000_000)
-            guard continuation != nil else { return }
-            if Date().timeIntervalSince(lastProgressAt) >= 90 {
+            let snapshot = stateLock.withLock {
+                s -> (active: Bool, stalled: Bool, task: URLSessionDownloadTask?, session: URLSession?, cont: CheckedContinuation<URL, Error>?) in
+                guard s.continuation != nil else { return (false, false, nil, nil, nil) }
+                if Date().timeIntervalSince(s.lastProgressAt) >= 90 {
+                    let t = s.task; s.task = nil
+                    let sess = s.session; s.session = nil
+                    let c = s.continuation; s.continuation = nil
+                    s.progressHandler = nil
+                    s.watchdog = nil
+                    return (true, true, t, sess, c)
+                }
+                return (true, false, nil, nil, nil)
+            }
+            guard snapshot.active else { return }
+            if snapshot.stalled {
                 Diagnostics.shared.warning(
                     "Core AI transfer stalled 90s; cancelling for retry",
                     category: "coreai"
                 )
-                let cont = continuation
-                continuation = nil
-                task?.cancel()
-                session?.invalidateAndCancel()
-                cont?.resume(throwing: NSError(
+                snapshot.task?.cancel()
+                snapshot.session?.invalidateAndCancel()
+                snapshot.cont?.resume(throwing: NSError(
                     domain: "CoreAIDownload",
                     code: -6,
                     userInfo: [NSLocalizedDescriptionKey: "Download stalled — retrying."]
@@ -831,15 +861,19 @@ final class CoreAIForegroundTransfer: NSObject, URLSessionDownloadDelegate, @unc
     }
 
     private func finish(_ result: Result<URL, Error>) {
+        let (watchdog, session, cont) = stateLock.withLock {
+            s -> (Task<Void, Never>?, URLSession?, CheckedContinuation<URL, Error>?) in
+            let w = s.watchdog; s.watchdog = nil
+            guard let c = s.continuation else { return (w, nil, nil) }
+            s.continuation = nil
+            s.progressHandler = nil
+            let sess = s.session; s.session = nil
+            s.task = nil
+            return (w, sess, c)
+        }
         watchdog?.cancel()
-        watchdog = nil
-        guard let cont = continuation else { return }
-        continuation = nil
-        progressHandler = nil
         session?.finishTasksAndInvalidate()
-        session = nil
-        task = nil
-        cont.resume(with: result)
+        cont?.resume(with: result)
     }
 
     func urlSession(
@@ -849,9 +883,12 @@ final class CoreAIForegroundTransfer: NSObject, URLSessionDownloadDelegate, @unc
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        lastProgressAt = Date()
-        let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedSize
-        progressHandler?(totalBytesWritten, expected)
+        let (handler, expected) = stateLock.withLock { s -> (((Int64, Int64) -> Void)?, Int64) in
+            s.lastProgressAt = Date()
+            let exp = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : s.expectedSize
+            return (s.progressHandler, exp)
+        }
+        handler?(totalBytesWritten, expected)
     }
 
     func urlSession(
@@ -859,6 +896,7 @@ final class CoreAIForegroundTransfer: NSObject, URLSessionDownloadDelegate, @unc
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
+        let destination = stateLock.withLock { $0.destination }
         guard let destination else {
             finish(.failure(URLError(.cannotCreateFile)))
             return

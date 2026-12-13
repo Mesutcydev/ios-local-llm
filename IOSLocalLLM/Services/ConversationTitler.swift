@@ -34,7 +34,22 @@ enum ConversationTitler {
         // working even when the user is offline / model unloaded.
         guard case .ready = assistant.state else { return }
 
-        let prompt = "Summarize the following user request in 3 to 5 words. Lowercase, no punctuation, no quotes. Just the title.\n\nRequest:\n\(firstUserMessage)"
+        // A local GGUF context holds a live KV/recurrent prefix cache for the
+        // active conversation (and MoE models stream routed experts from flash).
+        // Running an unrelated 150-token title prompt through that same context
+        // wipes the conversation cache and forces Turn 2 to re-prefill from
+        // token 0. Use an instant zero-cost heuristic title instead.
+        if assistant.activeModel.runtime == .llamaCpp {
+            let title = heuristicTitle(from: firstUserMessage)
+            if !title.isEmpty {
+                store.setTitle(title, for: conversationID)
+            }
+            return
+        }
+
+        // The opening of the request is enough for a title. A 4.5K-character
+        // first message made this an 18 s, 1.2K-token prefill on a 27B GGUF.
+        let prompt = "Summarize the following user request in 3 to 5 words. Lowercase, no punctuation, no quotes. Just the title.\n\nRequest:\n\(firstUserMessage.prefix(600))"
         let messages: [ChatMessage] = [
             ChatMessage(role: .system, content: "You produce ultra-short conversation titles. Output only the title."),
             ChatMessage(role: .user, content: prompt)
@@ -90,5 +105,38 @@ enum ConversationTitler {
         // Cap word count to 5 in case the model rambles.
         let words = s.split(separator: " ").prefix(5).map(String.init)
         return words.joined(separator: " ").lowercased()
+    }
+
+    /// Fast local fallback title that preserves a live GGUF KV/recurrent cache.
+    static func heuristicTitle(from raw: String) -> String {
+        // Drop fenced code blocks and URLs so pasted code doesn't become the title.
+        var text = raw.replacingOccurrences(
+            of: #"```[\s\S]*?```"#,
+            with: " ",
+            options: .regularExpression
+        )
+        text = text.replacingOccurrences(
+            of: #"https?://\S+"#,
+            with: " ",
+            options: .regularExpression
+        )
+        // Strip leading slash commands (e.g. "/diagram ") so the topic leads.
+        text = text.replacingOccurrences(
+            of: #"^\s*/[a-zA-Z0-9_-]+\s*"#,
+            with: "",
+            options: .regularExpression
+        )
+        let firstLine = text
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        let cleaned = firstLine
+            .replacingOccurrences(of: #"[^\p{L}\p{N}\s-]"#, with: " ", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace)
+            .prefix(5)
+            .map(String.init)
+            .joined(separator: " ")
+            .lowercased()
+        return cleaned
     }
 }

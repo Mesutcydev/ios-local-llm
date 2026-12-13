@@ -15,8 +15,8 @@ import NaturalLanguage
 //     at github.com/supertone-oss-archive/supertonic (py/helper.py).
 
 /// One process-wide ORT environment for these engines.
+/// `ORT_DISABLE_TELEMETRY=1` is set once at launch in `AppDelegate`.
 private let onnxEnvironment: ORTEnv? = {
-    setenv("ORT_DISABLE_TELEMETRY", "1", 1)
     return try? ORTEnv(loggingLevel: .warning)
 }()
 
@@ -90,25 +90,47 @@ final class ParadeeTTSService: LocalVoiceEngine, ObservableObject {
                         locale: $0.2, description: "Paradee 8M") }
     var availableVoices: [VoiceOption] { Self.paradeeVoices }
 
+    private static let estimatedFootprint: Int64 = 100_000_000
     private var session: ORTSession?
+    private var loadID = UUID()
 
     func load() async {
-        guard !isReady else { return }
+        guard modelState != .ready, modelState != .loading else { return }
+        if let reason = DeviceSafetyMonitor.shared.stopReason {
+            modelState = .failed(reason.detail)
+            return
+        }
+        if let remaining = MemoryAdvisor.pressureCooldownRemaining {
+            let secs = max(1, Int(remaining.rounded(.up)))
+            modelState = .failed("Waiting ~\(secs)s for memory recovery before loading Paradee.")
+            return
+        }
         guard Self.isAvailable else {
             modelState = .failed("Paradee is not downloaded.")
             return
         }
+        let needed = Self.estimatedFootprint + MemoryAdvisor.loadHeadroomReserve
+        guard MemoryAdvisor.availableMemoryForModel >= needed else {
+            modelState = .failed("Not enough free memory for Paradee right now.")
+            return
+        }
+        let currentLoad = UUID()
+        loadID = currentLoad
         modelState = .loading
         do {
             let url = Self.modelURL
-            session = try await Task.detached(priority: .userInitiated) { try makeSession(url) }.value
+            let loaded = try await Task.detached(priority: .userInitiated) { try makeSession(url) }.value
+            guard loadID == currentLoad else { return }
+            session = loaded
             modelState = .ready
         } catch {
+            guard loadID == currentLoad else { return }
             modelState = .failed(error.localizedDescription)
         }
     }
 
     func unload() {
+        loadID = UUID()
         session = nil
         modelState = .unloaded
     }
@@ -187,9 +209,19 @@ final class SupertonicTTSService: LocalVoiceEngine, ObservableObject {
 
     private var runtime: Runtime?
     private var styles: [String: Style] = [:]
+    private var loadID = UUID()
 
     func load() async {
-        guard !isReady else { return }
+        guard modelState != .ready, modelState != .loading else { return }
+        if let reason = DeviceSafetyMonitor.shared.stopReason {
+            modelState = .failed(reason.detail)
+            return
+        }
+        if let remaining = MemoryAdvisor.pressureCooldownRemaining {
+            let secs = max(1, Int(remaining.rounded(.up)))
+            modelState = .failed("Waiting ~\(secs)s for memory recovery before loading Supertonic.")
+            return
+        }
         guard Self.isAvailable else {
             modelState = .failed("Supertonic is not downloaded.")
             return
@@ -201,17 +233,23 @@ final class SupertonicTTSService: LocalVoiceEngine, ObservableObject {
             modelState = .failed("Not enough free memory for Supertonic right now.")
             return
         }
+        let currentLoad = UUID()
+        loadID = currentLoad
         modelState = .loading
         do {
             let dir = Self.directory
-            runtime = try await Task.detached(priority: .userInitiated) { try Self.makeRuntime(dir) }.value
+            let loaded = try await Task.detached(priority: .userInitiated) { try Self.makeRuntime(dir) }.value
+            guard loadID == currentLoad else { return }
+            runtime = loaded
             modelState = .ready
         } catch {
+            guard loadID == currentLoad else { return }
             modelState = .failed(error.localizedDescription)
         }
     }
 
     func unload() {
+        loadID = UUID()
         runtime = nil
         styles = [:]
         modelState = .unloaded
@@ -362,7 +400,7 @@ final class SupertonicTTSService: LocalVoiceEngine, ObservableObject {
     }
 }
 
-#if targetEnvironment(macCatalyst)
+#if targetEnvironment(macCatalyst) || IOS_LOCAL_LLM_NO_ONNX
 // ponytail: ONNX Runtime ships no Mac Catalyst slice, so the Mac build links
 // none of it (see Podfile). These stand-ins cover the API the ONNX voices use;
 // creating the environment throws, so KittenTTS, Paradee and Supertonic fail

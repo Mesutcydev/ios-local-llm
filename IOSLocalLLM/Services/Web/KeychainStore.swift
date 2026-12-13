@@ -16,8 +16,9 @@ public enum KeychainStore {
     /// of the app can use their own keychain space if they want one.
     public static let service = "com.codelens.webtool"
 
-    public static func set(_ value: String, account: String) {
-        guard let data = value.data(using: .utf8) else { return }
+    @discardableResult
+    public static func set(_ value: String, account: String) -> Bool {
+        guard let data = value.data(using: .utf8) else { return false }
         let q: [String: Any] = [
             kSecClass as String:       kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -30,8 +31,9 @@ public enum KeychainStore {
             var add = q
             add[kSecValueData as String] = data
             add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            SecItemAdd(add as CFDictionary, nil)
+            return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
         }
+        return status == errSecSuccess
     }
 
     public static func get(account: String) -> String? {

@@ -60,7 +60,14 @@ enum ModelPlatformCompatibility: String, Codable, Hashable, Sendable {
         #if os(macOS) || targetEnvironment(macCatalyst)
         return self != .iosOnly
         #else
-        return self != .macOnly
+        switch self {
+        case .macOnly:
+            return false
+        case .highMemoryMobileAndMac:
+            return ProcessInfo.processInfo.physicalMemory >= 11_000_000_000
+        case .mobileAndMac, .iosOnly:
+            return true
+        }
         #endif
     }
 }
@@ -470,6 +477,22 @@ struct LocalModelDescriptor: Identifiable, Hashable {
 }
 
 enum LocalModelRegistry {
+    /// Runtime for a repo with no explicit one. The name alone misses imported
+    /// GGUFs such as `local/local_LFM3-1.7B-Uncensored-AD-Q6_K`: on a cold
+    /// launch the saved selection resolved before the download center listed
+    /// the import, so it loaded through MLX and failed on config.json. The
+    /// folder's contents settle it.
+    static func inferredRuntime(forRepoID repoID: String) -> ModelRuntime {
+        if repoID.lowercased().contains("gguf") { return .llamaCpp }
+        let models = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("HFModels", isDirectory: true)
+        let tail = repoID.split(separator: "/").last.map(String.init) ?? repoID
+        let folders = [tail, repoID.replacingOccurrences(of: "/", with: "_")]
+        return folders.contains {
+            LocalModelFileValidator.ggufLLM(in: models.appendingPathComponent($0, isDirectory: true)) != nil
+        } ? .llamaCpp : .mlx
+    }
+
     static let assistantSelectionPrefixes = ["downloaded:", "imported:", "custom:"]
     static let defaultVisionSelectionID = "vision-ocr"
 
@@ -605,7 +628,7 @@ enum LocalModelRegistry {
             origin: .downloaded,
             vendor: ModelVendor.infer(from: selectionID),
             capabilities: [.vision],
-            runtime: selectionID.lowercased().contains("gguf") ? .llamaCpp : .mlx,
+            runtime: inferredRuntime(forRepoID: selectionID),
             approxRAMBytes: 0,
             contextWindowTokens: 0,
             supportsTools: false,
@@ -796,7 +819,7 @@ enum LocalModelRegistry {
             if let explicit = model.runtime { return explicit }
             switch role {
             case .assistant, .vision:
-                return repoID.lowercased().contains("gguf") ? .llamaCpp : .mlx
+                return inferredRuntime(forRepoID: repoID)
             case .voice, .image:
                 return nil
             }
@@ -870,7 +893,7 @@ enum LocalModelRegistry {
             origin: origin,
             vendor: ModelVendor.infer(from: repoID),
             capabilities: supportsThinking(repoID: repoID) ? [.thinking] : [],
-            runtime: repoID.lowercased().contains("gguf") ? .llamaCpp : .mlx,
+            runtime: inferredRuntime(forRepoID: repoID),
             approxRAMBytes: inferredAssistantRAMBytes(for: repoID),
             contextWindowTokens: inferredAssistantContextWindow(for: repoID),
             supportsTools: inferredAssistantSupportsTools(for: repoID),
@@ -909,7 +932,10 @@ enum LocalModelRegistry {
 
     private static func inferredAssistantContextWindow(for repoID: String) -> Int {
         let lower = repoID.lowercased()
-        if lower.contains("qwen3") { return 32768 }
+        if lower.contains("qwen4") || lower.contains("qwen-4") || lower.contains("qwen3")
+            || lower.contains("minicpm5") || lower.contains("minicpm-5") {
+            return 32768
+        }
         if lower.contains("qwen2.5") || lower.contains("llama-3") || lower.contains("phi-3.5") {
             return 8192
         }
@@ -920,14 +946,27 @@ enum LocalModelRegistry {
     private static func inferredAssistantSupportsTools(for repoID: String) -> Bool {
         let lower = repoID.lowercased()
         return [
-            "qwen", "llama", "gemma", "mistral", "ministral",
+            "qwen", "minicpm", "llama", "gemma", "mistral", "ministral",
             "smollm", "deepseek", "phi"
         ].contains(where: { lower.contains($0) })
     }
 
     private static func supportsThinking(repoID: String) -> Bool {
         let lower = repoID.lowercased()
-        return lower.contains("qwen3")
+        if lower.contains("lfm3-audio")
+            || lower.contains("lfm3-omni")
+            || lower.contains("instruct-2507") {
+            return false
+        }
+        return lower.contains("qwen4")
+            || lower.contains("qwen-4")
+            || lower.contains("qwen3")
+            || lower.contains("minicpm5")
+            || lower.contains("minicpm-5")
+            || lower.contains("bonsai")
+            || lower.contains("ornith")
+            || lower.contains("lfm3")
+            || lower.contains("smollm3")
             || lower.contains("thinking")
             || lower.contains("deepseek-r1")
             || lower.contains("phi-4")
@@ -969,6 +1008,10 @@ enum ModelFamily {
         // get absorbed into "qwen3".
         let patterns: [(needle: String, family: String)] = [
             ("bonsai",         "bonsai"),
+            ("minicpm5",        "minicpm5"),
+            ("minicpm-5",       "minicpm5"),
+            ("qwen4",           "qwen4"),
+            ("qwen-4",          "qwen4"),
             ("qwen3-vl",        "qwen3-vl"),
             ("qwen2.5-vl",      "qwen2.5-vl"),
             ("qwen2-vl",        "qwen2-vl"),
@@ -1010,6 +1053,8 @@ enum ModelFamily {
     static func displayName(forID id: String) -> String {
         let map: [String: String] = [
             "bonsai":          "Bonsai",
+            "minicpm5":        "MiniCPM 5",
+            "qwen4":           "Qwen 4",
             "qwen3-vl":        "Qwen 3 VL",
             "qwen2.5-vl":      "Qwen 2.5 VL",
             "qwen2-vl":        "Qwen 2 VL",
@@ -1196,10 +1241,16 @@ final class InstalledModelRegistry: ObservableObject {
         let hfRoot = docs.appendingPathComponent("HFModels")
         reconcileDirectory(hfRoot, existing: existingByRepo, into: &updated, fm: fm)
 
-        // 3. Drop records whose files are gone — a model deleted from disk
-        //    (app delete, Files app, or a failed cleanup) must not survive in
-        //    the registry and get re-listed as installed.
-        updated.removeAll { !fm.fileExists(atPath: $0.localURL.path) }
+        // 3. Drop records whose files or weights are gone — a model deleted
+        //    from disk (app delete, Files app, or an iCloud/Quick Start phone
+        //    restore that recreates empty directories without backup-excluded
+        //    weight files) must not survive as a ghost entry.
+        updated.removeAll { record in
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: record.localURL.path, isDirectory: &isDir),
+                  isDir.boolValue else { return true }
+            return !Self.hasModelWeights(in: record.localURL, engine: record.engine)
+        }
 
         records = updated
         saveToDisk()
@@ -1293,7 +1344,13 @@ final class InstalledModelRegistry: ObservableObject {
             // completeness, so a bundle that reaches here is complete.
             validation = hasWeights ? .valid : .missingWeights
         } else {
-            switch (hasTokenizer, hasWeights) {
+            // Reject custom-runtime repos (e.g. `requires_runtime`) and verify
+            // sharded safetensors via `LocalModelFileValidator` so a partially
+            // downloaded repo with only `model.safetensors.index.json` never
+            // flips to `.valid`.
+            let hasCustomRuntime = HFModelDownloadManager.customRuntimeModelType(in: dir) != nil
+            let rootValid = !hasCustomRuntime && LocalModelFileValidator.validateModelRoot(dir).isSupported
+            switch (hasTokenizer, hasWeights && rootValid) {
             case (false, _):     validation = .missingTokenizer
             case (_, false):     validation = .missingWeights
             case (true, true):   validation = .valid
@@ -1324,9 +1381,26 @@ final class InstalledModelRegistry: ObservableObject {
         guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return false }
         switch engine {
         case .mlx:
-            let hasSafetensors = names.contains { $0.hasSuffix(".safetensors") }
-            let hasWeightIndex = names.contains("model.safetensors.index.json")
-            return hasSafetensors || hasWeightIndex
+            // When `model.safetensors.index.json` is present, require EVERY
+            // referenced shard to exist and be non-empty; otherwise accept any
+            // non-empty `.safetensors` file.
+            let indexURL = dir.appendingPathComponent("model.safetensors.index.json")
+            if fm.fileExists(atPath: indexURL.path),
+               let data = try? Data(contentsOf: indexURL),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let weightMap = json["weight_map"] as? [String: String] {
+                let shards = Set(weightMap.values)
+                return !shards.isEmpty && shards.allSatisfy { shard in
+                    let url = dir.appendingPathComponent(shard)
+                    let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+                    return size > 0
+                }
+            }
+            return names.contains { name in
+                guard name.hasSuffix(".safetensors") else { return false }
+                let size = (try? fm.attributesOfItem(atPath: dir.appendingPathComponent(name).path)[.size] as? NSNumber)?.int64Value ?? 0
+                return size > 0
+            }
         case .coreAI: return false
         case .llamaCpp:
             return LocalModelFileValidator.hasValidGGUFTextModel(in: dir)

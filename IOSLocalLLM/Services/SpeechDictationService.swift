@@ -1,6 +1,7 @@
 import AVFoundation
 import Speech
 import Combine
+import UIKit
 
 // MARK: - SpeechDictationService
 // Wraps SFSpeechRecognizer + AVAudioEngine. Two operating modes:
@@ -734,14 +735,30 @@ final class SpeechDictationService: ObservableObject {
         // transcription can take ~1-2 seconds on A17 Pro; we don't want
         // the mic indicator to keep showing during that window.
         cleanup()
+
+        // Guard against background Metal GPU submission (SIGABRT) and thermal/memory stops.
+        guard UIApplication.shared.applicationState == .active else {
+            callback?("", true)
+            return
+        }
+        if let stopReason = DeviceSafetyMonitor.shared.stopReason {
+            lastError = stopReason.detail
+            callback?("", true)
+            return
+        }
+        if let remaining = MemoryAdvisor.pressureCooldownRemaining, remaining > 0 {
+            lastError = "Memory is recovering after recent pressure. Try again in a moment."
+            callback?("", true)
+            return
+        }
+
         Task.detached(priority: .userInitiated) { [callback] in
             do {
-                // Cached runtime — reuses a previously loaded context
-                // for the same model file. First call after launch
-                // pays the ~250 ms whisper_init cost; subsequent calls
-                // skip it entirely.
-                let ctx = try WhisperRuntime.shared.context(for: modelPath)
-                let text = try ctx.transcribe(samples: buffer, language: "auto")
+                let text = try WhisperRuntime.shared.transcribe(
+                    modelPath: modelPath,
+                    samples: buffer,
+                    language: "auto"
+                )
                 await MainActor.run { callback?(text, true) }
             } catch {
                 // Drop the cached context — if the failure was due to a

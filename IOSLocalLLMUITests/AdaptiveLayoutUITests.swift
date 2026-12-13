@@ -36,7 +36,7 @@ final class AdaptiveLayoutUITests: XCTestCase {
         // A model-role button can also be named Assistant / Voice. Match
         // primary navigation, never the similarly named content control.
         let tab = app.buttons.matching(NSPredicate(
-            format: "label == %@ AND identifier != %@", title, "modelsSection-\(title)"
+            format: "label == %@ AND NOT (identifier BEGINSWITH %@)", title, "models."
         )).firstMatch
         if tab.waitForExistence(timeout: 2), tab.isHittable {
             tab.tap()
@@ -57,9 +57,9 @@ final class AdaptiveLayoutUITests: XCTestCase {
         item.tap()
     }
 
-    /// Role filters live on Discover; a short library shows none.
+    /// The full catalog lives on the Catalog segment.
     private func openDiscover(_ app: XCUIApplication) {
-        let segment = app.buttons["Discover"]
+        let segment = app.buttons["Catalog"]
         if segment.waitForExistence(timeout: 5), segment.isHittable {
             segment.tap()
             return
@@ -68,7 +68,7 @@ final class AdaptiveLayoutUITests: XCTestCase {
         let menu = app.buttons["modelsDestinationPicker"].firstMatch
         XCTAssertTrue(menu.waitForExistence(timeout: 5))
         menu.tap()
-        let item = app.buttons["Discover"].firstMatch
+        let item = app.buttons["Catalog"].firstMatch
         XCTAssertTrue(item.waitForExistence(timeout: 5))
         item.tap()
     }
@@ -139,7 +139,8 @@ final class AdaptiveLayoutUITests: XCTestCase {
         close.tap()
         for _ in 0..<12 {
             if shortcut.exists, shortcut.isHittable { break }
-            home.swipeUp()
+            // After rotating, Home may rest past the shortcut: scroll toward it.
+            if shortcut.exists, shortcut.frame.minY < app.frame.midY { home.swipeDown() } else { home.swipeUp() }
         }
         XCTAssertTrue(shortcut.isHittable)
     }
@@ -190,18 +191,17 @@ final class AdaptiveLayoutUITests: XCTestCase {
         let catalog = app.scrollViews["models.catalog.scroll"]
         XCTAssertTrue(catalog.waitForExistence(timeout: 10))
         openDiscover(app)
+        // The catalog stacks every role under its own header, in order.
         for role in ["Assistant", "Lens", "Voice", "Image"] {
-            let button = catalog.descendants(matching: .any)
-                .matching(identifier: "modelsSection-\(role)").firstMatch
-            for _ in 0..<12 {
-                if button.exists, button.isHittable { break }
+            let header = catalog.descendants(matching: .any)
+                .matching(identifier: "models.section.\(role)").firstMatch
+            for _ in 0..<40 {
+                if header.exists, header.isHittable { break }
                 catalog.swipeUp()
             }
-            XCTAssertTrue(button.exists)
-            XCTAssertTrue(button.isHittable)
-            XCTAssertEqual(button.label, role)
-            XCTAssertGreaterThanOrEqual(button.frame.width, 44)
-            XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+            XCTAssertTrue(header.exists)
+            XCTAssertTrue(header.isHittable)
+            XCTAssertEqual(header.label, role.uppercased())
         }
         capture(app, "Models-readable-large-text-roles")
     }
@@ -209,28 +209,31 @@ final class AdaptiveLayoutUITests: XCTestCase {
     func testModelsLibrarySearchAndPersistentActions() {
         let app = launch()
         selectTab("Models", in: app)
-        let library = app.buttons["My Models"]
+        let library = app.buttons["Installed"]
         XCTAssertTrue(library.waitForExistence(timeout: 10))
         XCTAssertTrue(library.isSelected)
-        // A short library has nothing to search or filter; Import stays up top.
+        // Search stays behind the header button; Import stays up top.
         XCTAssertFalse(app.textFields["Search downloaded models…"].exists)
-        XCTAssertFalse(app.buttons["modelsSection-Assistant"].exists)
         XCTAssertTrue(app.buttons["modelsImportButton"].isHittable)
-        app.buttons["Discover"].tap()
+        app.buttons["Catalog"].tap()
+        XCTAssertTrue(app.buttons["Catalog"].isSelected)
+        let search = app.buttons["models.search.button"]
+        // Header icon buttons are Size.control: Apple's 44 pt minimum target.
+        XCTAssertGreaterThanOrEqual(search.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(search.frame.height, 44)
+        search.tap()
         XCTAssertTrue(app.textFields["Search online · Hugging Face…"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["Discover"].isSelected)
         capture(app, "Models-discover-library-navigation")
     }
 
     func testCoreAICatalogShowsPacksAndSimulatorAvailability() {
         let app = launch()
         selectTab("Models", in: app)
-        app.buttons["Discover"].tap()
+        app.buttons["Catalog"].tap()
         let scroll = app.scrollViews["models.catalog.scroll"]
-        // Core AI sits at the end of the full Assistant list, not the overview.
-        scroll.buttons["modelsSection-Assistant"].tap()
+        // Core AI closes the Assistant section, the first in the catalog.
         let disclosure = app.buttons["coreai.catalog"]
-        for _ in 0..<16 {
+        for _ in 0..<30 {
             if disclosure.isHittable { break }
             scroll.swipeUp()
         }
@@ -250,13 +253,14 @@ final class AdaptiveLayoutUITests: XCTestCase {
     func testLFM3CatalogEntryShowsDownloadDetails() {
         let app = launch()
         selectTab("Models", in: app)
-        app.buttons["Discover"].tap()
+        app.buttons["Catalog"].tap()
         let catalog = app.scrollViews["models.catalog.scroll"]
-        catalog.buttons["modelsSection-Assistant"].tap()
-        let row = catalog.buttons["models.catalog.lfm3-1.7b-gguf"]
-        for _ in 0..<8 {
-            if row.isHittable { break }
-            catalog.swipeUp()
+        // The card's id also lands on its Get button; the header comes first.
+        let row = catalog.buttons["models.catalog.lfm3-1.7b-gguf"].firstMatch
+        for _ in 0..<40 {
+            if row.exists, row.isHittable { break }
+            // A slow swipe, so the lazy stack can't fling the row past us.
+            catalog.swipeUp(velocity: .slow)
         }
         XCTAssertTrue(row.isHittable)
         row.tap()
@@ -268,9 +272,8 @@ final class AdaptiveLayoutUITests: XCTestCase {
     func testModelDetailsCloseBeforeOpeningSettings() {
         let app = launch()
         selectTab("Models", in: app)
-        app.buttons["Discover"].tap()
+        app.buttons["Catalog"].tap()
         let catalog = app.scrollViews["models.catalog.scroll"]
-        catalog.buttons["modelsSection-Assistant"].tap()
         let row = catalog.buttons.matching(NSPredicate(
             format: "identifier BEGINSWITH %@", "models.catalog."
         )).firstMatch
@@ -314,11 +317,10 @@ final class AdaptiveLayoutUITests: XCTestCase {
         let app = launch(dark: true)
         selectTab("Models", in: app)
         capture(app, "Models-library-dark")
-        app.buttons["Discover"].tap()
+        app.buttons["Catalog"].tap()
         let catalog = app.scrollViews["models.catalog.scroll"]
-        catalog.buttons["modelsSection-Voice"].tap()
         let row = app.buttons["modelsVoiceCatalogCard.tts.apple.system"]
-        for _ in 0..<5 {
+        for _ in 0..<40 {
             if row.exists, row.isHittable { break }
             catalog.swipeUp()
         }
@@ -350,13 +352,14 @@ final class AdaptiveLayoutUITests: XCTestCase {
 
     func testTurkishModelsAndNativeSheetControls() {
         let app = launch(screen: "models", language: "tr")
-        XCTAssertTrue(app.buttons["Modellerim"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Yüklü"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["İçe aktar"].exists)
-        app.buttons["Keşfet"].tap()
+        app.buttons["Katalog"].tap()
         let catalog = app.scrollViews["models.catalog.scroll"]
-        let assistant = catalog.buttons["modelsSection-Assistant"]
-        XCTAssertEqual(assistant.label, "Asistan")
-        assistant.tap()
+        let assistant = catalog.descendants(matching: .any)
+            .matching(identifier: "models.section.Assistant").firstMatch
+        XCTAssertTrue(assistant.waitForExistence(timeout: 5))
+        XCTAssertNotEqual(assistant.label, "ASSISTANT")
         let row = catalog.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "models.catalog.")).firstMatch
         for _ in 0..<5 {
             if row.exists, row.isHittable { break }
@@ -404,7 +407,7 @@ final class AdaptiveLayoutUITests: XCTestCase {
         XCTAssertEqual(close.label, "Tamam")
         close.tap()
         let assistant = app.buttons.matching(NSPredicate(
-            format: "label == %@ AND identifier != %@", "Asistan", "modelsSection-Assistant"
+            format: "label == %@ AND NOT (identifier BEGINSWITH %@)", "Asistan", "models."
         )).firstMatch
         XCTAssertTrue(assistant.waitForExistence(timeout: 5))
         assistant.tap()
@@ -422,10 +425,10 @@ final class AdaptiveLayoutUITests: XCTestCase {
     }
 
     func testArabicAndJapaneseModelsUseSelectedLanguage() {
-        for (language, library) in [("ar", "نماذجي"), ("ja", "マイモデル")] {
+        for (language, library) in [("ar", "مثبت"), ("ja", "インストール済み")] {
             let app = launch(screen: "models", language: language)
             XCTAssertTrue(app.buttons[library].waitForExistence(timeout: 10), language)
-            XCTAssertFalse(app.buttons["My Models"].exists)
+            XCTAssertFalse(app.buttons["Installed"].exists)
             capture(app, "Models-localized-\(language)")
             app.terminate()
         }

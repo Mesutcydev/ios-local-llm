@@ -309,8 +309,8 @@
     "source": "IOSLocalLLM/Views/SettingsView.swift"
   },
   {
-    "native": "Deletes downloaded models, conversations, snippets, memories, saved API keys, Mac Bridge pairings, cache, and resets settings. iCloud sync is disabled; existing iCloud copies and the parental PIN are not deleted. Restart afterward. Cannot be undone.",
-    "canonical": "Deletes downloaded models, conversations, snippets, memories, saved API keys, Mac Bridge pairings, cache, and resets settings. iCloud sync is disabled; existing iCloud copies and the parental PIN are not deleted. Restart afterward. Cannot be undone.",
+    "native": "Deletes downloaded models, conversations and their iCloud copies, snippets, memories, saved API keys, Mac Bridge pairings, cache, and resets settings. iCloud sync is turned off; the parental PIN is kept. Restart afterward. Cannot be undone.",
+    "canonical": "Deletes downloaded models, conversations and their iCloud copies, snippets, memories, saved API keys, Mac Bridge pairings, cache, and resets settings. iCloud sync is turned off; the parental PIN is kept. Restart afterward. Cannot be undone.",
     "formats": [],
     "source": "IOSLocalLLM/Views/SettingsView.swift"
   },

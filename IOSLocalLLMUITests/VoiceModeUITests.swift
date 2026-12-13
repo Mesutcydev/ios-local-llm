@@ -227,13 +227,11 @@ final class ReleaseScreensUITests: XCTestCase {
         let models = app.buttons["Models"]
         XCTAssertTrue(models.waitForExistence(timeout: 15))
         models.tap()
-        // Models opens on My Models; downloads live under Discover, and each
+        // Models opens on Installed; downloads live under Catalog, and each
         // model's download control is in its details sheet.
-        app.segmentedControls["modelsDestinationPicker"].buttons["Discover"].tap()
-        let imageSection = app.buttons["modelsSection-Image"]
-        reveal(imageSection, in: app)
-        imageSection.tap()
-        let row = app.buttons["models.image.stabilityai/sd-turbo"]
+        app.buttons["Catalog"].tap()
+        // The card's id also lands on its Get button; the header comes first.
+        let row = app.buttons["models.image.stabilityai/sd-turbo"].firstMatch
         reveal(row, in: app)
         row.tap()
         let download = app.buttons["imageModelDownload-stabilityai/sd-turbo"]

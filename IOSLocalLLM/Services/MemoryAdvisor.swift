@@ -358,12 +358,44 @@ enum MemoryAdvisor {
     ///     reports nothing.
     /// Clamped to `physicalRAM − 1.5 GB`; iPhone is additionally capped at
     /// the empirically validated 6.2 GB process budget.
+    /// Resolves the kernel-reported process ceiling from `os_proc_available_memory()`
+    /// and `phys_footprint`. On physical iOS, `avail == 0` while `footprint > 0`
+    /// means the process is AT its hard Jetsam ceiling (0 bytes free), NOT that
+    /// the kernel reported nothing — returning `footprint` prevents falling back
+    /// to an optimistic entitlement estimate right before Jetsam SIGKILL.
+    static nonisolated func resolvedKernelCeiling(
+        avail: Int64,
+        footprint: Int64,
+        totalRAM: Int64,
+        nonResidentEstimate: Int64 = nonResidentRAMEstimate,
+        isPhysicalIOS: Bool
+    ) -> Int64 {
+        if avail > 0 && footprint > 0 {
+            return avail + footprint
+        }
+        if avail > 0 {
+            return avail + max(0, totalRAM - nonResidentEstimate)
+        }
+        if isPhysicalIOS && footprint > 0 {
+            return footprint
+        }
+        return 0
+    }
+
     static var processMemoryCeiling: Int64 {
         let avail = processAvailableMemory
         let footprint = physFootprint
-        let kernelCeiling: Int64 = (avail > 0 && footprint > 0)
-            ? avail + footprint
-            : (avail > 0 ? avail + max(0, deviceTotalRAM - nonResidentRAMEstimate) : 0)
+        #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst)
+        let isPhysicalIOS = true
+        #else
+        let isPhysicalIOS = false
+        #endif
+        let kernelCeiling = resolvedKernelCeiling(
+            avail: avail,
+            footprint: footprint,
+            totalRAM: deviceTotalRAM,
+            isPhysicalIOS: isPhysicalIOS
+        )
         let entitlementCeiling = Int64(Double(deviceTotalRAM) * entitlementCeilingFraction)
         let best = resolvedProcessCeilingCandidate(
             kernelCeiling: kernelCeiling, entitlementCeiling: entitlementCeiling,
@@ -419,12 +451,35 @@ enum MemoryAdvisor {
     /// to "will this run without an OOM crash." `.fits` keeps the full reserve;
     /// `.tight` would load only with the reserve dropped (edge mode); `.over`
     /// cannot load at all.
-    static func fit(forFootprint footprint: Int64) -> Fit {
+    static func fit(forFootprint footprint: Int64, runtime: ModelRuntime? = nil) -> Fit {
         guard footprint > 0 else { return .fits }
-        let avail = availableMemoryForModel > 0 ? availableMemoryForModel : availableRAM
-        if footprint + loadHeadroomReserve <= avail { return .fits }
-        if footprint <= avail { return .tight }
-        return .over
+        // Distinguish "process memory ceiling unavailable" (<= 0) from
+        // "exhausted" (ceiling > 0 && availableMemoryForModel == 0). Falling
+        // back to `availableRAM` when exhausted would falsely report `.fits`
+        // right before Jetsam SIGKILL.
+        let ceiling = processMemoryCeiling
+        let avail = ceiling > 0 ? availableMemoryForModel : availableRAM
+        #if os(macOS) || targetEnvironment(macCatalyst)
+        let isMacHost = true
+        #else
+        let isMacHost = false
+        #endif
+        return fit(footprint: footprint, available: avail, runtime: runtime, isMacHost: isMacHost)
+    }
+
+    /// Pure verdict behind `fit(forFootprint:runtime:)`, testable for both hosts.
+    ///
+    /// Only llama.cpp keeps weights file-backed. On a Mac (no Jetsam) an
+    /// oversized GGUF streams MoE experts / pages layers from storage via
+    /// `GGUFLoadPolicy`, which reports its own explicit refusal, so it is
+    /// `.tight` rather than `.over` (the macOnly Qwen4-35B-A3B Q4_K_M / Q8_0
+    /// tier depends on this). MLX, Core ML and every other runtime must hold
+    /// their weights resident, so they stay `.over` on every host.
+    static func fit(footprint: Int64, available: Int64, runtime: ModelRuntime?, isMacHost: Bool) -> Fit {
+        guard footprint > 0 else { return .fits }
+        if footprint + loadHeadroomReserve <= available { return .fits }
+        if footprint <= available { return .tight }
+        return isMacHost && runtime == .llamaCpp ? .tight : .over
     }
 
     /// Convenience: fit verdict for a model id, using its estimated peak.
@@ -512,11 +567,28 @@ enum MemoryAdvisor {
         let docs = FileManager.default
             .urls(for: .documentDirectory, in: .userDomainMask)[0]
         let folder = repoID.replacingOccurrences(of: "/", with: "_")
-        let dest = docs.appendingPathComponent("HFModels", isDirectory: true)
-            .appendingPathComponent(folder, isDirectory: true)
-        let result: Int64? = FileManager.default.fileExists(atPath: dest.path)
-            ? (try? FileManager.default.allocatedSizeOfDirectory(at: dest))
-            : nil
+        let tail = repoID.split(separator: "/").last.map(String.init) ?? repoID
+        let candidates: [URL] = [
+            docs.appendingPathComponent("HFModels", isDirectory: true)
+                .appendingPathComponent(folder, isDirectory: true),
+            docs.appendingPathComponent("HFModels", isDirectory: true)
+                .appendingPathComponent(tail, isDirectory: true),
+            docs.appendingPathComponent("LLMModels", isDirectory: true)
+                .appendingPathComponent(folder, isDirectory: true),
+            docs.appendingPathComponent("LLMModels", isDirectory: true)
+                .appendingPathComponent(tail, isDirectory: true),
+            docs.appendingPathComponent("huggingface/models", isDirectory: true)
+                .appendingPathComponent(repoID, isDirectory: true)
+        ]
+        var result: Int64? = nil
+        for dest in candidates {
+            if FileManager.default.fileExists(atPath: dest.path),
+               let size = try? FileManager.default.allocatedSizeOfDirectory(at: dest),
+               size > 0 {
+                result = size
+                break
+            }
+        }
 
         _diskSizeLock.lock()
         _diskSizeCache[repoID] = result ?? -1
@@ -563,8 +635,8 @@ enum MemoryAdvisor {
         guard footprint > 0 else { return .fitsComfortably }
 
         let combined = footprint + alreadyLoadedFootprints.reduce(0, +)
-        let procAvail = availableMemoryForModel
-        let budget = procAvail > 0 ? procAvail : availableRAM
+        let ceiling = processMemoryCeiling
+        let budget = ceiling > 0 ? availableMemoryForModel : availableRAM
         let reserve = AppSettings.shared.showEdgeModels ? edgeHeadroomReserve : loadHeadroomReserve
         let needed = combined + reserve
 
@@ -695,8 +767,9 @@ enum MemoryAdvisor {
         // os_proc_available_memory(): on entitled devices the latter
         // under-reports and refuses models that comfortably fit (the core
         // "device has RAM but the model won't load" report).
+        let ceiling = processMemoryCeiling
         let procAvail = availableMemoryForModel
-        if procAvail > 0 {
+        if ceiling > 0 {
             let footprint = estimatedFootprint(for: modelID)
             let assumed = footprint > 0 ? footprint : unknownFootprintFloor
             // `assumed` is already the peak resident working set (it includes
@@ -720,7 +793,6 @@ enum MemoryAdvisor {
                 // wrong — no amount of freeing helps, they need a smaller
                 // model. This is the common "Qwen2.5 7B won't load" case on
                 // 6 GB devices whose per-process ceiling sits below ~5 GB.
-                let ceiling = processMemoryCeiling
                 if needed > ceiling {
                     return hardCeilingMessage(
                         neededBytes: needed,

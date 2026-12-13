@@ -188,7 +188,7 @@ struct KSearchField: View {
             }
         }
         .padding(.leading, Space.m)
-        .padding(.trailing, text.isEmpty ? 14 : 2)
+        .padding(.trailing, text.isEmpty ? Space.m : Space.hair)
         .frame(minHeight: 48)
         .padding(.vertical, Space.hair)
         .kGlass(cornerRadius: Radius.control)
@@ -399,6 +399,7 @@ struct KCollapsibleSection<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     @Environment(\.koduTheme) private var T
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var localExpanded: Bool
 
     init(title: String,
@@ -422,13 +423,13 @@ struct KCollapsibleSection<Content: View>: View {
             }
             .padding(.bottom, Space.s)
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.28)) {
-                    localExpanded.toggle()
-                }
-                HapticManager.impact(.light)
-            } label: {
-                VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.28)) {
+                        localExpanded.toggle()
+                    }
+                    HapticManager.impact(.light)
+                } label: {
                     HStack(spacing: Space.s) {
                         Text(rowTitle.map { localization.t($0) }
                              ?? localization.t(title.replacingOccurrences(of: "_", with: " ")).capitalized(with: localization.resolvedLocale))
@@ -441,14 +442,16 @@ struct KCollapsibleSection<Content: View>: View {
                     }
                     .padding(.horizontal, Space.m)
                     .padding(.vertical, Space.m)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(.isHeader)
 
-                    if localExpanded {
-                        Rectangle().fill(T.rule).frame(height: 1)
-                        VStack(spacing: 0) { content() }
-                    }
+                if localExpanded {
+                    Rectangle().fill(T.rule).frame(height: 1)
+                    VStack(spacing: 0) { content() }
                 }
             }
-            .buttonStyle(.plain)
             .kClearGlass(
                 in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous),
                 tint: tinted ? T.accentSofter : nil,
@@ -1005,7 +1008,9 @@ struct KModelName: View {
 // readable speed (~30 pt/sec) with a fade-out edge mask on both sides.
 //
 // Wakes up only when the text actually overflows — no animation cost
-// for short names. Pauses on tap so users can read mid-marquee.
+// for short names. Plays one pass, then rests at the start: motion that
+// never stops can't be paused here (the label sits inside a Button) and
+// WCAG 2.2.2 asks for exactly that. Reduce Motion skips it entirely.
 
 struct MarqueeText: View {
     let text: String
@@ -1014,14 +1019,15 @@ struct MarqueeText: View {
     var speed: CGFloat = 30                 // points per second
     var spacing: CGFloat = 32               // gap between repeating runs
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var textWidth: CGFloat = 0
     @State private var containerWidth: CGFloat = 0
     @State private var offset: CGFloat = 0
-    @State private var paused = false
+    @State private var resetTask: Task<Void, Never>?
 
     var body: some View {
         GeometryReader { geo in
-            let needsScroll = textWidth > geo.size.width
+            let needsScroll = !reduceMotion && textWidth > geo.size.width
             HStack(spacing: spacing) {
                 Text(text)
                     .font(font)
@@ -1046,6 +1052,7 @@ struct MarqueeText: View {
                         .font(font)
                         .foregroundColor(color)
                         .fixedSize()
+                        .accessibilityHidden(true)
                 }
             }
             .offset(x: offset)
@@ -1058,45 +1065,57 @@ struct MarqueeText: View {
                 containerWidth = new
                 restart()
             }
-            .mask(
-                // Soft fade at both edges so the loop point doesn't read
-                // as a jarring snap. Plain solid fill (no shimmer) since
-                // this is a "the text is too long to show" affordance,
-                // not a loading state.
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black, location: 0.08),
-                        .init(color: .black, location: 0.92),
-                        .init(color: .clear, location: 1),
-                    ],
-                    startPoint: .leading, endPoint: .trailing
+            .onChange(of: reduceMotion) { _, _ in
+                restart()
+            }
+            .onDisappear {
+                resetTask?.cancel()
+                resetTask = nil
+            }
+            .if(needsScroll) { view in
+                view.mask(
+                    // Soft fade at both edges only while scrolling so static
+                    // short text is never faded on either edge.
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black, location: 0.08),
+                            .init(color: .black, location: 0.92),
+                            .init(color: .clear, location: 1),
+                        ],
+                        startPoint: .leading, endPoint: .trailing
+                    )
                 )
-            )
-            .contentShape(Rectangle())
-            .onTapGesture {
-                paused.toggle()
-                if paused {
-                    withAnimation(.easeOut(duration: 0.2)) { offset = 0 }
-                } else {
-                    restart()
-                }
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
         }
-        .frame(height: lineHeight())
+        .frame(minHeight: lineHeight())
     }
 
     private func restart() {
-        guard !paused, textWidth > containerWidth, textWidth > 0 else {
+        resetTask?.cancel()
+        resetTask = nil
+        guard !reduceMotion, textWidth > containerWidth, textWidth > 0 else {
             offset = 0
             return
         }
         offset = 0
         let distance = textWidth + spacing
         let duration = Double(distance / speed)
-        withAnimation(.linear(duration: duration).repeatForever(autoreverses: false)) {
+        // After one pass the second copy sits exactly where the first began;
+        // then snap offset back to 0 without animation so the VoiceOver-visible
+        // first copy rests on-screen at the leading edge.
+        withAnimation(.linear(duration: duration).delay(1)) {
             offset = -distance
+        }
+        resetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(duration + 1.05))
+            guard !Task.isCancelled else { return }
+            var txn = Transaction()
+            txn.disablesAnimations = true
+            withTransaction(txn) {
+                offset = 0
+            }
         }
     }
 

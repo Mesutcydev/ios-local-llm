@@ -465,6 +465,18 @@ enum LegalDocuments {
             note: "All AI models are downloaded from huggingface.co at the user's explicit request.",
             category: "Service"
         ),
+
+        // ── Typography ───────────────────────────────────────────────────────
+        Attribution(
+            name: "OpenMono (bundled typeface)",
+            author: "Anomaly (Renzhi Li, Ahmed Hatem)",
+            license: "SIL Open Font License 1.1",
+            licenseURL: "https://openfontlicense.org",
+            sourceURL: "https://github.com/anomalyco/openmono",
+            paperURL: nil,
+            note: "The monospace family used across the app's technical and data surfaces. Bundled under the SIL Open Font License 1.1; the full license text ships with the app and in the bundled license document.",
+            category: "Typography"
+        ),
     ]
 
     // MARK: - Helpers

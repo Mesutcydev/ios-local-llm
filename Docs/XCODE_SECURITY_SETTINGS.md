@@ -19,7 +19,11 @@ These checks are high-confidence and have no runtime cost.
 
 ## Disabled settings
 
-None are explicitly disabled as a project policy.
+- `ENABLE_USER_SCRIPT_SANDBOXING` is set to `NO` project-wide in `project.yml`
+  because the post-compile scripts mirror dynamic asset directories (`rsync` /
+  `coremlcompiler`) whose file lists cannot be statically declared, and XcodeGen
+  does not support disabling user-script sandboxing per build phase. Keep all
+  build-phase scripts minimal, local-only, and audited.
 
 ## Deferred
 

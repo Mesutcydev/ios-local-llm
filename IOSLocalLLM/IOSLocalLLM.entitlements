@@ -16,6 +16,15 @@
        space on devices with >4 GB of physical memory. -->
   <key>com.apple.developer.kernel.extended-virtual-addressing</key>
   <true/>
+  <!-- Allows iOS 26+ BGContinuedProcessingTaskRequest (.gpu) to finish
+       user-initiated local LLM / diffusion GPU work when backgrounded. -->
+  <key>com.apple.developer.background-tasks.continued-processing.gpu</key>
+  <true/>
+  <!-- Encrypts app container files at rest after first unlock while allowing
+       BackgroundDownloadCoordinator's URLSession transfers to complete cleanly
+       while the screen is locked. -->
+  <key>com.apple.developer.default-data-protection</key>
+  <string>NSFileProtectionCompleteUntilFirstUserAuthentication</string>
   <key>com.apple.developer.icloud-container-identifiers</key>
   <array>
     <string>iCloud.com.codelens</string>

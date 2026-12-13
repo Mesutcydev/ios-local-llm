@@ -43,13 +43,16 @@ def main():
 
     local_files = [
         ("Original app code", "LICENSE"),
+        ("OpenMono monospace family (v1.001) — SIL Open Font License 1.1", "LICENSES/OpenMono-SIL-OFL-1.1.txt"),
         ("Liquid AI LFM3 optional model weights", "LICENSES/LFM-Open-License-v1.0.txt"),
         ("PrismML Ternary Bonsai 2.5 27B optional GGUF — Apache-2.0", "LICENSES/Models/PrismML-Bonsai-2.5-27B-GGUF/LICENSE"),
         ("PrismML Ternary Bonsai 2.5 27B publisher notice", "LICENSES/Models/PrismML-Bonsai-2.5-27B-GGUF/NOTICE.txt"),
+        ("Qwen4-35B-A3B optional GGUF downloads (Unsloth & ggml-org) — Apache-2.0", "LICENSES/Apache-2.0.txt"),
+        ("MiniCPM5-15B-A2.5B optional GGUF download (OpenBMB) — Apache-2.0", "LICENSES/Apache-2.0.txt"),
         ("Apple Core AI text runtime", "LICENSES/CoreAI-Models-BSD-3-Clause.txt"),
         ("DLPack header in the Core AI grammar bridge", "LICENSES/Apache-2.0.txt"),
         ("Apple FastVLM sample code (model weights excluded)", "LICENSES/Apple-Sample-Code-License.txt"),
-        ("ONNX Runtime 1.29.0", "LICENSES/ONNX-Runtime-MIT.txt"),
+        ("ONNX Runtime 1.23.0", "LICENSES/ONNX-Runtime-MIT.txt"),
         ("Silero VAD", "LICENSES/Silero-VAD-MIT.txt"),
         ("GantMan nsfw_model MobileNet v1.1.0 safety classifier", "LICENSES/Image-Safety-Model-MIT.txt"),
         ("TensorFlow Hub MobileNet backbone", "LICENSES/Apache-2.0.txt"),

@@ -117,6 +117,9 @@ def interface_keys() -> dict[str, list[str]]:
             argument = is_view and UI_ARGUMENT.search(prefix) is not None
             if path.name in ['AssistantModelCatalog.swift', 'FastVLMConfig.swift', 'VoiceCatalog.swift', 'VoiceModelCatalog.swift', 'KittenVariant.swift', 'VoiceEngine.swift', 'ImageGenerationService.swift']:
                 argument = argument or re.search(r'\b(?:subtitle|summary|detail|description)\s*:\s*$', prefix) is not None
+            if path.name == 'GuidanceCatalog.swift':
+                # The User Guide, tips and quick help render these fields through loc.t.
+                argument = argument or re.search(r'\b(?:title|detail|eyebrow|summary|note|goodToKnow|overview|message)\s*:\s*$', prefix) is not None
             if path.name == 'VoiceCatalogStore.swift':
                 argument = argument or re.search(r'\.(?:textToSpeech|speechRecognition)\s*,\s*$', prefix) is not None
             if path.name == 'ShareViewController.swift' and re.search(r'(?:message|error|description|NSLocalizedDescriptionKey):[^\n]{0,65}$', prefix): argument = True
@@ -199,6 +202,7 @@ def import_compiler_keys(directory: Path):
 
 
 def export_tables(tables: dict[str, dict[str, str]], keys: list[str]):
+    keys = sorted(keys)  # interface_keys() is a dict; the app reads `keys` as [String]
     resources = ROOT / 'IOSLocalLLM/Resources/Localization'
     origins = interface_keys()
     share_keys = {key for key, places in origins.items() if any(place.startswith('IOSLocalLLMShareExtension/') for place in places)} | {'Done'}
@@ -238,6 +242,14 @@ def validate() -> bool:
     declared = set(manifest['keys'])
     missing = expected - declared
     failures = [f'Uncatalogued interface string: {key}' for key in sorted(missing)]
+    if not isinstance(manifest['keys'], list) or not all(isinstance(k, str) for k in manifest['keys']):
+        failures.append('InterfaceStringManifest.json: "keys" must be a list of strings (LocalizationService reads [String])')
+    expected_templates = [k for k in manifest['keys'] if TOKEN.search(k)]
+    if manifest.get('templates') != expected_templates:
+        failures.append(
+            f'InterfaceStringManifest.json: "templates" has {len(manifest.get("templates", []))} entries, '
+            f'expected {len(expected_templates)} matching {{{{n}}}} keys'
+        )
     for language in LANGUAGES:
         table = read_strings(folder / f'{language}.lproj/Localizable.strings')
         for key in declared:

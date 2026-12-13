@@ -409,6 +409,13 @@ struct HFSearchRow: View {
                 .accessibilityValue(model.modelName)
             }
 
+            if case .failed(let message) = downloader.state, !message.isEmpty {
+                Text(message.tr)
+                    .font(T.sans(11))
+                    .foregroundColor(T.bad)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if isExpanded { expandedDetail }
         }
         .padding(Space.m)
@@ -455,7 +462,7 @@ struct HFSearchRow: View {
                     }
                     Text("Size is a repository estimate and may include multiple variants. Runtime memory also depends on context length and other active features.".tr)
                 }
-                Section("Device compatibility".tr) { compatibilityBadge }
+                Section("Device compatibility".tr) { compatibilityBadge(showDetail: true) }
                 Section("License".tr) {
                     Text(model.licenseTag ?? "No license tag supplied. Review the repository's license before downloading.".tr)
                     if let url = model.hfURL { Link("Review model and license".tr, destination: url) }
@@ -477,6 +484,11 @@ struct HFSearchRow: View {
     /// the model can actually run on this iPhone.
     @ViewBuilder
     private var compatibilityBadge: some View {
+        compatibilityBadge(showDetail: isExpanded)
+    }
+
+    @ViewBuilder
+    private func compatibilityBadge(showDetail: Bool) -> some View {
         let verdict = OnDeviceCompatibility.verdict(for: model)
         // The runtime/quant ("MLX 4-bit") is already shown as a chip below the
         // row, so the verdict pill states only the verdict — no duplication.
@@ -484,20 +496,27 @@ struct HFSearchRow: View {
         case .runnable(let notes):
             badgePill(symbol: "checkmark.circle.fill",
                       text: DeviceCopy.runsOnDevice,
-                      detail: notes, color: T.good)
+                      detail: notes, color: T.good, showDetail: showDetail)
         case .marginal(let notes):
+            // Memory marginals start with "Tight fit (…)" from the RAM gate;
+            // unsupported-architecture marginals ("Pipeline matches … but
+            // architecture not in our supported list") are not a memory
+            // verdict, so they must not inherit the "tight fit" copy.
+            let label = notes.lowercased().hasPrefix("tight fit")
+                ? "tight fit"
+                : "may not load"
             badgePill(symbol: "exclamationmark.triangle.fill",
-                      text: "tight fit",
-                      detail: notes, color: T.warn)
+                      text: label,
+                      detail: notes, color: T.warn, showDetail: showDetail)
         case .blocked(let reason):
             badgePill(symbol: "xmark.octagon.fill",
                       text: DeviceCopy.wontRunOnDevice,
-                      detail: reason, color: T.bad)
+                      detail: reason, color: T.bad, showDetail: showDetail)
         }
     }
 
     @ViewBuilder
-    private func badgePill(symbol: String, text: String, detail: String, color: Color) -> some View {
+    private func badgePill(symbol: String, text: String, detail: String, color: Color, showDetail: Bool) -> some View {
         VStack(alignment: .leading, spacing: Space.hair) {
             HStack(alignment: .top, spacing: Space.xs) {
                 Image(systemName: symbol)
@@ -508,8 +527,8 @@ struct HFSearchRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .foregroundColor(color)
-            if isExpanded {
-                Text(detail)
+            if showDetail {
+                Text(detail.tr)
                     .font(T.sans(11))
                     .foregroundColor(T.ink3)
                     .fixedSize(horizontal: false, vertical: true)
@@ -519,8 +538,13 @@ struct HFSearchRow: View {
         .padding(.horizontal, Space.s)
         .padding(.vertical, Space.s)
         .frame(maxWidth: .infinity, alignment: .leading)
+        // Same chip construction as the tag capsules above: faint tinted
+        // fill plus a hairline tinted border. A flat untinted slab of pure
+        // color read as an alien element against the glass cards.
         .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-            .fill(color.opacity(0.09)))
+            .fill(color.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+            .stroke(color.opacity(0.22), lineWidth: 0.5))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(text.tr)
         .accessibilityHint(detail.tr)
@@ -661,7 +685,9 @@ struct HFSearchRow: View {
         switch tag.lowercased() {
         case "mlx":     return TagStyle(background: T.accent.opacity(0.10), contentColor: T.accent)
         case "core ml": return TagStyle(background: T.good.opacity(0.10),   contentColor: T.good)
-        case "gguf":    return TagStyle(background: T.warn.opacity(0.10),   contentColor: T.warn)
+        // GGUF is a supported runtime (llama.cpp), not a warning — the old
+        // amber chip painted the format tag the same brown as a memory risk.
+        case "gguf":    return TagStyle(background: T.accent.opacity(0.10), contentColor: T.accent)
         default:        return TagStyle(background: T.surface2,             contentColor: T.ink2)
         }
     }

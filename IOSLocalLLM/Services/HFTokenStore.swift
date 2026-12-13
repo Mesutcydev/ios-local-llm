@@ -215,10 +215,18 @@ final class HFTokenStore: ObservableObject {
         hasToken && AppSettings.shared.useHFToken
     }
 
+    /// True only for HTTPS requests targeting `huggingface.co` or its
+    /// subdomains, ensuring tokens are never leaked to unrelated hosts.
+    nonisolated static func isHuggingFaceURL(_ url: URL?) -> Bool {
+        guard let url, url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else { return false }
+        return host == "huggingface.co" || host.hasSuffix(".huggingface.co")
+    }
+
     /// Mutates `req` in place, adding the Authorization header when
-    /// `isActive`. No-op otherwise.
+    /// `isActive` and `req` targets an HTTPS Hugging Face host. No-op otherwise.
     func authorize(_ req: inout URLRequest) {
-        guard isActive, let token = currentToken() else { return }
+        guard Self.isHuggingFaceURL(req.url), isActive, let token = currentToken() else { return }
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }
 
@@ -267,10 +275,11 @@ final class HFTokenStore: ObservableObject {
         return "Bearer \(token)"
     }
 
-    /// Apply the Authorization header to `req` if available. Identical
-    /// to `authorize(_:)` but callable from any thread.
+    /// Apply the Authorization header to `req` if available and targeting an
+    /// HTTPS Hugging Face host. Identical to `authorize(_:)` but callable from
+    /// any thread.
     nonisolated static func authorize(_ req: inout URLRequest) {
-        guard let header = authorizationHeaderValue() else { return }
+        guard isHuggingFaceURL(req.url), let header = authorizationHeaderValue() else { return }
         req.setValue(header, forHTTPHeaderField: "Authorization")
     }
 }

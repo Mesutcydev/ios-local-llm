@@ -339,19 +339,46 @@ final class LlamaCppVLMService: ObservableObject {
         let shortName = repoID.split(separator: "/").last.map(String.init) ?? repoID
         let profile = LlamaCppVLMExecutionProfile.resolve(repoID: repoID)
 
+        if let reason = DeviceSafetyMonitor.shared.stopReason {
+            state = .failed(reason.detail)
+            return
+        }
+        if let remaining = MemoryAdvisor.pressureCooldownRemaining {
+            let secs = max(1, Int(remaining.rounded(.up)))
+            state = .failed("iOS just reported a memory-pressure spike. Wait ~\(secs)s for it to recover memory, then retry.")
+            return
+        }
+
         // Memory gate — mirror of LensInferenceLoop.switchTo's pre-flight.
         // GGUF loads offload everything Metal accepts (n_gpu_layers = 999)
         // with no other check, so refuse when the estimated load peak
         // exceeds the live per-process headroom. Recovery first: unload
         // the chat LLM (the cross-tab model) and re-measure before
         // giving up.
-        let estimated = Self.estimatedWeightBytes(repoID: repoID)
+        let weightLayout = LlamaCppVLM.inspectWeightLayout(
+            llmPath: llmPath,
+            extraFiles: [URL(fileURLWithPath: mmprojPath)]
+        )
+        let highMemoryDevice = ProcessInfo.processInfo.physicalMemory >= 11_000_000_000
+        let streamMoE = weightLayout.hasMoEExperts
+            && weightLayout.residentWeightBytes > GGUFLoadPolicy.metalBudget
+            && weightLayout.denseNonExpertBytes > 0
+            && weightLayout.denseNonExpertBytes <= GGUFLoadPolicy.metalBudget
+            && (AppSettings.shared.largeModelLowMemoryEnabled || highMemoryDevice)
+        let estimated: UInt64
+        if streamMoE {
+            estimated = UInt64(max(0, weightLayout.denseNonExpertBytes))
+        } else if weightLayout.hasLazyTables {
+            estimated = UInt64(max(0, weightLayout.residentWeightBytes))
+        } else {
+            estimated = Self.estimatedWeightBytes(repoID: repoID)
+        }
         let peak = Int64(Double(estimated) * MemoryAdvisor.loadSpikeMultiplier)
         let needed = peak + MemoryAdvisor.loadHeadroomReserve
 
         var available = MemoryAdvisor.availableMemoryForModel
         Diagnostics.shared.breadcrumb(
-            "GGUF VLM preflight · \(repoID) · context=\(profile.contextSize) · peak=\(peak.formattedBytes) · required=\(needed.formattedBytes) · available=\(available.formattedBytes)",
+            "GGUF VLM preflight · \(repoID) · context=\(profile.contextSize) · peak=\(peak.formattedBytes) · required=\(needed.formattedBytes) · available=\(available.formattedBytes) · moeStream=\(streamMoE)",
             category: "lens"
         )
         if available < needed {
@@ -382,7 +409,9 @@ final class LlamaCppVLMService: ObservableObject {
                     llmPath: llmPath,
                     mmprojPath: mmprojPath,
                     contextSize: profile.contextSize,
-                    enableAudio: repoID.lowercased().contains("lfm3-omni")
+                    enableAudio: repoID.lowercased().contains("lfm3-omni"),
+                    streamMoEExpertsFromStorage: streamMoE,
+                    lazyModeOn: weightLayout.hasLazyTables
                 )
             }
             loadingTask = task
@@ -483,9 +512,12 @@ final class LlamaCppVLMService: ObservableObject {
 
     // MARK: - Shared LFM3 Omni runtime
 
-    /// The resident instance when it is `repoID` and not mid-transition.
+    /// The resident instance when it is `repoID` and idle (not loading or
+    /// mid-generation). Handing over a model while `describe()` is unwinding on
+    /// a detached thread would cause the borrower to hit `generationInProgress`.
     func residentModel(for repoID: String) -> LlamaCppVLM? {
         guard loadingRepoID == nil,
+              state == .ready,
               activeRepoID?.caseInsensitiveCompare(repoID) == .orderedSame else { return nil }
         return vlm
     }
@@ -637,9 +669,11 @@ final class LlamaCppVLMService: ObservableObject {
             } catch {
                 Task { @MainActor in
                     self?.inferenceTask = nil
-                    self?.state = .failed(error.localizedDescription)
-                    ToastCenter.shared.error("Inference failed",
-                                              detail: error.localizedDescription)
+                    if case .generating = self?.state {
+                        self?.state = .failed(error.localizedDescription)
+                        ToastCenter.shared.error("Inference failed",
+                                                  detail: error.localizedDescription)
+                    }
                 }
                 completionGuard.fire(0)
             }

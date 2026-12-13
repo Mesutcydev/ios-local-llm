@@ -76,6 +76,30 @@ final class GGUFGenerationProfileTests: XCTestCase {
         XCTAssertEqual(ToolRunner.extractCall(from: output)?.name, "calculator")
     }
 
+    /// Opt-in: the default Metal load proves its placement with a warm-up
+    /// decode (or falls back to CPU) and still generates with the repetition
+    /// penalty in the sampler chain.
+    func test_ggufWarmUpDecodeAndPenalizedGenerationWithExternalWeights() throws {
+        guard let path = ProcessInfo.processInfo.environment["LFM3_NATIVE_TEXT_SMOKE_DIR"] else {
+            throw XCTSkip("Set LFM3_NATIVE_TEXT_SMOKE_DIR to reviewed LFM3 text weights.")
+        }
+        let runtime = try LlamaCppVLM(
+            llmPath: path + "/model.gguf", nThreads: 4, contextSize: 2_048,
+            maxContextSize: 4_096, kvBudgetBytes: 1_000_000_000)
+        print("GGUF warm-up · usesGPU=\(runtime.usesGPU) · context=\(runtime.contextSize)")
+        // LFM3 lists its KV heads per layer; the window must still grow.
+        XCTAssertEqual(runtime.contextSize, 4_096)
+        var output = ""
+        let result = try runtime.generateText(
+            prompt: ChatTemplate.lfm3.format(messages: [
+                ChatMessage(role: .user, content: "Count from one to five."),
+            ]),
+            maxTokens: 48, sampler: .init(temperature: 0, repetitionPenalty: 1.1),
+            reuseContext: true, onToken: { output += $0 })
+        XCTAssertFalse(output.isEmpty)
+        XCTAssertGreaterThan(result.outputTokens, 0)
+    }
+
     // MARK: - Profile resolution
 
     func test_lfm3VisionUsesSingleResidencyBoundedProfile() {
@@ -383,6 +407,11 @@ final class GGUFGenerationProfileTests: XCTestCase {
             GGUFPrefixCache.reuseOffset(cached: [1, 2, 3], next: [1, 2, 3, 4, 5], reuseContext: true),
             3
         )
+        // Exact match holds back 1 token so the final token's logits are refreshed.
+        XCTAssertEqual(
+            GGUFPrefixCache.reuseOffset(cached: [1, 2, 3], next: [1, 2, 3], reuseContext: true),
+            2
+        )
         XCTAssertEqual(
             GGUFPrefixCache.reuseOffset(cached: [1, 2, 3], next: [1, 2, 3, 4], reuseContext: false),
             0
@@ -391,6 +420,108 @@ final class GGUFGenerationProfileTests: XCTestCase {
             GGUFPrefixCache.reuseOffset(cached: [9, 8], next: [1, 2], reuseContext: true),
             0
         )
+    }
+
+    func test_prefixCache_selectsLongestValidHybridCheckpoint() {
+        let checkpoints = [
+            [1, 2],
+            [1, 2, 3, 4],
+            [1, 2, 3, 9],      // diverges from cached & next
+            [1, 2, 3, 4, 5],   // equals next.count (must leave >=1 token to decode)
+        ]
+        let cached = [1, 2, 3, 4, 5, 6, 7]
+        let next = [1, 2, 3, 4, 5]
+        XCTAssertEqual(
+            GGUFPrefixCache.bestCheckpointIndex(checkpoints: checkpoints, cached: cached, next: next),
+            1
+        )
+        // If live KV no longer holds the checkpoint prefix, reject it.
+        XCTAssertNil(
+            GGUFPrefixCache.bestCheckpointIndex(checkpoints: [[1, 2]], cached: [9, 9], next: [1, 2, 3])
+        )
+    }
+
+    func test_ggufPrefillBatchAndThreadPolicies() {
+        XCTAssertEqual(GGUFLoadPolicy.preferredBatchSize(contextSize: 4_096, isMacCatalyst: false), 512)
+        XCTAssertEqual(
+            GGUFLoadPolicy.preferredBatchSize(
+                contextSize: 16_384,
+                streamMoEExpertsFromStorage: true,
+                spareMemoryBytes: 4_000_000_000,
+                isMacCatalyst: false
+            ),
+            1_024
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.preferredBatchSize(
+                contextSize: 16_384,
+                streamMoEExpertsFromStorage: true,
+                spareMemoryBytes: 1_500_000_000,
+                isMacCatalyst: false
+            ),
+            512
+        )
+        XCTAssertEqual(GGUFLoadPolicy.preferredBatchSize(contextSize: 4_096, isMacCatalyst: true), 1_024)
+        XCTAssertEqual(GGUFLoadPolicy.preferredBatchSize(contextSize: 256, isMacCatalyst: true), 256)
+
+        XCTAssertEqual(GGUFLoadPolicy.prefillChunkSize(configuredBatch: 512, reuseContext: true), 512)
+        XCTAssertEqual(GGUFLoadPolicy.prefillChunkSize(configuredBatch: 1_024, reuseContext: true), 1_024)
+        XCTAssertEqual(GGUFLoadPolicy.prefillChunkSize(configuredBatch: 512, reuseContext: false), 64)
+
+        let iosThreads = GGUFLoadPolicy.threadCounts(activeProcessors: 6, performanceCores: 2, isMacCatalyst: false)
+        XCTAssertEqual(iosThreads.decode, 4)
+        XCTAssertEqual(iosThreads.batch, 4)
+
+        let macThreads = GGUFLoadPolicy.threadCounts(activeProcessors: 10, performanceCores: 8, isMacCatalyst: true)
+        XCTAssertEqual(macThreads.decode, 8)
+        XCTAssertEqual(macThreads.batch, 8)
+    }
+
+    @MainActor
+    func test_conversationTitlerHeuristicStripsSlashCommandsCodeAndURLs() {
+        XCTAssertEqual(
+            ConversationTitler.heuristicTitle(from: "/diagram Show how Swift concurrency works in detail"),
+            "show how swift concurrency works"
+        )
+        XCTAssertEqual(
+            ConversationTitler.heuristicTitle(from: "Fix crash in https://example.com/a\n```swift\nlet x = 1\n```"),
+            "fix crash in"
+        )
+    }
+
+    func test_ggufMTPAndQ4KVPolicies() {
+        // Depth 1 (fastest on Metal per llama.cpp #33832), only on single-head
+        // MTP models with comfortable spare headroom.
+        XCTAssertEqual(GGUFLoadPolicy.mtpDraftDepth(nLayerNextN: 1, usesGPU: true, spareMemoryBytes: 2_500_000_000), 1)
+        XCTAssertEqual(GGUFLoadPolicy.mtpDraftDepth(nLayerNextN: 1, usesGPU: true, spareMemoryBytes: 1_000_000_000), 0)
+        XCTAssertEqual(GGUFLoadPolicy.mtpDraftDepth(nLayerNextN: 2, usesGPU: true, spareMemoryBytes: 2_500_000_000), 0)
+        XCTAssertEqual(GGUFLoadPolicy.mtpDraftDepth(nLayerNextN: 1, usesGPU: false, spareMemoryBytes: 2_500_000_000), 0)
+
+        // The MTP layer gets its own small Metal expert cache only while the
+        // trunk streams MoE experts and already earned a large one.
+        XCTAssertEqual(
+            GGUFLoadPolicy.mtpMoECacheBudget(mainMoECacheBytes: 3_221_225_472, streamMoEExpertsFromStorage: true),
+            192 * 1024 * 1024
+        )
+        XCTAssertEqual(GGUFLoadPolicy.mtpMoECacheBudget(mainMoECacheBytes: 256 * 1024 * 1024, streamMoEExpertsFromStorage: true), 0)
+        XCTAssertEqual(GGUFLoadPolicy.mtpMoECacheBudget(mainMoECacheBytes: 3_221_225_472, streamMoEExpertsFromStorage: false), 0)
+
+        // 4-bit K/V only for MoE-streaming quantized text contexts.
+        XCTAssertTrue(GGUFLoadPolicy.prefersQ4KV(streamMoEExpertsFromStorage: true, quantizedKV: true))
+        XCTAssertFalse(GGUFLoadPolicy.prefersQ4KV(streamMoEExpertsFromStorage: false, quantizedKV: true))
+        XCTAssertFalse(GGUFLoadPolicy.prefersQ4KV(streamMoEExpertsFromStorage: true, quantizedKV: false))
+    }
+
+    func test_qwen4SystemPrefixMatchesFormattedPromptLeadingBytes() {
+        let messages = [
+            ChatMessage(role: .system, content: "You are helpful."),
+            ChatMessage(role: .user, content: "Hello"),
+        ]
+        let prefix = ChatTemplate.qwen4.formatSystemPrefix(messages: [messages[0]])
+        let full = ChatTemplate.qwen4.format(messages: messages, enableThinking: false)
+        XCTAssertNotNil(prefix)
+        XCTAssertTrue(full.hasPrefix(prefix ?? ""))
+        XCTAssertNil(ChatTemplate.gemma.formatSystemPrefix(messages: [messages[0]]))
     }
 
     func test_continuationStartsAfterCachedSequence() {

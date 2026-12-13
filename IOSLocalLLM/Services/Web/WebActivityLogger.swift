@@ -13,7 +13,14 @@ public final class WebActivityLogger: ObservableObject {
     @Published public private(set) var entries: [WebActivityLogEntry] = []
 
     private let maxEntries = 500
-    private let storageKey = "codelens.webtool.activity.v1"
+    private let legacyStorageKey = "codelens.webtool.activity.v1"
+
+    private static var fileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return appSupport
+            .appendingPathComponent("WebActivity", isDirectory: true)
+            .appendingPathComponent("activity.json")
+    }
 
     private init() { load() }
 
@@ -25,16 +32,25 @@ public final class WebActivityLogger: ObservableObject {
 
     public func clear() {
         entries = []
-        UserDefaults.standard.removeObject(forKey: storageKey)
+        UserDefaults.standard.removeObject(forKey: legacyStorageKey)
+        try? FileManager.default.removeItem(at: Self.fileURL)
     }
 
     // MARK: - Persistence
 
     private func load() {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let decoded = try? JSONDecoder().decode([Stored].self, from: data)
-        else { return }
-        entries = decoded.map { $0.entry }
+        if let data = try? Data(contentsOf: Self.fileURL),
+           let decoded = try? JSONDecoder().decode([Stored].self, from: data) {
+            entries = decoded.map { $0.entry }
+            return
+        }
+        // One-time migration from legacy UserDefaults storage to encrypted file.
+        if let legacyData = UserDefaults.standard.data(forKey: legacyStorageKey),
+           let decoded = try? JSONDecoder().decode([Stored].self, from: legacyData) {
+            entries = decoded.map { $0.entry }
+            save()
+            UserDefaults.standard.removeObject(forKey: legacyStorageKey)
+        }
     }
 
     private func save() {
@@ -46,7 +62,19 @@ public final class WebActivityLogger: ObservableObject {
             save()
             return
         }
-        UserDefaults.standard.set(data, forKey: storageKey)
+        let url = Self.fileURL
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+        // Queries and visited URLs: a local diagnostic, not something to copy
+        // into iCloud or computer backups. An atomic write makes a new file,
+        // so set the flag after every save.
+        var resourceURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? resourceURL.setResourceValues(values)
     }
 
     /// `WebActivityLogEntry` carries an `Error`-shaped enum field which we

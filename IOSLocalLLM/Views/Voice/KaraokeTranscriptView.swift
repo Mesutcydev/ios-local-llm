@@ -109,6 +109,9 @@ struct KaraokeTranscriptView: View {
         .onAppear {
             rebuildPrepared(text: text)
         }
+        .onChange(of: T.isDark) { _, _ in
+            rebuildPrepared(text: text)
+        }
         .onChange(of: text.isEmpty) { _, empty in
             if empty {
                 followSpeech = true

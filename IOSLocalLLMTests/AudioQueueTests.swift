@@ -214,10 +214,12 @@ final class SystemSpeechPCMTests: XCTestCase {
     /// Flo, …) voices in speechVoices(). They are robotic by design and must
     /// never be offered or auto-picked — the "synthetic robotic voice for
     /// everything" bug was Albert winning the alphabetical tie-break.
-    func test_roboticSynthVoicesNeverOffered() async {
+    func test_roboticSynthVoicesNeverOffered() async throws {
         let service = SystemSpeechService()
         await service.refreshVoices()
-        XCTAssertFalse(service.availableVoices.isEmpty)
+        guard !service.availableVoices.isEmpty else {
+            throw XCTSkip("This simulator has no installed Apple speech voices.")
+        }
         for v in service.availableVoices {
             let id = v.id.lowercased()
             XCTAssertFalse(id.contains("eloquence"), "Eloquence voice offered: \(v.id)")

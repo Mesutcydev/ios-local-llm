@@ -241,6 +241,7 @@ private enum NormalizedArchitecture: String {
     case qwen25VL     = "qwen2_5_vl"
     case qwen3VL      = "qwen3_vl"
     case qwen35       = "qwen3_5"
+    case qwen4        = "qwen4_moe"
     case gemma4       = "gemma4"             // Google Gemma 4 unified multimodal (12B/E2B/E4B)
     case gemma3       = "gemma3"             // Google Gemma 3 multimodal (4B+)
     case llava        = "llava"
@@ -261,6 +262,8 @@ private enum NormalizedArchitecture: String {
         // Qwen3-VL checked first — its repo IDs contain "qwen3-vl" which
         // would NOT match the older qwen2/qwen2.5 patterns, but ordering
         // explicit-newest-first keeps the family fan-out obvious.
+        if hay.contains("qwen4")      || hay.contains("qwen-4") ||
+           hay.contains("qwen_4")                                    { return .qwen4    }
         if hay.contains("qwen3_5")    || hay.contains("qwen3.5")     { return .qwen35   }
         if hay.contains("qwen3_vl")   || hay.contains("qwen3-vl")    { return .qwen3VL  }
         if hay.contains("qwen2_5_vl") || hay.contains("qwen2.5-vl") { return .qwen25VL }
@@ -482,10 +485,10 @@ extension VLMCapabilities {
 
         switch arch {
 
-        case .qwen35:
-            // Qwen 3.5 uses 16×16 patches merged 2×2 (32-pixel token
-            // alignment). Bonsai 27B publishes the same Qwen3VL processor
-            // geometry with half normalization.
+        case .qwen4, .qwen35:
+            // Qwen 4 and Qwen 3.5 use 16×16 patches merged 2×2 (32-pixel token
+            // alignment) with half normalization ([0.5, 0.5, 0.5]). Bonsai 27B
+            // publishes the same Qwen3VL processor geometry.
             return .init(
                 architecture: arch.rawValue,
                 modelDisplayName: modelDisplayName,

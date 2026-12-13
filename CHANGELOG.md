@@ -3,7 +3,541 @@
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and intends to use semantic version tags for source releases.
 
-## [3.5.6] - Build 162
+## [3.9.2] - Build 202 (audit follow-up & regression fixes)
+
+- Catalog & storage: `AssistantModelCatalog.storageDirectoryName` now
+  disambiguates only when distinct repos share a tail (not sibling presets of
+  the same repo), keeping existing 44 GB `Qwen4-35B-A3B NVFP4` downloads
+  intact alongside `NVFP4 Fast`. Added `Hugme06/Qwen4-35B-A3B-NVFP4-GGUF` to
+  the `< 11 GB` RAM download guard.
+- GGUF / MTP runtime safety: made `LlamaCppVLM.invalidateTokenCache()`
+  thread-safe by deferring MTP draft resets to the decode owner thread;
+  trimmed `mtpCtx` after each draft step and checkpoint restore so draft KV
+  cells are never duplicated; bounded speculative rounds by `n_ctx` and
+  `generationLimit` to prevent KV/transcript desync on Continue; checked
+  rejected-draft rollback status; made `ggufFileIsComplete` overflow-safe;
+  guarded GGUF background prewarm on foreground active state and idle Lens.
+- Safety & lifecycle: an iOS background GPU lease now also cancels Lens
+  inference and suspends active voice sessions, and lease expiry stops the
+  leased work before releasing the GPU permit. A newer GGUF load can no longer
+  lose its handle to an older one finishing. When Metal refuses every GPU
+  placement and the model falls back to the CPU, a notice now says replies
+  will be slower. Inline Voice sessions suspend on backgrounding and reset the
+  session timer cleanly on idle.
+- Downloads: a model download of 1 GB or more (including resumed single-file
+  downloads) asks first on cellular or hotspot connections (Wi-Fi only off),
+  queues concurrent prompts, and preserves paused state on cancel. With Wi-Fi
+  only on, adopted transfers that may use cellular (including resumed tasks
+  without `originalRequest`) are parked with resume data. Imports refuse a
+  GGUF whose tensor data runs past the end of the file.
+- Security: `WebPageFetchService` synchronizes `didFinishCollecting` metrics
+  so the DNS-rebinding IP check never races fail-open and cleans up early-exit
+  entries. The Local API's auth lockout evicts its longest-idle sources
+  instead of resetting all of them. The web activity log is excluded from
+  device backups.
+- Output & Answer cards: tightened `AssistantOutputSanitizer.clean` bare-role
+  truncation to avoid cutting prose headings or role lists; fixed a closed-range
+  OOB/delimiter bug in `AnswerComponents.mergingRepeatedArrayKeys`; enabled
+  `.tree` left-right diagrams with Dynamic Type scaling; fixed `ComponentForm`
+  Dark/OLED contrast, placeholder seeding, wrapping, and 44 pt touch targets;
+  aligned Copy/Share Markdown export with rendered cards.
+- Models, Voice, Home & Appearance: fixed `SwipeToDeleteContainer` overlay
+  hit-testing (revealed Delete button is tappable) and ScrollView-cancel
+  gesture lock; added an escapable category-filter bar and single-tap
+  Load/Cancel state in Models; fixed `storageSummary` when free disk is
+  unavailable; deduplicated installed presets and sorted installed-first in
+  Voice pickers; fixed `VoicePickerSheet` double border and `ListeningPickerSheet`
+  padding/selection trait; replaced `actionRow`'s `GeometryReader` with a
+  Dynamic Type-safe 1:2 layout; fixed `WS.bg` dark-trait contrast and live
+  Dark↔OLED switching; kept `VoiceConversationView` OLED backdrop true black;
+  applied `.preferredColorScheme` to sheets; fixed `HomeView` server toggle
+  race/persistence/VoiceOver and model/byte totals; fixed `MarqueeText`
+  Reduce Motion, VoiceOver rest position, and static edge fade; fixed
+  Settings Appearance picker width and double dividers; localized User Guide
+  search.
+- Localization, Accessibility & Tests: translated 177 User Guide/tip/quick-help
+  strings across all 15 languages; repaired and validated
+  `InterfaceStringManifest.json`'s 226 `{{n}}` templates; bumped interactive
+  controls to 44 pt minimum tap targets; tightened `audit_ui_metrics.py` for
+  `.padding` ternaries; excluded the local `ScreenshotTourUITests.swift`
+  harness from the default UI test target; added regression unit tests for
+  `storageDirectoryName`, `moeCacheOverride`, NVFP4 presets, output
+  sanitization, truncated GGUFs, and `AnswerComponents`.
+
+## [3.9.2] - Build 201 (Qwen4-35B-A3B NVFP4 Fast preset, audit fixes)
+
+- New catalog preset **Qwen4-35B-A3B NVFP4 Fast**
+  (`qwen4-35b-a3b-nvfp4-fast-gguf`). The NVFP4 experts are requantized to
+  Q2_K and the Q8_0 trunk is kept: 36,324,098,240 bytes in 6 shards, pinned
+  to `Hugme06/Qwen4-35B-A3B-NVFP4-GGUF@eb38b555`. It installs side by side
+  with the NVFP4 preset, which is unchanged. Validated through llama.cpp on
+  a 4-block slice: mean KLD 0.0092 vs the NVFP4 slice, against 0.436 for a
+  doubled-scale control.
+- Critical memory pressure no longer waits behind an in-flight reply before
+  re-checking headroom and unloading (`DeviceSafetyMonitor.handleCritical`).
+- Reset all data now also removes Lens debug PNGs from Documents. Its
+  confirmation copy now correctly says iCloud conversation copies are
+  deleted (15 languages).
+- `DeviceTierAdvisorTests` now pin the build-197 expert-cache envelope:
+  3/4 of spare Metal, a 4 GiB cap, and a 1e9-byte floor.
+
+## [3.9.2] - Build 200 (Game Mode declaration removed)
+
+- Removed `LSSupportsGameMode` from the app Info.plist: Game Mode cannot
+  activate for this app's category (Apple requires the Games category and
+  rejects non-game apps that enable it), so the key was inert — and it would
+  block future App Store submission. Shipped IPA verified: key absent.
+- No other changes; Expert cache override and all performance behavior
+  identical to builds 198/199.
+
+## [3.9.2] - Build 199 (Qwen4-35B-A3B NVFP4 featured)
+
+- TestFlight build 199 (3.9.2, VALID first try, build UUID
+  `9ce71cff-1a64-462e-8b8d-9cf238fdc1a6`). What's New features the
+  **Qwen4-35B-A3B NVFP4** preset: NVFP4 experts + Q8_0 trunk (44 GB, 6
+  shards), 32k context, thinking + tool calls, ~4.6 GB peak RAM on 12 GB
+  iPhones via SSD-streamed MoE with the hot-expert cache, fully resident
+  on Metal on Mac; paired with the build 198 Expert cache override.
+- Settings promo card now promotes **Vamp Control: Remote Desktop**
+  (apps.apple.com/app/id6762654508) with a new `vamp_app_icon` imageset
+  instead of Token AI. No other code changes vs build 198.
+
+## [3.9.2] - Build 198 (Game Mode, expert-cache override)
+
+- Added `LSSupportsGameMode` to the app Info.plist (iOS 18.6+): Game Mode can
+  now turn on at launch — suppressed background activity and CPU priority
+  while models generate (visible as the status-bar pill).
+- New **Expert cache** setting (Settings → Advanced): Auto / 2 / 3 / 4 GiB
+  manual override for streamed-MoE GGUFs. Auto keeps the 3/4-share formula;
+  a manual size is clamped by the same hard Metal/dirty ceilings
+  (`GGUFLoadPolicy.moeCacheOverride`), so an oversized choice falls back to
+  what fits. Load log now reports `cacheOverride=<n>GiB`.
+- Localization: "Expert cache" translated across the 15-locale catalog via
+  `export_tables`; "{{0}} GiB" unit string identical everywhere.
+
+## [3.9.2] - Build 197 (MoE cache envelope 4 GiB / 3-4 share)
+
+- `moeCacheBudget` envelope raised: floor 1.0 GiB, **3/4** of remaining
+  Metal/dirty headroom (was 2/3), **4 GiB** cap (was 3 GiB). On-device NVFP4
+  round 2 measured 10.29 tok/s with the cache RAM-bound at 2.88 GiB — both
+  bounds had room; the envelope grows for cache-starved tiers (Qwen4-35B-A3B
+  NVFP4 coverage ~14% → up to ~19% of the 19 GB expert pool; IQ1/IQ2/IQ3 also
+  benefit). Jetsam check: gen-end footprint 4.44 GB + extra cache stays >3 GB
+  under the 12 GB-tier ceiling. Merged with the parallel session's
+  `cpuInputEmbeddingBytes` accounting fix; 40/40 focused tests green.
+
+## [3.9.2] - Build 196 (NVFP4 Q8_0 trunk, cache floor fix)
+
+- Re-exported `Qwen4-35B-A3B NVFP4` with a **Q8_0 trunk** (`Hugme06` revision
+  `5199bf8c4228cda730d5dc10a5708c53498ecb23`, 6 shards, 43,873,845,440 B): the
+  BF16 backbone of the first export left `metalBudget − dense` at 1.4975 GB —
+  2.5 MB under the 1.5 GB `moeCacheBudget` floor — so the Metal MoE expert
+  cache silently turned OFF and on-device decode ran at flash-read speed
+  (1.55 tok/s). The Q8_0 backbone (~3 GB, near-lossless) restores the full
+  ~2.8 GiB cache envelope, roughly halves load time, and drops ~2.2 GB from
+  the download. NVFP4 experts and the FP8 PLE table are unchanged (bit-exact).
+- `moeCacheBudget` floor lowered 1.5 → 1.0 GiB so cache-starved MoE models
+  get a partial cache instead of silently running cacheless.
+
+## [3.9.2] - Build 195 (Qwen4 NVFP4 tier, Mac streaming fit)
+
+- Added the `Qwen4-35B-A3B NVFP4` preset (`Hugme06/Qwen4-35B-A3B-NVFP4-GGUF`,
+  7 shards, 46 GB): self-hosted GGUF of RadixArk's Model Optimizer checkpoint —
+  routed experts NVFP4 W4A4 with FP8-E4M3 block scales and per-expert
+  `.scale`/`.input_scale` tensors, the FP8 PLE n-gram table, BF16 trunk, 12 GB+
+  iPhone SSD-streamed residency (~4.6 GB peak).
+- Added the `Qwen4-35B-A3B IQ2` (UD-IQ2_XXS, 23.4 GB) and `Qwen4-35B-A3B IQ3`
+  (UD-IQ3_XXS, 28.7 GB) Unsloth presets alongside the shipped IQ1_S preset
+  (same repo tail storage layout, unchanged installed directories), and the
+  official `Qwen4-35B-A3B Q8_0` (ggml-org, 49 GB) Mac-only preset.
+- `MemoryAdvisor.fit(forFootprint:)` on Mac hosts now returns `.tight` instead
+  of `.over` for footprints above the process ceiling: macOnly GGUFs stream
+  through mmap-backed lazy loading, so resident-RAM overflow is a paging cost,
+  not a hard failure (the oversized Qwen4 Mac tiers were previously invisible
+  and blocked on every Mac). iOS keeps the hard Jetsam gate. Regression test:
+  `MemoryAdvisorFitProbeTests` (platform-gated).
+- Localization catalog regenerated through `audit_localizations.export_tables`
+  for the new NVFP4 subtitle (technical spec string, identical across locales).
+
+## [3.9.2] - Build 193 (voice polish)
+
+- Voice model picker (quick menu and sheet) lists downloaded, usable models
+  first — the not-installed presets follow instead of leading.
+- The large-model hint on Voice is a bordered surface card with an icon
+  tile and a real bordered Change button; the voice dock controls
+  (end / mute / interrupt / listening) use the app's monochrome
+  surface-circle + hairline-border language instead of tinted blobs.
+- New **Reasoning** toggle in the Voice status row (`voiceReasoningEnabled`,
+  off by default). The native-audio generate path never forced
+  no-thinking — only the text path did — so thinking-capable audio models
+  leaked reasoning into the transcript and the pre-speech wait; the
+  toggle now gates both paths, and chain-of-thought is still never read
+  aloud.
+- The Home dashboard fills the viewport: spare space spreads between
+  cards (capped flexible gaps) and splits above/below the block instead
+  of pooling under the last card while the header hugged the status bar.
+- Interface catalog completeness: 54 new strings translated across all 15
+  languages; version metadata (CITATION.cff / codemeta.json / SBOM) synced
+  to 3.9.2.
+
+## [3.9.2] - Build 192 (swipe-to-delete fix)
+
+- Models tab swipe now behaves under every gesture: the drag in
+  `SwipeToDeleteContainer` locks direction once per touch (horizontal
+  motion slides the row, vertical yields to the parent ScrollView), so a
+  diagonal swipe can no longer leave the card motionless. The end-of-drag
+  check no longer fires a full-swipe delete for a drag the card never
+  visually performed, and the 180 pt auto-delete trigger is gone — a
+  strong flick latches the row open instead. Deletion now happens only by
+  tapping the revealed Delete button, which still presents the
+  confirmation alert.
+
+## [3.9.2] - Build 191 (appearance + fixes)
+
+- Appearance system parity with Token AI: a **System** option (new-install
+  default) that follows the OS light/dark setting via an optional
+  `resolvedColorScheme`, a system-aware root theme modifier
+  (`appearanceTheme()`), and Settings → Appearance gaining the System segment.
+- OLED retune: true-black page with dark-mode surface elevations
+  (0.12/0.16/0.20, 15%/25% hairlines) so cards read as cards on OLED panels —
+  Token AI `ODPageBackground` model; WCAG verified (ink 14.1:1, ink2 8.0:1,
+  semantics 5.1–8.0:1 on cards).
+- The redesigned Voice/Models/Home screens follow the chosen appearance
+  (`WS.bg`: #F5F5F7 light canvas / #131313 dark page / true-black OLED;
+  `VoiceConversationView` stops pinning dark inline).
+- Swipe-to-delete fixed: `SwipeToDeleteContainer` uses `simultaneousGesture`
+  so the hand-rolled drag fires for touches that begin on the card's
+  full-width header button; taps and vertical scrolling unaffected.
+## [3.9.2] - Build 190
+
+- Workspace redesign of the Voice, Models and Home surfaces
+  (`WorkspaceKit.swift` + rewritten `VoiceLibraryView.swift`,
+  `ModelsManagerView.swift`, `HomeView.swift`, restyled
+  `GettingStartedCard`): formal monochrome language — white cards,
+  near-black ink, hairline borders, semantic Dark Mode mapping — with
+  shared components (ModelStatusBar, IconButton, Primary/Secondary/Mini
+  buttons, InsetList, SectionLabel, Segmented, StorageBar, SpecCard,
+  TalkControl, Dynamic-Type scaled type).
+- Voice tab: talk-first screen driving `VoiceConversationService`
+  inline (animated rings from the live mic/playback level, session
+  timer), model status bar with Ready/Loading %, settings inset list
+  (voice picker with search, engine picker, listening provider picker).
+- Models tab: Installed/Catalog segmented control, real storage bar,
+  per-model spec cards (PARAMS/QUANT/SIZE/CONTEXT) with Loaded/Load/Get
+  controls, loaded-first ordering, swipe-to-delete, conditional
+  downloads bar, overflow menu (downloads/storage/guided/help/Edge).
+- Home tab: shortcut row (Lens/Voice tiles + full-width Local API
+  Server row with inline ink-tinted start/stop toggle bound to
+  `LocalAPIManager`, live "Running on <ip>:<port>" subtitle) and a slim
+  "Private by design" capsule bar with real model/storage counts.
+- `scripts/audit_ui_metrics.py` skips `WorkspaceKit.swift` (the new
+  design-system scale file, like `AppDesignSystem.swift`).
+## [3.9.1] - Build 189
+
+- Enabled Qwen4's embedded MTP speculative draft head in `LlamaCppBridge.swift`
+  (depth 1 — fastest on Apple Metal per llama.cpp `#33832`): a one-layer
+  `LLAMA_CONTEXT_TYPE_MTP` context drafts the next token from the target's
+  unmasked `h_nextn` state rows and verification decodes `[pending, draft]` in
+  one target pass; a rejected draft rolls back with one recurrent-snapshot trim
+  (`n_rs_seq = 1`). Prefill/pre-warm chunk catch-ups keep the drafter aligned,
+  hybrid DeltaNet checkpoints now carry the draft state, and any draft failure
+  (creation, warmup, mid-run misalignment) silently reverts to standard decoding.
+- Raised the Metal MoE expert cache cap to `3 GiB` (`2/3` of headroom, with
+  `2 GiB → 1 GiB → 0` step-down) plus a dedicated `192 MiB` MTP-layer cache
+  (`GGUFLoadPolicy.mtpMoECacheBudget`); the trunk cache now excludes the MTP layer.
+- Switched MoE-streaming text contexts to a `q4_0` K/V cache with Flash
+  Attention (`GGUFLoadPolicy.prefersQ4KV`) — half the `q8_0` footprint with
+  negligible quality loss — with automatic `q4 → q8 → f16` fallback.
+
+## [3.9.1] - Build 187
+
+- Updated the default app icon (`AppIcon-1024.png`), Settings icon preview (`AppIconPreview-256.png`), and in-app brand logo (`app_logo_small.png`) to the new full-bleed **Porcelain Minimal** variation, keeping the exact sculpted eye design and high-contrast striated iris without the heavy outer bezel.
+
+## [3.9.1] - Build 187
+
+- Raised the bounded Metal MoE LRU expert cache cap (`GGUFLoadPolicy.moeCacheBudget`)
+  from `1.5 GiB` (`1/3` of headroom) to **`2.0 GiB`** (`1/2` of headroom) with
+  gentle `2 GiB → 1 GiB → 0` load-time fallback in `LlamaCppBridge.swift`, keeping
+  ~25% of routed experts resident on Metal on 12 GB+ iPhones running Qwen4-35B-A3B.
+
+## [3.9.1] - Build 186
+
+- Fixed `ConversationTitler` wiping the active GGUF KV/DeltaNet cache right after
+  Turn 1 (which previously forced Turn 2 to re-prefill from token 0, costing ~7.5 s
+  on Qwen4): GGUF chats now use an instant local heuristic title while keeping 100%
+  of the conversation prefix cache warm.
+- Compacted `ToolRunner.systemPromptAddendum` (~400–500 fewer boilerplate tokens
+  with all 12 tools, parameter schemas, and safety rules intact), shrinking the
+  Turn-1 static system prompt so background pre-warm finishes sooner.
+- Raised GGUF prefill `n_batch`/`n_ubatch` to `1024` for high-headroom MoE-streaming
+  iPhones (≥ 2.5 GB available, with automatic `1024 → 512` step-down on retry),
+  halving flash-expert sweep count so system pre-warm finishes in a single chunk.
+
+## [3.9.1] - Build 185
+
+- Upgraded bundled `llama.cpp` to `88405c1af` (rebased `Patches/llama.cpp-ptq1_0.patch`)
+  bringing iOS `F_NOCACHE` direct I/O for the MoE expert cache (`#34038`, ~2.7–2.8×
+  faster cold flash-streamed prefill and up to 2.6× faster decode on Qwen4),
+  direct depthwise Metal PLE convolution (`#34164`), in-graph MoE cache lookup/fill
+  (`#33963`), and sparse Flash Attention scratch savings (`#33978`).
+- Added `Patches/llama.cpp-qwen4-apple-perf.patch` bundling zero-blit unified-memory
+  Metal copies (`#34165`), grouped Metal `mul_mat_id` at 128+ token-expert pairs
+  (`#34110`), deferred Qwen4 lazy PLE gather (`#34015`), skipping unused MTP layers
+  in the default MoE cache (`#34216`), and macOS/Catalyst `F_NOCACHE` direct I/O
+  (`#34226`).
+- Aligned GGUF text prefill chunks with the full load-time `n_ubatch` (`512` on iOS,
+  `1024` on Mac Catalyst; compact recurrent Gemma keeps `64`) and split decode vs.
+  performance-core batch thread counts (`n_threads` / `n_threads_batch`).
+- Added cooperative background system-prompt pre-warming after GGUF `.ready`
+  (preserving completed chunks on early user sends) and bounded
+  `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` state checkpoints so hybrid recurrent models
+  (Qwen4 DeltaNet) reuse prior prefix/turns on follow-ups instead of clearing from
+  token 0.
+
+## [3.9] - Build 183
+
+- The card slash-command directive now embeds a complete worked example
+  (a full diagram/chart/table/… JSON block) right on the user turn — small
+  on-device models copy a pattern placed next to their generation point far
+  more reliably than they follow rules summarized in the system prompt,
+  which is why Nemotron 2B kept writing single-node diagrams from rules
+  alone.
+- Degenerate diagrams render instead of falling back to raw text: a single
+  node with no edges draws as a lone-box card (zero nodes stays unparsable).
+
+## [3.9] - Build 182
+
+- Card parsing tolerates the small-model type spellings: flow/flowchart/
+  mindmap/workflow → diagram, graph/barchart/plot/histogram → chart,
+  tip/warning/alert/callout → note (warning tone inferred from the type),
+  progress/percentage/gauge → meter, todo/tasks → checklist, howto/
+  tutorial/recipe → steps, schedule/events → timeline, vs/comparison →
+  compare, fact/keyvalue → facts, stat/metrics → stats, choice/question →
+  choices, option/suggestions → options, input/survey → form,
+  spreadsheet/grid → table.
+- Diagrams missing declared nodes are repaired: each edge endpoint that was
+  never defined is materialized as a plain box before filtering, so the
+  observed one-node-plus-phantom-edge reply renders as a real two-node
+  card instead of raw text.
+- The reply sanitizer cuts at leaked chat-template role boundaries (a bare
+  "user"/"assistant"/"system" line followed by the model answering its own
+  turn), fence-aware so code blocks containing those words survive.
+- The repeated-array-key repair pass is now depth-aware: only top-level
+  keys merge, so compare's left/right "points" (and any nested array) can
+  no longer be corrupted by the merge.
+- The on-device card instructions ask for at least 3 named nodes.
+
+## [3.9] - Build 181
+
+- IDE-style slash popup in the Assistant composer: typing "/" pops up a
+  Commands strip above the input with all card commands plus /mac as glass
+  capsules (accent glyph + monospace command, one-line purpose caption). It
+  filters as the command is typed, steps aside once a space starts the
+  prompt, and tapping inserts the command with a trailing space while
+  keeping the keyboard up. Works on the Catalyst Mac composer too.
+
+## [3.9] - Build 180
+
+- Card rendering is robust to the small-model quirks observed on Nemotron
+  3.5 Bolt 2B: a ```json-tagged block whose content parses as a component
+  now renders as a card (JSON Mode replies still keep their code block);
+  repeated top-level array keys ("nodes":[…] … "nodes":[…]) are merged into
+  one array by a fence- and string-aware repair pass, so the release-pipeline
+  diagram the model wrote arrives complete; bar charts accept a single
+  point; and stray chat-control tokens are stripped before rendering.
+
+## [3.9] - Build 179
+
+- Card slash commands in the Assistant: /diagram /flowchart /mindmap /graph
+  /chart /table /timeline /checklist /compare /steps force a card reply with
+  a hard directive on the model-visible turn ("answer with the block, never
+  refuse, never describe in words"), while the displayed text stays
+  untouched. Documented in the Quick Guide and User Guide.
+- Bare component JSON now renders: small models that skip the ```cards fence
+  (observed on Nemotron 3.5 Bolt 2B) get their JSON wrapped by a fence-aware
+  pass that leaves existing fences, JSON Mode, and tool markup untouched.
+- Stray chat-control tokens (<|im_end|> and family) no longer leak into
+  rendered replies; thinking-block markers are preserved for the parser.
+- Bar charts accept a single point; line charts still require two.
+
+## [3.9] - Build 178
+
+- Fixed the on-device card refusal reported on build 177: small models read
+  "draw a graph" as image generation and answered "I cannot draw a graph
+  directly". The keyword-gated card instructions now open by explicitly
+  teaching the model that it CAN draw — drawing means writing a `cards` JSON
+  block, not generating an image or calling a tool — and that a request for a
+  card must be answered with the block instead of a refusal or a prose
+  description.
+
+## [3.9] - Build 177
+
+- Answer cards in the Assistant: the model can now draw part of a reply as a
+  native card instead of plain text. Ask with a card keyword — table, chart,
+  graph, diagram, flowchart, checklist, timeline, compare, pros/cons
+  (Turkish: tablo, grafik, diyagram, akis, karsilastirma) — and the reply
+  renders natively: tables, Swift Charts bar/line charts, node-and-edge
+  diagrams (flow/tree with decision and terminal shapes), tickable
+  checklists (ticks persist per conversation), tappable choices/options,
+  and fill-in forms whose answers return as the next user message. The
+  grammar is keyword-gated per turn so an on-device context window is only
+  spent when the request names a card; Private Cloud turns opt in via
+  Settings; JSON Mode and Core AI are unaffected. Copy/Share on a card
+  reply exports clean Markdown; a plain Markdown table the model writes is
+  converted to a card automatically. The Assistant Quick Guide and the
+  User Guide document the keywords.
+- Fixed the fit badge: a model that actually fits the device no longer
+  shows a bogus "tight fit" (Nanbeige was missing from the recognized
+  LLM families, which routed every Nanbeige repo through the
+  unknown-architecture warning regardless of RAM). Non-memory marginals
+  now say "may not load" instead of borrowing the "tight fit" copy.
+- Design polish: the light-theme warning color is now a clear burnt
+  orange instead of muddy brown (contrast 4.9:1); download progress, the
+  Active downloads header, and GGUF chips use the neutral accent; the
+  "won't run on this iPhone" banner uses the app's chip construction
+  (faint tinted fill + hairline border).
+
+## [3.8] - Build 175
+
+- Added a native per-turn reasoning switch (`lightbulb` / `lightbulb.fill`)
+  to the Assistant composer for models whose chat template or catalog entry
+  supports switching thinking on and off (Qwen 4, MiniCPM5-15B-A2.5B, LFM3,
+  Qwen 3/3.5 thinking models), with scoped settings observation and full
+  15-language accessibility labels.
+
+- Updated `llama.cpp` to `b13032` (`845648f8a`) with native Qwen 4 (`qwen4exp`)
+  support, `LLAMA_LAZY_MODE_ON` lazy PLE streaming, `llama_moe_cache`, and
+  rebased `Patches/llama.cpp-ptq1_0.patch` (preserving LFM3-Omni and Ternary
+  Bonsai 2.5 27B).
+- Added `Qwen4-35B-A3B IQ1` (`unsloth/Qwen4-35B-A3B-GGUF`, UD-IQ1_S, 21.3 GB)
+  with automatic SSD-streamed MoE experts and bounded `moe_cache_size` for
+  12 GB+ iPhones and Apple silicon Macs, alongside `Qwen4-35B-A3B` Q4_K_M
+  (`ggml-org/Qwen4-35B-A3B-GGUF`, Mac only) in collision-free storage folders.
+- Added `MiniCPM5-15B-A2.5B` (`openbmb/MiniCPM5-15B-A2.5B-GGUF`, Q4_K_M,
+  8.49 GB, Apache-2.0) running natively on `llama.cpp b13032` (`minicpm5_moe`)
+  with automatic SSD-streamed MoE experts on 12 GB+ iPhones, full Metal
+  residency on Apple silicon Macs, dedicated `minicpm5` ChatML/thinking/tool
+  template handling, and MLX compatibility gating.
+- Added separate **Import folder** and **Import file** actions in Models and
+  the model picker using security-scoped (`asCopy: false`) pickers so iOS Files
+  allows selecting model folders directly without duplicate copies, and
+  reconciled empty weightless registry directories on launch.
+- Hardened Hugging Face background downloads against corrupt/expired `URLSession`
+  resume data and 1-hour Xet-bridge signed redirect expiration (`NSCocoaErrorDomain`
+  259/3840 and HTTP 401/403/416 automatic fresh fallback), preserved pinned
+  revisions/allowlists across registry reconciliation, and fixed iCloud backup
+  exclusion on wrapped-folder imports.
+- Hardened pre-release safety & compliance: fixed `MemoryAdvisor` 0-byte headroom
+  handling, staged GGUF fallback on `contextInitFailed`, Qwen 4 `<think>` JSON
+  tool-call guards, `AssistantModelSettingsView` reload persistence, bundled
+  OpenMono SIL OFL 1.1 text in `ThirdPartyLicenses.txt`, gated unentitled
+  CarPlay linkage, and purged stray FastVLM tokenizer/processor files from `.app`.
+- Added Mac Catalyst sandbox entitlements for Calendar/Reminders assistant tools
+  (`com.apple.security.personal-information.calendars`) and persistent
+  app-scoped security-scoped bookmarks
+  (`com.apple.security.files.bookmarks.app-scope`).
+- Enabled at-rest file Data Protection
+  (`NSFileProtectionCompleteUntilFirstUserAuthentication`) on iOS and a
+  Debug-only `increased-debugging-memory-limit` entitlements configuration with
+  Release preflight guards.
+- Added iOS 26+ Background GPU continuation (`BGContinuedProcessingTask` with
+  `.gpu` resource) for user-initiated assistant and image generation runs.
+
+## [3.6.3] - Build 168
+
+- Bundled the OpenMono monospace family (v1.001, Regular/Medium/SemiBold/Bold,
+  [anomalyco/openmono](https://github.com/anomalyco/openmono)) and switched the
+  shared `mono()` typography helper from the system monospaced design to the
+  bundled faces, with automatic fallback if registration fails. All technical
+  and data surfaces (model metadata, status labels, attributions) now render
+  in OpenMono; display and body typography is unchanged.
+- OpenMono is credited in Settings → Legal → Attributions under a new
+  "Typography" section (SIL Open Font License 1.1, source and license links),
+  and the full OFL text ships in the bundled license document and in
+  `LICENSES/OpenMono-SIL-OFL-1.1.txt`. Also recorded in
+  `THIRD_PARTY_NOTICES.md`, `REUSE.toml`, and the site stylesheet header.
+- The marketing site now loads OpenMono as a webfont for its existing
+  mono-for-data surfaces (labels, feature-matrix table, signals, build card);
+  the previous `SF Mono` / `Roboto Mono` fallback stacks remain in place as
+  fallbacks. Stylesheet moved to `styles-3.6.3-mono.css`.
+
+## [3.6.2] - Build 167
+
+- Hardened memory-pressure and Jetsam safety: zero available process memory on
+  physical iOS no longer falls back to the entitlement ceiling estimate, and
+  critical-pressure shedding awaits GPU cache reclamation before re-measuring.
+- Fixed concurrency races and continuation leaks across Core AI foreground
+  downloads, `AudioTranscriptionService`, `LensInferenceLoop`, `WhisperRuntime`,
+  `LlamaCppVLM` token prefix caching, and `ConversationStore` persistence/wipe.
+- Hardened `LlamaCppBridge` C interop (safe `INT32` GGUF array reads, dynamic
+  `llama_token_to_piece` buffers, EXIF image orientation normalization, context
+  bounds checks) and closed GGUF/FastVLM/ImageGen/Voice residency & lifecycle
+  gaps.
+- Hardened Mac Bridge, Local API, and Web safety: stop `BridgeManager` on app
+  backgrounding, cap concurrent connections and pre-auth buffers on
+  `BridgeServer`, enforce TLS 1.2+ and opt-in P2P, restrict QR pairing to LAN
+  hosts with non-trapping port parsing, hash Keychain pairing account keys,
+  fix `/m` command boundary matching, expand `WebContentSanitizer` and private
+  context taint checks before outbound web search, and add `1C8F.1` App Group
+  `UserDefaults` declarations to both privacy manifests.
+- Migrated conversation history from `Documents/` to private
+  `Application Support/Conversations/` (with automatic one-time migration) and
+  persisted tool-call replay payloads and image thumbnails.
+- Fixed SwiftUI, accessibility, and Mac Catalyst defects: `KCollapsibleSection`
+  nested `Button` VoiceOver issue, Voice Orb tap-to-resume on `.paused`/`.failed`,
+  nested `NavigationStack`/`ScrollView` in Settings, `VoiceSettingsView`
+  per-model override refresh, Reduce Motion gating, Mac Catalyst composer focus
+  and IME handling, and disabled `ENABLE_TESTABILITY` in Release builds.
+
+## [3.6.1] - Build 166
+
+- LFM3 GGUFs get a context window sized to free memory, up to the device cap
+  (16K on 12 GB iPhones), instead of staying at 4K. Their header lists KV
+  heads per layer with none in the first layer, which the sizing read as
+  "unknown"; it now reads the per-layer list from the GGUF header.
+- The repetition-penalty setting now reaches GGUF chats. It was passed with a
+  look-back of -1, which llama.cpp treats as off, so a model that started
+  repeating itself ran to the token limit. The look-back is 64 tokens.
+- A long prompt that fits a GGUF's context window is no longer cut. Cutting
+  started at half the window and removed the start of the system prompt; it
+  now starts only when the reply would get less than an eighth of the window.
+- A request to build a page or write code no longer triggers a web search
+  because its description mentions weather, prices or "current" values; the
+  search ran and the reply summarized the page it found. A `file_read` call
+  for such a request is skipped too, instead of showing a file picker.
+- The automatic chat title reads the first 600 characters of the first
+  message instead of all of it (18 s on a 27B model for a long prompt).
+- A GGUF that runs fully on Metal sizes its context window inside the GPU
+  budget, and a warm-up decode proves the placement: if Metal refuses, the
+  load drops to the 4K window and then to the CPU instead of reporting ready
+  and failing every reply.
+- GGUF text chats run on the CPU in the iOS Simulator, where the Metal driver
+  trapped during 8-bit KV cache setup.
+
+## [3.6] - Build 164
+
+- A long first reply in a new chat no longer leaves the screen blank for a few
+  seconds when it finishes. The chat re-scrolls as soon as the reply's final
+  layout is in, instead of waiting for the background title generation.
+- Includes everything in 3.5.6 below (TestFlight only).
+
+## [3.5.6] - Build 163
+
+- Ternary Bonsai 2.5 27B runs on 12 GB iPhones as well as Mac. The preset now
+  downloads the 6.0 GB `PTQ1_0` GGUF instead of the 7.7 GB `Q2_0` file (same
+  ternary weights). `Patches/llama.cpp-ptq1_0.patch` adds the PTQ1_0 type and
+  PrismML's Metal kernels to llama.cpp; `scripts/build_native_frameworks.sh`
+  applies it, so rebuild `llama.xcframework`. A Mac that already has the Q2_0
+  file needs the new download.
+- A GGUF that fits 0.85 × the GPU working set now runs every layer on Metal
+  straight from the memory-mapped file, on iPhone too; the 12-layer cap applies
+  only to larger files. Devices below that budget (under 12 GB RAM) refuse the
+  Bonsai 2.5 download up front.
+- An imported GGUF whose file name lacks "gguf" (for example
+  `LFM3-1.7B-Uncensored-AD-Q6_K`) no longer fails at app launch with a
+  `config.json` error: the saved selection was resolved before the import was
+  listed and went to the MLX loader. The runtime now comes from the folder's
+  contents.
 
 - Assistant restores its runtime-status row while editing an empty conversation,
   keeping model setup reachable after the empty-state controls disappear.

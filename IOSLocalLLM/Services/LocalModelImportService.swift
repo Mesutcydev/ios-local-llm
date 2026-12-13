@@ -45,8 +45,24 @@ final class LocalModelImportService: ObservableObject {
         // "Llama-3.2-1B-Instruct" would otherwise become "Llama-3".
         var isDir: ObjCBool = false
         FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-        let cleaned = (isDir.boolValue ? url : url.deletingPathExtension()).lastPathComponent
+        let rawName = (isDir.boolValue ? url : url.deletingPathExtension()).lastPathComponent
+        let sanitized = rawName
             .replacingOccurrences(of: " ", with: "-")
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
+            .replacingOccurrences(of: "..", with: "-")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".-"))
+        let cleaned = sanitized.isEmpty ? "model" : sanitized
+
+        // Reject a single split-GGUF shard up front before copying multi-GB bytes.
+        if !isDir.boolValue,
+           let splitShard = LocalModelFileValidator.ggufSplitInfo(for: url.lastPathComponent) {
+            throw NSError(domain: "LocalImport", code: -2, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "“\(cleaned)” is shard \(splitShard.shardIndex) of \(splitShard.shardCount) in a split GGUF. Place all \(splitShard.shardCount) shards in one folder and import the folder."
+            ])
+        }
+
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let hfModelsRoot = docs.appendingPathComponent("HFModels", isDirectory: true)
 
@@ -60,6 +76,11 @@ final class LocalModelImportService: ObservableObject {
             folderName = "local_\(cleaned)-\(suffix)"
             dest = hfModelsRoot.appendingPathComponent(folderName)
             suffix += 1
+        }
+        guard ModelStoragePaths.isInside(root: hfModelsRoot, dest) else {
+            throw NSError(domain: "LocalImport", code: -4, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid model folder name."
+            ])
         }
 
         // The document picker (asCopy) has already written its own copy into
@@ -133,15 +154,17 @@ final class LocalModelImportService: ObservableObject {
             }.value
         }
 
-        // Imported weights are user-restorable from their original source —
-        // keep them out of iCloud backups like every downloaded model.
-        FileManager.excludeFromBackup(dest)
-
         // Users often share a model as a folder that contains the actual
         // model directory one level down (e.g. AirDrop / zip re-wrapping adds
         // an enclosing folder). Hoist the real model root up so config.json /
         // the GGUF pair sit where the loader and the readiness check expect.
         normalizeModelLayout(at: dest)
+
+        // Imported weights are user-restorable from their original source —
+        // keep them out of iCloud backups like every downloaded model. Apply
+        // AFTER `normalizeModelLayout` because hoisting replaces `dest`'s inode.
+        FileManager.excludeFromBackup(hfModelsRoot)
+        FileManager.excludeFromBackup(dest)
 
         let repoID = "local/\(folderName)"
 
@@ -165,10 +188,28 @@ final class LocalModelImportService: ObservableObject {
         // `isReady`). Roll back the copied bytes so a half-recognized folder
         // doesn't linger as dead weight.
         guard downloader.state == .ready else {
+            let splitShard = LocalModelFileValidator.ggufSplitInfo(for: url.lastPathComponent)
             try? FileManager.default.removeItem(at: dest)
+            let message: String
+            if let splitShard {
+                message = "“\(cleaned)” is shard \(splitShard.shardIndex) of \(splitShard.shardCount) in a split GGUF. Place all \(splitShard.shardCount) shards in one folder and import the folder."
+            } else {
+                message = "Couldn't find a usable model in “\(cleaned)”. Import an MLX folder containing config.json plus .safetensors weights, a standalone text .gguf, a folder with all split .gguf shards, or a vision GGUF paired with its mmproj-*.gguf file."
+            }
             throw NSError(domain: "LocalImport", code: -2, userInfo: [
-                NSLocalizedDescriptionKey:
-                    "Couldn't find a usable model in “\(cleaned)”. Import an MLX folder containing config.json plus .safetensors weights, a standalone text .gguf, or a vision GGUF paired with its mmproj-*.gguf file."
+                NSLocalizedDescriptionKey: message
+            ])
+        }
+
+        // The ready check reads only each GGUF's magic bytes, so a shard cut
+        // off mid-copy would pass and fail later at load. Compare every GGUF's
+        // tensor table against its real length.
+        let ggufFiles = ((try? FileManager.default.contentsOfDirectory(at: dest, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension.lowercased() == "gguf" }
+        if let truncated = ggufFiles.first(where: { !LlamaCppVLM.ggufFileIsComplete($0) }) {
+            try? FileManager.default.removeItem(at: dest)
+            throw NSError(domain: "LocalImport", code: -3, userInfo: [
+                NSLocalizedDescriptionKey: "“\(truncated.lastPathComponent)” is incomplete: the file ends before its model data does. Copy it again and re-import."
             ])
         }
 
@@ -283,15 +324,30 @@ final class LocalModelImportService: ObservableObject {
 // MARK: - DocumentPickerWrapper
 // SwiftUI bridge around UIDocumentPickerViewController.
 
+/// Distinguishes folder imports (split GGUFs, MLX directories, GGUF + mmproj
+/// pairs) from single-file imports (`.gguf`). iOS only enables folder selection
+/// ("Open") when `forOpeningContentTypes` is `[.folder]` with `asCopy: false`.
+enum LocalModelImportMode: String, Identifiable {
+    case folder
+    case file
+    var id: String { rawValue }
+}
+
 struct LocalModelDocumentPicker: UIViewControllerRepresentable {
 
+    var mode: LocalModelImportMode = .folder
     let onPick: (URL) -> Void
     let onCancel: () -> Void
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let types: [UTType] = mode == .folder ? [.folder] : [.item]
+        // `asCopy: false` is required by UIKit to pick folders and also avoids
+        // forcing a multi-GB copy into `tmp` before our disk-space preflight.
+        // `LocalModelImportService.importModel(from:)` holds the security-scoped
+        // access across the entire off-main copy.
         let picker = UIDocumentPickerViewController(
-            forOpeningContentTypes: LocalModelImportService.acceptedTypes,
-            asCopy: true
+            forOpeningContentTypes: types,
+            asCopy: false
         )
         picker.allowsMultipleSelection = false
         picker.shouldShowFileExtensions = true

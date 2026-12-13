@@ -93,10 +93,13 @@ final class Diagnostics: @unchecked Sendable {
 
     func log(_ message: String, level: DiagLevel = .info, category: String = "app") {
         guard level >= minimumLevel else { return }
-        let entry = DiagEntry(timestamp: Date(), level: level, category: category, message: message)
+        // Redact accidental emails, tokens, or PII before logging to unified
+        // logs, in-memory ring, or diagnostics.log.
+        let safeMessage = PIIRedactor.redact(message)
+        let entry = DiagEntry(timestamp: Date(), level: level, category: category, message: safeMessage)
 
-        // os.Logger (Console / Xcode).
-        logger(for: category).log(level: level.osType, "\(message, privacy: .public)")
+        // os.Logger (Console / Xcode) — keep dynamic strings private by default.
+        logger(for: category).log(level: level.osType, "\(safeMessage, privacy: .private)")
 
         // In-memory ring.
         lock.lock()
@@ -139,6 +142,8 @@ final class Diagnostics: @unchecked Sendable {
         lock.lock(); ring.removeAll(); lock.unlock()
         diskQueue.async {
             try? FileManager.default.removeItem(at: Self.logFileURL)
+            let rotatedURL = Self.directory.appendingPathComponent("diagnostics.1.log")
+            try? FileManager.default.removeItem(at: rotatedURL)
         }
     }
 

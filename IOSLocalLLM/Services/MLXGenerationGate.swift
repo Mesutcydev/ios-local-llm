@@ -63,15 +63,54 @@ actor MLXGenerationGate {
     /// which MLX surfaces as an uncatchable C++ `std::runtime_error` from a
     /// Metal completion handler. We flip this to `false` on `willResignActive`
     /// (which fires BEFORE the OS revokes GPU access) and refuse all new
-    /// submissions while it's `false`. Initialized from the current app
-    /// state at construction so the gate behaves correctly if the very first
-    /// caller arrives before the notification observers have fired.
+    /// submissions while it's `false`, UNLESS an iOS 26+ `BGContinuedProcessingTask`
+    /// (`.gpu`) lease is actively held in `backgroundGPULeaseIDs`.
     private var isForegrounded: Bool = true
+
+    /// Active iOS 26+ `BGContinuedProcessingTask` (`.gpu`) lease tokens.
+    /// While non-empty, iOS permits Metal command-buffer submissions from the
+    /// background for the duration of the granted task.
+    private var backgroundGPULeaseIDs: Set<UUID> = []
+
+    /// True whenever Metal submissions are currently permitted by the OS.
+    var canSubmitGPUWork: Bool { isForegrounded || !backgroundGPULeaseIDs.isEmpty }
+
+    /// True when at least one background GPU continuation lease is active.
+    var hasBackgroundGPULease: Bool { !backgroundGPULeaseIDs.isEmpty }
 
     private init() {
         Task { [weak self] in
             await self?.bootstrapForegroundState()
             await self?.installSystemObservers()
+        }
+    }
+
+    /// Creates an isolated gate instance without system notification observers
+    /// (used by unit tests).
+    init(testingForegrounded: Bool) {
+        self.isForegrounded = testingForegrounded
+    }
+
+    /// Grants permission to continue GPU submissions while backgrounded for
+    /// the lifetime of an active `BGContinuedProcessingTask` (`.gpu`) lease.
+    func acquireBackgroundGPULease(_ id: UUID) {
+        backgroundGPULeaseIDs.insert(id)
+    }
+
+    /// Releases a background GPU lease. If no other lease remains and the app
+    /// is backgrounded, drains any remaining queued work and flushes MLX cache.
+    func releaseBackgroundGPULease(_ id: UUID, drainIfBackgrounded: Bool = true) {
+        backgroundGPULeaseIDs.remove(id)
+        if drainIfBackgrounded && !isForegrounded && backgroundGPULeaseIDs.isEmpty {
+            cancelAll()
+        }
+    }
+
+    /// Test hook to simulate foreground/background transitions deterministically.
+    func setForegroundStateForTesting(_ foreground: Bool) {
+        isForegrounded = foreground
+        if !foreground && backgroundGPULeaseIDs.isEmpty {
+            cancelAll()
         }
     }
 
@@ -87,12 +126,13 @@ actor MLXGenerationGate {
     func run<T: Sendable>(
         _ body: @Sendable @escaping () async throws -> T
     ) async throws -> T {
-        // Pre-flight background guard. The notification observer flips this
-        // false on willResignActive, which is the earliest cross-app signal
-        // that the OS is about to revoke GPU access. Refusing here is the
-        // ONLY reliable place — by the time the body actually executes, it
-        // may have already submitted a Metal command buffer.
-        if !isForegrounded { throw Cancelled() }
+        // Pre-flight background guard. The notification observer flips
+        // `isForegrounded` false on willResignActive, which is the earliest
+        // cross-app signal that the OS is about to revoke GPU access. Unless
+        // an iOS 26+ `BGContinuedProcessingTask` (`.gpu`) lease is actively
+        // held, refusing here is the ONLY reliable place — by the time the
+        // body executes, it may have already submitted a Metal command buffer.
+        if !canSubmitGPUWork { throw Cancelled() }
         let previous = tail
         let enqueuedAt = generation
         let task = Task<T, Error> { [weak self] in
@@ -100,14 +140,14 @@ actor MLXGenerationGate {
             // Cancellation guard: bail before touching the GPU if either
             //   (a) the caller's outer Task was cancelled while we waited,
             //   (b) cancelAll() bumped the generation token, or
-            //   (c) the app backgrounded while we were queued.
+            //   (c) the app backgrounded without an active GPU lease while queued.
             // Without this we'd still run stale work the user wanted dropped,
             // which on a memory-warning path is the exact thing that crashes.
             if Task.isCancelled { throw Cancelled() }
             if let current = await self?.generation, current != enqueuedAt {
                 throw Cancelled()
             }
-            if let fg = await self?.isForegrounded, !fg { throw Cancelled() }
+            if let permitted = await self?.canSubmitGPUWork, !permitted { throw Cancelled() }
             return try await body()
         }
         tail = Task { _ = try? await task.value }
@@ -189,16 +229,14 @@ actor MLXGenerationGate {
                 await self?.markBackgrounded()
             }
         }
-        // Backgrounding → drop queued work AND ensure the latch is down.
-        // iOS suspends GPU access for background apps; an inference fired
-        // right as we suspend can leave a command buffer in `Error` status,
-        // which is another SIGABRT path when MLX inspects the result.
+        // Backgrounding → drop queued work AND ensure the latch is down,
+        // unless an active iOS 26+ Background GPU lease authorizes the
+        // in-flight generation to continue.
         Task { [weak self] in
             for await _ in center.notifications(
                 named: UIApplication.didEnterBackgroundNotification
             ).map({ _ in () }) {
-                await self?.markBackgrounded()
-                await self?.cancelAll()
+                await self?.handleDidEnterBackground()
             }
         }
         // didBecomeActive raises the latch so new inferences can run again
@@ -219,6 +257,13 @@ actor MLXGenerationGate {
 
     private func markBackgrounded() {
         isForegrounded = false
+    }
+
+    private func handleDidEnterBackground() {
+        isForegrounded = false
+        if backgroundGPULeaseIDs.isEmpty {
+            cancelAll()
+        }
     }
 
     private func markForegrounded() {

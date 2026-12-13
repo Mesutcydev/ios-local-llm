@@ -21,6 +21,14 @@ Contributors adding or replacing an asset must record:
 from repository facts. The PNG is a raster rendering of that SVG. Neither file
 contains model weights, screenshots of private data, or third-party logos.
 
+## Companion app promotional artwork
+
+`IOSLocalLLM/Assets.xcassets/vamp_app_icon.imageset/vamp_app_icon.png` is the
+maintainer's companion app icon for **Vamp Control: Remote Desktop**
+(`apps.apple.com/app/id6762654508`), included with the maintainer's permission
+for the Settings cross-promotion card. It contains no user data or third-party
+trademarks.
+
 ## Simulator screenshots
 
 `Docs/Images/Screenshots/*.png` were captured on 29 July 2026 from an

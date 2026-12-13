@@ -25,6 +25,34 @@ extension Notification.Name {
 //
 // Thread safety: all @Published mutations happen on MainActor.
 
+/// Pending "download this over cellular?" questions, shown by ContentView.
+@MainActor
+final class CellularDownloadPrompt: ObservableObject {
+    static let shared = CellularDownloadPrompt()
+    struct Request {
+        let downloader: HFModelDownloadManager
+        let bytes: Int64
+    }
+    @Published private(set) var pending: Request?
+    private var queue: [Request] = []
+
+    func enqueue(downloader: HFModelDownloadManager, bytes: Int64) {
+        if pending?.downloader === downloader || queue.contains(where: { $0.downloader === downloader }) {
+            return
+        }
+        let req = Request(downloader: downloader, bytes: bytes)
+        if pending == nil {
+            pending = req
+        } else {
+            queue.append(req)
+        }
+    }
+
+    func dismissCurrent() {
+        pending = queue.isEmpty ? nil : queue.removeFirst()
+    }
+}
+
 @MainActor
 final class HFModelDownloadManager: ObservableObject, Identifiable {
 
@@ -94,6 +122,10 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
     private var cleanupError: Error?
     private var isDeleting = false
     private var generation = UUID()
+    /// The user agreed to this download over cellular; asked once per app run.
+    var cellularConfirmed = false
+    /// Preserves `.isPaused` if a resumed download pauses for the cellular alert.
+    private var wasPausedBeforeStart = false
     /// File the background session is writing right now, so `pause()` can
     /// stop exactly that transfer (several catalog entries share a folder).
     private var currentFileDestination: URL?
@@ -130,6 +162,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
         let runID = UUID()
         generation = runID
         // Claim the slot synchronously: two taps must not enqueue two runs.
+        wasPausedBeforeStart = isPaused
         state = .enumerating
         isPaused = false
         downloadTask = Task {
@@ -231,6 +264,16 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
 
         let fm = FileManager.default
         if let allowlist = fileAllowlist {
+            // Directory-rule downloads (e.g. Kokoro `.mlmodelc/` + `voices/`,
+            // Supertonic `onnx/`) transfer smallest files first, so their root
+            // directories become non-empty long before the big weight files
+            // finish. While the download is recorded as in-flight from a prior
+            // interrupted session, keep it `.idle` so auto-resume completes it.
+            let hasDirectoryRule = allowlist.contains { $0.hasSuffix("/") }
+            if hasDirectoryRule && Self.inFlightKeys().contains(resumeKey) {
+                if state != .idle { state = .idle }
+                return
+            }
             // For each rule, ensure at least one matching file exists.
             // Directory rules (ending in '/') require the directory to be non-empty.
             let allPresent = allowlist.allSatisfy { rule in
@@ -242,11 +285,20 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                           let contents = try? fm.contentsOfDirectory(atPath: url.path),
                           !contents.isEmpty else { return false }
                     // Compiled CoreML bundles always carry coremldata.bin at
-                    // their root — a non-empty but partially-downloaded
-                    // .mlmodelc must not count as ready.
+                    // their root — and when a `weights/` subdir exists, its
+                    // `weight.bin` must also be present and non-empty.
                     if rule.hasSuffix(".mlmodelc/") {
-                        return fm.fileExists(
-                            atPath: url.appendingPathComponent("coremldata.bin").path)
+                        guard fm.fileExists(
+                            atPath: url.appendingPathComponent("coremldata.bin").path
+                        ) else { return false }
+                        let weightsDir = url.appendingPathComponent("weights")
+                        var weightsIsDir: ObjCBool = false
+                        if fm.fileExists(atPath: weightsDir.path, isDirectory: &weightsIsDir),
+                           weightsIsDir.boolValue {
+                            let weightBin = weightsDir.appendingPathComponent("weight.bin")
+                            if !Self.isNonEmptyFile(weightBin) { return false }
+                        }
+                        return true
                     }
                     return true
                 }
@@ -299,6 +351,13 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
            !hasGGUFPair(in: dir), !LocalModelFileValidator.hasValidGGUFTextModel(in: dir) {
             return false
         }
+        // Text GGUF files embed their tokenizer and metadata, so a single
+        // valid standalone LLM GGUF is a complete model. Check before the
+        // safetensors index guard so a hybrid repo that ships GGUF alongside a
+        // safetensors index isn't rejected for un-downloaded safetensor shards.
+        if hasGGUFPair(in: dir) || LocalModelFileValidator.hasValidGGUFTextModel(in: dir) {
+            return true
+        }
         // Sharded safetensors: when the index file is present, require EVERY
         // shard it references. config.json lands long before the multi-GB
         // shards finish, so the bare config.json check below marked partial
@@ -313,12 +372,6 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                 isNonEmptyFile(dir.appendingPathComponent(shard))
             }
         }
-        // Text GGUF files embed their tokenizer and metadata, so a single
-        // valid non-mmproj file is a complete model. The old pair-only check
-        // incorrectly rejected every normal chat GGUF imported from Files.
-        if hasGGUFPair(in: dir) || LocalModelFileValidator.hasValidGGUFTextModel(in: dir) {
-            return true
-        }
         guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return false }
         let hasWeights = names.contains { name in
             let lower = name.lowercased()
@@ -326,7 +379,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                     || lower.hasSuffix(".bin") || lower.hasSuffix(".npz")
             else { return false }
             if lower.hasSuffix(".gguf") {
-                return LocalModelFileValidator.isValidGGUFFile(dir.appendingPathComponent(name))
+                return LocalModelFileValidator.isValidStandaloneGGUFLLM(dir.appendingPathComponent(name))
             }
             return isNonEmptyFile(dir.appendingPathComponent(name))
         }
@@ -411,13 +464,34 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
     // MARK: - GGUF variant selection
 
     /// A GGUF repository usually publishes one model in a dozen
-    /// quantizations. A download without an allowlist used to fetch all of
-    /// them — tens of gigabytes for a model that needs one file. Keeps one
-    /// model variant (4-bit preferred), one matching projector, and every
-    /// non-GGUF file.
+    /// quantizations, and hybrid repositories can also ship speculative
+    /// decoding drafters (e.g. DSpark / DFlash) or raw PyTorch safetensors
+    /// alongside the GGUF. Keeps one standalone LLM GGUF (4-bit preferred),
+    /// one matching projector, and non-weight metadata files — dropping
+    /// companion drafters and duplicate non-GGUF weight blobs when a GGUF
+    /// model is selected.
     static func selectingOneGGUFVariant(from files: [HFFileMeta]) -> [HFFileMeta] {
         func isGGUF(_ file: HFFileMeta) -> Bool { file.name.lowercased().hasSuffix(".gguf") }
-        func isProjector(_ file: HFFileMeta) -> Bool { file.name.lowercased().hasPrefix("mmproj") }
+        func isProjector(_ file: HFFileMeta) -> Bool {
+            LocalModelFileValidator.isGGUFProjectorName(file.name)
+        }
+        func isAuxiliary(_ file: HFFileMeta) -> Bool {
+            LocalModelFileValidator.isAuxiliaryGGUFName(file.name)
+        }
+        func isDuplicateNonGGUFWeight(_ file: HFFileMeta) -> Bool {
+            let lower = file.name.lowercased()
+            return lower.hasSuffix(".safetensors")
+                || lower.hasSuffix(".bin")
+                || lower.hasSuffix(".npz")
+                || lower.hasSuffix(".pt")
+                || lower.hasSuffix(".pth")
+                || lower.hasSuffix(".ckpt")
+                || lower.hasSuffix(".onnx")
+                || lower.hasSuffix(".h5")
+                || lower.hasSuffix(".msgpack")
+                || lower == "model.safetensors.index.json"
+                || lower == "pytorch_model.bin.index.json"
+        }
         // Split files ("-00001-of-00003.gguf") are one variant.
         func variant(_ file: HFFileMeta) -> String {
             file.path.lowercased().replacingOccurrences(
@@ -438,10 +512,24 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
             }?.key
         }
         let ggufs = files.filter(isGGUF)
-        let model = choose(ggufs.filter { !isProjector($0) }, preferring: nil)
+        let candidateModels = ggufs.filter { !isAuxiliary($0) }
+        let primaryModels = candidateModels.filter {
+            !LocalModelFileValidator.isDeprioritizedGGUFName($0.name)
+        }
+        let model = choose(primaryModels.isEmpty ? candidateModels : primaryModels, preferring: nil)
         let modelTag = model.flatMap(LocalModelFileValidator.ggufQuantizationTag)
-        let projector = choose(ggufs.filter(isProjector), preferring: modelTag)
-        return files.filter { !isGGUF($0) || variant($0) == model || variant($0) == projector }
+        let projector = model == nil ? nil : choose(ggufs.filter(isProjector), preferring: modelTag)
+        return files.filter { file in
+            if isGGUF(file) {
+                return variant(file) == model || variant(file) == projector
+            }
+            // Once a standalone GGUF model is selected, don't also fetch
+            // multi-GB PyTorch/safetensors weights from the same repo.
+            if model != nil && isDuplicateNonGGUFWeight(file) {
+                return false
+            }
+            return true
+        }
     }
 
     // MARK: - Core download loop
@@ -480,6 +568,19 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                 }
             } else {
                 files = Self.selectingOneGGUFVariant(from: allFiles)
+                let hadGGUF = allFiles.contains { $0.name.lowercased().hasSuffix(".gguf") }
+                let hasAnyWeight = files.contains { file in
+                    let lower = file.name.lowercased()
+                    return lower.hasSuffix(".gguf")
+                        || lower.hasSuffix(".safetensors")
+                        || lower.hasSuffix(".bin")
+                        || lower.hasSuffix(".npz")
+                }
+                if hadGGUF && !hasAnyWeight {
+                    lastFailureKind = .generic
+                    state = .failed("No standalone GGUF model found in \(repoID). Companion draft or projector files cannot run on their own.")
+                    return
+                }
             }
 
             guard !files.isEmpty else {
@@ -530,6 +631,18 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                     fileURL(for: meta.path).map { !BackgroundDownloadCoordinator.willResume($0) } ?? true
                 }
                 .map { max(0, $0.size) }.reduce(0, +)
+            // Wi-Fi only is off by default, so without this a 36 GB model
+            // (including a resumed single-file download whose bytes sit in
+            // opaque resume data) would transfer over cellular with no warning.
+            let cellularBytes = max(pendingBytes, max(0, totalBytes - downloadedBytes))
+            if cellularBytes >= 1_000_000_000, !cellularConfirmed,
+               !AppSettings.shared.wifiOnlyDownloads,
+               BackgroundDownloadCoordinator.shared.isOnExpensiveNetwork {
+                state = .idle
+                isPaused = wasPausedBeforeStart
+                CellularDownloadPrompt.shared.enqueue(downloader: self, bytes: cellularBytes)
+                return
+            }
             if pendingBytes >= 1_000_000_000 {
                 ToastCenter.shared.info(
                     "Large model download",
@@ -1067,6 +1180,9 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                     }
                 }
                 guard attempt < maxAttempts, Self.isRetryable(error) else { throw error }
+                if Self.requiresFreshRestart(error) {
+                    BackgroundDownloadCoordinator.clearResumeData(for: url)
+                }
                 print("[HFDownload] \(meta.name): attempt \(attempt) failed (\(error.localizedDescription)) — retrying")
                 // Reset the live byte counter to the pre-file baseline so the
                 // retry's progress callbacks don't double-count the partial
@@ -1077,10 +1193,11 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
         }
     }
 
-    /// Whether a download error is worth retrying. Network-layer hiccups and
-    /// server-side throttling/5xx are transient; client errors (404/401/403)
-    /// are not.
-    private static func isRetryable(_ error: Error) -> Bool {
+    /// Whether a download error is worth retrying. Network-layer hiccups,
+    /// server-side throttling/5xx, and stale/corrupt URLSession resume/temp
+    /// format errors (`NSCocoaErrorDomain` 259 / 3840) are retryable; client
+    /// errors (404/401/403) are not.
+    static func isRetryable(_ error: Error) -> Bool {
         let ns = error as NSError
         if ns.domain == NSURLErrorDomain {
             switch ns.code {
@@ -1090,11 +1207,19 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                  NSURLErrorCannotConnectToHost,
                  NSURLErrorDNSLookupFailed,
                  NSURLErrorResourceUnavailable,
-                 NSURLErrorCannotFindHost:
+                 NSURLErrorCannotFindHost,
+                 NSURLErrorCannotDecodeRawData,
+                 NSURLErrorCannotDecodeContentData,
+                 NSURLErrorDownloadDecodingFailedMidStream,
+                 NSURLErrorDownloadDecodingFailedToComplete:
                 return true
             default:
                 return false
             }
+        }
+        if ns.domain == NSCocoaErrorDomain {
+            return ns.code == NSFileReadCorruptFileError
+                || ns.code == NSPropertyListReadCorruptError
         }
         // BackgroundDownloadCoordinator surfaces HTTP failures as
         // domain "HFDownload" with the status code as `code`. A checksum
@@ -1104,6 +1229,21 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                 || ns.code == checksumMismatchCode
         }
         return false
+    }
+
+    private static func requiresFreshRestart(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain {
+            return ns.code == NSFileReadCorruptFileError
+                || ns.code == NSPropertyListReadCorruptError
+        }
+        if ns.domain == NSURLErrorDomain {
+            return ns.code == NSURLErrorDownloadDecodingFailedMidStream
+                || ns.code == NSURLErrorDownloadDecodingFailedToComplete
+                || ns.code == NSURLErrorCannotDecodeRawData
+                || ns.code == NSURLErrorCannotDecodeContentData
+        }
+        return ns.domain == "HFDownload" && ns.code == checksumMismatchCode
     }
 
     /// Synthetic "HFDownload"-domain code for a post-download sha256
@@ -1155,11 +1295,17 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
     }
 
     /// Streamed sha256 of a file, computed off the main actor so multi-GB
-    /// weights don't stall the UI. Reads in 4 MB chunks via CryptoKit.
+    /// weights don't stall the UI. Reads in 4 MB chunks via CryptoKit and
+    /// forwards cooperative cancellation into the detached worker.
     private static nonisolated func sha256Hex(of url: URL) async throws -> String {
-        try await Task.detached(priority: .utility) {
+        let worker = Task.detached(priority: .utility) {
             try HFHubMetadata.sha256Hex(ofFileAt: url)
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 
     // MARK: - Helpers
@@ -1192,7 +1338,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
     /// first `mmproj*.gguf` it finds, and the old file wastes hundreds of MB.
     private func removeSupersededProjectors() {
         let isProjector = { (name: String) in
-            name.lowercased().hasPrefix("mmproj") && name.lowercased().hasSuffix(".gguf")
+            name.lowercased().hasSuffix(".gguf") && LocalModelFileValidator.isGGUFProjectorName(name)
         }
         guard let wanted = fileAllowlist?.filter(isProjector), !wanted.isEmpty,
               let names = try? FileManager.default.contentsOfDirectory(atPath: destination.path) else { return }

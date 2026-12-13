@@ -98,10 +98,12 @@ struct InstallingRow: View {
 
     private var T: KoduTheme { theme }
 
-    /// Failed downloads use the bad accent; in-flight use warn.
+    /// Failed downloads use the bad accent; in-flight use the neutral brand
+    /// accent. A transfer in progress is not a warning — the old warn tint
+    /// painted the whole card (bar, percentage, glyph tile, glass tint) brown.
     private var accent: Color {
         if case .failed = downloader.state { return T.bad }
-        return T.warn
+        return T.accent
     }
 
     /// Indeterminate progress when:
@@ -419,45 +421,103 @@ final class DownloadObserver: ObservableObject {
 // The Models tab renders its rows inside a LazyVStack (not a List), so
 // SwiftUI's `.swipeActions` isn't available — this wrapper hand-rolls
 // the gesture with a DragGesture so the affordance works in the same
-// place users expect it. The drag tracks horizontal motion only and
-// yields to vertical scrolling, so it doesn't fight the parent
-// ScrollView. Full-swipe past `triggerDistance` fires `onDelete`
-// immediately; a partial swipe latches the card open with a red
-// trash button revealed under the trailing edge that the user can
-// tap to confirm or swipe back to dismiss.
+// place users expect it. The drag locks direction once per touch
+// (horizontal motion belongs to the row, vertical yields to scrolling)
+// so it doesn't fight the parent ScrollView. The gesture itself never
+// deletes: it slides the card and latches it open
+// past the snap threshold, revealing a red trash button under the
+// trailing edge that the user taps to delete (the confirmation alert
+// still guards that tap). Firing the destructive alert directly from
+// the gesture read as "the row didn't move but the delete dialog
+// appeared" whenever a swipe carried any vertical component — the
+// end-of-drag check ignored direction, so a diagonal swipe could
+// trigger a full swipe it never visually performed.
 struct SwipeToDeleteContainer<Content: View>: View {
 
     let onDelete: () -> Void
     @ViewBuilder var content: Content
 
     @Environment(\.koduTheme) private var T
-    @State private var offset: CGFloat = 0
     @State private var isOpen: Bool = false
+    /// Direction lock for the active touch. nil until the finger has
+    /// moved enough to reveal its intent. A touch locked `.vertical`
+    /// (scrolling) can still upgrade to `.horizontal` later when
+    /// horizontal motion clearly dominates — mid-card swipes often
+    /// begin with a slight vertical drift and used to stay locked
+    /// vertical forever, reading as "stuck".
+    @State private var dragDirection: DragDirection?
+    /// Translation while the finger is down, written by the gesture's
+    /// `.updating`. @GestureState auto-resets to nil when the gesture
+    /// ends OR IS CANCELLED — the old `@State offset` survived a
+    /// ScrollView takeover, leaving the row frozen mid-swipe with no
+    /// snap-back and no way out.
+    @GestureState private var dragTranslation: CGSize? = nil
+
+    private enum DragDirection { case horizontal, vertical }
 
     private let revealWidth: CGFloat = 92
     private let openSnapThreshold: CGFloat = 46
-    private let fullSwipeTrigger: CGFloat = 180
+
+    private var baseOffset: CGFloat { isOpen ? -revealWidth : 0 }
+
+    /// Rendered offset, derived live from the gesture state. Only a
+    /// horizontally-locked touch moves the row.
+    private var currentOffset: CGFloat {
+        guard dragDirection == .horizontal, let t = dragTranslation else {
+            return baseOffset
+        }
+        let candidate = baseOffset + t.width
+        // Clamp: card can move from 0 (closed) past -revealWidth, with
+        // light resistance past the reveal width so the user feels the
+        // limit without a hard stop.
+        if candidate >= 0 { return 0 }
+        if candidate < -revealWidth {
+            let overshoot = candidate + revealWidth
+            return -revealWidth + overshoot * 0.45
+        }
+        return candidate
+    }
 
     var body: some View {
         ZStack(alignment: .trailing) {
             deleteAffordance
-                .opacity(min(1, -offset / revealWidth))
+                .opacity(min(1, -currentOffset / revealWidth))
+                .accessibilityHidden(!isOpen)
 
             content
-                .offset(x: offset)
                 // Tapping the card while the delete button is exposed
                 // closes the row instead of activating an inner button.
-                // Inner buttons retain their own hit-testing; this is
-                // a transparent overlay that only intercepts when open.
+                // Applied BEFORE `.offset(x:)` so the overlay moves with
+                // `content` and never blocks `deleteAffordance` behind it.
                 .overlay(
                     Color.clear
                         .contentShape(Rectangle())
                         .onTapGesture { close() }
                         .allowsHitTesting(isOpen)
                 )
-                .gesture(swipeGesture)
+                .offset(x: currentOffset)
+                // Simultaneous, not plain `.gesture`: a plain ancestor drag
+                // never fires for touches that begin on a child Button (the
+                // card's header opens details with a full-width contentShape),
+                // which made whole rows un-swipeable. Simultaneous keeps the
+                // drag alive alongside the button's press gesture, while the
+                // 14pt minimum distance means plain taps still reach the
+                // buttons, and the direction lock below leaves vertical
+                // scrolling in charge of the parent ScrollView.
+                .simultaneousGesture(swipeGesture)
         }
         .clipped()
+        .onChange(of: dragTranslation) { _, translation in
+            // When the parent ScrollView claims a touch and cancels the
+            // simultaneous DragGesture, `.onEnded` does not run; `@GestureState`
+            // resets `dragTranslation` to `.zero`, so clear the lock here too.
+            if translation == .zero {
+                dragDirection = nil
+            }
+        }
+        .accessibilityAction(named: LocalizationService.shared.t("Delete")) {
+            performDelete()
+        }
     }
 
     private var deleteAffordance: some View {
@@ -488,41 +548,37 @@ struct SwipeToDeleteContainer<Content: View>: View {
             .onChanged { value in
                 let dx = value.translation.width
                 let dy = value.translation.height
-                // Don't hijack vertical scroll — only respond when the
-                // motion is dominantly horizontal.
-                guard abs(dx) > abs(dy) else { return }
-                let base: CGFloat = isOpen ? -revealWidth : 0
-                let candidate = base + dx
-                // Clamp: card can move from 0 (closed) past -revealWidth,
-                // but light resistance past the reveal width so the user
-                // feels the limit without a hard stop (full-swipe still
-                // works for delete trigger).
-                if candidate >= 0 {
-                    offset = 0
-                } else if candidate < -revealWidth {
-                    let overshoot = candidate + revealWidth
-                    offset = -revealWidth + overshoot * 0.45
-                } else {
-                    offset = candidate
+                if dragDirection == nil {
+                    guard abs(dx) > 10 || abs(dy) > 10 else { return }
+                    dragDirection = abs(dx) > abs(dy) ? .horizontal : .vertical
+                } else if dragDirection == .vertical,
+                          abs(dx) > abs(dy) + 24 {
+                    // Escape hatch: a touch that drifted vertically at
+                    // first but is now clearly horizontal belongs to the
+                    // row. Vertical scrolls keep dominating while dy is
+                    // large, so this can't fire mid-scroll.
+                    dragDirection = .horizontal
                 }
             }
+            .updating($dragTranslation) { value, state, _ in
+                state = value.translation
+            }
             .onEnded { value in
-                let dx = value.translation.width
-                let predicted = value.predictedEndTranslation.width
+                defer { dragDirection = nil }
+                // Never act on a drag that visually never happened —
+                // this is what used to fire the delete confirmation on
+                // swipes the card never followed.
+                guard dragDirection == .horizontal else { return }
+                // Latch open or snap shut. There is no full-swipe delete:
+                // a strong flick just latches the row open so the Delete
+                // button is where the user expects it; deletion is a
+                // deliberate tap on that button (still alert-confirmed).
+                let settled = baseOffset + value.translation.width
+                let predicted = baseOffset + value.predictedEndTranslation.width
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                    if dx < -fullSwipeTrigger || predicted < -fullSwipeTrigger * 1.4 {
-                        // Full swipe — treat as confirmed delete intent.
-                        // The parent still presents an alert (the same
-                        // one the in-card "Delete model" button uses), so
-                        // the user gets one last chance to back out.
-                        offset = 0
-                        isOpen = false
-                        performDelete()
-                    } else if offset < -openSnapThreshold {
-                        offset = -revealWidth
+                    if settled < -openSnapThreshold || predicted < -openSnapThreshold * 3 {
                         isOpen = true
                     } else {
-                        offset = 0
                         isOpen = false
                     }
                 }
@@ -535,14 +591,12 @@ struct SwipeToDeleteContainer<Content: View>: View {
         // Reset state so if the user cancels the confirmation alert
         // the row returns to its normal closed appearance.
         withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-            offset = 0
             isOpen = false
         }
     }
 
     private func close() {
         withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-            offset = 0
             isOpen = false
         }
     }

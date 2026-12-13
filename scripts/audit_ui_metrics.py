@@ -13,8 +13,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SOURCES = ROOT / "IOSLocalLLM"
-SKIP = {"AppDesignSystem.swift", "FirstLightSplashView.swift", "PlumDuskSplashView.swift",
-        "LensDebugOverlay.swift"}
+SKIP = {"AppDesignSystem.swift", "FirstLightSplashView.swift",
+        "PlumDuskSplashView.swift", "LensDebugOverlay.swift"}
 NUM = r"(\d+(?:\.\d+)?)"
 
 RULES = [
@@ -24,6 +24,10 @@ RULES = [
      lambda v: v > 1 and v <= 48, "use a Space token"),
     ("spacing", re.compile(r"\b(?:spacing|padding):\s*[^,)\n?]*\?\s*" + NUM),
      lambda v: v > 1 and v <= 48, "use Space tokens in both branches"),
+    ("spacing", re.compile(r"\.padding\(\s*(?:\.[a-zA-Z]+\s*,\s*|\[[^\]\n]*\]\s*,\s*)?[^,)\n?]*\?\s*" + NUM),
+     lambda v: v > 1 and v <= 48, "use Space tokens in both branches"),
+    ("spacing", re.compile(r"\.padding\(\s*(?:\.[a-zA-Z]+\s*,\s*|\[[^\]\n]*\]\s*,\s*)?[^)\n?]*\?[^:\n]*:\s*" + NUM + r"\s*\)"),
+     lambda v: v > 1 and v <= 48, "use Space tokens in both branches"),
     ("radius", re.compile(r"\bcornerRadius:\s*" + NUM + r"(?=\s*[,)])"),
      lambda v: 4 < v < 999, "use a Radius token"),
     ("font", re.compile(r"\.system\(size:\s*" + NUM),
@@ -32,7 +36,7 @@ RULES = [
      lambda v: True, "use text styles in both branches"),
     ("square", re.compile(r"\.frame\(width:\s*" + NUM + r",\s*height:\s*\1\s*\)"),
      lambda v: 16 <= v <= 56, "use a Size token"),
-    ("tracking", re.compile(r"\.tracking\(\s*" + NUM + r"\s*\)"),
+    ("tracking", re.compile(r"(?:\.tracking\(|\btracking:)\s*" + NUM + r"(?=\s*[,)])"),
      lambda v: v > 0, "caps use TextScale.capsTracking; mixed case uses none"),
 ]
 

@@ -453,4 +453,23 @@ final class StoredConversationTests: XCTestCase {
         XCTAssertNil(StoredMessage(finished).wasInterrupted, "Finished replies add no field to the file")
     }
 
+    func test_storedMessage_preservesToolCallJSONAndImageThumbnails() throws {
+        let thumb = Data([0xFF, 0xD8, 0xFF, 0xE0])
+        let original = ChatMessage(
+            role: .tool,
+            content: "result",
+            imageThumbnailData: thumb,
+            imageThumbnails: [ChatMessage.ImageAttachment(data: thumb, caption: "shot")],
+            isJSONMode: true,
+            toolCallJSON: #"{"name":"web_search","arguments":{"query":"swift"}}"#
+        )
+        let encoded = try JSONEncoder().encode(StoredMessage(original))
+        let decoded = try JSONDecoder().decode(StoredMessage.self, from: encoded).chatMessage
+        XCTAssertEqual(decoded.toolCallJSON, original.toolCallJSON)
+        XCTAssertEqual(decoded.isJSONMode, true)
+        XCTAssertEqual(decoded.imageThumbnailData, thumb)
+        XCTAssertEqual(decoded.imageThumbnails.count, 1)
+        XCTAssertEqual(decoded.imageThumbnails.first?.caption, "shot")
+    }
+
 }

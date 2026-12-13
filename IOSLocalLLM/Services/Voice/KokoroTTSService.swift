@@ -79,11 +79,28 @@ final class KokoroTTSService: LocalVoiceEngine, ObservableObject {
     private var mlModel: MLModel?
     private var voiceEmbeddings: [String: [Float]] = [:]
     private var maxPhonemeTokens: Int = 128
+    private var loadID = UUID()
 
     // MARK: - Load
 
     func load() async {
         guard modelState != .ready, modelState != .loading else { return }
+        if let reason = DeviceSafetyMonitor.shared.stopReason {
+            modelState = .failed(reason.detail)
+            return
+        }
+        if let remaining = MemoryAdvisor.pressureCooldownRemaining {
+            let secs = max(1, Int(remaining.rounded(.up)))
+            modelState = .failed("Waiting ~\(secs)s for memory recovery before loading Kokoro.")
+            return
+        }
+        let footprint = max(Int64(400_000_000), MemoryAdvisor.estimatedFootprint(for: "kokoro"))
+        guard MemoryAdvisor.availableMemoryForModel >= footprint + MemoryAdvisor.loadHeadroomReserve else {
+            modelState = .failed("Not enough free memory for Kokoro right now.")
+            return
+        }
+        let currentLoad = UUID()
+        loadID = currentLoad
         modelState = .loading
 
         guard let modelURL = VoiceModelBundleValidator.kokoroModelURL() else {
@@ -109,6 +126,7 @@ final class KokoroTTSService: LocalVoiceEngine, ObservableObject {
                     try MLModel.compileModel(at: modelURL)
                 }.value
             }
+            guard loadID == currentLoad else { return }
 
             // ANE compilation of this Kokoro model has been observed to
             // SIGSEGV deep inside CoreML on some iOS 27 devices (the crash
@@ -134,6 +152,7 @@ final class KokoroTTSService: LocalVoiceEngine, ObservableObject {
             }
 
             let model = try await loadModel(at: loadURL, useNeuralEngine: !aneCrashedPreviously)
+            guard loadID == currentLoad else { return }
             mlModel = model
 
             if let inputIDs = model.modelDescription.inputDescriptionsByName["input_ids"]?.multiArrayConstraint {
@@ -147,6 +166,7 @@ final class KokoroTTSService: LocalVoiceEngine, ObservableObject {
             try validateVoiceEmbeddings()
             modelState = .ready
         } catch {
+            guard loadID == currentLoad else { return }
             mlModel = nil
             voiceEmbeddings = [:]
             modelState = .failed(error.localizedDescription)
@@ -154,6 +174,7 @@ final class KokoroTTSService: LocalVoiceEngine, ObservableObject {
     }
 
     func unload() {
+        loadID = UUID()
         mlModel = nil
         voiceEmbeddings = [:]
         modelState = .unloaded

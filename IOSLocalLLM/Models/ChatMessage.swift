@@ -85,7 +85,8 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
         generationDuration: TimeInterval? = nil,
         generationModelID: String? = nil,
         generationExecutionLocation: ModelExecutionLocation? = nil,
-        hitTokenLimit: Bool? = nil
+        hitTokenLimit: Bool? = nil,
+        toolCallJSON: String? = nil
     ) {
         self.id = id
         self.role = role
@@ -103,10 +104,13 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
         self.generationModelID = generationModelID
         self.generationExecutionLocation = generationExecutionLocation
         self.hitTokenLimit = hitTokenLimit
+        self.toolCallJSON = toolCallJSON
     }
 
     public static func == (lhs: ChatMessage, rhs: ChatMessage) -> Bool {
         lhs.id == rhs.id &&
+        lhs.role == rhs.role &&
+        lhs.timestamp == rhs.timestamp &&
         lhs.content == rhs.content &&
         lhs.modelContent == rhs.modelContent &&
         lhs.isStreaming == rhs.isStreaming &&
@@ -125,6 +129,8 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(id)
+        hasher.combine(role)
+        hasher.combine(timestamp)
         hasher.combine(content)
         hasher.combine(modelContent)
         hasher.combine(isStreaming)

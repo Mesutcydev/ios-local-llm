@@ -59,7 +59,7 @@ profile; preserving the entitlement keys in this download does not grant them
 to an unsupported signing account. Check the installed app's entitlements if
 your installer changes or strips capabilities.
 
-No model weights are included. `ThirdPartyNotices.txt` inside the app preserves
+No model weights are included. `ThirdPartyLicenses.txt` inside the app preserves
 licenses from the resolved native and Swift dependencies. The attached source
 audit records Simulator tests and build checks; physical-device inference,
 thermal/battery behavior, live iCloud, and audio comparisons are not certified

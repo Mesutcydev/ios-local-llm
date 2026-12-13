@@ -71,7 +71,7 @@ struct MicDictationButton: View {
                         .foregroundColor(T.bad)
                 }
             }
-            .padding(.horizontal, compact ? 0 : 8)
+            .padding(.horizontal, compact ? 0 : Space.xs)
             .frame(width: compact ? 36 : nil, height: 36)
             .background(
                 RoundedRectangle(cornerRadius: Radius.inner)

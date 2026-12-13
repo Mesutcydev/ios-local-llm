@@ -110,7 +110,7 @@ struct CompareView: View {
     /// can load by itself on this device right now.
     private var eligibleModels: [AssistantModel] {
         selectableModels.filter { model in
-            switch MemoryAdvisor.fit(forFootprint: MemoryAdvisor.estimatedFootprint(for: model.id)) {
+            switch MemoryAdvisor.fit(forFootprint: MemoryAdvisor.estimatedFootprint(for: model.id), runtime: model.runtime) {
             case .fits:  return true
             case .tight: return settings.showEdgeModels
             case .over:  return false

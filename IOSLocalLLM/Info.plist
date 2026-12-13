@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).continued-gpu.*</string>
+	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -17,7 +21,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.5.6</string>
+	<string>3.9.2</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -56,11 +60,22 @@
 	<string>OnDevice LLM adds a reminder only when you approve an assistant request.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>OnDevice LLM uses on-device speech recognition to turn your voice into text for dictation and voice conversations.</string>
+	<key>UIAppFonts</key>
+	<array>
+		<string>OpenMono-Regular.ttf</string>
+		<string>OpenMono-Medium.ttf</string>
+		<string>OpenMono-SemiBold.ttf</string>
+		<string>OpenMono-Bold.ttf</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<false/>
 	</dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>processing</string>
+	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>UILaunchScreen</key>

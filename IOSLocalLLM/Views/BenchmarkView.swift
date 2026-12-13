@@ -6,7 +6,7 @@ import SwiftUI
 // are persisted so users can compare across model swaps or device states.
 
 struct BenchmarkView: View {
-    @StateObject private var service = BenchmarkService.shared
+    @ObservedObject private var service = BenchmarkService.shared
     @ObservedObject private var assistant = CodingAssistantService.shared
     @ObservedObject private var safety = DeviceSafetyMonitor.shared
     @Environment(\.koduTheme) private var T

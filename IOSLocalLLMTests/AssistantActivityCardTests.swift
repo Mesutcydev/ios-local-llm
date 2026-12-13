@@ -3,6 +3,21 @@ import XCTest
 
 final class AssistantActivityCardTests: XCTestCase {
 
+    // The status strings are localized, and the host app keeps whatever
+    // language a UI test last picked on this simulator. Pin English here.
+    private var savedLanguage: AppLanguage = .system
+
+    override func setUp() {
+        super.setUp()
+        savedLanguage = LocalizationService.shared.language
+        LocalizationService.shared.setLanguage(.english)
+    }
+
+    override func tearDown() {
+        LocalizationService.shared.setLanguage(savedLanguage)
+        super.tearDown()
+    }
+
     func test_streamingStatus_defaultsToGenerating() {
         XCTAssertEqual(
             AssistantActivity.streamingStatus(content: "Hello", detectedToolName: nil),
@@ -75,6 +90,17 @@ final class AssistantActivityCardTests: XCTestCase {
         XCTAssertFalse(AssistantActivity.isOfflineAuthoringRequest("Write a summary of today's news"))
         XCTAssertFalse(AssistantActivity.isOfflineAuthoringRequest("Write a summary of https://example.com"))
         XCTAssertFalse(AssistantActivity.isOfflineAuthoringRequest("What is the weather in Lisbon?"))
+
+        // A build spec that mentions weather or "current" as scene content
+        // (phone report 2026-11-29: the reply summarized a web page instead).
+        let spec = "Create a Japanese garden entirely in HTML, CSS and JavaScript. Let the user change weather conditions and show the current FPS."
+        XCTAssertTrue(AssistantActivity.isOfflineAuthoringRequest(spec))
+        XCTAssertFalse(AssistantActivity.isOfflineAuthoringRequest("Search the web, then write HTML for the latest results"))
+
+        // The same spec has no file to read; a request about a file does.
+        XCTAssertTrue(AssistantActivity.isAuthoringRequestWithoutFile(spec))
+        XCTAssertFalse(AssistantActivity.isAuthoringRequestWithoutFile("Write tests for the attached file"))
+        XCTAssertFalse(AssistantActivity.isAuthoringRequestWithoutFile("Read my notes and summarize them"))
 
         let ask = ChatMessage(role: .user, content: "write a website html")
         let skipped = ChatMessage(role: .user, content: ToolRunner.resultBlock(

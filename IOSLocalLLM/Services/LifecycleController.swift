@@ -42,6 +42,11 @@ final class LifecycleController: Sendable {
     /// True when the expiration handler fired — cleanup must bail immediately.
     private var bgTaskExpired = false
 
+    /// True when `.background` deferred heavy-runtime teardown because an
+    /// iOS 26+ `BGContinuedProcessingTask` (`.gpu`) lease was active. Cleared
+    /// on `.active` or once `completeDeferredBackgroundCleanupIfNeeded()` runs.
+    private var deferredBackgroundCleanupPending = false
+
     // MARK: - Lifecycle entry points
 
     /// Called from SwiftUI's `.onChange(of: scenePhase)`. Returns immediately;
@@ -108,6 +113,7 @@ final class LifecycleController: Sendable {
         CrashReporter.shared.markCleanShutdown()
 
         await LocalAPIManager.shared.stop()
+        await BridgeManager.shared.stop()
 
         // The foreground can return while the stop() await suspends; if it
         // did, do not keep tearing down the now-foreground session.
@@ -128,16 +134,51 @@ final class LifecycleController: Sendable {
         LensInferenceLoop.shared.suspendNewRequests()
         // Camera handles its own lifecycle via didEnterBackground notification.
 
+        // If an iOS 26+ Background GPU continuation lease is actively granted
+        // for a user-initiated generation, let ONLY that leased workload finish
+        // while still shutting down network servers, Lens, and unrelated work.
+        // Teardown runs as soon as the lease finishes or expires.
+        if let leasedKind = BackgroundGPULeaseCoordinator.shared.activeKind {
+            deferredBackgroundCleanupPending = true
+            Diagnostics.shared.breadcrumb(
+                "scene background · deferring teardown for active bg-gpu lease (\(leasedKind.rawValue))",
+                category: "lifecycle"
+            )
+            FastVLMService.shared.stopGeneration()
+            MLXVisionService.shared.cancelCurrentInference()
+            LlamaCppVLMService.shared.cancelCurrentInference()
+            VoiceConversationService.shared.suspend()
+            // The gate's GPU permit is process-wide while a lease is held, so
+            // Lens work already queued behind it would still pass the gate's
+            // background check. Cancel it here; only the leased kind may run.
+            LensInferenceLoop.shared.cancelCurrentInference()
+            switch leasedKind {
+            case .assistantGeneration:
+                ImageGenerationService.shared.cancel()
+            case .imageGeneration:
+                CodingAssistantService.shared.noteLifecycleInterruption()
+                CodingAssistantService.shared.stopGeneration()
+            }
+            RecoveryManager.shared.markCleanShutdown(phase: "background_gpu_lease")
+            RecoveryManager.shared.flush()
+            ConversationStore.shared.flush()
+            return
+        }
+
+        deferredBackgroundCleanupPending = false
+
         // Remember an explicitly-started cold model load before cancellation
         // changes its state, so returning to the foreground can resume it.
         CodingAssistantService.shared.noteLifecycleInterruption()
 
         // Cancel active generation cooperatively. This sets the cancel flag
         // so the next token-iteration sees it and unwinds.
+        VoiceConversationService.shared.suspend()
         CodingAssistantService.shared.stopGeneration()
         FastVLMService.shared.stopGeneration()
         ImageGenerationService.shared.cancel()
         MLXVisionService.shared.cancelCurrentInference()
+        LlamaCppVLMService.shared.cancelCurrentInference()
 
         guard epoch == lifecycleEpoch else { return }
 
@@ -182,12 +223,14 @@ final class LifecycleController: Sendable {
             return
         }
 
-        // 2. Unload heavy MLX runtimes. Single-heavy-runtime policy enforced
+        // 2. Unload heavy MLX/GGUF/Voice runtimes. Single-heavy-runtime policy enforced
         //    by CodingAssistantService.unload() and LensInferenceLoop.unload().
         await CodingAssistantService.shared.unloadAndWaitForCleanup()
-        LensInferenceLoop.shared.unload()
-        FastVLMService.shared.unload()
+        await LensInferenceLoop.shared.unloadAndWaitForCleanup()
+        await FastVLMService.shared.unloadAndWaitForCleanup()
         await LlamaCppVLMService.shared.unloadAndWaitForCleanup()
+        VoiceService.shared.stop()
+        WhisperRuntime.shared.unload()
 
         guard epoch == lifecycleEpoch else { return }
         guard !bgTaskExpired else {
@@ -219,6 +262,7 @@ final class LifecycleController: Sendable {
         }
 
         // Cancel any background cleanup that's still running — we're back.
+        deferredBackgroundCleanupPending = false
         backgroundTransitionTask?.cancel()
         endBackgroundTaskIfNeeded()
 
@@ -240,6 +284,41 @@ final class LifecycleController: Sendable {
         // a false model failure.
         await CodingAssistantService.shared.resumeInterruptedLoadIfNeeded()
         Diagnostics.shared.breadcrumb("scene active complete · epoch=\(epoch)", category: "lifecycle")
+    }
+
+    // MARK: - Deferred cleanup after Background GPU lease
+
+    /// Runs the deferred heavy-runtime teardown once a background GPU lease
+    /// completes or expires while the app is still in `.background`.
+    func completeDeferredBackgroundCleanupIfNeeded() {
+        guard deferredBackgroundCleanupPending,
+              !BackgroundGPULeaseCoordinator.shared.hasActiveLease,
+              UIApplication.shared.applicationState == .background else {
+            return
+        }
+        deferredBackgroundCleanupPending = false
+        let epoch = lifecycleEpoch
+        Diagnostics.shared.breadcrumb("bg-gpu deferred cleanup start · epoch=\(epoch)", category: "lifecycle")
+        ConversationStore.shared.flush()
+        RecoveryManager.shared.markCleanShutdown(phase: "background")
+        RecoveryManager.shared.flush()
+
+        backgroundTransitionTask?.cancel()
+        bgTaskExpired = false
+        bgTaskID = UIApplication.shared.beginBackgroundTask(
+            withName: "LifecycleDeferredCleanup"
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.bgTaskExpired = true
+                self?.backgroundTransitionTask?.cancel()
+                Diagnostics.shared.breadcrumb("deferred background cleanup task expired", category: "lifecycle")
+            }
+        }
+
+        backgroundTransitionTask = Task {
+            defer { endBackgroundTaskIfNeeded() }
+            await performBackgroundCleanup(epoch: epoch)
+        }
     }
 
     // MARK: - Background task management

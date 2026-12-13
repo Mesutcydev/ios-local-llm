@@ -971,9 +971,10 @@ final class VoiceConversationService: ObservableObject {
                 messages: history,
                 maxTokensOverride: Self.voiceMaxTokens,
                 // Thinking adds a long silent decode before the first spoken
-                // word (the stripper hides it from TTS anyway) — wrong
-                // trade-off for a spoken back-and-forth.
-                forceNoThinking: true,
+                // word (the stripper hides it from TTS anyway) — the wrong
+                // trade-off for a spoken back-and-forth, so it stays off
+                // unless the user flips the voice Reasoning toggle on.
+                forceNoThinking: !AppSettings.shared.voiceReasoningEnabled,
                 onToken: { [weak self] token in
                     Task { @MainActor [weak self] in
                         guard let self, self.turnID == turn else { return }
@@ -1228,6 +1229,11 @@ final class VoiceConversationService: ObservableObject {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     assistant.generate(
                         messages: history,
+                        // The native-audio path used to leak reasoning tokens
+                        // into the transcript and the pre-speech wait — the
+                        // text path forced no-thinking while this one didn't.
+                        // Both now follow the voice Reasoning toggle.
+                        forceNoThinking: !AppSettings.shared.voiceReasoningEnabled,
                         // Every round re-attaches the user's audio to their turn,
                         // so a follow-up after a tool call still hears the question
                         // when the recognizer produced no transcript.

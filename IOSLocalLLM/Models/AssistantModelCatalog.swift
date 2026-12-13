@@ -99,13 +99,39 @@ struct AssistantModel: Identifiable, Hashable, Codable {
     /// True when this model uses a ChatML-compatible template (Qwen family).
     var usesChatML: Bool {
         chatTemplate.format == "chatml" || chatTemplate.format == "qwen35"
-            || chatTemplate.format == "generic" || chatTemplate.format.hasPrefix("lfm3")
+            || chatTemplate.format == "qwen4" || chatTemplate.format == "minicpm5"
+            || chatTemplate.format == "generic"
+            || chatTemplate.format.hasPrefix("lfm3")
     }
 }
 
 // MARK: - Catalog
 
 enum AssistantModelCatalog {
+
+    /// Directory name under `Documents/LLMModels/` for a curated preset.
+    /// Keeps the historical repo-tail layout (`<name>`) for unique tails, and
+    /// switches to `<owner>_<name>` whenever multiple distinct repos share the
+    /// same tail (for example `unsloth/Qwen4-35B-A3B-GGUF` and
+    /// `ggml-org/Qwen4-35B-A3B-GGUF`) so their `.repoID` sidecars and files
+    /// never collide on disk. Multiple sibling presets from the SAME repo
+    /// (such as NVFP4 and NVFP4 Fast) share one directory and do not trigger
+    /// a rename.
+    static func storageDirectoryName(for preset: AssistantModel) -> String {
+        let tail = preset.repoID.split(separator: "/").last.map(String.init) ?? preset.repoID
+        let distinctReposWithTail = Set(
+            presets.compactMap { candidate -> String? in
+                let candidateTail = candidate.repoID.split(separator: "/").last.map(String.init)
+                    ?? candidate.repoID
+                guard candidateTail.caseInsensitiveCompare(tail) == .orderedSame else { return nil }
+                return candidate.repoID.lowercased()
+            }
+        )
+        if distinctReposWithTail.count > 1 {
+            return preset.repoID.replacingOccurrences(of: "/", with: "_")
+        }
+        return tail
+    }
 
     /// Built-in models routed through their explicit MLX or GGUF runtime.
     /// Order = priority (first entry is the default).
@@ -131,6 +157,216 @@ enum AssistantModelCatalog {
             contextWindowTokens: 32768,
             capabilities: [.recommended, .best, .newRelease],
             supportsTools: true
+        ),
+        // Qwen4-35B-A3B IQ1 — Unsloth Dynamic 1-bit/mixed split GGUF of
+        // Alibaba's hybrid Gated DeltaNet + Qwen Sparse Attention MoE (~3.8B
+        // active / 35B MoE + 20.5B Per-Layer N-gram Embedding table). Runs
+        // natively on llama.cpp b13032 (`qwen4exp`). Shard 2 (11.52 GB) is
+        // the lazy PLE lookup table (`LLAMA_LAZY_MODE_ON`), while shard 1
+        // (9.75 GB) streams routed MoE experts from clean mmap'd storage and
+        // keeps dense attention/DeltaNet layers (~2.2 GB) on Metal — enabling
+        // 12 GB iPhones (iPhone 17 Pro / 18 Pro Max) and Apple silicon Macs.
+        AssistantModel(
+            id: "qwen4-35b-a3b-iq1-gguf",
+            repoID: "unsloth/Qwen4-35B-A3B-GGUF",
+            displayName: "Qwen4-35B-A3B IQ1",
+            subtitle: "UD-IQ1_S · 21.3 GB · SSD MoE · 12 GB RAM",
+            // Dense non-expert trunk + KV/runtime stay on Metal; routed MoE
+            // experts and the 11.52 GB PLE table stream cleanly from storage.
+            approxRAMBytes: 2_600_000_000,
+            tags: ["reason", "thinking", "code", "agent"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 21_272_346_168,
+            downloadRevision: "85a51187d937d87d799be9a10fa30732ee31432c",
+            downloadFiles: [
+                "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+                "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf",
+                "LICENSE",
+            ],
+            platformCompatibility: .highMemoryMobileAndMac,
+            capabilities: [.newRelease, .thinking, .multilingual, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
+        // Qwen4-35B-A3B IQ2 / IQ3 — Unsloth Dynamic mixed quants one and two
+        // steps above the shipped IQ1_S preset. Same hybrid GDN + QSA MoE with
+        // the lazy PLE table and routed experts SSD-streamed, so the RAM
+        // footprint barely moves while expert fidelity rises (~1.6 → ~2.1 / ~3.1 bpw
+        // routed weights). Requires a 12 GB+ device like the IQ1 preset.
+        // They share IQ1's download folder, so they must not list IQ1's
+        // `LICENSE`: deleting a sibling removes every allowlisted file and
+        // would flip an installed IQ1 back to "not downloaded".
+        AssistantModel(
+            id: "qwen4-35b-a3b-iq2-gguf",
+            repoID: "unsloth/Qwen4-35B-A3B-GGUF",
+            displayName: "Qwen4-35B-A3B IQ2",
+            subtitle: "UD-IQ2_XXS · 23.4 GB · SSD MoE · 12 GB RAM",
+            approxRAMBytes: 2_700_000_000,
+            tags: ["reason", "thinking", "code", "agent"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 23_396_782_368,
+            downloadRevision: "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+            downloadFiles: [
+                "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+                "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+            ],
+            platformCompatibility: .highMemoryMobileAndMac,
+            capabilities: [.newRelease, .thinking, .multilingual, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
+        AssistantModel(
+            id: "qwen4-35b-a3b-iq3-gguf",
+            repoID: "unsloth/Qwen4-35B-A3B-GGUF",
+            displayName: "Qwen4-35B-A3B IQ3",
+            subtitle: "UD-IQ3_XXS · 28.7 GB · SSD MoE · 12 GB RAM",
+            approxRAMBytes: 2_800_000_000,
+            tags: ["reason", "thinking", "code", "agent", "quality"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 28_735_222_048,
+            downloadRevision: "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+            downloadFiles: [
+                "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+                "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
+            ],
+            platformCompatibility: .highMemoryMobileAndMac,
+            capabilities: [.newRelease, .thinking, .multilingual, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
+        // Qwen4-35B-A3B Q4_K_M — higher-precision official ggml-org three-shard
+        // package (~28 GB MoE backbone + 4.9 GB lazy PLE table). Runs natively
+        // on llama.cpp b13032 (`qwen4exp`) on Apple silicon Macs.
+        AssistantModel(
+            id: "qwen4-35b-a3b-gguf",
+            repoID: "ggml-org/Qwen4-35B-A3B-GGUF",
+            displayName: "Qwen4-35B-A3B",
+            subtitle: "Q4_K_M · 32.9 GB · hybrid MoE · Mac only",
+            // ~28 GB MoE weights + KV/runtime; the 4.9 GB PLE n-gram table
+            // streams lazily under llama.cpp's LLAMA_LAZY_MODE_ON.
+            approxRAMBytes: 30_000_000_000,
+            tags: ["reason", "thinking", "code", "agent", "quality"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 32_897_838_496,
+            downloadRevision: "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e",
+            downloadFiles: [
+                "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+                "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+                "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+            ],
+            platformCompatibility: .macOnly,
+            capabilities: [.best, .newRelease, .thinking, .multilingual, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
+        // Qwen4-35B-A3B Q8_0 — official ggml-org near-lossless three-shard
+        // package (~44 GB MoE backbone + 4.9 GB lazy PLE table), the highest
+        // fidelity GGUF tier available for Apple silicon Macs. Same residency
+        // model as Q4_K_M: dense layers on Metal, the PLE table streams lazily.
+        AssistantModel(
+            id: "qwen4-35b-a3b-q8-gguf",
+            repoID: "ggml-org/Qwen4-35B-A3B-GGUF",
+            displayName: "Qwen4-35B-A3B Q8_0",
+            subtitle: "Q8_0 · 49 GB · hybrid MoE · Mac only",
+            approxRAMBytes: 46_000_000_000,
+            tags: ["reason", "thinking", "code", "agent", "quality"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 49_003_965_856,
+            downloadRevision: "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
+            downloadFiles: [
+                "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+                "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
+                "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
+            ],
+            platformCompatibility: .macOnly,
+            capabilities: [.best, .newRelease, .thinking, .multilingual, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
+        // Qwen4-35B-A3B NVFP4 — self-hosted GGUF of RadixArk's Model Optimizer
+        // checkpoint: routed experts NVFP4 W4A4 (group 16, FP8-E4M3 scales),
+        // the PLE n-gram table FP8, everything else BF16. Highest-fidelity
+        // iPhone tier: same SSD-streamed MoE residency as the IQ presets
+        // (~4.6 GB peak) with BF16-fidelity trunk weights.
+        AssistantModel(
+            id: "qwen4-35b-a3b-nvfp4-gguf",
+            repoID: "Hugme06/Qwen4-35B-A3B-NVFP4-GGUF",
+            displayName: "Qwen4-35B-A3B NVFP4",
+            subtitle: "NVFP4 experts · Q8_0 trunk · 44 GB · SSD MoE · 12 GB RAM",
+            approxRAMBytes: 4_600_000_000,
+            tags: ["reason", "thinking", "code", "agent", "quality"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 43_873_845_440,
+            downloadRevision: "5199bf8c4228cda730d5dc10a5708c53498ecb23",
+            downloadFiles: [
+                "Qwen4-35B-A3B-NVFP4-Q8T-00001-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Q8T-00002-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Q8T-00003-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Q8T-00004-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Q8T-00005-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Q8T-00006-of-00006.gguf",
+            ],
+            platformCompatibility: .highMemoryMobileAndMac,
+            capabilities: [.best, .newRelease, .thinking, .multilingual, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
+        // Qwen4-35B-A3B NVFP4 Fast — same Q8_0 trunk + FP8 PLE as the NVFP4
+        // preset, with routed experts re-quantized NVFP4 -> Q2_K (2.56 bpw
+        // inline scales). Shrinks the streamed expert pool from ~19 GB to
+        // ~10.8 GB, so the bounded MoE cache covers ~2x more of the pool at
+        // the same 3 GiB budget. Same SSD-streamed MoE residency (~4.6 GB
+        // peak); the quality trade mirrors the reference app's fast mode.
+        // Q2_K experts also carry inline scales, which keeps them compatible
+        // with the LES expert-major runtime that NVFP4's external scale
+        // tensors cannot feed yet.
+        AssistantModel(
+            id: "qwen4-35b-a3b-nvfp4-fast-gguf",
+            repoID: "Hugme06/Qwen4-35B-A3B-NVFP4-GGUF",
+            displayName: "Qwen4-35B-A3B NVFP4 Fast",
+            subtitle: "Q2_K experts · Q8_0 trunk · 36 GB · SSD MoE · 12 GB RAM",
+            approxRAMBytes: 4_600_000_000,
+            tags: ["reason", "thinking", "code", "agent", "fast"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 36_324_098_240,
+            downloadRevision: "eb38b555e86eac8b0f30cee5c716397e21029f15",
+            downloadFiles: [
+                "Qwen4-35B-A3B-NVFP4-Fast-00001-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Fast-00002-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Fast-00003-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Fast-00004-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Fast-00005-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Fast-00006-of-00006.gguf",
+            ],
+            platformCompatibility: .highMemoryMobileAndMac,
+            capabilities: [.best, .newRelease, .thinking, .multilingual, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
+        // MiniCPM5-15B-A2.5B Q4_K_M — OpenBMB's 15B total / 2.5B active sparse
+        // MoE (28 layers: 1 dense + 27 MoE with 160 routed experts, 16 active +
+        // 1 shared). Runs natively on llama.cpp b13032 (`minicpm5_moe`). On
+        // 12 GB+ iPhones, dense attention and shared experts (~1.3 GB) stay on
+        // Metal while routed MoE experts stream cleanly from mmap'd storage
+        // with a bounded hot-expert cache; on Apple silicon Macs, the full
+        // 8.49 GB Q4_K_M file runs resident on Metal.
+        AssistantModel(
+            id: "minicpm5-15b-a2.5b-gguf",
+            repoID: "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+            displayName: "MiniCPM5-15B-A2.5B",
+            subtitle: "Q4_K_M · 8.5 GB · SSD MoE · 12 GB RAM",
+            approxRAMBytes: 2_200_000_000,
+            tags: ["reason", "thinking", "code", "agent"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 9_115_883_936,
+            downloadRevision: "9f0e57b2c67d789c4d746ea10090653fa37886c9",
+            downloadFiles: [
+                "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+            ],
+            platformCompatibility: .highMemoryMobileAndMac,
+            capabilities: [.newRelease, .thinking, .multilingual, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
         ),
         // LFM3 needs the new llama.cpp architecture; MLX Swift does not yet
         // register it. Keep the existing default first and bound context to 4K.
@@ -293,26 +529,29 @@ enum AssistantModelCatalog {
         ),
         // Ternary Bonsai 2.5 (2026-11-24) stores Hadamard-rotated ternary
         // weights. Its MLX export needs Hadamard kernels our mlx-swift fork
-        // lacks, and PTQ1_0/PQ2_0 need PrismML's llama.cpp fork, so this is
-        // the Q2_0 file that stock llama.cpp b11556+ decodes. 7.7 GB is over
-        // the ~6.5 GB iPhone app limit. Without a reasoning_effort line the
-        // prompt matches the template's `medium` effort.
+        // lacks, so this is the PTQ1_0 GGUF: the same ternary weights packed
+        // into 6.0 GB (Q2_0 is 7.7 GB). PTQ1_0 needs Patches/llama.cpp-ptq1_0.patch
+        // (PrismML's Metal kernels, as in OnDeviceMax). The file fits the
+        // Metal budget of 12 GB iPhones, so GGUFLoadPolicy keeps it mmap'd
+        // and fully on the GPU. Without a reasoning_effort line the prompt
+        // matches the template's `medium` effort.
         // ponytail: text only. Its projector is named `…-mmproj-Q8_0.gguf`
         // and every projector lookup keys on an `mmproj` prefix; add vision
-        // once that lookup matches on `contains`.
+        // once that lookup matches on `contains` (and only on Mac: the
+        // projector pushes an iPhone over its Metal budget).
         AssistantModel(
             id: "bonsai-2.5-27b-ternary-gguf",
             repoID: "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
             displayName: "Ternary Bonsai 2.5 27B",
-            subtitle: "2-bit · 7.7 GB download · Mac only",
-            // GGUFLoadPolicy admission: file × 1.15 + 0.5 GB.
-            approxRAMBytes: 9_330_000_000,
+            subtitle: "1.75-bit · 6.0 GB download · 12 GB RAM",
+            // Weights stay mmap'd (clean pages); this is KV, compute and runtime.
+            approxRAMBytes: 2_200_000_000,
             tags: ["reason", "thinking", "code", "agent"],
             contextWindowTokens: 32_768,
-            downloadSizeBytes: 7_673_194_848,
+            downloadSizeBytes: 5_993_834_848,
             downloadRevision: "f71afa90d5f8f07f0518b6105eaf9b50e2c6d210",
-            downloadFiles: ["Ternary-Bonsai-2.5-27B-Q2_0.gguf", "LICENSE", "NOTICE.txt"],
-            platformCompatibility: .macOnly,
+            downloadFiles: ["Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", "LICENSE", "NOTICE.txt"],
+            platformCompatibility: .highMemoryMobileAndMac,
             capabilities: [.newRelease, .thinking, .multilingual, .tools],
             supportsTools: true,
             runtime: .llamaCpp

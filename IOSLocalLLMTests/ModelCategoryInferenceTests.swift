@@ -9,6 +9,22 @@ import XCTest
 // per-category headers in the Models tab.
 
 final class ModelCategoryInferenceTests: XCTestCase {
+    /// Cold launch: the saved imported selection resolves before the download
+    /// center lists the import (empty catalog). A GGUF whose name lacks "gguf"
+    /// must still load through llama.cpp, not MLX (config.json error on device).
+    func test_savedImportedGGUFWithoutGGUFInNameResolvesToLlamaCpp() throws {
+        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("HFModels/local_TestImport-1B-Q6_K", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data("GGUF....".utf8).write(to: folder.appendingPathComponent("TestImport-1B-Q6_K.gguf"))
+
+        let stored = LocalModelRegistry.assistantSelectionID(for: "local/local_TestImport-1B-Q6_K", origin: .imported)
+        let descriptor = try XCTUnwrap(LocalModelRegistry.descriptor(forStoredAssistantID: stored, catalog: []))
+        XCTAssertEqual(descriptor.runtime, .llamaCpp)
+        XCTAssertEqual(LocalModelRegistry.inferredRuntime(forRepoID: "local/local_NoSuchFolder"), .mlx)
+    }
+
     func test_lfm3UsesPinnedGGUFWithoutChangingDefault() throws {
         let model = try XCTUnwrap(AssistantModelCatalog.model(forID: "lfm3-1.7b-gguf"))
         XCTAssertEqual(AssistantModelCatalog.presets.first?.id, "qwen3-4b-2507")
@@ -492,13 +508,14 @@ final class ModelCategoryInferenceTests: XCTestCase {
         XCTAssertTrue(bonsai.allSatisfy { $0.supportsThinking })
     }
 
-    func test_ternaryBonsai25_isAMacOnlyStockLlamaCppQ2_0Preset() throws {
+    func test_ternaryBonsai25_isAHighMemoryPTQ1_0Preset() throws {
         let model = try XCTUnwrap(AssistantModelCatalog.model(forID: "bonsai-2.5-27b-ternary-gguf"))
         XCTAssertEqual(model.runtime, .llamaCpp)
-        XCTAssertEqual(model.platformCompatibility, .macOnly)
+        XCTAssertEqual(model.platformCompatibility, .highMemoryMobileAndMac)
         XCTAssertEqual(model.downloadRevision, "f71afa90d5f8f07f0518b6105eaf9b50e2c6d210")
-        // Q2_0 is the only packing stock llama.cpp loads; PTQ1_0/PQ2_0 need PrismML's fork.
-        XCTAssertEqual(model.downloadFiles, ["Ternary-Bonsai-2.5-27B-Q2_0.gguf", "LICENSE", "NOTICE.txt"])
+        // PTQ1_0 (6.0 GB) needs Patches/llama.cpp-ptq1_0.patch; Q2_0 (7.7 GB) misses the iPhone Metal budget.
+        XCTAssertEqual(model.downloadFiles, ["Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", "LICENSE", "NOTICE.txt"])
+        XCTAssertEqual(model.downloadSizeBytes, 5_993_834_848)
         XCTAssertFalse(model.supportsVision)
         XCTAssertTrue(model.supportsThinking)
         XCTAssertTrue(model.supportsTools)
@@ -524,6 +541,222 @@ final class ModelCategoryInferenceTests: XCTestCase {
         XCTAssertEqual(ModelFamily.displayName(forID: "bonsai"), "Bonsai")
         XCTAssertEqual(ChatTemplate.detect(for: "prism-ml/Bonsai-27B-mlx-1bit").format, "qwen35")
         XCTAssertEqual(ChatTemplate.detect(for: "prism-ml/Bonsai-4B-mlx-1bit").format, "chatml")
+    }
+
+    func test_qwen4CompactIQ1PresetSupportsHighMemoryMobileAndMac() throws {
+        let model = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-iq1-gguf"))
+        XCTAssertEqual(AssistantModelCatalog.presets.first?.id, "qwen3-4b-2507")
+        XCTAssertEqual(model.repoID, "unsloth/Qwen4-35B-A3B-GGUF")
+        XCTAssertEqual(model.runtime, .llamaCpp)
+        XCTAssertEqual(model.platformCompatibility, .highMemoryMobileAndMac)
+        XCTAssertEqual(model.contextWindowTokens, 32_768)
+        XCTAssertEqual(model.downloadRevision, "85a51187d937d87d799be9a10fa30732ee31432c")
+        XCTAssertEqual(model.downloadFiles, [
+            "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+            "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf",
+            "LICENSE",
+        ])
+        XCTAssertEqual(model.downloadSizeBytes, 21_272_346_168)
+        XCTAssertTrue(model.supportsThinking)
+        XCTAssertTrue(model.supportsTools)
+        XCTAssertTrue(model.usesChatML)
+        XCTAssertEqual(ModelFamily.inferID(from: model.repoID), "qwen4")
+    }
+
+    func test_qwen4PresetUsesPinnedSplitGGUFWithoutChangingDefault() throws {
+        let model = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-gguf"))
+        XCTAssertEqual(AssistantModelCatalog.presets.first?.id, "qwen3-4b-2507")
+        XCTAssertEqual(model.repoID, "ggml-org/Qwen4-35B-A3B-GGUF")
+        XCTAssertEqual(model.runtime, .llamaCpp)
+        XCTAssertEqual(model.platformCompatibility, .macOnly)
+        XCTAssertEqual(model.contextWindowTokens, 32_768)
+        XCTAssertEqual(model.downloadRevision, "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e")
+        XCTAssertEqual(model.downloadFiles, [
+            "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+            "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+            "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+        ])
+        XCTAssertEqual(model.downloadSizeBytes, 32_897_838_496)
+        XCTAssertTrue(model.supportsThinking)
+        XCTAssertTrue(model.supportsTools)
+        XCTAssertTrue(model.usesChatML)
+        XCTAssertEqual(ModelFamily.inferID(from: model.repoID), "qwen4")
+        XCTAssertEqual(ModelFamily.displayName(forID: "qwen4"), "Qwen 4")
+    }
+
+    func test_qwen4ChatTemplateUsesCompactThinkAndToolRole() {
+        let template = ChatTemplate.detect(for: "ggml-org/Qwen4-35B-A3B-GGUF")
+        XCTAssertEqual(template, .qwen4)
+        XCTAssertEqual(ChatTemplate.detect(for: "Qwen/Qwen4-35B-A3B"), .qwen4)
+        XCTAssertEqual(ChatTemplate.detect(for: "mlx-community/Qwen3-4B-4bit"), .chatML)
+
+        let noThink = template.format(
+            messages: [ChatMessage(role: .user, content: "Hi")],
+            enableThinking: false
+        )
+        XCTAssertTrue(noThink.hasPrefix("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"))
+        XCTAssertTrue(noThink.hasSuffix("<|im_start|>assistant\n<think></think>"))
+        XCTAssertFalse(noThink.contains("/no_think"))
+
+        let withThink = template.format(
+            messages: [
+                ChatMessage(role: .user, content: "First"),
+                ChatMessage(role: .assistant, content: "<think>old</think>Done"),
+                ChatMessage(role: .user, content: "Second"),
+                ChatMessage(role: .tool, content: "42"),
+            ],
+            enableThinking: true
+        )
+        XCTAssertTrue(withThink.contains("<|im_start|>assistant\n<think></think>Done<|im_end|>\n"))
+        XCTAssertFalse(withThink.contains("old"))
+        XCTAssertTrue(withThink.contains("<|im_start|>tool\n42\n<|im_end|>\n"))
+        XCTAssertTrue(withThink.hasSuffix("<|im_start|>assistant\n<think>"))
+        XCTAssertTrue(withThink.hasPrefix("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"))
+    }
+
+    func test_qwen4CompatibilityBlocksMLXAndRecognizesGGUF() {
+        let mlxQwen4 = HFModelSummary(json: [
+            "id": "mlx-community/Qwen4-35B-A3B-4bit",
+            "pipeline_tag": "image-text-to-text",
+            "tags": ["mlx", "safetensors", "qwen4_moe", "image-text-to-text"],
+            "downloads": 1000,
+            "likes": 10,
+        ])
+        if case .blocked(let reason) = OnDeviceCompatibility.verdict(for: mlxQwen4) {
+            XCTAssertTrue(reason.lowercased().contains("gguf"))
+        } else {
+            XCTFail("MLX Qwen 4 should be blocked until mlx-swift-lm supports qwen4_moe")
+        }
+
+        XCTAssertEqual(
+            OnDeviceCompatibility.recognizedFamily(repoID: "ggml-org/Qwen4-35B-A3B-GGUF", kind: .text),
+            "qwen4"
+        )
+        XCTAssertEqual(
+            OnDeviceCompatibility.recognizedFamily(repoID: "ggml-org/Qwen4-35B-A3B-GGUF", kind: .vlm),
+            "qwen4"
+        )
+        XCTAssertEqual(
+            OnDeviceCompatibility.recognizedFamily(repoID: "unsloth/Qwen4-35B-A3B-GGUF", kind: .text),
+            "qwen4"
+        )
+    }
+
+    func test_minicpm5PresetUsesPinnedGGUFWithoutChangingDefault() throws {
+        let model = try XCTUnwrap(AssistantModelCatalog.model(forID: "minicpm5-15b-a2.5b-gguf"))
+        XCTAssertEqual(AssistantModelCatalog.presets.first?.id, "qwen3-4b-2507")
+        XCTAssertEqual(model.repoID, "openbmb/MiniCPM5-15B-A2.5B-GGUF")
+        XCTAssertEqual(model.runtime, .llamaCpp)
+        XCTAssertEqual(model.platformCompatibility, .highMemoryMobileAndMac)
+        XCTAssertEqual(model.contextWindowTokens, 32_768)
+        XCTAssertEqual(model.downloadRevision, "9f0e57b2c67d789c4d746ea10090653fa37886c9")
+        XCTAssertEqual(model.downloadFiles, ["MiniCPM5-15B-A2.5B-Q4_K_M.gguf"])
+        XCTAssertEqual(model.downloadSizeBytes, 9_115_883_936)
+        XCTAssertTrue(model.supportsThinking)
+        XCTAssertTrue(model.supportsTools)
+        XCTAssertTrue(model.usesChatML)
+        XCTAssertEqual(ModelFamily.inferID(from: model.repoID), "minicpm5")
+        XCTAssertEqual(ModelFamily.displayName(forID: "minicpm5"), "MiniCPM 5")
+    }
+
+    func test_minicpm5ChatTemplateUsesThinkAndToolResponse() {
+        let template = ChatTemplate.detect(for: "openbmb/MiniCPM5-15B-A2.5B-GGUF")
+        XCTAssertEqual(template, .minicpm5)
+        XCTAssertEqual(ChatTemplate.detect(for: "bartowski/MiniCPM5-15B-A2.5B-GGUF"), .minicpm5)
+        XCTAssertEqual(ChatTemplate.detect(for: "mlx-community/Qwen3-4B-4bit"), .chatML)
+
+        let noThink = template.format(
+            messages: [ChatMessage(role: .user, content: "Hi")],
+            enableThinking: false
+        )
+        XCTAssertTrue(noThink.hasSuffix("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+        XCTAssertFalse(noThink.hasPrefix("<s>"))
+
+        let withThink = template.format(
+            messages: [
+                ChatMessage(role: .user, content: "First"),
+                ChatMessage(role: .assistant, content: "<think>\nold\n</think>\n\nDone"),
+                ChatMessage(role: .user, content: "Second"),
+                ChatMessage(role: .tool, content: "42"),
+            ],
+            enableThinking: true
+        )
+        XCTAssertTrue(withThink.contains("<|im_start|>assistant\n<think>\n\n</think>\n\nDone<|im_end|>\n"))
+        XCTAssertFalse(withThink.contains("old"))
+        XCTAssertTrue(withThink.contains("<|im_start|>user\n<tool_response>\n42\n</tool_response><|im_end|>\n"))
+        XCTAssertTrue(withThink.hasSuffix("<|im_start|>assistant\n<think>\n"))
+    }
+
+    func test_minicpm5CompatibilityBlocksMLXRecognizesGGUFAndSkipsCompanionFiles() {
+        let mlxMiniCPM5 = HFModelSummary(json: [
+            "id": "openbmb/MiniCPM5-15B-A2.5B-MLX",
+            "pipeline_tag": "text-generation",
+            "tags": ["mlx", "safetensors", "minicpm5_moe", "text-generation"],
+            "downloads": 1000,
+            "likes": 10,
+        ])
+        if case .blocked(let reason) = OnDeviceCompatibility.verdict(for: mlxMiniCPM5) {
+            XCTAssertTrue(reason.lowercased().contains("gguf"))
+        } else {
+            XCTFail("MLX MiniCPM 5 should be blocked until mlx-swift-lm supports minicpm5_moe")
+        }
+
+        XCTAssertEqual(
+            OnDeviceCompatibility.recognizedFamily(repoID: "openbmb/MiniCPM5-15B-A2.5B-GGUF", kind: .text),
+            "minicpm5"
+        )
+        XCTAssertEqual(
+            OnDeviceCompatibility.recognizedFamily(repoID: "bartowski/MiniCPM5-15B-A2.5B-GGUF", kind: .text),
+            "minicpm5"
+        )
+        XCTAssertTrue(LocalModelFileValidator.isAuxiliaryGGUFName("MiniCPM5-15B-A2.5B-DSpark.gguf"))
+        XCTAssertTrue(LocalModelFileValidator.isAuxiliaryGGUFName("MiniCPM5-15B-A2.5B-imatrix.gguf"))
+        XCTAssertFalse(LocalModelFileValidator.isAuxiliaryGGUFName("MiniCPM5-15B-A2.5B-Q4_K_M.gguf"))
+    }
+
+    func test_chatTemplateReadsThinkingSwitchInspectsOnDiskTemplates() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("thinking-switch-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+
+        let emptyDir = base.appendingPathComponent("gguf-only")
+        try fm.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+        XCTAssertNil(ChatTemplate.readsThinkingSwitch(in: emptyDir))
+
+        let switchableDir = base.appendingPathComponent("switchable")
+        try fm.createDirectory(at: switchableDir, withIntermediateDirectories: true)
+        try "{%- if enable_thinking is defined %}<think>{% endif %}".write(
+            to: switchableDir.appendingPathComponent("chat_template.jinja"),
+            atomically: true,
+            encoding: .utf8
+        )
+        XCTAssertEqual(ChatTemplate.readsThinkingSwitch(in: switchableDir), true)
+
+        let fixedDir = base.appendingPathComponent("fixed")
+        try fm.createDirectory(at: fixedDir, withIntermediateDirectories: true)
+        let jsonData = try JSONSerialization.data(withJSONObject: [
+            "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}"
+        ])
+        try jsonData.write(to: fixedDir.appendingPathComponent("tokenizer_config.json"))
+        XCTAssertEqual(ChatTemplate.readsThinkingSwitch(in: fixedDir), false)
+
+        // Imported GGUF models like Ternary-Bonsai-2.5-27B must expose the
+        // reasoning switch even when selected as `imported:local/...`.
+        let importedBonsai = AssistantModel(
+            id: "imported:local/local_Ternary-Bonsai-2.5-27B-PTQ1_0",
+            repoID: "local/local_Ternary-Bonsai-2.5-27B-PTQ1_0",
+            displayName: "Ternary-Bonsai-2.5-27B-PTQ1_0",
+            subtitle: "GGUF",
+            approxRAMBytes: 6_000_000_000,
+            tags: ["gguf"],
+            contextWindowTokens: 4_096,
+            capabilities: [],
+            supportsTools: true,
+            runtime: .llamaCpp
+        )
+        XCTAssertTrue(CodingAssistantService.thinkingSwitch(for: importedBonsai))
+        let instruct2507 = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen3-4b-2507"))
+        XCTAssertFalse(CodingAssistantService.thinkingSwitch(for: instruct2507))
     }
 
     func test_chatTemplateUsesModelContextWithoutExposingItAsDisplayText() {
@@ -882,5 +1115,71 @@ final class HFSearchReleaseTests: XCTestCase {
         let service = HFSearchService { _ in self.response("model") }
         await service.search(query: "", filter: .mlx)
         XCTAssertEqual(service.results.map(\.id), ["test/model"])
+    }
+
+    func test_qwen4NVFP4Presets_pinRevisionsShardsAndCompatibility() throws {
+        let nvfp4 = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-gguf"))
+        XCTAssertEqual(nvfp4.repoID, "Hugme06/Qwen4-35B-A3B-NVFP4-GGUF")
+        XCTAssertEqual(nvfp4.downloadRevision, "5199bf8c4228cda730d5dc10a5708c53498ecb23")
+        XCTAssertEqual(nvfp4.downloadFiles?.count, 6)
+        XCTAssertEqual(nvfp4.platformCompatibility, .highMemoryMobileAndMac)
+        XCTAssertEqual(nvfp4.runtime, .llamaCpp)
+
+        let fast = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-fast-gguf"))
+        XCTAssertEqual(fast.repoID, "Hugme06/Qwen4-35B-A3B-NVFP4-GGUF")
+        XCTAssertEqual(fast.downloadRevision, "eb38b555e86eac8b0f30cee5c716397e21029f15")
+        XCTAssertEqual(fast.downloadFiles?.count, 6)
+        XCTAssertEqual(fast.platformCompatibility, .highMemoryMobileAndMac)
+        XCTAssertEqual(fast.runtime, .llamaCpp)
+    }
+
+    func test_assistantOutputSanitizer_cutsLeakedTurnWithoutTruncatingProse() {
+        let leaked = "Here is your answer.\n\nuser\nNow ask another question."
+        XCTAssertEqual(AssistantOutputSanitizer.clean(leaked), "Here is your answer.")
+
+        let roleList = "OpenAI chat roles:\n\nsystem\nuser\nassistant"
+        XCTAssertEqual(AssistantOutputSanitizer.clean(roleList), roleList)
+
+        let capitalizedHeading = "Overview\n\nUser\nSends a prompt.\n\nSystem\nProcesses it."
+        XCTAssertEqual(AssistantOutputSanitizer.clean(capitalizedHeading), capitalizedHeading)
+    }
+
+    func test_answerComponents_mergesRepeatedKeysAndParsesTreeAndMarkdown() {
+        // Non-repeated array ("edges") alongside repeated "nodes" must not
+        // corrupt delimiters or crash at EOF.
+        let repeated = """
+        {"type":"diagram","nodes":[{"id":"a","label":"Start"}],"edges":[["a","b"],["b","c"]],"nodes":[{"id":"b","label":"Mid"},{"id":"c","label":"End"}]}
+        """
+        let parsed = AnswerComponent.parse(repeated)
+        XCTAssertEqual(parsed.count, 1)
+        if case .diagram(let d) = parsed.first {
+            XCTAssertEqual(d.nodes.count, 3)
+            XCTAssertEqual(d.edges.count, 2)
+        } else {
+            XCTFail("Expected diagram component")
+        }
+
+        // Trailing non-repeated array ending at EOF must not crash OOB.
+        let trailingEOF = """
+        {"type":"diagram","nodes":[{"id":"a","label":"A"}],"nodes":[{"id":"b","label":"B"},{"id":"c","label":"C"}],"edges":[["a","b"],["b","c"]]}
+        """
+        XCTAssertEqual(AnswerComponent.parse(trailingEOF).count, 1)
+
+        // "mindmap" / "tree" type alias must preserve .tree kind.
+        let mindmap = """
+        {"type":"mindmap","title":"Topics","nodes":[{"id":"r","label":"Root"},{"id":"a","label":"Leaf A"},{"id":"b","label":"Leaf B"}],"edges":[["r","a"],["r","b"]]}
+        """
+        if case .diagram(let d) = AnswerComponent.parse(mindmap).first {
+            XCTAssertEqual(d.kind, .tree)
+        } else {
+            XCTFail("Expected .tree diagram")
+        }
+
+        // Markdown export converts bare component JSON and json-tagged cards consistently.
+        let jsonFenced = "Summary:\n```json\n{\"type\":\"steps\",\"title\":\"Plan\",\"items\":[\"One\",\"Two\"]}\n```"
+        let md = AnswerComponents.markdown(jsonFenced)
+        XCTAssertTrue(md.contains("1. One"))
+        XCTAssertTrue(md.contains("2. Two"))
+        XCTAssertFalse(md.contains("```json"))
     }
 }

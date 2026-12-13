@@ -8,7 +8,7 @@ import SwiftUI
 // model / quantization swap's effect on quality is visible at a glance.
 
 struct QualityEvalView: View {
-    @StateObject private var eval = ModelQualityEval.shared
+    @ObservedObject private var eval = ModelQualityEval.shared
     @ObservedObject private var assistant = CodingAssistantService.shared
     @ObservedObject private var safety = DeviceSafetyMonitor.shared
     @Environment(\.koduTheme) private var T

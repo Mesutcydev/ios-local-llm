@@ -8,6 +8,19 @@ import Combine
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
+    private var voiceSettingsCancellable: AnyCancellable?
+
+    init() {
+        // Forward VoiceSettingsStore changes so views observing AppSettings.shared
+        // react when voiceEngine / voiceID compatibility proxies change.
+        Task { @MainActor [weak self] in
+            self?.voiceSettingsCancellable = VoiceSettingsStore.shared.objectWillChange
+                .sink { [weak self] _ in
+                    self?.objectWillChange.send()
+                }
+        }
+    }
+
     // Camera / YOLO
     @AppStorage("yoloConfidenceThreshold") var yoloConfidenceThreshold: Double = 0.75
     @AppStorage("autoCaptureEnabled")      var autoCaptureEnabled: Bool = true
@@ -41,6 +54,11 @@ final class AppSettings: ObservableObject {
     /// watchdog. Default 10 minutes — long enough for a multi-GB cold download
     /// on a slow connection, short enough to recover from a truly stuck load.
     @AppStorage("modelLoadTimeoutSeconds") var modelLoadTimeoutSeconds: Int = 600
+    /// Manual MoE expert-cache size for streamed-MoE GGUFs, in GiB. 0 = Auto
+    /// (policy takes 3/4 of remaining headroom, capped at 4 GiB). Chosen sizes
+    /// are still clamped by the hard Metal/dirty ceilings at load time — see
+    /// `GGUFLoadPolicy.moeCacheOverride`.
+    @AppStorage("moeCacheOverrideGiB") var moeCacheOverrideGiB: Int = 0
 
     // Assistant
     @AppStorage("assistantThinking")       var assistantThinking: Bool = false  // Qwen3 /think mode
@@ -73,6 +91,14 @@ final class AppSettings: ObservableObject {
     /// Optional JSON schema to constrain output (informal — MLX doesn't
     /// support grammar-constrained generation yet, so this is prompt-based).
     @AppStorage("jsonSchemaHint")          var jsonSchemaHint: String = ""
+
+    // MARK: - Answer cards (native tables / charts / diagrams)
+    /// On-device turns get the short card grammar only when the request names
+    /// a card (table, chart, diagram, checklist, timeline, compare…).
+    @AppStorage("answerCardsEnabled")          var answerCardsEnabled: Bool = true
+    /// Hosted (Apple Private Cloud) turns get the full card grammar only when
+    /// this is on — it costs roughly 450 tokens on every such turn.
+    @AppStorage("answerCardsHostedEnabled")    var answerCardsHostedEnabled: Bool = false
 
     // MARK: - Logprobs (Feature #3)
     /// When ON, the generate() pipeline collects per-token log probabilities
@@ -117,6 +143,12 @@ final class AppSettings: ObservableObject {
     /// "use whatever the chat tab is using". Set to a model id (preset or
     /// `downloaded:…` / `imported:…` / `custom:…`) to pick a different one.
     @AppStorage("voiceConversationModelID") var voiceConversationModelID: String = ""
+    /// Voice mode's reasoning toggle. Off (default) forces no-thinking on
+    /// every voice turn — a spoken back-and-forth can't afford the silent
+    /// decode, and chain-of-thought is never read aloud (the TTS pipeline
+    /// strips it regardless). On lets thinking-capable models reason first;
+    /// the scratch work then also shows in the transcript.
+    @AppStorage("voiceReasoningEnabled") var voiceReasoningEnabled: Bool = false
     /// Enable tool / function calling (calculator, datetime, unit convert).
     @AppStorage("toolsEnabled")            var toolsEnabled: Bool = true
     /// Sync conversation history to user's private CloudKit database.
@@ -198,15 +230,23 @@ final class AppSettings: ObservableObject {
     // UI
     @AppStorage("showFPSCounter")          var showFPSCounter: Bool = true
     @AppStorage("hapticsEnabled")          var hapticsEnabled: Bool = true
-    /// "light", "dark", or "oled" — the palette switches accordingly. "oled"
-    /// is the Plum Dusk glass direction (see KoduTheme.oled).
-    @AppStorage("appearance")              var appearance: String = "light"
+    /// "system", "light", "dark", or "oled" — the palette switches
+    /// accordingly. "oled" is the true-black direction (see `KoduTheme.oled`);
+    /// "system" follows the OS appearance (Token AI / OnDeviceMax parity).
+    /// New installations follow the system; saved choices are kept.
+    @AppStorage("appearance")              var appearance: String = "system"
 
-    /// SwiftUI color scheme for the chosen appearance. Both "dark" and "oled"
-    /// resolve to `.dark`; only "light" is light. Use this instead of an inline
-    /// `appearance == "dark" ? .dark : .light` so OLED doesn't fall through to
-    /// light.
-    var resolvedColorScheme: ColorScheme { appearance == "light" ? .light : .dark }
+    /// SwiftUI color scheme for the chosen appearance. "dark" and "oled"
+    /// resolve to `.dark`, "light" to `.light`, and "system" to nil so the
+    /// OS decides. Optional so `preferredColorScheme(resolvedColorScheme)`
+    /// call sites follow the system instead of pinning one side.
+    var resolvedColorScheme: ColorScheme? {
+        switch appearance {
+        case "light":      return .light
+        case "dark", "oled": return .dark
+        default:           return nil
+        }
+    }
     /// UI language override: "system" (follow device), "en", or "tr".
     /// Live-switchable via LocalizationService — see Settings → INTERFACE
     /// → language picker.

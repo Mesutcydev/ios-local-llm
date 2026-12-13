@@ -190,8 +190,8 @@ and update workflow.
 
 No AI model weights, compiled Core ML models, generated XCFrameworks, or app
 installers are distributed in this repository. They are intentionally ignored
-because they are large and often have terms different from the OnDevice Local
-AI Studio license.
+because they are large and often have terms different from the OnDevice LLM
+license.
 
 OnDevice LLM downloads supported models only after a user chooses them. Always
 review a model's license before downloading or redistributing it. In

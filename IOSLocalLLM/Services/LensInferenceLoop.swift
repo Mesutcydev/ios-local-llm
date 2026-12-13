@@ -219,6 +219,8 @@ final class LensInferenceLoop: ObservableObject {
     /// which corrupts the MLX GPU scheduler. Identical pattern to
     /// the old MLXVisionService's `loadingRepoID`.
     private var loadingRepoID: String?
+    private var activeLoadID: UUID?
+    private var loadProgressFraction: Double = 0
 
 
     /// Observer for the memory-pressure cache-drop broadcast. Held for
@@ -462,10 +464,34 @@ final class LensInferenceLoop: ObservableObject {
         }
 
         var lastError: String?
+        let loadID = UUID()
+        activeLoadID = loadID
+        loadProgressFraction = 0
         for (index, candidate) in candidates.enumerated() {
-            guard loadingRepoID == repoID else {
+            guard loadingRepoID == repoID, activeLoadID == loadID else {
                 state = .unloaded
                 return
+            }
+            if index > 0 {
+                // Re-check memory before trying a fallback candidate (which may
+                // be larger than the failed primary).
+                let fallbackEst = Self.estimatedWeightBytes(repoID: candidate)
+                let fallbackAct = Self.visionActivationReserveBytes(repoID: candidate)
+                let fallbackPeak = Self.phaseAwarePeakBytes(weightBytes: fallbackEst, activationReserveBytes: fallbackAct)
+                let fallbackDeclared = UInt64(max(0, ModelDownloadCenter.shared.models
+                    .first(where: {
+                        $0.id.caseInsensitiveCompare(candidate) == .orderedSame
+                            || $0.sourceRepoID.caseInsensitiveCompare(candidate) == .orderedSame
+                    })?.approxRAMBytes ?? 0))
+                let fallbackReq = Self.requiredLoadBytes(peakBytes: max(fallbackPeak, fallbackDeclared))
+                let fallbackAvail = UInt64(max(0, MemoryAdvisor.availableMemoryForModel))
+                if fallbackAvail < fallbackReq {
+                    Diagnostics.shared.warning(
+                        "Skipping VLM fallback \(candidate) — needs \(Int64(fallbackReq).formattedBytes), have \(Int64(fallbackAvail).formattedBytes)",
+                        category: "lens"
+                    )
+                    continue
+                }
             }
             // Open with "Preparing" by default and only switch to
             // "Downloading" once we've seen genuine network-slow
@@ -524,9 +550,15 @@ final class LensInferenceLoop: ObservableObject {
                                progress.fractionCompleted < 0.20 {
                                 latch.markNetwork()
                             }
-                            Task { @MainActor [weak self, latch] in
+                            let fraction = progress.fractionCompleted
+                            Task { @MainActor [weak self, latch, loadID, fraction, pct] in
+                                guard let self,
+                                      self.activeLoadID == loadID,
+                                      case .loading = self.state,
+                                      fraction >= self.loadProgressFraction else { return }
+                                self.loadProgressFraction = fraction
                                 let verb = latch.isNetwork ? "Downloading" : "Preparing"
-                                self?.state = .loading("\(verb) \(pct)%")
+                                self.state = .loading("\(verb) \(pct)%")
                             }
                         }
                         mlxClearCache()
@@ -627,6 +659,8 @@ final class LensInferenceLoop: ObservableObject {
         // Supersede an in-progress switchTo so its eventual load result is
         // discarded by the guard immediately after MLXGenerationGate.run.
         loadingRepoID = nil
+        activeLoadID = nil
+        loadProgressFraction = 0
         container = nil
         activeRepoID = nil
         capabilities = nil
@@ -640,6 +674,15 @@ final class LensInferenceLoop: ObservableObject {
             _ = await inflight?.value
             autoreleasepool { }
         }
+    }
+
+    /// Async unload for lifecycle/residency callers that need MLX teardown
+    /// drained before proceeding.
+    func unloadAndWaitForCleanup() async {
+        loadingRepoID = nil
+        activeLoadID = nil
+        loadProgressFraction = 0
+        await unloadForModelSwitch()
     }
 
     /// Synchronous-from-the-caller teardown used only by switchTo. Unlike the
@@ -853,6 +896,21 @@ final class LensInferenceLoop: ObservableObject {
         // (custom instructions, OCR text) and must not reach the console.
         print("[LensInferenceLoop] describe req=\(requestID) size=\(cg.width)×\(cg.height) promptChars=\(prompt.count)")
 
+        final class SingleFireCompletion: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fired = false
+            private let body: @Sendable (Double) -> Void
+            init(_ body: @escaping @Sendable (Double) -> Void) { self.body = body }
+            func fire(_ rate: Double) {
+                lock.lock()
+                let shouldRun = !fired
+                fired = true
+                lock.unlock()
+                if shouldRun { body(rate) }
+            }
+        }
+        let completionGuard = SingleFireCompletion(onComplete)
+
         let caps = capabilities
         inferenceTask?.cancel()
         let inferenceID = UUID()
@@ -860,7 +918,7 @@ final class LensInferenceLoop: ObservableObject {
         inferenceTask = Task {
             do {
                 MLXRandom.seed(UInt64(Date.timeIntervalSinceReferenceDate * 1000))
-                try await MLXGenerationGate.shared.run { [container, caps, executionProfile] in
+                try await MLXGenerationGate.shared.run { [container, caps, executionProfile, completionGuard] in
                     try await Self.withMLXMemoryCap(
                         cacheLimitBytes: executionProfile.cacheLimitBytes
                     ) {
@@ -914,7 +972,7 @@ final class LensInferenceLoop: ObservableObject {
                                     }
                                 }
                                 let finalRate = lastRate
-                                onComplete(finalRate)
+                                completionGuard.fire(finalRate)
                                 let memoryAfter = MLX.Memory.snapshot()
                                 let footprintAfter = MemoryAdvisor.physFootprint
                                 await MainActor.run {
@@ -935,6 +993,7 @@ final class LensInferenceLoop: ObservableObject {
                         }
                     }
                 }
+                completionGuard.fire(0)
                 await MainActor.run {
                     guard self.activeInferenceID == inferenceID else { return }
                     self.state = .ready
@@ -943,22 +1002,22 @@ final class LensInferenceLoop: ObservableObject {
                     // repeated idle disk reads made long sessions warmer.
                 }
             } catch is CancellationError {
+                completionGuard.fire(0)
                 await MainActor.run {
                     guard self.activeInferenceID == inferenceID else { return }
                     self.state = .ready
-                    onComplete(0)
                 }
             } catch is MLXGenerationGate.Cancelled {
+                completionGuard.fire(0)
                 await MainActor.run {
                     guard self.activeInferenceID == inferenceID else { return }
                     self.state = .ready
-                    onComplete(0)
                 }
             } catch {
+                completionGuard.fire(0)
                 await MainActor.run {
                     guard self.activeInferenceID == inferenceID else { return }
                     self.state = .failed(error.localizedDescription)
-                    onComplete(0)
                 }
             }
         }

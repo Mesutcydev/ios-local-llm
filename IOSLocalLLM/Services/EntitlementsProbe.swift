@@ -6,6 +6,9 @@ import Foundation
 enum EntitlementsProbe {
     static let privateCloudKey = "com.apple.developer.private-cloud-compute"
     static let increasedMemoryKey = "com.apple.developer.kernel.increased-memory-limit"
+    static let backgroundGPUKey = "com.apple.developer.background-tasks.continued-processing.gpu"
+    static let foundationModelAdapterKey = "com.apple.developer.foundation-model-adapter"
+    static let carPlayVoiceConversationKey = "com.apple.developer.carplay-voice-based-conversation"
 
     private static let signature: [String: Any] = {
         guard let url = Bundle.main.executableURL,
@@ -27,6 +30,9 @@ enum EntitlementsProbe {
     }
 
     static var isPrivateCloudUsable: Bool { hasEntitlement(privateCloudKey) }
+    static var isBackgroundGPUEntitled: Bool { hasEntitlement(backgroundGPUKey) }
+    static var isFoundationModelAdapterEntitled: Bool { hasEntitlement(foundationModelAdapterKey) }
+    static var isCarPlayVoiceConversationEntitled: Bool { hasEntitlement(carPlayVoiceConversationKey) }
 
     static func isGranted(signatureEntitled: Bool, hasEmbeddedProfile: Bool, profileEntitled: Bool) -> Bool {
         signatureEntitled && (!hasEmbeddedProfile || profileEntitled)

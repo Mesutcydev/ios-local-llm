@@ -809,4 +809,32 @@ final class LocalAPIServerTests: XCTestCase {
         XCTAssertEqual(OnDeviceEmbedder.cosine(vectors[0], vectors[0]), 1, accuracy: 0.001)
         XCTAssertGreaterThan(OnDeviceEmbedder.cosine(vectors[0], vectors[1]), OnDeviceEmbedder.cosine(vectors[0], vectors[2]))
     }
+
+    func testQwen4ThinkingJSONToolCallsAreNotExecutedInsideThinkAndBufferAfterClose() {
+        let tools = [
+            LocalAPIToolDefinition(
+                name: "get_weather",
+                description: "Look up weather",
+                parametersJSON: #"{"type":"object"}"#
+            )
+        ]
+
+        // Drafted inside unclosed `<think>`: must never be executed.
+        let unclosedDraft = #"<think>Maybe I should call {"name":"get_weather","arguments":{"city":"Istanbul"}}"#
+        XCTAssertTrue(LocalAPIToolCalling.parse(unclosedDraft, tools: tools, parallelToolCalls: false).isEmpty)
+        XCTAssertTrue(LocalAPIToolCalling.shouldBufferForToolDecision(unclosedDraft))
+
+        // Drafted inside closed `<think>...</think>` followed by plain prose: must not execute.
+        let closedDraftThenProse = #"<think>Considering {"name":"get_weather","arguments":{"city":"Istanbul"}}</think>No tool needed."#
+        XCTAssertTrue(LocalAPIToolCalling.parse(closedDraftThenProse, tools: tools, parallelToolCalls: false).isEmpty)
+        XCTAssertFalse(LocalAPIToolCalling.shouldBufferForToolDecision(closedDraftThenProse))
+
+        // Valid JSON tool call emitted AFTER `</think>`: must buffer while streaming and parse once closed.
+        let postThinkPrefix = #"<think>Checking weather.</think>{"name":"get_weather""#
+        XCTAssertTrue(LocalAPIToolCalling.shouldBufferForToolDecision(postThinkPrefix))
+        let postThinkComplete = #"<think>Checking weather.</think>{"name":"get_weather","arguments":{"city":"Istanbul"}}"#
+        let parsed = LocalAPIToolCalling.parse(postThinkComplete, tools: tools, parallelToolCalls: false)
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed.first?.name, "get_weather")
+    }
 }

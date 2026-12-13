@@ -181,12 +181,17 @@ struct OnboardingModelPickerView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if phase == .picking { ctaBar }
         }
-        .onReceive(Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()) { _ in
+        .task(id: phase == .downloading) {
             guard phase == .downloading else { return }
-            gateTick &+= 1   // force progress bars to re-read downloader state
-            if assistantSettled && visualSettled {
-                HapticManager.notification(.success)
-                onComplete()
+            while !Task.isCancelled && phase == .downloading {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, phase == .downloading else { return }
+                gateTick &+= 1   // force progress bars to re-read downloader state
+                if assistantSettled && visualSettled {
+                    HapticManager.notification(.success)
+                    onComplete()
+                    return
+                }
             }
         }
         .onAppear {

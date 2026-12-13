@@ -51,6 +51,8 @@ final class LocalAPIWorkspaceUITests: XCTestCase {
         reveal(shortcut, app: app)
         XCTAssertEqual(shortcut.label, "Local API Server")
         XCTAssertGreaterThanOrEqual(shortcut.frame.height, 44)
+        // Cards stay on screen at accessibility sizes (they once ran 38 pt off).
+        XCTAssertLessThanOrEqual(shortcut.frame.maxX, app.frame.maxX)
         XCTAssertFalse(app.buttons["mac"].exists)
         capture(app, name: dark ? "Studio-API-shortcut-dark-large" : "Studio-API-shortcut-light")
         shortcut.tap()
@@ -130,11 +132,16 @@ final class LocalAPIWorkspaceUITests: XCTestCase {
         port.tap()
         let existing = port.value as? String ?? ""
         port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: existing.count) + "80")
-        app.buttons["api.settings.applyPort"].tap()
+        // iOS 26 floats the keyboard's checkmark over the row's Apply button;
+        // the checkmark applies the port too.
+        let apply = app.buttons["api.settings.applyPortKeyboard"]
+        XCTAssertTrue(apply.waitForExistence(timeout: 3))
+        apply.tap()
         XCTAssertTrue(app.staticTexts["api.settings.portError"].waitForExistence(timeout: 3))
         port.tap()
         port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 2) + "54123")
-        app.buttons["api.settings.applyPort"].tap()
+        XCTAssertTrue(apply.waitForExistence(timeout: 3))
+        apply.tap()
         XCTAssertEqual(port.value as? String, "54123")
         XCTAssertFalse(app.staticTexts["api.settings.portError"].exists)
         app.terminate()
@@ -147,7 +154,11 @@ final class LocalAPIWorkspaceUITests: XCTestCase {
         // Restore the simulator's original preference after verifying storage.
         port.tap()
         port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 5) + existing)
-        app.buttons["api.settings.applyPort"].tap()
+        if apply.waitForExistence(timeout: 3) {
+            apply.tap()
+        } else {
+            app.buttons["api.settings.applyPort"].tap()
+        }
         app.swipeUp()
         let endpoints = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "8 endpoints")).firstMatch
         reveal(endpoints, app: app)

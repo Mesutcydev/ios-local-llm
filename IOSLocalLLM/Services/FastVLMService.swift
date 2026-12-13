@@ -88,6 +88,8 @@ final class FastVLMService: ObservableObject {
     // MARK: - Internal state
 
     private var modelContainer: ModelContainer?
+    private var activeLoadID: UUID?
+    private var activeGenerationID: UUID?
     private var generationTask: Task<Void, Never>?
     private static var didRegister = false
 
@@ -204,6 +206,8 @@ final class FastVLMService: ObservableObject {
         loadProgress = 0
         loadStatusMessage = "Preparing FastVLM…"
         let loadStart = Date()
+        let loadID = UUID()
+        activeLoadID = loadID
 
         // Step 5: Load via VLMModelFactory
         do {
@@ -223,10 +227,11 @@ final class FastVLMService: ObservableObject {
                 ) { progress in
                     let fraction = progress.fractionCompleted
                     let pct = Int(fraction * 100)
-                    Task { @MainActor [weakSelf, fraction, pct] in
+                    Task { @MainActor [weakSelf, loadID, fraction, pct] in
                         // Hops are unordered — drop stale fractions so the
                         // percentage can't render backwards.
                         guard let weakSelf,
+                              weakSelf.activeLoadID == loadID,
                               fraction >= weakSelf.loadProgress else { return }
                         weakSelf.loadProgress = fraction
                         // Weights are local — every byte read is a "Preparing"
@@ -235,6 +240,10 @@ final class FastVLMService: ObservableObject {
                         weakSelf.loadStatusMessage = "Preparing \(pct)%"
                     }
                 }
+            }
+            guard activeLoadID == loadID else {
+                await MLXGenerationGate.shared.clearCacheWhenIdle()
+                return
             }
             modelContainer = container
             let elapsedMs = Date().timeIntervalSince(loadStart) * 1000
@@ -326,14 +335,25 @@ final class FastVLMService: ObservableObject {
                 repetitionPenalty: nil
             )
 
+            if let stopReason = DeviceSafetyMonitor.shared.stopReason {
+                continuation.finish(throwing: FastVLMError.decoderNotLoaded(stopReason.detail))
+                return
+            }
+
             // A second analyze() must not leave the previous generation
             // running concurrently — cancel it before handing over the slot
             // (mirrors CodingAssistantService.generate).
             generationTask?.cancel()
+            let genID = UUID()
+            activeGenerationID = genID
             generationTask = Task { [weak self] in
                 guard let self else { return }
                 self.isGenerating = true
-                defer { self.isGenerating = false }
+                defer {
+                    if self.activeGenerationID == genID {
+                        self.isGenerating = false
+                    }
+                }
 
                 do {
                     // generate() is synchronous; run inside actor-isolated perform.
@@ -456,6 +476,8 @@ final class FastVLMService: ObservableObject {
         // container, then clear the pool only after the in-flight task
         // has actually ended.
         let inflight = generationTask
+        activeLoadID = nil
+        activeGenerationID = nil
         generationTask = nil
         inflight?.cancel()
         isGenerating = false
@@ -467,6 +489,21 @@ final class FastVLMService: ObservableObject {
             await MLXGenerationGate.shared.clearCacheWhenIdle()
             autoreleasepool { }
         }
+    }
+
+    func unloadAndWaitForCleanup() async {
+        let inflight = generationTask
+        activeLoadID = nil
+        activeGenerationID = nil
+        generationTask = nil
+        inflight?.cancel()
+        isGenerating = false
+        modelContainer = nil
+        componentStatus = FastVLMComponentStatus()
+        debugInfo = nil
+        if let inflight { _ = await inflight.value }
+        await MLXGenerationGate.shared.clearCacheWhenIdle()
+        autoreleasepool { }
     }
 
     // MARK: - Helpers

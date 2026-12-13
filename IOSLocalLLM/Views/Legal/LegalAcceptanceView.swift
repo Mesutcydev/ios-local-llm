@@ -8,7 +8,7 @@ import SwiftUI
 struct LegalAcceptanceView: View {
 
     @ObservedObject private var loc = LocalizationService.shared
-    @StateObject private var legal = LegalAcceptanceManager.shared
+    @ObservedObject private var legal = LegalAcceptanceManager.shared
     @State private var didReadPrivacy = false
     @State private var didReadEULA    = false
     @State private var didReadDisclaimer = false

@@ -77,9 +77,32 @@ final class CodingAssistantService: ObservableObject {
     var effectiveGenerationSettings: AssistantModelGenerationSettings {
         AssistantModelSettingsStore.shared.effectiveSettings(
             for: activeModel.repoID,
-            supportsThinking: activeModel.supportsThinking,
+            supportsThinking: activeThinkingSwitch,
             appSettings: AppSettings.shared
         )
+    }
+
+    /// True when the selected local model's reasoning can be switched per turn.
+    var activeThinkingSwitch: Bool {
+        activeExecutionLocation == .localDownloaded && Self.thinkingSwitch(for: activeModel)
+    }
+
+    private nonisolated static let thinkingSwitchCache = OSAllocatedUnfairLock<[String: Bool]>(initialState: [:])
+
+    /// A model can switch reasoning when its on-disk chat template reads
+    /// `enable_thinking` (Qwen 3/3.5, SmolLM3, Gemma 4, …). Templates that
+    /// always or never think answer the same either way, so they get no
+    /// switch. Models without an on-disk template (GGUF, Core AI, not yet
+    /// downloaded) keep the catalog's `supportsThinking`.
+    static nonisolated func thinkingSwitch(for model: AssistantModel) -> Bool {
+        if let cached = thinkingSwitchCache.withLock({ $0[model.repoID] }) { return cached }
+        let fallback = model.supportsThinking
+            || (model.runtime == .llamaCpp && model.chatTemplate.supportsThinking)
+        guard let directory = preStagedDirectory(for: model),
+              let reads = ChatTemplate.readsThinkingSwitch(in: directory)
+        else { return fallback }
+        thinkingSwitchCache.withLock { $0[model.repoID] = reads }
+        return reads
     }
 
     var currentInputBudget: Int {
@@ -240,6 +263,9 @@ final class CodingAssistantService: ObservableObject {
     /// A late completion from a cancelled/unloaded task must never mark a
     /// newer generation ready.
     private var activeGGUFGenerationID: UUID?
+    private var ggufLoadTask: Task<LlamaCppVLM, Error>?
+    private var ggufPrewarmTask: Task<Void, Never>?
+    private var isStartingLoad = false
     private var memoryWarningObserver: NSObjectProtocol?
     private var isTransitioning = false
     /// Highest load-progress fraction seen during the active load().
@@ -260,12 +286,18 @@ final class CodingAssistantService: ObservableObject {
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil, queue: .main
-        ) { _ in
+        ) { [weak self] _ in
             // Queue a GPU cache clear only — do NOT unload the model. Proactive
             // unloading on every memory warning is too aggressive: iOS fires
             // these warnings regularly during inference even when the process
             // has plenty of room left. Let Jetsam handle a true OOM; our job
             // is to free the easiest-to-reclaim GPU buffers and keep running.
+            Task { @MainActor in
+                self?.ggufPrewarmTask?.cancel()
+                self?.ggufPrewarmTask = nil
+                self?.ggufModel?.cancelPrewarm()
+                self?.ggufModel?.clearCheckpoints()
+            }
             Task { await MLXGenerationGate.shared.clearCacheWhenIdle() }
         }
     }
@@ -275,6 +307,7 @@ final class CodingAssistantService: ObservableObject {
             NotificationCenter.default.removeObserver(o)
         }
         generateTask?.cancel()
+        ggufPrewarmTask?.cancel()
         pccGenerateTask?.cancel()
         if let activePCCRequestID {
             ApplePrivateCloud.cancel(activePCCRequestID)
@@ -434,6 +467,7 @@ final class CodingAssistantService: ObservableObject {
             docs.appendingPathComponent("huggingface")
                 .appendingPathComponent("models")
                 .appendingPathComponent(model.repoID),
+            docs.appendingPathComponent("LLMModels").appendingPathComponent(flattened),
             docs.appendingPathComponent("LLMModels").appendingPathComponent(dirName),
             docs.appendingPathComponent("HFModels").appendingPathComponent(model.repoID),
             docs.appendingPathComponent("HFModels").appendingPathComponent(flattened),
@@ -728,6 +762,9 @@ final class CodingAssistantService: ObservableObject {
 
         if case .loading = state { return }
         if case .generating = state { return }
+        guard !isStartingLoad else { return }
+        isStartingLoad = true
+        defer { isStartingLoad = false }
         if reselectFromSettings {
             activeModel = Self.loadTarget(activeModel: activeModel, savedDefault: AssistantModelCatalog.currentSelection(), reselectFromSettings: true)
         }
@@ -922,6 +959,13 @@ final class CodingAssistantService: ObservableObject {
                 state = .failed(reason.detail)
                 return
             }
+            if let remaining = MemoryAdvisor.pressureCooldownRemaining {
+                let secs = max(1, Int(remaining.rounded(.up)))
+                state = .failed("iOS just reported a memory-pressure spike. Wait ~\(secs)s for it to recover memory, then retry.")
+                return
+            }
+            let loadID = UUID()
+            activeLoadID = loadID
             do {
                 // Recurrent Gemma 4 E4B uses a 512-token compact context;
                 // every other imported GGUF gets a bounded 4K window. Native
@@ -935,13 +979,16 @@ final class CodingAssistantService: ObservableObject {
                     ? LocalModelFileValidator.ggufProjector(in: directory, allowedFiles: activeModel.downloadFiles)
                     : nil
                 if audioModel && projectorURL == nil { throw LlamaCppError.mmprojLoadFailed(directory.path) }
-                let fileBytes = ([modelURL] + [projectorURL].compactMap { $0 }).reduce(Int64(0)) { total, url in
-                    total + (((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0)
-                }
+                let weightLayout = LlamaCppVLM.inspectWeightLayout(
+                    llmPath: modelURL.path,
+                    extraFiles: [projectorURL].compactMap { $0 }
+                )
                 let available = MemoryAdvisor.availableMemoryForModel
+                let highMemoryDevice = ProcessInfo.processInfo.physicalMemory >= 11_000_000_000
                 let loadPolicy = GGUFLoadPolicy.resolve(
-                    fileBytes: fileBytes,
-                    pagingEnabled: AppSettings.shared.largeModelLowMemoryEnabled
+                    layout: weightLayout,
+                    pagingEnabled: AppSettings.shared.largeModelLowMemoryEnabled,
+                    allowsAutomaticMoEStreaming: highMemoryDevice && weightLayout.hasMoEExperts
                 )
                 let minimumNeeded = max(loadPolicy.minimumAvailableBytes, audioModel ? activeModel.approxRAMBytes : 0)
                 guard loadPolicy.admits(availableBytes: available), available >= minimumNeeded else {
@@ -952,40 +999,101 @@ final class CodingAssistantService: ObservableObject {
                     ))
                 }
                 let gpuLayers = loadPolicy.gpuLayers
+                let gpuWeightBytes = loadPolicy.gpuResidentWeightBytes(for: weightLayout)
+                let spareMetalBeforeCache = loadPolicy.storageBacked && gpuLayers > 0
+                    ? max(0, GGUFLoadPolicy.metalBudget - gpuWeightBytes) : 0
+                // `llama_moe_cache` allocates and zero-fills dirty GPU memory
+                // (charged directly against iOS's Jetsam ceiling), so bound it
+                // by BOTH spare Metal budget AND live dirty headroom above
+                // `minimumNeeded`, then deduct it before sizing KV growth.
+                let liveSpareDirty = max(0, available - minimumNeeded)
+                let moeCacheBytes: Int64 = {
+                    guard loadPolicy.streamMoEExpertsFromStorage && gpuLayers > 0 else { return 0 }
+                    if let overridden = GGUFLoadPolicy.moeCacheOverride(
+                        overrideGiB: AppSettings.shared.moeCacheOverrideGiB,
+                        available: available, minimumNeeded: minimumNeeded,
+                        gpuWeightBytes: gpuWeightBytes,
+                        metalBudget: GGUFLoadPolicy.metalBudget
+                    ) {
+                        return overridden
+                    }
+                    let metalBound = GGUFLoadPolicy.moeCacheBudget(spareMetal: spareMetalBeforeCache)
+                    let dirtyBound = GGUFLoadPolicy.moeCacheBudget(spareMetal: liveSpareDirty)
+                    return min(metalBound, dirtyBound)
+                }()
                 // Standard text GGUFs grow past the 4K floor into whatever the
                 // admission check leaves over (8-bit KV, see LlamaCppVLM).
                 let maxContext: UInt32? = (audioModel || ggufProfile == .compact)
                     ? nil : UInt32(Self.deviceContextCap)
-                let kvBudget = max(0, available - minimumNeeded)
+                let kvBudget = GGUFLoadPolicy.kvBudget(
+                    spareMemory: max(0, liveSpareDirty - moeCacheBytes),
+                    // Both full-Metal and hybrid MoE SSD-streaming keep GPU
+                    // weights inside the Metal budget; subtract GPU weights
+                    // and any MoE LRU cache before sizing KV.
+                    spareMetal: loadPolicy.storageBacked && gpuLayers > 0
+                        ? spareMetalBeforeCache - moeCacheBytes : nil)
+                let threads = GGUFLoadPolicy.threadCounts()
                 Diagnostics.shared.breadcrumb(
-                    "GGUF assistant load · \(modelURL.lastPathComponent) · bytes=\(fileBytes) · available=\(available) · gpuLayers=\(gpuLayers) · storageBacked=\(loadPolicy.storageBacked)",
-                    category: "assistant"
-                )
-                ggufModel = try await Task.detached(priority: .userInitiated) {
+                    "GGUF assistant load · \(modelURL.lastPathComponent) · bytes=\(weightLayout.totalFileBytes) · lazy=\(weightLayout.lazyTensorBytes) · moe=\(weightLayout.moeExpertBytes) · dense=\(weightLayout.denseNonExpertBytes) · embdCPU=\(weightLayout.cpuInputEmbeddingBytes) · available=\(available) · gpuLayers=\(gpuLayers) · storageBacked=\(loadPolicy.storageBacked) · moeStream=\(loadPolicy.streamMoEExpertsFromStorage) · moeCache=\(moeCacheBytes) · cacheOverride=\(AppSettings.shared.moeCacheOverrideGiB)GiB · kvBudget=\(kvBudget) · threads=\(threads.decode)/\(threads.batch)",
+                    category: "assistant")
+                let loadTask = Task.detached(priority: .userInitiated) {
                     try LlamaCppVLM(
                         llmPath: modelURL.path,
                         mmprojPath: projectorURL?.path,
-                        nThreads: 4,
+                        nThreads: threads.decode,
+                        nThreadsBatch: threads.batch,
                         contextSize: context,
                         gpuLayers: gpuLayers,
                         enableAudio: audioModel,
                         maxContextSize: maxContext,
-                        kvBudgetBytes: kvBudget
+                        kvBudgetBytes: kvBudget,
+                        streamMoEExpertsFromStorage: loadPolicy.streamMoEExpertsFromStorage,
+                        lazyModeOn: loadPolicy.lazyModeOn,
+                        moeCacheBytes: moeCacheBytes
                     )
-                }.value
+                }
+                ggufLoadTask = loadTask
+                let loadedGGUF = try await loadTask.value
+                // A newer load (or unload) may own the handle by now; only
+                // clear our own, or unloadAndWaitForCleanup() loses track of it.
+                if activeLoadID == loadID { ggufLoadTask = nil }
+                guard activeLoadID == loadID else {
+                    // Superseded by unload()/switchTo() while loading off-main.
+                    // Drop the newly loaded instance instead of stacking it.
+                    Diagnostics.shared.breadcrumb("discarded stale GGUF load", category: "assistant")
+                    return
+                }
+                ggufModel = loadedGGUF
                 Diagnostics.shared.breadcrumb(
-                    "GGUF assistant loaded · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel) · gpuLayers=\(gpuLayers) · context=\(ggufModel?.contextSize ?? 0)",
+                    "GGUF assistant loaded · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel) · gpuLayers=\(gpuLayers) · usesGPU=\(ggufModel?.usesGPU ?? false) · context=\(ggufModel?.contextSize ?? 0) · mtp=\(ggufModel?.usesMTP ?? false) · q4kv=\(ggufModel?.usesQ4KV ?? false)",
                     category: "assistant"
                 )
                 state = .ready
+                // `stepDownPlacement` ends in a CPU retry when Metal refuses
+                // every GPU placement. That works, but is far slower; say so.
+                if gpuLayers > 0 && !loadedGGUF.usesGPU {
+                    ToastCenter.shared.info(
+                        "Running on CPU",
+                        detail: "The GPU didn't have enough memory for this model, so replies will be slower.",
+                        duration: 6.0
+                    )
+                }
                 peakProbe = loadPeakProbe
                 MemoryAdvisor.recordPeak(since: loadPeakProbe)
                 refreshVisionChatCapability()
                 let elapsedMs = Date().timeIntervalSince(loadStart) * 1_000
                 ModelUsageTracker.shared.recordLoadTime(modelID: activeModel.id, ms: elapsedMs)
+                if !audioModel && ggufProfile == .standard {
+                    scheduleGGUFSystemPromptPrewarm(
+                        for: loadedGGUF,
+                        template: activeModel.chatTemplate
+                    )
+                }
                 // Readiness is persistent state; the Assistant's inline
                 // status row reflects `.ready` without covering the chat.
             } catch {
+                if activeLoadID == loadID { ggufLoadTask = nil }
+                guard activeLoadID == loadID else { return }
                 ggufModel = nil
                 state = .failed(error.localizedDescription)
                 Diagnostics.shared.error(
@@ -1359,7 +1467,7 @@ final class CodingAssistantService: ObservableObject {
     func thinkingEnabled(forceNoThinking: Bool = false) -> Bool {
         let wants = AssistantModelSettingsStore.shared.settings(for: activeModel.repoID)?.thinkingEnabled
             ?? AppSettings.shared.assistantThinking
-        return activeModel.supportsThinking && wants && !forceNoThinking
+        return activeThinkingSwitch && wants && !forceNoThinking
     }
 
     /// True when the next prompt ends inside an opened `<think>` block (LFM3,
@@ -1401,7 +1509,30 @@ final class CodingAssistantService: ObservableObject {
         // cancellation deliberately does not.
         onError: (@Sendable (String) -> Void)? = nil
     ) {
-        let messages = ConsumerContentPolicy.messagesWithSafetyInstructions(messages)
+        var messages = ConsumerContentPolicy.messagesWithSafetyInstructions(messages)
+        // --- Answer cards (native tables / charts / diagrams in replies) ---
+        // Keyword-gated on the user's own request, so an 8K on-device context
+        // window never spends tokens on card grammar a turn doesn't use.
+        // Hosted (Apple Private Cloud) turns include it only when the user
+        // turned cards on for them in Settings. Core AI's compact 1K window
+        // never gets it. JSON Mode owns the reply — no mixing.
+        if AppSettings.shared.answerCardsEnabled,
+           !jsonMode,
+           activeModel.runtime != .coreAI,
+           let userText = messages.last(where: { $0.role == .user })?.contentForModel,
+           AnswerComponents.wantsCards(userText) {
+            let hosted = activeExecutionLocation == .applePrivateCloud
+            if !hosted || AppSettings.shared.answerCardsHostedEnabled {
+                let hint = hosted
+                    ? AnswerComponents.hostedInstructions
+                    : AnswerComponents.deviceInstructions
+                if let sysIdx = messages.lastIndex(where: { $0.role == .system }) {
+                    messages[sysIdx].content += "\n\n" + hint
+                } else {
+                    messages.insert(ChatMessage(role: .system, content: hint), at: 0)
+                }
+            }
+        }
         if (audioInput != nil || generateSpeech)
             && (activeExecutionLocation != .localDownloaded || !activeModel.supportsNativeAudio) {
             onError?("Select an installed LFM3 Audio or Omni model for native audio.")
@@ -1813,8 +1944,15 @@ final class CodingAssistantService: ObservableObject {
                     )
                 }
             }
+            let inflightPrewarm = ggufPrewarmTask
+            ggufPrewarmTask = nil
+            inflightPrewarm?.cancel()
+            ggufModel.cancelPrewarm()
             generateTask = Task.detached(priority: .userInitiated) {
                 defer { ggufThermalTask.cancel() }
+                if let inflightPrewarm {
+                    await inflightPrewarm.value
+                }
                 do {
                     let emitToken: (String) -> Void = { token in
                         let isFirst = loggedFirstToken.withLock { logged -> Bool in
@@ -1936,6 +2074,7 @@ final class CodingAssistantService: ObservableObject {
         }
 
         guard let container = resolvedMLXContainer else {
+            state = .unloaded
             onError?("The active model is not loaded")
             onComplete(0)
             return
@@ -1980,6 +2119,7 @@ final class CodingAssistantService: ObservableObject {
                             "thermal \(s.rawValue) mid-generation — stopping",
                             category: "assistant"
                         )
+                        await BackgroundGPULeaseCoordinator.shared.revokeAllForSafety(reason: "thermal_critical")
                         self.stopGeneration()
                         ToastCenter.shared.error(
                             "Stopped — device too hot",
@@ -1991,6 +2131,16 @@ final class CodingAssistantService: ObservableObject {
             }
             defer { thermalTask.cancel() }
 
+            let backgroundLease = await MainActor.run { [weak self] in
+                BackgroundGPULeaseCoordinator.shared.beginLease(
+                    kind: .assistantGeneration,
+                    subtitle: self?.activeModel.displayName ?? "On-device model"
+                ) { [weak self] in
+                    self?.stopGeneration()
+                }
+            }
+            var leaseSucceeded = false
+
             do {
                 let start = Date()
                 // Capture the final tokens/sec SYNCHRONOUSLY inside the loop.
@@ -1999,6 +2149,7 @@ final class CodingAssistantService: ObservableObject {
                 // loop raced those hops and recorded a stale (often 0) rate.
                 let finalRate = OSAllocatedUnfairLock<Double>(initialState: 0)
                 let finalUsage = OSAllocatedUnfairLock(initialState: (prompt: 0, output: 0, hitLimit: false))
+                let leaseProgressTotal = Int64(max(safeMaxTokens, 64))
 
                 // Funnel through MLXGenerationGate to serialize against
                 // FastVLM / MLXVision — concurrent submits to Metal's
@@ -2064,6 +2215,7 @@ final class CodingAssistantService: ObservableObject {
                         let cache = try context.model.newCache(parameters: params)
 
                         var tokenIndex = 0
+                        var emittedChunks: Int64 = 0
                         for await generation in try MLXLMCommon.generate(
                             input: lmInput,
                             cache: cache,
@@ -2073,6 +2225,16 @@ final class CodingAssistantService: ObservableObject {
                             if Task.isCancelled { break }
                             if let chunk = generation.chunk {
                                 onToken(chunk)
+                                emittedChunks += 1
+                                if emittedChunks == 1 || emittedChunks % 16 == 0 {
+                                    let completed = emittedChunks
+                                    Task { @MainActor in
+                                        backgroundLease.updateProgress(
+                                            completed: min(completed, leaseProgressTotal - 1),
+                                            total: leaseProgressTotal
+                                        )
+                                    }
+                                }
 
                                 // Collect logprobs if enabled (Feature #3).
                                 // MLX may not return logprobs natively; this is a
@@ -2142,6 +2304,8 @@ final class CodingAssistantService: ObservableObject {
                     // keep working between messages and increased heat.
                 }
 
+                leaseSucceeded = true
+
             } catch is CancellationError {
                 await MainActor.run { [weak self] in
                     if case .generating = self?.state { self?.state = .ready }
@@ -2162,6 +2326,8 @@ final class CodingAssistantService: ObservableObject {
                     onComplete(0)
                 }
             }
+
+            await backgroundLease.finish(success: leaseSucceeded)
         }
     }
 
@@ -2273,7 +2439,7 @@ final class CodingAssistantService: ObservableObject {
             )
             let trimmed = CoreAIConversationPlanner.boundedRuntimeMessages(
                 effectiveMessages,
-                maxTokens: max(128, min(1_024, self.activeModel.contextWindowTokens) - maxTokens - 64)
+                maxTokens: max(128, self.coreAIContextTokens - maxTokens - 64)
             )
             self.estimatedInputTokens = trimmed.reduce(0) {
                 $0 + $1.contentForModel.count / 4 + 4
@@ -2729,6 +2895,38 @@ final class CodingAssistantService: ObservableObject {
         return nil
     }
 
+    /// Pre-warms the static Turn-1 system prompt in the background once a
+    /// standard text GGUF reaches `.ready`. Any completed chunks stay resident
+    /// in KV/recurrent memory even if the user sends before pre-warm finishes.
+    private func scheduleGGUFSystemPromptPrewarm(for model: LlamaCppVLM, template: ChatTemplate) {
+        ggufPrewarmTask?.cancel()
+        ggufPrewarmTask = nil
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        guard UIApplication.shared.applicationState == .active else { return }
+        #endif
+        guard LensInferenceLoop.shared.activeRepoID == nil else { return }
+        guard DeviceSafetyMonitor.shared.stopReason == nil else { return }
+        let thermal = ProcessInfo.processInfo.thermalState
+        guard thermal == .nominal || thermal == .fair else { return }
+        let persona = PersonaStore.shared.active
+        var prompt = persona.systemPrompt
+        prompt += "\n\n" + Self.groundingPrompt
+        prompt += "\n\n" + Self.responseFormattingPrompt
+        let memory = MemoryStore.shared.contextBlock(forPersonaID: persona.id)
+        if !memory.isEmpty { prompt += "\n\n" + memory }
+        if AppSettings.shared.toolsEnabled {
+            prompt += ToolRunner.systemPromptAddendum
+        }
+        let systemMessages = ConsumerContentPolicy.messagesWithSafetyInstructions([
+            ChatMessage(role: .system, content: prompt)
+        ])
+        guard let prefix = template.formatSystemPrefix(messages: systemMessages, enableThinking: thinkingEnabled()),
+              !prefix.isEmpty else { return }
+        ggufPrewarmTask = Task.detached(priority: .utility) {
+            model.prewarmPrefix(prefix)
+        }
+    }
+
     // MARK: - Stop
 
     func stopGeneration() {
@@ -2738,6 +2936,8 @@ final class CodingAssistantService: ObservableObject {
             ApplePrivateCloud.cancel(activePCCRequestID)
         }
         pccGenerateTask?.cancel()
+        ggufPrewarmTask?.cancel()
+        ggufPrewarmTask = nil
         ggufModel?.cancelCurrent()
         ggufModel?.invalidateTokenCache()
         canResumeFromCache = false
@@ -2753,6 +2953,7 @@ final class CodingAssistantService: ObservableObject {
     /// waiting Task.
     func cancelAndDrainInference() async {
         let inflight = generateTask
+        let prewarmInflight = ggufPrewarmTask
         let pccInflight = pccGenerateTask
         let coreAIInflight = coreAIGenerateTask
         stopGeneration()
@@ -2767,6 +2968,9 @@ final class CodingAssistantService: ObservableObject {
         if let inflight {
             _ = await inflight.value
         }
+        if let prewarmInflight {
+            await prewarmInflight.value
+        }
         if let pccInflight {
             _ = await pccInflight.value
         }
@@ -2779,9 +2983,11 @@ final class CodingAssistantService: ObservableObject {
 
     // MARK: - Shared LFM3 Omni runtime
 
-    /// The resident GGUF when it is `repoID`, for the Lens to borrow.
+    /// The resident GGUF when it is `repoID` and idle, for the Lens to borrow.
     func residentGGUF(for repoID: String) -> LlamaCppVLM? {
-        guard activeModel.repoID.caseInsensitiveCompare(repoID) == .orderedSame else { return nil }
+        guard state == .ready,
+              generateTask == nil,
+              activeModel.repoID.caseInsensitiveCompare(repoID) == .orderedSame else { return nil }
         return ggufModel
     }
 
@@ -2854,12 +3060,24 @@ final class CodingAssistantService: ObservableObject {
             category: "assistant"
         )
         let inflight = generateTask
+        let inflightGGUFLoad = ggufLoadTask
+        let inflightGGUFPrewarm = ggufPrewarmTask
         activeLoadID = nil
         generateTask = nil
+        ggufLoadTask = nil
+        ggufPrewarmTask = nil
         inflight?.cancel()
+        inflightGGUFLoad?.cancel()
+        inflightGGUFPrewarm?.cancel()
         ggufModel?.cancelCurrent()
         if let inflight {
             _ = await inflight.value
+        }
+        if let inflightGGUFPrewarm {
+            await inflightGGUFPrewarm.value
+        }
+        if let inflightGGUFLoad {
+            _ = try? await inflightGGUFLoad.value
         }
         // Release runtime ownership only after the cancelled generation has
         // completely unwound. This ordering is required for both MLX Metal

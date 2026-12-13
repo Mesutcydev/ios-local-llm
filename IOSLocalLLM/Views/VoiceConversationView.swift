@@ -7,7 +7,7 @@ import AVFoundation
 // SpeechPlaybackCoordinator — never simulated amplitude.
 
 struct VoiceConversationView: View {
-    @StateObject private var conv = VoiceConversationService.shared
+    @ObservedObject private var conv = VoiceConversationService.shared
     @ObservedObject private var assistant = CodingAssistantService.shared
     @ObservedObject private var voice = VoiceService.shared
     @ObservedObject private var loc = LocalizationService.shared
@@ -27,7 +27,7 @@ struct VoiceConversationView: View {
     @Environment(\.openURL) private var openURL
     /// Follow the app's Appearance setting — voice mode used to force light
     /// and flash white at dark-mode users (often at night / in the car).
-    @AppStorage("appearance") private var appearance = "light"
+    @AppStorage("appearance") private var appearance = "system"
     /// Set when we paused for the background; foregrounding resumes.
     @State private var resumeOnActive = false
 
@@ -38,11 +38,18 @@ struct VoiceConversationView: View {
     @State private var interruptFlash = false
     @State private var confirmEnd = false
     @State private var karaokeText: String = ""
+    @State private var audioTestTask: Task<Void, Never>?
+    @State private var replayTask: Task<Void, Never>?
+    @State private var isDismissed = false
     #if DEBUG
     @State private var showVoiceValidation = false
     #endif
 
     @AppStorage("voiceAnswerEnabled") private var voiceAnswerEnabled: Bool = true
+    /// View-level mirror of AppSettings.voiceReasoningEnabled — @AppStorage
+    /// in the view is what makes the chip re-render on toggle (AppSettings
+    /// doesn't republish plain @AppStorage writes).
+    @AppStorage("voiceReasoningEnabled") private var voiceReasoningEnabled: Bool = false
 
     var body: some View {
         GeometryReader { proxy in
@@ -103,6 +110,11 @@ struct VoiceConversationView: View {
         }
         .onReceive(SpeechPlaybackCoordinator.shared.karaoke.$text) { karaokeText = $0 }
         .onDisappear {
+            isDismissed = true
+            audioTestTask?.cancel()
+            audioTestTask = nil
+            replayTask?.cancel()
+            replayTask = nil
             conv.stop()
             playbackCoord.reset()
         }
@@ -158,7 +170,9 @@ struct VoiceConversationView: View {
             VoiceModelPickerSheet()
         }
         .sheet(isPresented: $showVoiceSettings) {
-            VoiceSettingsView()
+            NavigationStack {
+                VoiceSettingsView()
+            }
         }
         .sheet(isPresented: $isTranscriptExpanded) {
             expandedTranscriptSheet
@@ -178,21 +192,26 @@ struct VoiceConversationView: View {
         } message: {
             Text(loc.t("End conversation"))
         }
-        .preferredColorScheme(appearance == "light" ? .light : .dark)
+        .preferredColorScheme(AppSettings.shared.resolvedColorScheme)
     }
 
     // MARK: - Backdrop
 
+    @ViewBuilder
     private var backdrop: some View {
-        LinearGradient(
-            colors: [
-                T.bg,
-                T.bg,
-                orbAccent.opacity(0.07)
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
+        if T.isOLED {
+            T.bg
+        } else {
+            LinearGradient(
+                colors: [
+                    T.bg,
+                    T.bg,
+                    orbAccent.opacity(0.07)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
     }
 
     // MARK: - Top bar
@@ -294,6 +313,30 @@ struct VoiceConversationView: View {
             }
         }
 
+        // Downloaded engines first: the picker's job is picking something
+        // that works now, so what's already on disk leads and the
+        // not-yet-downloaded presets follow.
+        if !downloaded.isEmpty {
+            Section(loc.t("downloaded")) {
+                ForEach(downloaded, id: \.id) { model in
+                    let voiceID = LocalModelRegistry.assistantSelectionID(
+                        for: model.id,
+                        origin: LocalModelRegistry.origin(for: model)
+                    )
+                    Button {
+                        HapticManager.impact(.light)
+                        Task { await conv.setVoiceModel(voiceID) }
+                    } label: {
+                        if currentLiveID == voiceID || currentLiveID == model.id {
+                            Label(model.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(model.displayName)
+                        }
+                    }
+                }
+            }
+        }
+
         Section(loc.t("presets")) {
             ForEach(presets, id: \.id) { preset in
                 if CodingAssistantService.isInstalled(preset) {
@@ -329,27 +372,6 @@ struct VoiceConversationView: View {
             }
         }
 
-        if !downloaded.isEmpty {
-            Section(loc.t("downloaded")) {
-                ForEach(downloaded, id: \.id) { model in
-                    let voiceID = LocalModelRegistry.assistantSelectionID(
-                        for: model.id,
-                        origin: LocalModelRegistry.origin(for: model)
-                    )
-                    Button {
-                        HapticManager.impact(.light)
-                        Task { await conv.setVoiceModel(voiceID) }
-                    } label: {
-                        if currentLiveID == voiceID || currentLiveID == model.id {
-                            Label(model.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(model.displayName)
-                        }
-                    }
-                }
-            }
-        }
-
         Divider()
 
         Button {
@@ -360,11 +382,14 @@ struct VoiceConversationView: View {
     }
 
     private func voiceTabDownloadedLLMs() -> [DownloadableModel] {
-        let presetIDs = Set(AssistantModelCatalog.presets.map(\.repoID))
+        let presetIDs = Set(AssistantModelCatalog.presets.map(\.id))
+        let presetRepos = Set(AssistantModelCatalog.presets.map(\.repoID))
         var seen = Set<String>()
         return center.models.filter { m in
             guard m.isReady, !m.isRequired, m.category == .assistant else { return false }
-            guard !presetIDs.contains(m.id) else { return false }
+            guard !presetIDs.contains(m.id), !presetRepos.contains(m.id), !presetRepos.contains(m.sourceRepoID) else {
+                return false
+            }
             return seen.insert(m.id).inserted
         }
     }
@@ -399,6 +424,7 @@ struct VoiceConversationView: View {
             HStack(spacing: Space.s) {
                 readinessChip
                 engineChip
+                reasoningChip
                 if !assistant.activeModel.supportsNativeAudio && voiceControls.isFallbackEngine {
                     fallbackChip
                 }
@@ -436,24 +462,57 @@ struct VoiceConversationView: View {
             && assistant.activeModel.approxRAMBytes >= 2_000_000_000
     }
 
+    /// Workspace-card treatment: bordered surface, a small icon tile, a
+    /// semibold lead line above the detail text, and a real bordered
+    /// button. No tinted wash — the caution reads from the icon, not a
+    /// pink fill.
     private var largeModelHint: some View {
-        HStack(alignment: .top, spacing: Space.s) {
+        HStack(alignment: .center, spacing: Space.s) {
             Image(systemName: "tortoise.fill")
-                .font(.system(.caption2, weight: .semibold))
+                .font(.system(.footnote, weight: .semibold))
                 .foregroundStyle(T.warn)
-            Text(loc.t("Large model: replies will be slower and the phone may warm up. A model of 1.5B or smaller works best for voice."))
-                .font(T.sans(11.5))
-                .foregroundStyle(T.ink2)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-            Button(loc.t("Change")) { showModelPicker = true }
-                .font(T.mono(10.5, .semibold))
-                .foregroundStyle(T.accent)
-                .padding(.vertical, Space.xs)
-                .contentShape(Rectangle())   // the bare label was an ~11 pt tap target
+                .frame(width: Size.tile, height: Size.tile)
+                .background(
+                    RoundedRectangle(cornerRadius: Radius.inner, style: .continuous)
+                        .fill(T.warn.opacity(0.10))
+                )
+            VStack(alignment: .leading, spacing: Space.hair) {
+                KCaption(text: "Large model")
+                Text(loc.t("Large model: replies will be slower and the phone may warm up. A model of 1.5B or smaller works best for voice."))
+                    .font(T.sans(11.5))
+                    .foregroundStyle(T.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: Space.s)
+            Button { showModelPicker = true } label: {
+                Text(loc.t("Change"))
+                    .font(T.mono(10.5, .semibold))
+                    .foregroundStyle(T.ink)
+                    .padding(.horizontal, Space.s)
+                    .frame(minHeight: Size.tile)
+                    .background(
+                        RoundedRectangle(cornerRadius: Radius.inner, style: .continuous)
+                            .fill(T.surface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Radius.inner, style: .continuous)
+                            .strokeBorder(T.rule, lineWidth: 0.5)
+                    )
+                    .frame(minHeight: Size.control)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(loc.t("Change"))
         }
         .padding(Space.s)
-        .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(T.warn.opacity(0.08)))
+        .background(
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                .fill(T.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                .strokeBorder(T.rule, lineWidth: 0.5)
+        )
     }
 
     #if DEBUG
@@ -547,6 +606,37 @@ struct VoiceConversationView: View {
     private var fallbackChip: some View {
         chip("Apple TTS fallback", color: T.warn)
             .accessibilityLabel("Apple TTS fallback is active")
+    }
+
+    /// Voice-mode reasoning toggle. Off (default) forces no-thinking on both
+    /// generation paths — the silent decode before the first spoken word is
+    /// the wrong trade for a spoken back-and-forth. On lets thinking-capable
+    /// models reason first; their scratch work then also shows in the
+    /// transcript (it is never read aloud — the TTS stripper always runs).
+    private var reasoningChip: some View {
+        Button {
+            voiceReasoningEnabled.toggle()
+            HapticManager.impact(.light)
+        } label: {
+            HStack(spacing: Space.xxs) {
+                Image(systemName: "brain")
+                Text(loc.t("Reasoning"))
+                Text(loc.t(voiceReasoningEnabled ? "on" : "off"))
+                    .foregroundStyle(voiceReasoningEnabled ? T.accent : T.ink3)
+            }
+            .font(T.mono(9, .semibold))
+            .foregroundStyle(T.ink2)
+            .padding(.horizontal, Space.xs).padding(.vertical, Space.xxs)
+            .background(
+                Capsule().fill(T.surface)
+                    .overlay(Capsule().stroke(T.rule, lineWidth: 0.5))
+            )
+            .frame(minHeight: Size.control)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(KTactileButtonStyle())
+        .accessibilityLabel(loc.t("Reasoning"))
+        .accessibilityValue(loc.t(voiceReasoningEnabled ? "on" : "off"))
     }
 
     private func chip(_ text: String, color: Color) -> some View {
@@ -809,7 +899,8 @@ struct VoiceConversationView: View {
                         .font(.system(.body, weight: .semibold))
                         .foregroundStyle(T.accent)
                         .frame(width: Size.feature, height: Size.feature)
-                        .background(Circle().fill(T.accent.opacity(0.14)))
+                        .background(Circle().fill(T.surface))
+                        .overlay(Circle().strokeBorder(T.rule, lineWidth: 0.5))
                     Text(loc.t("listening"))
                         .font(T.mono(10, .semibold))
                         .foregroundStyle(T.ink2)
@@ -852,6 +943,11 @@ struct VoiceConversationView: View {
         }
     }
 
+    /// Dock control: a clean surface circle with a hairline border — the
+    /// same bordered-glass language as the rest of the chrome — with the
+    /// action's color carried by the glyph alone. The old tinted blobs
+    /// (pink/orange fills) read as unrelated candy next to the monochrome
+    /// cards above.
     private func dockButton(
         systemImage: String,
         label: String,
@@ -865,7 +961,8 @@ struct VoiceConversationView: View {
                     .font(.system(.body, weight: .semibold))
                     .foregroundStyle(tint)
                     .frame(width: Size.feature, height: Size.feature)
-                    .background(Circle().fill(tint.opacity(0.14)))
+                    .background(Circle().fill(T.surface))
+                    .overlay(Circle().strokeBorder(T.rule, lineWidth: 0.5))
                 Text(label)
                     .font(T.mono(10, .semibold))
                     .foregroundStyle(T.ink2)
@@ -874,7 +971,7 @@ struct VoiceConversationView: View {
             }
             .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(KTactileButtonStyle())
         .accessibilityLabel(accessibility)
     }
 
@@ -908,13 +1005,15 @@ struct VoiceConversationView: View {
         VoiceConversationService.shared.prepareForTTSPlayback()
         let phrase = loc.t("Audio test. If you hear this, voice replies will play.")
         VoiceService.shared.speak(phrase)
-        Task { @MainActor in
+        audioTestTask?.cancel()
+        audioTestTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 250_000_000)
             let deadline = Date().addingTimeInterval(8)
-            while VoiceService.shared.isPlaying && Date() < deadline {
+            while !Task.isCancelled && !isDismissed && VoiceService.shared.isPlaying && Date() < deadline {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             testTTSInFlight = false
+            guard !Task.isCancelled, !isDismissed else { return }
             // Ensure we never leave the orb stuck in speaking after a test.
             if VoiceConversationService.shared.phase == .listening {
                 SpeechPlaybackCoordinator.shared.bindSessionPhase(.listening)
@@ -930,11 +1029,14 @@ struct VoiceConversationView: View {
         guard convPhase != .thinking, convPhase != .speaking else { return }
         conv.prepareForTTSPlayback()
         voice.speak(text)
-        Task { @MainActor in
+        replayTask?.cancel()
+        replayTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 250_000_000)
-            while voice.isPlaying {
+            let deadline = Date().addingTimeInterval(60)
+            while !Task.isCancelled && !isDismissed && voice.isPlaying && Date() < deadline {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
+            guard !Task.isCancelled, !isDismissed else { return }
             conv.restoreListeningAfterTTS()
         }
     }
@@ -1009,9 +1111,11 @@ private struct VoiceModelPickerSheet: View {
     @State private var confirmDownload: AssistantModel?
 
     private var downloadedModels: [DownloadableModel] {
+        let presetIDs = Set(AssistantModelCatalog.presets.map(\.id))
+        let presetRepos = Set(AssistantModelCatalog.presets.map(\.repoID))
         let candidates = center.models.filter { m in
             guard m.isReady, !m.isRequired, m.category == .assistant else { return false }
-            return !AssistantModelCatalog.presets.contains { $0.repoID == m.id }
+            return !presetIDs.contains(m.id) && !presetRepos.contains(m.id) && !presetRepos.contains(m.sourceRepoID)
         }
         var seen = Set<String>()
         return candidates.filter { seen.insert($0.id).inserted }
@@ -1023,10 +1127,12 @@ private struct VoiceModelPickerSheet: View {
                 VStack(spacing: 0) {
                     header
                     matchChatTabRow
-                    presetsSection
+                    // On-device engines first — pick something that works
+                    // now; downloadable presets follow.
                     if !downloadedModels.isEmpty {
                         downloadedSection
                     }
+                    presetsSection
                     footnote
                 }
                 .padding(.bottom, Space.l)
@@ -1191,14 +1297,19 @@ private struct VoiceModelPickerSheet: View {
 /// then failed or ran hot).
 @MainActor
 private func voicePresets() -> [AssistantModel] {
-    AssistantModelCatalog.presets.filter { model in
+    let eligible = AssistantModelCatalog.presets.filter { model in
         guard model.platformCompatibility?.supportsCurrentPlatform ?? true else { return false }
-        switch MemoryAdvisor.fit(forFootprint: MemoryAdvisor.estimatedFootprint(for: model.id)) {
+        switch MemoryAdvisor.fit(forFootprint: MemoryAdvisor.estimatedFootprint(for: model.id), runtime: model.runtime) {
         case .fits:  return true
         case .tight: return AppSettings.shared.showEdgeModels
         case .over:  return false
         }
     }
+    // Downloaded, immediately usable presets lead; uninstalled presets follow
+    // in catalog order.
+    let installed = eligible.filter { CodingAssistantService.isInstalled($0) }
+    let notInstalled = eligible.filter { !CodingAssistantService.isInstalled($0) }
+    return installed + notInstalled
 }
 
 /// Download size from the catalog, else parsed from the subtitle

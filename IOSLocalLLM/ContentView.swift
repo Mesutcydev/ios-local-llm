@@ -6,10 +6,11 @@ import PhotosUI
 struct ContentView: View {
     // App opens on the Home dashboard. Assistant / Lens are one tap away.
     @State private var selectedTab: Tab = .home
-    @StateObject private var bridge = AppBridge.shared
+    @ObservedObject private var bridge = AppBridge.shared
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var legal = LegalAcceptanceManager.shared
     @ObservedObject private var loc = LocalizationService.shared
+    @ObservedObject private var cellularPrompt = CellularDownloadPrompt.shared
     @Environment(\.scenePhase) private var scenePhase
 
     // StateObject creates this pair once for the view's lifetime. Constructing
@@ -20,6 +21,7 @@ struct ContentView: View {
     private var analysis: AnalysisService { lensServices.analysis }
 
     @State private var showSettings = false
+    @State private var showUserGuide = false
     // Preserve the paired Mac sheet for AppBridge.requestTab(.mac) (index 3).
     @State private var showMac = false
     @State private var showLocalAPIServer = false
@@ -64,6 +66,23 @@ struct ContentView: View {
         }
         .tabViewStyle(.sidebarAdaptable)
         .modifier(AdaptiveTabPlacement())
+        .alert(
+            loc.t("Download over cellular?"),
+            isPresented: Binding(
+                get: { cellularPrompt.pending != nil },
+                set: { if !$0 { cellularPrompt.dismissCurrent() } }
+            ),
+            presenting: cellularPrompt.pending
+        ) { pending in
+            Button(loc.t("Download")) {
+                pending.downloader.cellularConfirmed = true
+                pending.downloader.start()
+            }
+            Button(loc.t("Cancel"), role: .cancel) {}
+        } message: { pending in
+            Text(loc.t("This model needs {{0}} and you're on a cellular or hotspot connection, which may use your data plan. You can also wait for Wi-Fi.")
+                .replacingOccurrences(of: "{{0}}", with: pending.bytes.formattedBytes))
+        }
         .tint(T.accent)
         // Re-probe every model's on-disk state whenever the user lands on
         // either tab. Catches the common case where a download finished while
@@ -129,6 +148,7 @@ struct ContentView: View {
                 && LensInferenceLoop.shared.sharedContainer(for: sharedRepo) != nil
             switch newTab {
             case .camera:
+                TipsManager.shared.markVisited(.lens)
                 // Headed to the Lens — always drop the Assistant LLM, after
                 // the Lens takes a shared LFM3 Omni instance (if any).
                 LlamaCppVLMService.shared.adoptAssistantRuntime()
@@ -155,6 +175,7 @@ struct ContentView: View {
                 LlamaCppVLMService.shared.unload()
                 FastVLMService.shared.unload()
             case .voice:
+                TipsManager.shared.markVisited(.voice)
                 // Voice mode runs the LLM (for replies) but never the
                 // VLM stack. Drop the vision services so Whisper + the
                 // assistant LLM + TTS audio buffers have headroom.
@@ -256,6 +277,18 @@ struct ContentView: View {
             SettingsView(assistant: CodingAssistantService.shared)
                 // FastVLM status is now observed live inside SettingsView via FastVLMService.shared
         }
+        .sheet(isPresented: $showUserGuide) {
+            NavigationStack {
+                UserGuideView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(loc.t("Done"), systemImage: "checkmark") { showUserGuide = false }
+                                .accessibilityIdentifier("userguide.close")
+                        }
+                    }
+            }
+            .presentationDragIndicator(.visible)
+        }
         .sheet(isPresented: $showLocalAPIServer) {
             NavigationStack {
                 LocalAPIServerView()
@@ -276,23 +309,34 @@ struct ContentView: View {
         .sheet(isPresented: $showImageGeneration) {
             ImageGenerationView()
         }
-        // Legal acceptance is the FIRST gate — must accept before anything else.
-        // Gate on ANY outstanding acceptance (EULA version, AI disclaimer, or
-        // device-safety notice), not just the version, so each can re-prompt.
-        .fullScreenCover(isPresented: Binding(
-            get: { legal.needsAnyAcceptance },
-            set: { _ in }
-        )) {
-            LegalAcceptanceView { /* dismiss when accepted */ }
-        }
-        // Onboarding full-screen cover on first launch (after legal accepted)
-        .fullScreenCover(isPresented: Binding(
-            get: { !legal.needsAnyAcceptance && !settings.hasSeenOnboarding },
-            set: { if !$0 { settings.hasSeenOnboarding = true } }
-        )) {
-            OnboardingView()
+        // Single full-screen cover driven by priority (Legal → Onboarding) so
+        // accepting legal terms never races a second `.fullScreenCover`
+        // presentation in the same frame and skips onboarding.
+        .fullScreenCover(item: Binding<BlockingLaunchGate?>(
+            get: {
+                if legal.needsAnyAcceptance { return .legal }
+                if !settings.hasSeenOnboarding { return .onboarding }
+                return nil
+            },
+            set: { newValue in
+                if newValue == nil, !legal.needsAnyAcceptance {
+                    settings.hasSeenOnboarding = true
+                }
+            }
+        )) { gate in
+            switch gate {
+            case .legal:
+                LegalAcceptanceView { /* dismiss when accepted */ }
+            case .onboarding:
+                OnboardingView()
+            }
         }
 
+    }
+
+    private enum BlockingLaunchGate: String, Identifiable {
+        case legal, onboarding
+        var id: String { rawValue }
     }
 
     private var canReceiveSavedShare: Bool {
@@ -375,6 +419,7 @@ struct ContentView: View {
             onOpenLocalAPIServer: { showLocalAPIServer = true },
             onGenerateImage: { showImageGeneration = true },
             onOpenSettings: { showSettings = true },
+            onOpenHelp: { showUserGuide = true },
             onOpenConversation: { AppBridge.shared.openConversation(id: $0.id) }
         )
     }

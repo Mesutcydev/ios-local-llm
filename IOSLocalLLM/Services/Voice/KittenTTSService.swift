@@ -106,49 +106,67 @@ final class KittenTTSService: LocalVoiceEngine, ObservableObject {
     private enum ModelVariant {
         case nano, mini
     }
+    private var loadID = UUID()
 
     // MARK: - Load
 
     func load() async {
         guard modelState != .ready, modelState != .loading else { return }
+        if let reason = DeviceSafetyMonitor.shared.stopReason {
+            modelState = .failed(reason.detail)
+            return
+        }
+        if let remaining = MemoryAdvisor.pressureCooldownRemaining {
+            let secs = max(1, Int(remaining.rounded(.up)))
+            modelState = .failed("Waiting ~\(secs)s for memory recovery before loading KittenTTS.")
+            return
+        }
+        let selectedVariant = VoiceSettingsStore.shared.selectedKittenVariant
+        let footprint: Int64 = selectedVariant == .mini08 ? 550_000_000 : 250_000_000
+        guard MemoryAdvisor.availableMemoryForModel >= footprint + MemoryAdvisor.loadHeadroomReserve else {
+            modelState = .failed("Not enough free memory for KittenTTS right now.")
+            return
+        }
+        let currentLoad = UUID()
+        loadID = currentLoad
         modelState = .loading
 
-        let selectedVariant = VoiceSettingsStore.shared.selectedKittenVariant
         let selectedConfiguration = KittenManifest.configuration(for: selectedVariant)
         if FileManager.default.fileExists(atPath: selectedConfiguration.modelURL.path),
            FileManager.default.fileExists(atPath: selectedConfiguration.voiceDataURL.path) {
             do {
                 try Self.validateInstallation(selectedConfiguration)
-                // ONNX 1.29 can include POSIX telemetry. Disable it before
-                // creating the runtime environment, including in test hosts.
-                guard setenv("ORT_DISABLE_TELEMETRY", "1", 1) == 0 else {
-                    throw NSError(domain: "KittenTTS", code: -1,
-                                  userInfo: [NSLocalizedDescriptionKey: "Could not disable runtime telemetry."])
-                }
-                let environment = try ORTEnv(loggingLevel: .warning)
-                let options = try ORTSessionOptions()
-                try options.setLogSeverityLevel(.warning)
-                try options.setIntraOpNumThreads(2)
-                let session = try ORTSession(
-                    env: environment,
-                    modelPath: selectedConfiguration.modelURL.path,
-                    sessionOptions: options
-                )
-                let voiceData = try Data(contentsOf: selectedConfiguration.voiceDataURL)
-                let embeddings = try NPZLoader.load(data: voiceData)
-                guard !embeddings.isEmpty,
-                      embeddings.values.allSatisfy({ $0.count >= 400 * 256 }) else {
-                    throw VoiceError.synthesisFailedWithError(
-                        "Official Kitten 0.8 voice embeddings are missing or malformed."
+                let loaded: (ORTEnv, ORTSession, [String: [Float]]) = try await Task.detached(priority: .userInitiated) {
+                    // `ORT_DISABLE_TELEMETRY=1` is set once at launch in
+                    // AppDelegate (single-threaded) to avoid racing getenv().
+                    let environment = try ORTEnv(loggingLevel: .warning)
+                    let options = try ORTSessionOptions()
+                    try options.setLogSeverityLevel(.warning)
+                    try options.setIntraOpNumThreads(2)
+                    let session = try ORTSession(
+                        env: environment,
+                        modelPath: selectedConfiguration.modelURL.path,
+                        sessionOptions: options
                     )
-                }
-                onnxEnvironment = environment
-                onnxSession = session
+                    let voiceData = try Data(contentsOf: selectedConfiguration.voiceDataURL)
+                    let embeddings = try NPZLoader.load(data: voiceData)
+                    guard !embeddings.isEmpty,
+                          embeddings.values.allSatisfy({ $0.count >= 400 * 256 }) else {
+                        throw VoiceError.synthesisFailedWithError(
+                            "Official Kitten 0.8 voice embeddings are missing or malformed."
+                        )
+                    }
+                    return (environment, session, embeddings)
+                }.value
+                guard loadID == currentLoad else { return }
+                onnxEnvironment = loaded.0
+                onnxSession = loaded.1
                 onnxConfiguration = selectedConfiguration
-                voiceEmbeddings = embeddings
+                voiceEmbeddings = loaded.2
                 modelState = .ready
                 return
             } catch {
+                guard loadID == currentLoad else { return }
                 onnxEnvironment = nil
                 onnxSession = nil
                 onnxConfiguration = nil
@@ -191,9 +209,12 @@ final class KittenTTSService: LocalVoiceEngine, ObservableObject {
                     try MLModel.compileModel(at: modelURL)
                 }.value
             }
-            let config = MLModelConfiguration()
-            config.computeUnits = .cpuAndNeuralEngine
-            let model = try MLModel(contentsOf: loadURL, configuration: config)
+            let model = try await Task.detached(priority: .userInitiated) {
+                let config = MLModelConfiguration()
+                config.computeUnits = .cpuAndNeuralEngine
+                return try MLModel(contentsOf: loadURL, configuration: config)
+            }.value
+            guard loadID == currentLoad else { return }
             mlModel = model
 
             // Variant + shapes are derived from the model description so
@@ -229,6 +250,7 @@ final class KittenTTSService: LocalVoiceEngine, ObservableObject {
 
             modelState = .ready
         } catch {
+            guard loadID == currentLoad else { return }
             // Wipe any partially-loaded state so a retry starts from a
             // clean slate. Without this, a half-loaded model could pass
             // `isReady` checks elsewhere via a stale `mlModel` reference.
@@ -272,6 +294,7 @@ final class KittenTTSService: LocalVoiceEngine, ObservableObject {
     }
 
     func unload() {
+        loadID = UUID()
         mlModel = nil
         onnxSession = nil
         onnxEnvironment = nil

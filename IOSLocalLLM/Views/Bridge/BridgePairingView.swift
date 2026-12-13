@@ -25,6 +25,7 @@ struct BridgePairingView: View {
     @State private var pendingPairing: BridgeManager.PendingPairing?
     @State private var showForgetAllConfirm = false
     @State private var pendingRevoke: BridgePairingStore.Client?
+    @State private var showQuickHelp = false
 
     /// Copy for the orange banner shown when the assistant isn't
     /// ready to serve Mac-bound inference. Per-state so users get an
@@ -56,6 +57,9 @@ struct BridgePairingView: View {
             ScrollView {
                 VStack(spacing: Space.cardGap) {
                     header
+                    InlineGuidanceBanner(screen: .macBridge) {
+                        showQuickHelp = true
+                    }
                     serverStatusRow
                     LocalAPIServerCard()
                     macBridgeIntegrationCard
@@ -74,6 +78,22 @@ struct BridgePairingView: View {
                 .padding(Space.m)
             }
             .background(LiquidPinkBackdrop())
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        HapticManager.impact(.light)
+                        showQuickHelp = true
+                    } label: {
+                        Image(systemName: "questionmark.circle")
+                    }
+                    .accessibilityLabel("Mac Bridge guide")
+                    .accessibilityIdentifier("bridge.help")
+                }
+            }
+            .sheet(isPresented: $showQuickHelp) {
+                QuickHelpSheet(screen: .macBridge)
+                    .preferredColorScheme(settings.resolvedColorScheme)
+            }
             // Start the iPhone's inference server as soon as the tab opens so it's
             // ready by the time the QR is scanned and the Mac tries to connect.
             .task {

@@ -1,0 +1,329 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 60a6f6dbb..88564c213 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -44,9 +44,13 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
+ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
+     const int64_t ne00 = op->src[0]->ne[0];
+     const int64_t ne02 = op->src[0]->ne[2];
++    const int64_t ne20 = op->src[2]->ne[0];
+     const int64_t ne21 = op->src[2]->ne[1];
+ 
+-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
++    // the grouped kernel amortizes the expert-map setup over the (token, expert) pairs:
++    // at 128 pairs it already beats the per-pair mat-vec kernel, well below 32 tokens
++    // when a token uses many experts
++    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && (ne21 >= 32 || ne20*ne21 >= 128);
+ }
+ 
+ // the most src1 rows of the few-row MMA kernels
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index b35067724..c77498255 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -323,7 +323,42 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
+     return ggml_metal_buffer_get_id(buffer->context, t);
+ }
+ 
++static bool ggml_metal_tensor_is_shared(const struct ggml_tensor * t) {
++    if (!t || !t->data) {
++        return false;
++    }
++
++    ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
++    if (!buffer || !buffer->context) {
++        return false;
++    }
++
++    return ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buffer->context);
++}
++
++static bool ggml_metal_is_idle(ggml_metal_t ctx) {
++    if (ctx->cmd_buf_last == nil) {
++        return true;
++    }
++
++    if ([ctx->cmd_buf_last status] == MTLCommandBufferStatusCompleted) {
++        ggml_metal_synchronize(ctx);
++        return true;
++    }
++
++    return false;
++}
++
+ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    if (size == 0) {
++        return;
++    }
++
++    if (ggml_metal_tensor_is_shared(tensor) && ggml_metal_is_idle(ctx)) {
++        memcpy((char *) tensor->data + offset, data, size);
++        return;
++    }
++
+     @autoreleasepool {
+         // wrap the source data into a Metal buffer
+         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
+@@ -370,6 +405,15 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor,
+ }
+ 
+ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
++    if (size == 0) {
++        return;
++    }
++
++    if (ggml_metal_tensor_is_shared(tensor) && ggml_metal_is_idle(ctx)) {
++        memcpy(data, (const char *) tensor->data + offset, size);
++        return;
++    }
++
+     @autoreleasepool {
+         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
+         id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
+@@ -416,6 +460,21 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
+ }
+ 
+ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
++    const size_t size = ggml_nbytes(src);
++    if (size == 0) {
++        return true;
++    }
++
++    if (ctx_src == ctx_dst &&
++        ggml_metal_tensor_is_shared(src) &&
++        ggml_metal_tensor_is_shared(dst) &&
++        ggml_metal_is_idle(ctx_src)) {
++        if (dst->data != src->data) {
++            memmove(dst->data, src->data, size);
++        }
++        return true;
++    }
++
+     @autoreleasepool {
+         struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(src);
+         struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(dst);
+@@ -424,35 +483,42 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
+             return false;
+         }
+ 
+-        id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
+-        id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
++        if (ctx_src != ctx_dst) {
++            id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
++            id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
+ 
+-        ggml_metal_event_encode_signal(ctx_dst->ev_sync, sync_cmd_buf);
++            ggml_metal_event_encode_signal(ctx_dst->ev_sync, sync_cmd_buf);
+ 
+-        [sync_cmd_buf commit];
++            [sync_cmd_buf commit];
+ 
+-        [ctx_dst->cmd_bufs_ext addObject:sync_cmd_buf];
+-        ctx_dst->cmd_buf_last = sync_cmd_buf;
++            [ctx_dst->cmd_bufs_ext addObject:sync_cmd_buf];
++            ctx_dst->cmd_buf_last = sync_cmd_buf;
+ 
+-        [sync_cmd_buf retain];
++            [sync_cmd_buf retain];
++        }
+ 
+         // queue the copy operation into the Metal context
+         // this will be queued at the end, after any currently ongoing GPU operations
+         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx_src->dev);
+         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+-        ggml_metal_event_encode_wait(ctx_dst->ev_sync, cmd_buf);
++        if (ctx_src != ctx_dst) {
++            ggml_metal_event_encode_wait(ctx_dst->ev_sync, cmd_buf);
++        }
+         id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
+ 
+         [encoder copyFromBuffer:bid_src.metal
+                    sourceOffset:bid_src.offs
+                        toBuffer:bid_dst.metal
+               destinationOffset:bid_dst.offs
+-                           size:ggml_nbytes(src)];
++                           size:size];
+ 
+         [encoder endEncoding];
+ 
+-        ggml_metal_event_t ev_cpy = ggml_metal_get_ev_cpy(ctx_src);
+-        ggml_metal_event_encode_signal(ev_cpy, cmd_buf);
++        ggml_metal_event_t ev_cpy = NULL;
++        if (ctx_src != ctx_dst) {
++            ev_cpy = ggml_metal_get_ev_cpy(ctx_src);
++            ggml_metal_event_encode_signal(ev_cpy, cmd_buf);
++        }
+ 
+         [cmd_buf commit];
+ 
+@@ -465,7 +531,9 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
+ 
+         [cmd_buf retain];
+ 
+-        ggml_metal_event_wait(ctx_dst, ev_cpy);
++        if (ctx_src != ctx_dst) {
++            ggml_metal_event_wait(ctx_dst, ev_cpy);
++        }
+ 
+         return true;
+     }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index c4032dae0..715b61cc5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -606,7 +606,7 @@ llama_context::llama_context(
+         }
+ 
+         if (cparams.moe_cache_size > 0) {
+-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
++            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.ctx_type);
+         }
+ 
+         sched_reserve();
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 93184e401..73a1ec6d0 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -25,13 +25,9 @@
+ #include <unordered_set>
+ #include <vector>
+ 
+-#if defined(__APPLE__)
+-#include <TargetConditionals.h>
+-#endif
+-
+ #if defined(__linux__)
+ #include <unistd.h>
+-#elif defined(__APPLE__) && TARGET_OS_IOS
++#elif defined(__APPLE__)
+ #include <fcntl.h>
+ #include <mach/mach.h>
+ #include <unistd.h>
+@@ -436,7 +432,7 @@ static size_t llama_moe_cache_mem_available() {
+         cg = pos == std::string::npos || pos == 0 ? "" : cg.substr(0, pos);
+     }
+     return avail;
+-#elif defined(__APPLE__) && TARGET_OS_IOS
++#elif defined(__APPLE__)
+     // free pages, plus the file pages and purgeable pages that can be reclaimed
+     vm_statistics64_data_t vm;
+     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+@@ -526,10 +522,10 @@ struct moe_cache_reader {
+     bool   stop    = false;
+ 
+     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
+-#if defined(__linux__) || defined(_WIN32) || (defined(__APPLE__) && TARGET_OS_IOS)
++#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
+         size_t align_max = 1;
+         for (const auto & m : model.get_mappings()) {
+-#if defined(__APPLE__) && TARGET_OS_IOS
++#if defined(__APPLE__)
+             // no O_DIRECT: F_NOCACHE skips the page cache, the reads stay page aligned
+             auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", false);
+             const size_t align  = (size_t) sysconf(_SC_PAGESIZE);
+@@ -563,7 +559,7 @@ struct moe_cache_reader {
+             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+             size_t pad = 0;
+-#if defined(__APPLE__) && TARGET_OS_IOS
++#if defined(__APPLE__)
+             // unified memory: no pinned host buffer type, the device reads a CPU buffer directly
+             if (buft == nullptr) {
+                 buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+@@ -635,7 +631,7 @@ struct moe_cache_reader {
+ 
+     // a short read continues at an aligned offset
+     static bool read_piece(const piece & p) {
+-#if defined(__linux__) || defined(_WIN32) || (defined(__APPLE__) && TARGET_OS_IOS)
++#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
+         size_t done = 0;
+         while (done < p.n_need) {
+ #ifdef _WIN32
+@@ -1044,7 +1040,7 @@ struct llama_moe_cache::impl {
+     // views used by copy_experts
+     ggml_context_ptr ctx_views;
+ 
+-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
++    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_context_type ctx_type) :
+             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+         for (size_t i = 0; i < backends.size(); ++i) {
+             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
+@@ -1064,8 +1060,13 @@ struct llama_moe_cache::impl {
+             throw std::runtime_error("MoE cache requires a MoE model");
+         }
+ 
++        // only cache layers executed by this context type (matches llama-model.cpp KV cache filtering)
++        const bool has_mtp_layers = model.hparams.n_layer_nextn > 0 && model.hparams.n_layer() > 0 && model.hparams.router_layer < 0;
++        const size_t il_begin = (has_mtp_layers && ctx_type == LLAMA_CONTEXT_TYPE_MTP) ? model.hparams.n_layer() : 0;
++        const size_t il_end   = (has_mtp_layers && ctx_type != LLAMA_CONTEXT_TYPE_MTP) ? std::min<size_t>(model.hparams.n_layer(), model.layers.size()) : model.layers.size();
++
+         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
+-        for (size_t il = 0; il < model.layers.size(); ++il) {
++        for (size_t il = il_begin; il < il_end; ++il) {
+             std::vector<llama_moe_cache_scales> scales;
+             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
+             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+@@ -1954,8 +1955,8 @@ struct llama_moe_cache::impl {
+     }
+ };
+ 
+-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
++llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_context_type ctx_type) :
++    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, ctx_type)) {
+ }
+ 
+ llama_moe_cache::~llama_moe_cache() = default;
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 781d413d0..af2d283ed 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "ggml-backend.h"
++#include "llama.h"
+ 
+ #include <map>
+ #include <memory>
+@@ -49,7 +50,7 @@ public:
+     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
+     // cpu_share is the share of the misses computed on the CPU instead of uploaded
+     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
+-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
++    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_context_type ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT);
+     ~llama_moe_cache();
+ 
+     // the experts of w in the cache, nullptr if w is not cached
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 29950e3ae..0bf2fe4f9 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -476,8 +476,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 "the indexer cache must track the attention cache cell for cell");
+     }
+ 
++    // when PLE rows are lazily prefetched in set_input(), defer the gather until the first PLE layer
++    // so that madvise/PrefetchVirtualMemory overlaps with the preceding layers instead of stalling op 0
++    const bool defer_ple = hparams.ple_n_heads > 0 && model.can_prefetch.count(model.per_layer_tok_embd) > 0;
++
+     ggml_tensor * ple_emb = nullptr;
+-    if (hparams.ple_n_heads > 0) {
++    if (hparams.ple_n_heads > 0 && !defer_ple) {
+         ple_emb = build_inp_ple(mctx_hyb);
+         // make sure ple_emb and build_inp_embd are in the same graph split
+         ggml_build_forward_expand(gf, ple_emb);
+@@ -513,6 +517,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+         }
+ 
+         if (hparams.is_ple(il)) {
++            if (ple_emb == nullptr && hparams.ple_n_heads > 0) {
++                // finish the preceding layers before gathering the prefetched PLE rows
++                ggml_build_forward_expand(gf, res_hc);
++
++                ple_emb = build_inp_ple(mctx_hyb);
++                ggml_build_forward_expand(gf, ple_emb);
++            }
+             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
+         }
+ 

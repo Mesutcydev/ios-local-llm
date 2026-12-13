@@ -57,7 +57,7 @@
 // ONNX Runtime Objective-C API used by the official KittenTTS 0.8 models.
 // It has no Mac Catalyst build; OnnxTTSEngines.swift stands in on Mac.
 #include <TargetConditionals.h>
-#if !TARGET_OS_MACCATALYST
+#if !TARGET_OS_MACCATALYST && !defined(IOS_LOCAL_LLM_NO_ONNX) && __has_include(<onnxruntime.h>)
 #import <onnxruntime.h>
 #endif
 

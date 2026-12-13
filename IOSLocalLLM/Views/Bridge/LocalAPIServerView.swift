@@ -15,6 +15,7 @@ struct LocalAPIServerView: View {
     @State private var changingServer = false
     @State private var stoppingServer = false
     @State private var setupError: String?
+    @State private var showQuickHelp = false
 
     private var port: UInt16 {
         if case .running(let activePort) = manager.state { return activePort }
@@ -65,6 +66,12 @@ struct LocalAPIServerView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, Space.m).padding(.top, Space.s)
 
+                InlineGuidanceBanner(screen: .localAPI) {
+                    showQuickHelp = true
+                }
+                .padding(.horizontal, Space.m)
+                .padding(.top, Space.s)
+
                 KSection(title: "server") {
                     LocalAPIServerControls(
                         activity: activity, listenerState: manager.state, port: port,
@@ -111,6 +118,22 @@ struct LocalAPIServerView: View {
         .navigationTitle("Local API")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    HapticManager.impact(.light)
+                    showQuickHelp = true
+                } label: {
+                    Image(systemName: "questionmark.circle")
+                }
+                .accessibilityLabel("Local API guide")
+                .accessibilityIdentifier("api.help")
+            }
+        }
+        .sheet(isPresented: $showQuickHelp) {
+            QuickHelpSheet(screen: .localAPI)
+                .preferredColorScheme(settings.resolvedColorScheme)
+        }
         .task { prepareSetup() }
         .onDisappear { revealsKey = false }
         .onChange(of: scenePhase) { _, phase in
@@ -314,11 +337,12 @@ private struct LocalAPIModelSection: View {
         }
         .sheet(isPresented: $choosesModel) {
             AssistantModelPickerView(downloadedOnly: true, allowsApplePrivateCloud: false)
+                .preferredColorScheme(AppSettings.shared.resolvedColorScheme)
         }
         .sheet(isPresented: $managesModels) {
             ModelsManagerView()
                 .koduTheme(theme)
-                .preferredColorScheme(theme.isDark ? .dark : .light)
+                .preferredColorScheme(AppSettings.shared.resolvedColorScheme)
         }
     }
 
@@ -546,7 +570,14 @@ private struct LocalAPISettingsSection: View {
             ToolbarItemGroup(placement: .keyboard) {
                 if editingPort {
                     Spacer()
-                    Button("Done", systemImage: "checkmark") { editingPort = false }
+                    // iOS 26 floats this checkmark over the row's Apply
+                    // button, so it applies too, then closes the keyboard so
+                    // a port error below the row stays visible.
+                    Button("Apply", systemImage: "checkmark") {
+                        applyPort()
+                        editingPort = false
+                    }
+                    .accessibilityIdentifier("api.settings.applyPortKeyboard")
                 }
             }
         }
@@ -675,7 +706,13 @@ private struct LocalAPIActionButton: View {
 @MainActor
 private enum LocalAPIClipboard {
     static func copy(_ value: String, message: String) {
-        UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: value]], options: [.localOnly: true])
+        UIPasteboard.general.setItems(
+            [[UIPasteboard.typeAutomatic: value]],
+            options: [
+                .localOnly: true,
+                .expirationDate: Date().addingTimeInterval(120)
+            ]
+        )
         ToastCenter.shared.success(message)
     }
 }

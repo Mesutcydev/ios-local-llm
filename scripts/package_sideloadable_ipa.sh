@@ -56,6 +56,7 @@ if [[ -n "$app_identifier" && -n "$profile_identifier" && "$app_identifier" != "
 fi
 
 output_path="${2:-$PWD/build/$app_name.ipa}"
+mkdir -p "$(dirname "$output_path")"
 output_dir="$(cd "$(dirname "$output_path")" && pwd)"
 output_abs="$output_dir/$(basename "$output_path")"
 [[ ! -e "$output_abs" ]] || die "output already exists: $output_abs (remove it intentionally, then retry)"

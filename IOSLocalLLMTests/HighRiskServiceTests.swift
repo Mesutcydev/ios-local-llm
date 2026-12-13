@@ -43,7 +43,7 @@ final class ModelDownloadCenterServiceTests: XCTestCase {
 final class CodingAssistantServicePolicyTests: XCTestCase {
     func testGGUFAdmissionRefusesZeroAndInsufficientHeadroomInBothModes() {
         for paging in [false, true] {
-            let policy = GGUFLoadPolicy.resolve(fileBytes: 2_000_000_000, pagingEnabled: paging)
+            let policy = GGUFLoadPolicy.resolve(fileBytes: 2_000_000_000, pagingEnabled: paging, metalBudget: 0)
             XCTAssertFalse(policy.admits(availableBytes: 0))
             XCTAssertFalse(policy.admits(availableBytes: -1))
             XCTAssertFalse(policy.admits(availableBytes: policy.minimumAvailableBytes - 1))
@@ -54,7 +54,8 @@ final class CodingAssistantServicePolicyTests: XCTestCase {
     func testStorageBackedGGUFPolicyDisablesGPULayersAndBoundsHeadroom() {
         let policy = GGUFLoadPolicy.resolve(
             fileBytes: 8 * 1_024 * 1_024 * 1_024,
-            pagingEnabled: true
+            pagingEnabled: true,
+            metalBudget: 0
         )
 
         XCTAssertTrue(policy.storageBacked)
@@ -68,7 +69,8 @@ final class CodingAssistantServicePolicyTests: XCTestCase {
     func testNormalLargeGGUFPolicyKeepsAcceleratedLayerBudget() {
         let policy = GGUFLoadPolicy.resolve(
             fileBytes: 4 * 1_024 * 1_024 * 1_024,
-            pagingEnabled: false
+            pagingEnabled: false,
+            metalBudget: 0
         )
 
         XCTAssertFalse(policy.storageBacked)

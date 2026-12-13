@@ -42,9 +42,12 @@ The tracked root script builds the required slices from pinned submodules:
 ```
 
 Add `--with-catalyst` when you also need the Apple-Silicon Mac Catalyst target.
-The pinned llama.cpp revision includes LFM3 text, vision, Audio, and Omni support and accepts
-iOS slices directly; no source patch is required. Rebuild llama.xcframework
-after updating the submodule; an older generated binary cannot load LFM3.
+The pinned llama.cpp revision (`b13032`) includes native LFM3 (text, vision,
+Audio, Omni) and Qwen 4 (`qwen4exp`) support and accepts iOS slices directly.
+The script applies `Patches/llama.cpp-ptq1_0.patch` (PTQ1_0 type and Metal
+kernels for Ternary Bonsai 2.5 27B) to the submodule's working tree first.
+Rebuild `llama.xcframework` after updating the submodule; an older generated
+binary cannot load LFM3, PTQ1_0, or Qwen 4.
 
 Expected outputs:
 

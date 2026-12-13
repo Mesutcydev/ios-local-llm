@@ -8,3 +8,15 @@ updates:
     directory: /Packages/VoiceAgentOrb
     schedule:
       interval: monthly
+  - package-ecosystem: swift
+    directory: /Packages/CoreAITextRuntime
+    schedule:
+      interval: monthly
+  - package-ecosystem: cocoapods
+    directory: /
+    schedule:
+      interval: monthly
+  - package-ecosystem: gitsubmodule
+    directory: /
+    schedule:
+      interval: monthly

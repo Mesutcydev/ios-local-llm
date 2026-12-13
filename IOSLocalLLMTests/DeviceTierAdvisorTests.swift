@@ -691,7 +691,8 @@ final class DeviceTierAdvisorTests: XCTestCase {
     func test_normalGGUFModeKeepsSmallModelsFullyAccelerated() {
         let policy = GGUFLoadPolicy.resolve(
             fileBytes: 2 * 1_024 * 1_024 * 1_024,
-            pagingEnabled: false
+            pagingEnabled: false,
+            metalBudget: 0
         )
 
         XCTAssertEqual(policy.gpuLayers, 999)
@@ -702,7 +703,8 @@ final class DeviceTierAdvisorTests: XCTestCase {
     func test_normalGGUFModeBoundsMetalOffloadForLargeModels() {
         let policy = GGUFLoadPolicy.resolve(
             fileBytes: 8 * 1_024 * 1_024 * 1_024,
-            pagingEnabled: false
+            pagingEnabled: false,
+            metalBudget: 0
         )
 
         #if targetEnvironment(macCatalyst)
@@ -714,10 +716,60 @@ final class DeviceTierAdvisorTests: XCTestCase {
         XCTAssertFalse(policy.storageBacked)
     }
 
+    func test_ggufWithinMetalBudgetRunsFullyOnGPUFromTheMappedFile() {
+        // Bonsai 2.5 PTQ1_0 (6.0 GB) against a 12 GB iPhone's 6.8 GB budget.
+        for paging in [false, true] {
+            let policy = GGUFLoadPolicy.resolve(
+                fileBytes: 5_993_834_848,
+                pagingEnabled: paging,
+                metalBudget: 6_800_000_000
+            )
+            XCTAssertEqual(policy.gpuLayers, 999)
+            XCTAssertTrue(policy.storageBacked)
+            XCTAssertEqual(policy.minimumAvailableBytes, GGUFLoadPolicy.storageBackedHeadroom)
+        }
+    }
+
+    func test_ggufKVBytesPerTokenCountsOnlyLayersWithAttention() {
+        // LFM3 1.7B header: 24 blocks, KV heads [0,0,4,0,4,…], key/value 128.
+        let lfm3 = [0, 0] + Array(repeating: [4, 0], count: 11).flatMap { $0 }
+        XCTAssertEqual(lfm3.count, 24)
+        let perToken = LlamaCppVLM.kvBytesPerToken(kvHeadsPerLayer: lfm3, keyLength: 128, valueLength: 128)
+        XCTAssertEqual(perToken, 11_968)
+        // A 12 GB iPhone's budget takes it to the 16K cap instead of the 4K floor.
+        XCTAssertEqual(LlamaCppVLM.kvSizedContext(perTokenBytes: perToken, kvBudgetBytes: 2_000_000_000,
+                                                  floor: 4_096, ceiling: 16_384, trainedContext: 262_144), 16_384)
+        // Same count in every layer, as before: 36 layers × 8 heads.
+        XCTAssertEqual(LlamaCppVLM.kvBytesPerToken(
+            kvHeadsPerLayer: Array(repeating: 8, count: 36), keyLength: 128, valueLength: 128), 78_336)
+        XCTAssertEqual(LlamaCppVLM.kvBytesPerToken(kvHeadsPerLayer: [], keyLength: 128, valueLength: 128), 0)
+    }
+
+    func test_ggufPromptThatFitsTheWindowIsNotCut() {
+        // 2,204- and 3,581-token prompts in a 4K window (phone log, 2026-11-29)
+        // were both cut to 2,047, losing the system header.
+        XCTAssertEqual(GGUFPrefixCache.promptTokenLimit(contextSize: 4_096, maxTokens: 2_048), 3_583)
+        XCTAssertEqual(GGUFPrefixCache.promptTokenLimit(contextSize: 4_096, maxTokens: 16), 4_079)
+        XCTAssertEqual(GGUFPrefixCache.promptTokenLimit(contextSize: 16_384, maxTokens: 8_192), 14_335)
+        XCTAssertEqual(GGUFPrefixCache.promptTokenLimit(contextSize: 0, maxTokens: 0), 1)
+    }
+
+    func test_ggufKVBudgetOnMetalIsHalfWhatTheWeightsLeave() {
+        // Bonsai 2.5 on a 12 GB iPhone: 4.9 GB of process memory spare, but
+        // only 1.3 GB of the 7.3 GB Metal budget left after the weights.
+        XCTAssertEqual(GGUFLoadPolicy.kvBudget(
+            spareMemory: 4_900_000_000, spareMetal: 7_301_444_403 - 5_993_834_848), 653_804_777)
+        XCTAssertEqual(GGUFLoadPolicy.kvBudget(spareMemory: 300_000_000, spareMetal: 2_000_000_000), 300_000_000)
+        XCTAssertEqual(GGUFLoadPolicy.kvBudget(spareMemory: 4_900_000_000, spareMetal: nil), 4_900_000_000)
+        XCTAssertEqual(GGUFLoadPolicy.kvBudget(spareMemory: -1, spareMetal: nil), 0)
+        XCTAssertEqual(GGUFLoadPolicy.kvBudget(spareMemory: 4_900_000_000, spareMetal: -1), 0)
+    }
+
     func test_storageBackedGGUFModeUsesFixedHeadroomAndNoMetalLayers() {
         let policy = GGUFLoadPolicy.resolve(
             fileBytes: 18 * 1_024 * 1_024 * 1_024,
-            pagingEnabled: true
+            pagingEnabled: true,
+            metalBudget: 0
         )
 
         XCTAssertEqual(policy.gpuLayers, 0)
@@ -726,6 +778,90 @@ final class DeviceTierAdvisorTests: XCTestCase {
             policy.minimumAvailableBytes,
             GGUFLoadPolicy.storageBackedHeadroom
         )
+    }
+
+    func test_qwen4NVFP4KeepsHotExpertCacheOn12GBiPhone() {
+        // Logged on iPhone19,3 (build 195): Hugme06/Qwen4-35B-A3B-NVFP4-GGUF has a
+        // BF16 trunk whose 1.02 GB input embedding stays on the CPU.
+        let layout = GGUFWeightLayout(
+            totalFileBytes: 46_025_671_072,
+            lazyTensorBytes: 20_480_458_752,
+            moeExpertBytes: 19_730_251_776,
+            denseNonExpertBytes: 5_803_941_380,
+            cpuInputEmbeddingBytes: 1_017_118_720
+        )
+        let metalBudget: Int64 = 7_301_458_328
+        let policy = GGUFLoadPolicy.resolve(
+            layout: layout, pagingEnabled: false,
+            allowsAutomaticMoEStreaming: true, metalBudget: metalBudget
+        )
+        XCTAssertTrue(policy.streamMoEExpertsFromStorage)
+        let spare = metalBudget - policy.gpuResidentWeightBytes(for: layout)
+        // Build 195 charged the embedding to Metal: 1.4975 GB spare, no cache.
+        XCTAssertEqual(spare, metalBudget - layout.denseNonExpertBytes + layout.cpuInputEmbeddingBytes)
+        XCTAssertGreaterThan(GGUFLoadPolicy.moeCacheBudget(spareMetal: spare), 1_500_000_000)
+        // Full-Metal accounting is unchanged.
+        let fullMetal = GGUFLoadPolicy(minimumAvailableBytes: 0, gpuLayers: 999, storageBacked: true)
+        XCTAssertEqual(fullMetal.gpuResidentWeightBytes(for: layout), layout.residentWeightBytes)
+    }
+
+    func test_qwen4MoEStreamsExpertsAndLazyPLEOn12GBiPhoneAndRunsFullMetalOnMac() {
+        // Mirrors unsloth/Qwen4-35B-A3B-GGUF UD-IQ1_S:
+        // 9.75 GB MoE trunk (~2.2 GB dense + ~7.55 GB routed experts) + 11.52 GB lazy PLE.
+        let layout = GGUFWeightLayout(
+            totalFileBytes: 21_272_334_624,
+            lazyTensorBytes: 11_520_258_240,
+            moeExpertBytes: 7_550_000_000,
+            denseNonExpertBytes: 2_202_076_384
+        )
+        XCTAssertEqual(layout.residentWeightBytes, 9_752_076_384)
+
+        // 12 GB iPhone (~6.8 GiB Metal budget): dense layers stay on Metal,
+        // routed experts stream from clean mmap'd storage, PLE is lazy.
+        let iPhone12GB = GGUFLoadPolicy.resolve(
+            layout: layout,
+            pagingEnabled: false,
+            allowsAutomaticMoEStreaming: true,
+            metalBudget: 7_301_444_403
+        )
+        XCTAssertEqual(iPhone12GB.gpuLayers, 999)
+        XCTAssertTrue(iPhone12GB.storageBacked)
+        XCTAssertTrue(iPhone12GB.streamMoEExpertsFromStorage)
+        XCTAssertTrue(iPhone12GB.lazyModeOn)
+        XCTAssertEqual(iPhone12GB.minimumAvailableBytes, GGUFLoadPolicy.storageBackedHeadroom)
+        XCTAssertEqual(iPhone12GB.gpuResidentWeightBytes(for: layout), layout.denseNonExpertBytes)
+        let spareMetal = 7_301_444_403 - layout.denseNonExpertBytes
+        let moeCache = GGUFLoadPolicy.moeCacheBudget(spareMetal: spareMetal)
+        // Build 197 envelope: 3/4 of spare Metal, capped at 4 GiB, zero below a 1e9-byte floor.
+        XCTAssertEqual(moeCache, min(spareMetal * 3 / 4, 4_294_967_296))
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 999_999_999), 0)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 1_000_000_000), 750_000_000)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 8_000_000_000), 4_294_967_296)
+
+        // 16 GB+ Mac (~10.5 GiB Metal budget): entire 9.75 GB trunk fits Metal
+        // without expert offload; PLE still stays lazy on SSD.
+        let mac16GB = GGUFLoadPolicy.resolve(
+            layout: layout,
+            pagingEnabled: false,
+            allowsAutomaticMoEStreaming: true,
+            metalBudget: 11_274_289_152
+        )
+        XCTAssertEqual(mac16GB.gpuLayers, 999)
+        XCTAssertTrue(mac16GB.storageBacked)
+        XCTAssertFalse(mac16GB.streamMoEExpertsFromStorage)
+        XCTAssertTrue(mac16GB.lazyModeOn)
+        XCTAssertEqual(mac16GB.gpuResidentWeightBytes(for: layout), layout.residentWeightBytes)
+
+        // Lower-memory iPhone with paging off refuses automatically.
+        let iPhone8GB = GGUFLoadPolicy.resolve(
+            layout: layout,
+            pagingEnabled: false,
+            allowsAutomaticMoEStreaming: false,
+            metalBudget: 4_500_000_000
+        )
+        XCTAssertFalse(iPhone8GB.storageBacked)
+        XCTAssertFalse(iPhone8GB.streamMoEExpertsFromStorage)
+        XCTAssertFalse(iPhone8GB.admits(availableBytes: 4_000_000_000))
     }
 }
 
@@ -829,5 +965,102 @@ final class ModelLimitSizingTests: XCTestCase {
 
     func test_pccInputBudget_longReplySettingKeepsPromptRoom() {
         XCTAssertEqual(ApplePrivateCloud.inputBudget(contextSize: 4_096, maximumResponseTokens: 8_192), 1_536)
+    }
+
+    func test_memoryAdvisor_zeroAvailableAtPhysicalOOMWallDoesNotInvertToEntitlementCeiling() {
+        let sixPointSixGB: Int64 = 6_600_000_000
+        let twelveGB: Int64 = 12_000_000_000
+        // Physical iOS: avail == 0 with live footprint means 0 bytes left before Jetsam.
+        let physicalCeiling = MemoryAdvisor.resolvedKernelCeiling(
+            avail: 0,
+            footprint: sixPointSixGB,
+            totalRAM: twelveGB,
+            isPhysicalIOS: true
+        )
+        XCTAssertEqual(physicalCeiling, sixPointSixGB)
+        let resolved = MemoryAdvisor.resolvedProcessCeilingCandidate(
+            kernelCeiling: physicalCeiling,
+            entitlementCeiling: 8_500_000_000,
+            hasIncreasedMemoryEntitlement: true,
+            lowPowerMode: false
+        )
+        XCTAssertEqual(resolved, sixPointSixGB)
+        XCTAssertEqual(max(0, resolved - sixPointSixGB), 0)
+
+        // Simulator / non-physical: avail == 0 falls back to 0 so entitlement/synthetic estimate applies.
+        let simCeiling = MemoryAdvisor.resolvedKernelCeiling(
+            avail: 0,
+            footprint: sixPointSixGB,
+            totalRAM: twelveGB,
+            isPhysicalIOS: false
+        )
+        XCTAssertEqual(simCeiling, 0)
+    }
+
+    func test_ggufLoadPolicy_zeroFileBytesDoesNotMatchMetalBudget() {
+        let policy = GGUFLoadPolicy.resolve(fileBytes: 0, pagingEnabled: false, metalBudget: 0)
+        XCTAssertFalse(policy.storageBacked)
+    }
+
+    /// A cut-off GGUF must fail import; a whole one must pass.
+    func test_ggufFileIsComplete_rejectsTruncatedData() throws {
+        // GGUF v3, 1 tensor, 0 KVs: "t" F32 [32] at offset 0, 32-byte aligned.
+        var d = Data("GGUF".utf8)
+        func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        func u64(_ v: UInt64) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        u32(3); u64(1); u64(0)
+        u64(1); d.append(contentsOf: Array("t".utf8))   // name
+        u32(1); u64(32); u32(0); u64(0)                   // dims, ne0, F32, offset
+        while d.count % 32 != 0 { d.append(0) }
+        d.append(Data(count: 32 * 4))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let whole = dir.appendingPathComponent("whole.gguf")
+        let cut = dir.appendingPathComponent("cut.gguf")
+        try d.write(to: whole)
+        try d.dropLast(1).write(to: cut)
+        XCTAssertTrue(LlamaCppVLM.ggufFileIsComplete(whole))
+        XCTAssertFalse(LlamaCppVLM.ggufFileIsComplete(cut))
+        try Data("GGUF".utf8).write(to: cut)
+        XCTAssertFalse(LlamaCppVLM.ggufFileIsComplete(cut))
+    }
+
+    func test_moeCacheOverride_clampsToDirtyAndMetalCeilings() {
+        // 0 = Auto → nil
+        XCTAssertNil(GGUFLoadPolicy.moeCacheOverride(
+            overrideGiB: 0, available: 6_000_000_000, minimumNeeded: 1_500_000_000,
+            gpuWeightBytes: 3_000_000_000, metalBudget: 7_300_000_000
+        ))
+        // Requested 2 GiB fits cleanly inside both ceilings.
+        let twoGiB: Int64 = 2 * 1_073_741_824
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 2, available: 6_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 3_000_000_000, metalBudget: 7_300_000_000
+            ),
+            twoGiB
+        )
+        // Oversized 4 GiB clamps to dirtyCap = available - minimumNeeded - 250 MB.
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 4, available: 4_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 2_000_000_000, metalBudget: 7_300_000_000
+            ),
+            2_250_000_000
+        )
+        // Oversized 4 GiB clamps to metalCap = metalBudget - gpuWeightBytes - 250 MB.
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 4, available: 8_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 5_000_000_000, metalBudget: 6_500_000_000
+            ),
+            1_250_000_000
+        )
+        // Exhausted headroom returns nil instead of negative/zero.
+        XCTAssertNil(GGUFLoadPolicy.moeCacheOverride(
+            overrideGiB: 2, available: 1_600_000_000, minimumNeeded: 1_500_000_000,
+            gpuWeightBytes: 3_000_000_000, metalBudget: 7_300_000_000
+        ))
     }
 }

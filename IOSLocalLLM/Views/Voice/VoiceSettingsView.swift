@@ -12,8 +12,10 @@ struct VoiceSettingsView: View {
     @State private var showEnginePicker = false
     @State private var showChatModelPicker = false
     @State private var showPerModelOverrides = false
+    @State private var overridesRevision: Int = 0
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Echo-cancellation / voice-processing toggle for the
     /// voice-conversation mic. ON: barge-in works (mic ignores the
@@ -36,41 +38,39 @@ struct VoiceSettingsView: View {
     @AppStorage("voiceAnswerEnabled") private var voiceAnswerEnabled: Bool = true
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 0) {
-                    VStack(alignment: .leading, spacing: Space.xxs) {
-                        KCaption(text: "SYSTEM")
-                        KPageTitle(title: "voice", size: 28)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, Space.m)
-                    .padding(.top, Space.xxs)
+        ScrollView {
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    KCaption(text: "SYSTEM")
+                    KPageTitle(title: "voice", size: 28)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Space.m)
+                .padding(.top, Space.xxs)
 
-                    engineSection
-                    voiceSection
-                    appearanceSection
-                    audioSection
-                    behaviorSection
-                    perModelSection
-                    modelsSection
-                }
-                .padding(.bottom, Space.l)
+                engineSection
+                voiceSection
+                appearanceSection
+                audioSection
+                behaviorSection
+                perModelSection
+                modelsSection
             }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done", systemImage: "checkmark") { dismiss() }.foregroundColor(T.ink)
-                }
+            .padding(.bottom, Space.l)
+        }
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done", systemImage: "checkmark") { dismiss() }.foregroundColor(T.ink)
             }
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .background(LiquidPinkBackdrop())
-            .sheet(isPresented: $showEnginePicker) {
-                VoiceModelPickerView()
-            }
-            .sheet(isPresented: $showChatModelPicker) {
-                AssistantModelPickerView()
-            }
+        }
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .background(LiquidPinkBackdrop())
+        .sheet(isPresented: $showEnginePicker) {
+            VoiceModelPickerView()
+        }
+        .sheet(isPresented: $showChatModelPicker) {
+            AssistantModelPickerView()
         }
     }
 
@@ -187,13 +187,10 @@ struct VoiceSettingsView: View {
                 VoiceActivityOrb(
                     phase: .listening,
                     micLevel: 0.35,
-                    reduceMotion: false
+                    reduceMotion: reduceMotion
                 )
                 .frame(width: 72, height: 72)
                 .allowsHitTesting(false)
-                .onAppear {
-                    VoiceVisualLevelStore.shared.micLevel = 0.35
-                }
 
                 VStack(alignment: .leading, spacing: Space.xxs) {
                     KMono(text: "thinking orbs",
@@ -402,12 +399,7 @@ struct VoiceSettingsView: View {
 
             Button(role: .destructive) {
                 VoiceProfileRegistry.clearOverrides(for: modelId)
-                // Force re-read of bindings by ticking the disclosure
-                // state — SwiftUI's @AppStorage doesn't observe raw
-                // UserDefaults keys, so a tap-elsewhere would refresh
-                // anyway, but this gives immediate feedback.
-                showPerModelOverrides.toggle()
-                showPerModelOverrides.toggle()
+                overridesRevision &+= 1
             } label: {
                 HStack(spacing: Space.xs) {
                     Image(systemName: "arrow.uturn.backward")
@@ -439,44 +431,54 @@ struct VoiceSettingsView: View {
 
     private func engineBinding(for modelId: String,
                                 profile: VoiceProfile) -> Binding<VoiceEngineKind?> {
-        Binding(
-            get: { profile.preferredEngine },
+        let _ = overridesRevision
+        return Binding(
+            get: { VoiceProfileRegistry.profile(for: modelId).preferredEngine },
             set: { newValue in
                 VoiceProfileRegistry.setEngineOverride(newValue, for: modelId)
+                overridesRevision &+= 1
             }
         )
     }
 
     private func strategyBinding(for modelId: String,
                                   profile: VoiceProfile) -> Binding<SemanticChunker.Strategy> {
-        Binding(
+        let _ = overridesRevision
+        return Binding(
             get: {
-                // Collapse `.minWords` to `.sentence` for picker
-                // display — the override UI doesn't expose minWords.
-                switch profile.chunkingStrategy {
+                switch VoiceProfileRegistry.profile(for: modelId).chunkingStrategy {
                 case .minWords: return .sentence
-                default:        return profile.chunkingStrategy
+                default:        return VoiceProfileRegistry.profile(for: modelId).chunkingStrategy
                 }
             },
             set: { newValue in
                 VoiceProfileRegistry.setChunkingStrategyOverride(newValue, for: modelId)
+                overridesRevision &+= 1
             }
         )
     }
 
     private func rateBinding(for modelId: String,
                               profile: VoiceProfile) -> Binding<Double> {
-        Binding(
-            get: { profile.defaultTTSRate },
-            set: { VoiceProfileRegistry.setRateOverride($0, for: modelId) }
+        let _ = overridesRevision
+        return Binding(
+            get: { VoiceProfileRegistry.profile(for: modelId).defaultTTSRate },
+            set: {
+                VoiceProfileRegistry.setRateOverride($0, for: modelId)
+                overridesRevision &+= 1
+            }
         )
     }
 
     private func pitchBinding(for modelId: String,
                                profile: VoiceProfile) -> Binding<Double> {
-        Binding(
-            get: { profile.defaultTTSPitch },
-            set: { VoiceProfileRegistry.setPitchOverride($0, for: modelId) }
+        let _ = overridesRevision
+        return Binding(
+            get: { VoiceProfileRegistry.profile(for: modelId).defaultTTSPitch },
+            set: {
+                VoiceProfileRegistry.setPitchOverride($0, for: modelId)
+                overridesRevision &+= 1
+            }
         )
     }
 

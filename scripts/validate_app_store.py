@@ -77,6 +77,8 @@ def check_distribution(bundle, team, is_extension=False):
             f"signed App Group differs: {bundle.name}")
     require("com.apple.developer.private-cloud-compute" not in entitlements,
             "managed PCC enabled in standard distribution")
+    require("com.apple.developer.kernel.increased-debugging-memory-limit" not in entitlements,
+            "debug-only memory entitlement enabled in distribution")
     if not is_extension:
         require(entitlements.get("com.apple.developer.icloud-container-identifiers") == [CLOUD_ID],
                 "signed CloudKit container differs")
@@ -141,12 +143,20 @@ def main():
         for original in ("https://github.com/ml-explore/mlx-swift", "https://github.com/ml-explore/mlx-swift.git"):
             require(mirrors.get(original) == "https://github.com/PrismML-Eng/mlx-swift.git",
                     f"{workspace}: one-bit MLX fork mapping is missing")
-    for name in ("IOSLocalLLM.entitlements", "IOSLocalLLM-PCC.entitlements", "IOSLocalLLM-Catalyst.entitlements"):
+    for name in (
+        "IOSLocalLLM.entitlements",
+        "IOSLocalLLM-Debug.entitlements",
+        "IOSLocalLLM-PCC.entitlements",
+        "IOSLocalLLM-ManagedCapabilities.entitlements",
+        "IOSLocalLLM-Catalyst.entitlements",
+    ):
         entitlement = plist(ROOT / "IOSLocalLLM" / name)
         require(entitlement["com.apple.security.application-groups"] == [GROUP_ID], f"{name}: App Group changed")
         require(entitlement["com.apple.developer.icloud-container-identifiers"] == [CLOUD_ID], f"{name}: CloudKit identity changed")
     standard = plist(ROOT / "IOSLocalLLM/IOSLocalLLM.entitlements")
     require("com.apple.developer.private-cloud-compute" not in standard, "managed PCC capability enabled in standard build")
+    require("com.apple.developer.kernel.increased-debugging-memory-limit" not in standard,
+            "debug-only memory capability enabled in Release entitlements")
     share = plist(ROOT / "IOSLocalLLMShareExtension/IOSLocalLLMShareExtension.entitlements")
     require(share["com.apple.security.application-groups"] == [GROUP_ID], "extension App Group differs")
     for file, value in (("IOSLocalLLM/Models/AppBridge.swift", GROUP_ID),
@@ -190,8 +200,11 @@ def main():
         require((app_root / "GeneratedImageSafety.mlmodelc").is_dir(),
                 "local image safety classifier is missing from the built app")
         require((app_root / "ThirdPartyLicenses.txt").is_file(), "bundled dependency licenses are missing")
+        restricted_names = {"tokenizer.json", "vocab.json", "merges.txt", "preprocessor_config.json"}
         restricted = [p.relative_to(app_root) for p in app_root.rglob("*")
-                      if "fastvlm" in p.name.lower() or "fastvithd" in p.name.lower()]
+                      if "fastvlm" in p.name.lower()
+                      or "fastvithd" in p.name.lower()
+                      or p.name.lower() in restricted_names]
         require(not restricted, f"research model artifacts are bundled: {restricted}")
         if args.distribution_team:
             check_distribution(app_root, args.distribution_team)

@@ -420,6 +420,11 @@ final class ImageGenerationService: ObservableObject {
             state = .failed(Self.crashBlockedMessage(for: model))
             return
         }
+        if let remaining = MemoryAdvisor.pressureCooldownRemaining {
+            let secs = max(1, Int(remaining.rounded(.up)))
+            state = .failed("iOS just reported a memory-pressure spike. Wait ~\(secs)s for it to recover memory, then retry.")
+            return
+        }
         // 1. Free RAM/GPU held by OTHER models — and any previous diffusion
         //    run's pooled buffers — BEFORE measuring. This must happen first:
         //    otherwise a model that just ran (e.g. SDXL-Turbo) leaves weights
@@ -432,6 +437,14 @@ final class ImageGenerationService: ObservableObject {
         // before its deferred cache clear runs when a generation is in flight,
         // leaving multi-GB weights resident when the gate measures below —
         // exactly the "smaller model wrongly refused" case this block exists
+        // 0. Check safety stop BEFORE unloading competing models or starting a
+        //    download so a critically hot device never drops the user's loaded
+        //    chat/vision model only to fail right after.
+        if let reason = DeviceSafetyMonitor.shared.stopReason {
+            state = .failed(reason.detail)
+            return
+        }
+
         // to prevent. The VLM unloads stay synchronous (no awaitable variant),
         // but the explicit gated clear + the assistant await reclaim the
         // bulk of the memory before measurement.
@@ -569,10 +582,32 @@ final class ImageGenerationService: ObservableObject {
         // 4. Load + generate, serialized against all other MLX work.
         state = .loading
         statusMessage = "Loading \(model.displayName)…"
+        // Request an iOS 26+ Background GPU lease when eligible (never when
+        // parental controls are restricted — those lock immediately on background).
+        let backgroundLease = BackgroundGPULeaseCoordinator.shared.beginLease(
+            kind: .imageGeneration,
+            subtitle: model.displayName
+        ) { [weak self] in
+            self?.cancel()
+        }
+        var leaseSucceeded = false
         do {
             // Return PNG Data (Sendable) from the gate — CGImage / UIImage are
             // not reliably Sendable across the actor boundary.
-            let availForCap = avail
+            // Re-measure live memory right before loading diffusion weights:
+            // multi-minute downloads can shift system memory significantly.
+            let freshAvail = MemoryAdvisor.availableMemoryForModel
+            let availForCap = freshAvail > 0 ? freshAvail : avail
+            if freshAvail > 0 && freshAvail < needed {
+                let needGB = Double(needed) / 1_000_000_000
+                let haveGB = Double(freshAvail) / 1_000_000_000
+                throw NSError(domain: "ImageGen", code: -2, userInfo: [
+                    NSLocalizedDescriptionKey: String(
+                        format: "Not enough memory for %@ (~%.1f GB needed, ~%.1f GB free). Close other apps and retry.",
+                        model.displayName, needGB, haveGB
+                    )
+                ])
+            }
             let pngData = try await MLXGenerationGate.shared.run { [self] () -> Data in
                 // Bound MLX's allocator for the duration of THIS generation only.
                 // IOSLocalLLMApp deliberately leaves the cache unbounded globally —
@@ -662,6 +697,14 @@ final class ImageGenerationService: ObservableObject {
                         var i = 0
                         for xt in generator.generateLatents(parameters: params) {
                             if Task.isCancelled { break }
+                            if ProcessInfo.processInfo.thermalState == .critical {
+                                Task { @MainActor in
+                                    await BackgroundGPULeaseCoordinator.shared.revokeAllForSafety(reason: "critical_thermal")
+                                }
+                                throw NSError(domain: "ImageGen", code: -3, userInfo: [
+                                    NSLocalizedDescriptionKey: "Stopped image generation because the device reached critical temperature. Let it cool down and retry."
+                                ])
+                            }
                             // Release the prior step's array before building the
                             // next so per-step memory doesn't accumulate (the
                             // mlx-swift-examples reference does the same).
@@ -670,8 +713,15 @@ final class ImageGenerationService: ObservableObject {
                             lastXt = xt
                             i += 1
                             let frac = Double(i) / Double(max(totalSteps, 1))
+                            let stepIndex = Int64(i)
+                            let stepTotal = Int64(max(totalSteps, 1))
                             Task { @MainActor [weak self] in
                                 self?.state = .generating(frac)
+                                backgroundLease.updateProgress(
+                                    completed: stepIndex,
+                                    total: stepTotal,
+                                    subtitle: "step \(stepIndex)/\(stepTotal): \(model.displayName)"
+                                )
                             }
                         }
                         // A cancelled run (Stop, or the app going to the
@@ -717,6 +767,7 @@ final class ImageGenerationService: ObservableObject {
             // No toast: the Image screen and the chat both show the image
             // where it was asked for, and a banner covered the chat's top bubble.
             HapticManager.impact(.medium)
+            leaseSucceeded = true
 
         } catch is MLXGenerationGate.Cancelled {
             Diagnostics.shared.breadcrumb("imagegen cancelled", category: "imagegen")
@@ -731,6 +782,7 @@ final class ImageGenerationService: ObservableObject {
             ToastCenter.shared.error("Image generation failed",
                                      detail: error.localizedDescription)
         }
+        await backgroundLease.finish(success: leaseSucceeded)
     }
 
     // MARK: - Resilient download
@@ -762,6 +814,19 @@ final class ImageGenerationService: ObservableObject {
         _ model: Model,
         progress: @escaping (Double) -> Void
     ) async throws {
+        let requiredFreeBytes = max(model.approxRAMBytes, 500_000_000) + 500_000_000
+        if let free = HFModelDownloadManager.freeDiskBytes(), free < requiredFreeBytes {
+            throw NSError(
+                domain: "ImageGeneration",
+                code: -10,
+                userInfo: [NSLocalizedDescriptionKey: String(
+                    format: "Not enough free storage for %@ (needs ~%.1f GB free, %.1f GB available).",
+                    model.displayName,
+                    Double(requiredFreeBytes) / 1_000_000_000,
+                    Double(free) / 1_000_000_000
+                )]
+            )
+        }
         let dir = repoDirectory(model.id)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
@@ -912,6 +977,8 @@ final class ImageGenerationService: ObservableObject {
     /// single-use and never held past a generation, so there's nothing to
     /// release here beyond draining the gate.
     func unload() {
+        genTask?.cancel()
+        genTask = nil
         Task { await MLXGenerationGate.shared.cancelAll() }
         if case .generating = state { state = isInstalled(selectedModel) ? .ready : .idle }
     }

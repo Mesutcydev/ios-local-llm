@@ -33,16 +33,16 @@ struct VoiceOrbContainer: View {
             .contentShape(Circle())
             .onTapGesture {
                 switch orb.phase {
-                case .idle:
+                case .idle, .paused, .failed:
                     onTap()
                 case .speaking, .thinking, .preparingSpeech:
                     onInterrupt()
-                case .listening, .speechDetected, .paused, .interrupted, .failed:
+                case .listening, .speechDetected, .interrupted:
                     break
                 }
             }
         }
-        .frame(maxHeight: 280)
+        .frame(minHeight: 220, maxHeight: 280)
     }
 }
 

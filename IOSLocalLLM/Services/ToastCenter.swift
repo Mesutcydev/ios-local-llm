@@ -69,6 +69,8 @@ final class ToastCenter: ObservableObject {
         // announcement VoiceOver users get just the haptic.
         let announcement = [toast.title, toast.detail]
             .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .map { LocalizationService.shared.t($0) }
             .joined(separator: ". ")
         UIAccessibility.post(notification: .announcement, argument: announcement)
         dismissTask = Task { [duration = toast.duration] in
@@ -185,7 +187,7 @@ struct ToastBanner: View {
                 .frame(width: 2)
         }
         .clipShape(RoundedRectangle(cornerRadius: Radius.control))
-        .allowsHitTesting(false)
+        .contentShape(RoundedRectangle(cornerRadius: Radius.control))
     }
 
     private var symbolName: String {

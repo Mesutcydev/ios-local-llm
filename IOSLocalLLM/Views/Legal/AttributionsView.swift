@@ -14,7 +14,7 @@ struct AttributionsView: View {
     private var grouped: [(category: String, items: [Attribution])] {
         let dict = Dictionary(grouping: LegalDocuments.attributions, by: { $0.category })
         let order = ["Language Model", "Vision–Language", "Image Generation", "Object Detection",
-                     "Text-to-Speech", "Framework", "Service"]
+                     "Text-to-Speech", "Framework", "Service", "Typography"]
         return order.compactMap { cat in
             guard let items = dict[cat] else { return nil }
             return (cat, items)
@@ -197,6 +197,7 @@ struct AttributionCard: View {
         if lower.contains("agpl")   { return T.warn }
         if lower.contains("mit")    { return T.good }
         if lower.contains("apache") { return T.good }
+        if lower.contains("open font") || lower.contains("ofl") { return T.good }
         if lower.contains("tongyi") { return T.accent }
         if lower.contains("apple")  { return T.accent }
         return T.ink3
