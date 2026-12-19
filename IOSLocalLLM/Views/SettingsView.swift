@@ -35,6 +35,10 @@ struct SettingsView: View {
     private static let imageStudioWebsiteURL = URL(string: "https://mesut.uk/apps/ondeviceimage")!
     private static let vampAppStoreURL = URL(string: "https://apps.apple.com/us/app/vamp-control-remote-desktop/id6762654508")!
     private static let vampAppName = "Vamp Control: Remote Desktop" // brand name, not translated
+    private static let sourceRepository = "https://github.com/Mesutcydev/ios-local-llm"
+    private static let sourceRepositoryURL = URL(string: sourceRepository)!
+    private static let sourceCloneCommand = "$ git clone " + sourceRepository // shell text, not translated
+    private static let sourceLicenseName = "MIT" // license name, not translated
 
     init(assistant: CodingAssistantService) {
         self.assistant = assistant
@@ -73,9 +77,12 @@ struct SettingsView: View {
                     }
 
                     if settingsSearch.isEmpty {
-                        vampPromoCard
+                        openSourceBanner
                             .padding(.horizontal, Space.screenMargin)
                             .padding(.top, Space.l)
+                        vampPromoCard
+                            .padding(.horizontal, Space.screenMargin)
+                            .padding(.top, Space.m)
                     }
                 }
                 .padding(.top, Space.s)
@@ -1611,6 +1618,67 @@ struct SettingsView: View {
     }
 
     // Whole card opens the live App Store listing.
+    // Points at the source. Never ask for stars, ratings or reviews here.
+    private var openSourceBanner: some View {
+        Button {
+            openURL(Self.sourceRepositoryURL)
+            HapticManager.impact(.light)
+        } label: {
+            VStack(alignment: .leading, spacing: Space.s) {
+                HStack(spacing: Space.s) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                        .font(.system(.title3, weight: .semibold))
+                        .foregroundStyle(T.ink)
+                        .frame(width: Size.feature, height: Size.feature)
+                        .background(T.surface2, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                            .stroke(T.rule, lineWidth: AppStroke.hairline))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: Space.hair) {
+                        KCaption(text: "open source")
+                        Text(loc.t("Built in the open"))
+                            .font(.headline)
+                            .foregroundStyle(T.ink)
+                    }
+                    Spacer(minLength: 0)
+                    Text(verbatim: Self.sourceLicenseName)
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(T.ink2)
+                        .padding(.horizontal, Space.xs)
+                        .padding(.vertical, Space.hair)
+                        .overlay(Capsule().stroke(T.rule, lineWidth: AppStroke.hairline))
+                }
+                Text(loc.t("The full source code is on GitHub under the MIT license. Read it, check it, or build it yourself."))
+                    .font(.subheadline)
+                    .foregroundStyle(T.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: Self.sourceCloneCommand)
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(T.ink2)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .padding(.horizontal, Space.s)
+                    .padding(.vertical, Space.xs)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(T.surface2, in: RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
+                    .accessibilityHidden(true)
+                HStack(spacing: Space.xxs) {
+                    Text(loc.t("View on GitHub"))
+                    Image(systemName: "arrow.up.right")
+                        .imageScale(.small)
+                        .accessibilityHidden(true)
+                }
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(T.accent)
+            }
+            .padding(Space.m)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .kGlass(cornerRadius: Radius.card, fallbackFill: T.surface, fallbackStroke: T.rule)
+        }
+        .buttonStyle(KTactileButtonStyle())
+        .accessibilityIdentifier("settings.openSource")
+    }
+
     private var vampPromoCard: some View {
         Button {
             openURL(Self.vampAppStoreURL)

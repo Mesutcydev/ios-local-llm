@@ -13,58 +13,36 @@ struct LegalDocumentView: View {
     let primaryAction: (label: String, run: () -> Void)?
     /// When non-nil, shown as a secondary destructive action.
     let secondaryAction: (label: String, run: () -> Void)?
-    /// Consent mode: when non-nil, an "I have read this" confirm button is
-    /// shown that ENABLES only after the user scrolls to the end, and tapping
-    /// it runs this closure + dismisses. Used by the first-launch legal gate so
-    /// "opened the sheet" no longer counts as "read" (the recorded acceptance
-    /// reflects genuine review).
-    let onReadConfirmed: (() -> Void)?
 
     init(
         title: String,
         markdown: String,
         externalURL: String? = nil,
         primaryAction: (label: String, run: () -> Void)? = nil,
-        secondaryAction: (label: String, run: () -> Void)? = nil,
-        onReadConfirmed: (() -> Void)? = nil
+        secondaryAction: (label: String, run: () -> Void)? = nil
     ) {
         self.title = title
         self.markdown = markdown
         self.externalURL = externalURL
         self.primaryAction = primaryAction
         self.secondaryAction = secondaryAction
-        self.onReadConfirmed = onReadConfirmed
     }
 
     @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
-    /// Flips true once the bottom sentinel scrolls into view (or immediately
-    /// for documents short enough to fit without scrolling).
-    @State private var scrolledToEnd = false
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 ScrollView {
-                    VStack(spacing: 0) {
-                        MarkdownTextView(markdown: markdown, isDocument: true)
-                            .padding(.horizontal, Space.m)
-                            .padding(.top, Space.s)
-                            .padding(.bottom, Space.l)
-                        // Bottom sentinel. `onAppear` also fires for rows a lazy
-                        // stack prepares just below the viewport, which let a
-                        // two-page document count as read at the top, so the gate
-                        // listens for actual visibility in the scroll view instead.
-                        Color.clear
-                            .frame(height: 1)
-                            .onScrollVisibilityChange(threshold: 0.5) { visible in
-                                if visible { scrolledToEnd = true }
-                            }
-                    }
+                    MarkdownTextView(markdown: markdown, isDocument: true)
+                        .padding(.horizontal, Space.m)
+                        .padding(.top, Space.s)
+                        .padding(.bottom, Space.l)
                 }
 
-                if primaryAction != nil || secondaryAction != nil || onReadConfirmed != nil {
+                if primaryAction != nil || secondaryAction != nil {
                     Rectangle().fill(T.rule).frame(height: 1)
                     actionBar
                         .padding(.horizontal, Space.m)
@@ -84,34 +62,21 @@ struct LegalDocumentView: View {
                         }
                         .accessibilityLabel("Open in Safari".tr)
                     }
-                } else if onReadConfirmed == nil {
+                } else {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Done".tr, systemImage: "checkmark") { dismiss() }
                             .foregroundColor(T.ink)
                     }
                 }
-                if onReadConfirmed != nil {
-                    // Consent mode: closing is not confirming. A checkmark here
-                    // read as "accept" while the real confirm is the bottom
-                    // button, and URL-bearing sheets had no close control at all.
+                if externalURL != nil {
+                    // URL-bearing sheets keep Safari on the trailing side, so
+                    // they need their own way out (Catalyst can't swipe down).
                     ToolbarItem(placement: .topBarLeading) {
                         Button("Close".tr, systemImage: "xmark") { dismiss() }
                             .foregroundColor(T.ink)
+                            .accessibilityIdentifier("legal.document.close")
                     }
                 }
-                #if targetEnvironment(macCatalyst)
-                // Mac Catalyst sheets can't be swipe-dismissed. The URL-bearing
-                // sheets (Privacy, EULA) otherwise show only the Safari link and
-                // would be impossible to close — which blocks the first-launch
-                // legal gate. Add an explicit Done on Mac for those. (No-URL
-                // sheets already have Done in the trailing slot.) iOS unchanged.
-                if externalURL != nil && onReadConfirmed == nil {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button("Done".tr, systemImage: "checkmark") { dismiss() }
-                            .foregroundColor(T.ink)
-                    }
-                }
-                #endif
             }
         }
     }
@@ -119,22 +84,6 @@ struct LegalDocumentView: View {
     @ViewBuilder
     private var actionBar: some View {
         HStack(spacing: Space.s) {
-            if let confirm = onReadConfirmed {
-                Button {
-                    HapticManager.impact(.medium)
-                    confirm()
-                    dismiss()
-                } label: {
-                    Text((scrolledToEnd ? "i have read this" : "scroll to the end to continue").tr)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .font(T.mono(13, .semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .glassButton(prominent: true)
-                .controlSize(.large)
-                .disabled(!scrolledToEnd)
-                .accessibilityIdentifier("legal.confirmRead")
-            }
             if let secondary = secondaryAction {
                 Button(role: .destructive) {
                     secondary.run()

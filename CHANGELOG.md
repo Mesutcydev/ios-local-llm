@@ -3,6 +3,33 @@
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and intends to use semantic version tags for source releases.
 
+## [3.9.5] - Build 213 (one-tap agreements, animated onboarding, open source banner)
+
+- **Agreements in one tap.** The first-launch gate no longer makes you open
+  all four documents, scroll each to the end and confirm it before Agree
+  unlocks. One screen now states each document's point in plain words (stays
+  on your device; AI can be wrong; the device may get warm; MIT, as is), opens
+  the full text with a tap, and keeps Agree and Continue pinned at the bottom.
+  Agreeing still records the legal version, the AI disclaimer and the
+  device-safety notice. The four documents fan out as cards and gather under a
+  check seal on Agree. At accessibility text sizes Agree ends the page rather
+  than covering half of it. Document sheets with a Safari link now have a
+  Close button on iOS too.
+- **Animated onboarding.** Both tour pages open with an animated phone drawn
+  in one stroke. On the first, a chat plays out (question, typing dots,
+  answer) with Chat, Lens and Voice floating around it. On the second, the
+  phone locks behind a shield while a download arrives from the cloud and
+  nothing leaves. The feature rows rise in after it, and Reduce Motion shows
+  final frames. The tour's body text and feature rows were never in the
+  string catalog, so they showed in English in every language; they are now
+  translated into all 15.
+- **Open source banner in Settings.** Below the categories, a card says the
+  full source is on GitHub under the MIT license, shows the clone command, and
+  opens the repository with a tap. It asks for nothing: no stars, ratings or
+  reviews.
+- 25 new interface strings in 15 languages; "AI can be wrong — always verify"
+  re-translated in 10 languages now that it is a headline.
+
 ## [3.9.5] - Build 212 (llama.cpp update and faster SSD-streamed MoE)
 
 - Upgraded bundled `llama.cpp` from `88405c1af` to upstream `075e6c75d`

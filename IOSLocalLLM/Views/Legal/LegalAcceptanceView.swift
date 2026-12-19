@@ -1,204 +1,301 @@
 import SwiftUI
 
 // MARK: - LegalAcceptanceView
-// Full-screen gate shown on first launch and whenever the legal version is
-// bumped. The user must accept Privacy + EULA + AI Disclaimer before the
-// main app UI is reachable.
+// Full-screen gate on first launch and whenever the legal version is bumped.
+// One screen, one tap: the point of each document in plain words, the full
+// text a tap away, and a pinned Agree and Continue. Agreeing records the
+// legal version, the AI disclaimer and the device-safety notice together.
 
 struct LegalAcceptanceView: View {
 
     @ObservedObject private var loc = LocalizationService.shared
     @ObservedObject private var legal = LegalAcceptanceManager.shared
-    @State private var didReadPrivacy = false
-    @State private var didReadEULA    = false
-    @State private var didReadDisclaimer = false
-    @State private var didReadDeviceSafety = false
-
-    @State private var showPrivacy = false
-    @State private var showEULA    = false
-    @State private var showDisclaimer = false
-    @State private var showDeviceSafety = false
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.koduTheme) private var T
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var reading: LegalDocument?
+    @State private var shown = false
+    @State private var agreed = false
 
     let onAccepted: () -> Void
 
-    private var canContinue: Bool {
-        didReadPrivacy && didReadEULA && didReadDisclaimer && didReadDeviceSafety
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Space.l) {
+                if !dynamicTypeSize.isAccessibilitySize {
+                    DocumentFan(shown: shown, agreed: agreed)
+                        .frame(maxWidth: .infinity)
+                }
+
+                VStack(alignment: .leading, spacing: Space.s) {
+                    Text("Before\nyou start.".tr)
+                        .font(.largeTitle.bold())
+                        .foregroundStyle(T.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Four short points. Tap one to read it in full.".tr)
+                        .font(.body)
+                        .foregroundStyle(T.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                VStack(spacing: Space.s) {
+                    ForEach(Array(LegalDocument.allCases.enumerated()), id: \.element) { index, document in
+                        row(document)
+                            .opacity(shown ? 1 : 0)
+                            .offset(y: shown ? 0 : Space.m)
+                            .animation(
+                                reduceMotion ? nil : AppAnimation.state.delay(0.2 + Double(index) * 0.07),
+                                value: shown
+                            )
+                    }
+                }
+
+                // At accessibility sizes a pinned bar would cover half the
+                // screen, so Agree ends the page instead.
+                if dynamicTypeSize.isAccessibilitySize { agreeControls }
+            }
+            .padding(.horizontal, Space.m)
+            .padding(.top, Space.l)
+            .padding(.bottom, Space.m)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .background(LiquidPinkBackdrop())
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !dynamicTypeSize.isAccessibilitySize { agreeBar }
+        }
+        .sheet(item: $reading) { document in
+            LegalDocumentView(
+                title: document.documentName,
+                markdown: document.markdown,
+                externalURL: document.externalURL
+            )
+        }
+        .onAppear { shown = true }
     }
+
+    // MARK: - Pieces
+
+    private func row(_ document: LegalDocument) -> some View {
+        Button {
+            reading = document
+        } label: {
+            HStack(alignment: .top, spacing: Space.m) {
+                Image(systemName: document.symbol)
+                    .font(.title3)
+                    .foregroundStyle(document.tint(T))
+                    .frame(width: Size.feature, height: Size.feature)
+                    .background(
+                        RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                            .fill(document.tint(T).opacity(0.12))
+                    )
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    Text(document.title.tr)
+                        .font(.headline)
+                        .foregroundStyle(T.ink)
+                    Text(document.summary.tr)
+                        .font(.subheadline)
+                        .foregroundStyle(T.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: Space.xxs) {
+                        Text(document.documentName.tr)
+                        Image(systemName: "chevron.forward")
+                            .imageScale(.small)
+                            .accessibilityHidden(true)
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(T.accent)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(Space.m)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .kGlass(cornerRadius: Radius.card, fallbackFill: T.surface)
+            .contentShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Opens the full document".tr)
+        .accessibilityIdentifier("legal.document.\(document.rawValue)")
+    }
+
+    private var agreeControls: some View {
+        VStack(spacing: Space.s) {
+            Button(action: agree) {
+                Text("Agree and Continue".tr)
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+            }
+            .glassButton(prominent: true)
+            .controlSize(.large)
+            .disabled(agreed)
+            .accessibilityIdentifier("legal.agree")
+
+            Text("By agreeing, you accept all four documents. You can read them again in Settings → Legal.".tr)
+                .font(.footnote)
+                .foregroundStyle(T.ink3)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var agreeBar: some View {
+        agreeControls
+            .padding(.horizontal, Space.m)
+            .padding(.top, Space.s)
+            .padding(.bottom, Space.m)
+            .background(T.bg)
+            // Rows fade out under the bar instead of being cut off.
+            .background(alignment: .top) {
+                LinearGradient(colors: [T.bg.opacity(0), T.bg], startPoint: .top, endPoint: .bottom)
+                    .frame(height: Space.l)
+                    .offset(y: -Space.l)
+                    .allowsHitTesting(false)
+            }
+    }
+
+    private func agree() {
+        guard !agreed else { return }
+        HapticManager.notification(.success)
+        withAnimation(reduceMotion ? nil : .spring(duration: 0.5, bounce: 0.3)) { agreed = true }
+        Task { @MainActor in
+            // Let the seal land before the gate closes.
+            if !reduceMotion { try? await Task.sleep(for: .milliseconds(650)) }
+            legal.acceptLegal()
+            legal.acceptDisclaimer()
+            legal.acceptDeviceSafety()
+            onAccepted()
+        }
+    }
+}
+
+// MARK: - Documents
+
+private enum LegalDocument: String, CaseIterable, Identifiable {
+    case privacy, ai, device, license
+
+    var id: String { rawValue }
+
+    var symbol: String {
+        switch self {
+        case .privacy: "lock.shield.fill"
+        case .ai: "exclamationmark.bubble.fill"
+        case .device: "thermometer.medium"
+        case .license: "doc.text.fill"
+        }
+    }
+
+    func tint(_ T: KoduTheme) -> Color {
+        switch self {
+        case .privacy: T.good
+        case .ai: T.warn
+        case .device: T.bad
+        case .license: T.accent
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .privacy: "Stays on your device"
+        case .ai: "AI can be wrong — always verify"
+        case .device: "Your device may get warm"
+        case .license: "Open source, as is"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .privacy: "Models run here. No account, ads, analytics or tracking. Downloads and web search happen only when you use them."
+        case .ai: "Check facts, advice and code before you rely on them."
+        case .device: "Big models use a lot of power. Replies get shorter or pause when the device is hot."
+        case .license: "The app is MIT-licensed and comes without warranty. Each model keeps its own license."
+        }
+    }
+
+    var documentName: String {
+        switch self {
+        case .privacy: "Privacy Policy"
+        case .ai: "AI Disclaimer"
+        case .device: "Device Safety"
+        case .license: "License & Safety"
+        }
+    }
+
+    var markdown: String {
+        switch self {
+        case .privacy: LegalDocuments.privacyPolicy
+        case .ai: LegalDocuments.aiDisclaimer
+        case .device: LegalDocuments.deviceSafetyNotice
+        case .license: LegalDocuments.eula
+        }
+    }
+
+    var externalURL: String? {
+        switch self {
+        case .privacy: LegalDocuments.privacyPolicyURL
+        case .license: LegalDocuments.eulaURL
+        case .ai, .device: nil
+        }
+    }
+}
+
+// MARK: - Fan
+
+/// The four documents fanned out like cards. On Agree they gather into one
+/// stack and a seal lands on top. Decorative: hidden from VoiceOver.
+private struct DocumentFan: View {
+    let shown: Bool
+    let agreed: Bool
+
+    @Environment(\.koduTheme) private var T
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let angles: [Double] = [-15, -5, 5, 15]
+    private static let offsets: [CGFloat] = [-72, -24, 24, 72]
+    private static let lifts: [CGFloat] = [10, 0, 0, 10]
+
+    private var spread: Bool { (shown || reduceMotion) && !agreed }
 
     var body: some View {
         ZStack {
-            LiquidPinkBackdrop()
-
-            ScrollView {
-                VStack(spacing: Space.m) {
-                    headerView
-                    Spacer().frame(height: 4)
-                    rowFor(title: "privacy policy",
-                           subtitle: "how your data is (not) handled",
-                           icon: "lock.shield",
-                           tint: T.good,
-                           accepted: $didReadPrivacy,
-                           openAction: { showPrivacy = true })
-                    rowFor(title: "open-source license & safety",
-                           subtitle: "MIT license and important notices",
-                           icon: "doc.text",
-                           tint: T.accent,
-                           accepted: $didReadEULA,
-                           openAction: { showEULA = true })
-                    rowFor(title: "AI output disclaimer",
-                           subtitle: "AI can be wrong — always verify",
-                           icon: "exclamationmark.triangle",
-                           tint: T.warn,
-                           accepted: $didReadDisclaimer,
-                           openAction: { showDisclaimer = true })
-                    rowFor(title: "device safety notice",
-                           subtitle: "on-device AI heats the device — what to know",
-                           icon: "thermometer.medium",
-                           tint: T.bad,
-                           accepted: $didReadDeviceSafety,
-                           openAction: { showDeviceSafety = true })
-
-                    Spacer().frame(height: 16)
-
-                    Button {
-                        legal.acceptLegal()
-                        legal.acceptDisclaimer()
-                        legal.acceptDeviceSafety()
-                        HapticManager.impact(.medium)
-                        onAccepted()
-                    } label: {
-                        HStack {
-                            Text("agree and continue".tr)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .font(T.mono(14, .semibold))
-                            Spacer()
-                            Text("↵")
-                                .font(T.mono(11))
-                                .foregroundColor(T.ink4)
-                        }
-                    }
-                    .glassButton(prominent: true)
-                    .disabled(!canContinue)
-                    .accessibilityLabel("agree and continue".tr)
-                    .accessibilityIdentifier("legal.agree")
-
-                    Text("By tapping Agree, you confirm that you have read and accepted all four documents above. You can review them any time in Settings → Legal.".tr)
-                        .font(T.sans(11))
-                        .foregroundColor(T.ink3)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, Space.xs)
-                }
-                .padding(.horizontal, Space.l)
-                .padding(.vertical, Space.l)
+            ForEach(Array(LegalDocument.allCases.enumerated()), id: \.element) { index, document in
+                card(document)
+                    .rotationEffect(.degrees(spread ? Self.angles[index] : 0), anchor: .bottom)
+                    .offset(x: spread ? Self.offsets[index] : 0, y: spread ? Self.lifts[index] : 0)
+                    .opacity(shown || reduceMotion ? 1 : 0)
+                    .animation(
+                        reduceMotion ? nil : .spring(duration: 0.7, bounce: 0.35).delay(Double(index) * 0.05),
+                        value: spread
+                    )
             }
+            Image(systemName: "checkmark.seal.fill")
+                .font(.largeTitle)
+                .imageScale(.large)
+                .foregroundStyle(T.good)
+                .background(Circle().fill(T.surface).padding(Space.xs))
+                .scaleEffect(agreed ? 1 : 0.3)
+                .opacity(agreed ? 1 : 0)
+                .offset(y: -Space.xs)
+                .symbolEffect(.bounce, value: agreed)
         }
-        // Each doc counts as "read" ONLY after the user scrolls to the end and
-        // taps "I have read this" (onReadConfirmed) — not merely on dismiss.
-        .sheet(isPresented: $showPrivacy) {
-            LegalDocumentView(
-                title: "Privacy Policy",
-                markdown: LegalDocuments.privacyPolicy,
-                externalURL: LegalDocuments.privacyPolicyURL,
-                onReadConfirmed: { didReadPrivacy = true }
-            )
-        }
-        .sheet(isPresented: $showEULA) {
-            LegalDocumentView(
-                title: "License & Safety",
-                markdown: LegalDocuments.eula,
-                externalURL: LegalDocuments.eulaURL,
-                onReadConfirmed: { didReadEULA = true }
-            )
-        }
-        .sheet(isPresented: $showDisclaimer) {
-            LegalDocumentView(
-                title: "AI Disclaimer",
-                markdown: LegalDocuments.aiDisclaimer,
-                onReadConfirmed: { didReadDisclaimer = true }
-            )
-        }
-        .sheet(isPresented: $showDeviceSafety) {
-            LegalDocumentView(
-                title: "Device Safety",
-                markdown: LegalDocuments.deviceSafetyNotice,
-                onReadConfirmed: { didReadDeviceSafety = true }
-            )
-        }
+        .frame(height: 112)
+        .accessibilityHidden(true)
     }
 
-    // MARK: - Sub-views
-
-    private var headerView: some View {
-        VStack(alignment: .leading, spacing: Space.s) {
-            if !dynamicTypeSize.isAccessibilitySize {
-                KWordmark(name: "OnDevice LLM", logoAsset: "app_logo_small")
+    private func card(_ document: LegalDocument) -> some View {
+        VStack(spacing: Space.xs) {
+            Image(systemName: document.symbol)
+                .font(.title3)
+                .foregroundStyle(document.tint(T))
+            VStack(spacing: Space.xxs) {
+                Capsule().fill(T.ink4).frame(width: 32, height: 3)
+                Capsule().fill(T.ink4).frame(width: 22, height: 3)
             }
-            VStack(alignment: .leading, spacing: Space.xxs) {
-                KCaption(text: "first launch".tr)
-                Text("Before\nyou start.".tr)
-                    .font(T.display(34, .semibold))
-                    .tracking(-1.2)
-                    .foregroundColor(T.ink)
-                    .lineLimit(nil)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.top, Space.s)
-            Text("Review the four documents below. Tap each to read.".tr)
-                .font(T.sans(13))
-                .foregroundColor(T.ink2)
-                .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder
-    private func rowFor(
-        title: String,
-        subtitle: String,
-        icon: String,
-        tint: Color,
-        accepted: Binding<Bool>,
-        openAction: @escaping () -> Void
-    ) -> some View {
-        Button(action: openAction) {
-            HStack(spacing: Space.s) {
-                Image(systemName: icon)
-                    .font(.system(.subheadline))
-                    .foregroundColor(tint)
-                    .frame(width: Size.tile, height: Size.tile)
-                    .background(RoundedRectangle(cornerRadius: Radius.inner).fill(tint.opacity(0.12)))
-
-                VStack(alignment: .leading, spacing: Space.hair) {
-                    KMono(text: title.tr, size: 13, weight: .semibold, color: T.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                    KMono(text: subtitle.tr, size: 10, color: T.ink3)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer()
-
-                if accepted.wrappedValue {
-                    Text("●")
-                        .font(T.mono(13))
-                        .foregroundColor(T.good)
-                } else {
-                    Image(systemName: "chevron.forward")
-                        .foregroundColor(T.ink3)
-                        .font(.system(.caption, weight: .medium))
-                }
-            }
-            .padding(Space.s)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .kGlass(cornerRadius: Radius.inner, fallbackFill: T.surface)
-            .overlay(RoundedRectangle(cornerRadius: Radius.inner)
-                .stroke(accepted.wrappedValue ? T.good.opacity(0.5) : Color.clear, lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title.tr)
-        .accessibilityHint(subtitle.tr)
-        .accessibilityValue(accepted.wrappedValue ? "Read".tr : "Not read".tr)
-        .accessibilityIdentifier("legal.document.\(icon)")
+        .frame(width: 64, height: 86)
+        .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(T.surface))
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                .stroke(T.rule, lineWidth: AppStroke.hairline)
+        )
+        .shadow(color: AppShadow.panelColor, radius: AppShadow.panelRadius, y: AppShadow.panelY)
     }
 }

@@ -297,14 +297,14 @@ final class ReleaseScreensUITests: XCTestCase {
     }
 
 
-    func testLegalGateWithLargestTextAndAccessibleReadStates() throws {
+    func testLegalGateWithLargestTextIsAccessibleAndOneTap() throws {
         let app = launch("legal", large: true)
-        let privacy = app.buttons["legal.document.lock.shield"]
+        let privacy = app.buttons["legal.document.privacy"]
         reveal(privacy, in: app)
-        XCTAssertEqual(privacy.value as? String, "Not read")
+        XCTAssertTrue(privacy.label.hasPrefix("Stays on your device"))
         try app.performAccessibilityAudit(for: [.hitRegion, .sufficientElementDescription, .trait, .textClipped])
-        reveal(app.buttons["legal.agree"], in: app)
-        XCTAssertFalse(app.buttons["legal.agree"].isEnabled)
+        // One tap: the documents are a tap away, not a precondition.
+        XCTAssertTrue(app.buttons["legal.agree"].isEnabled)
         capture(app, "legal-compact-largest-text")
     }
 
@@ -324,10 +324,9 @@ final class ReleaseScreensUITests: XCTestCase {
 
     func testTurkishLegalAndDownloadScreens() {
         var app = launch("legal", large: true, language: "tr")
-        let privacy = app.buttons["legal.document.lock.shield"]
+        let privacy = app.buttons["legal.document.privacy"]
         reveal(privacy, in: app)
-        XCTAssertEqual(privacy.label, "gizlilik politikası")
-        XCTAssertEqual(privacy.value as? String, "Okunmadı")
+        XCTAssertTrue(privacy.label.contains("Gizlilik Politikası"))
         reveal(app.buttons["legal.agree"], in: app)
         capture(app, "legal-compact-turkish")
         app.terminate()
