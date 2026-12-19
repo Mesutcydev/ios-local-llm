@@ -1063,4 +1063,217 @@ final class ModelLimitSizingTests: XCTestCase {
             gpuWeightBytes: 3_000_000_000, metalBudget: 7_300_000_000
         ))
     }
+
+    // MARK: - Vision routing policy
+
+    func test_nativeMLXVisionLoadsIndependentlyOfLensSelection() {
+        XCTAssertTrue(
+            DualRoleModelPolicy.shouldLoadNativeMLXVision(
+                supportsVision: true,
+                isCompatibleWithMLXVLM: true,
+                requiredVisionBytes: 3_200_000_000,
+                availableBytes: 5_500_000_000
+            ),
+            "Vision-capable MLX assistant should load with VLM runtime even when Lens uses SmolVLM2"
+        )
+        XCTAssertFalse(
+            DualRoleModelPolicy.shouldLoadNativeMLXVision(
+                supportsVision: true,
+                isCompatibleWithMLXVLM: false,
+                requiredVisionBytes: 900_000_000,
+                availableBytes: 5_500_000_000
+            ),
+            "Incompatible MLX architectures (SmolVLM/Idefics3) must stay blocked"
+        )
+        XCTAssertFalse(
+            DualRoleModelPolicy.shouldLoadNativeMLXVision(
+                supportsVision: true,
+                isCompatibleWithMLXVLM: true,
+                requiredVisionBytes: 8_700_000_000,
+                availableBytes: 6_080_000_000
+            ),
+            "Oversized vision models must degrade to bounded text runtime instead of OOMing"
+        )
+        XCTAssertFalse(
+            DualRoleModelPolicy.shouldLoadNativeMLXVision(
+                supportsVision: false,
+                isCompatibleWithMLXVLM: true,
+                requiredVisionBytes: 2_000_000_000,
+                availableBytes: 6_000_000_000
+            )
+        )
+    }
+
+    func test_chatImageRoute_prefersNativeVisionAndLoadsUnloadedVisionModelFirst() {
+        XCTAssertEqual(
+            VisionRoutingPolicy.chatImageRoute(
+                isVisionChatCapable: true,
+                isLocalDownloaded: true,
+                isResident: true,
+                activeModelSupportsVision: true
+            ),
+            .nativeActiveModel
+        )
+        XCTAssertEqual(
+            VisionRoutingPolicy.chatImageRoute(
+                isVisionChatCapable: false,
+                isLocalDownloaded: true,
+                isResident: false,
+                activeModelSupportsVision: true
+            ),
+            .loadActiveModelFirst,
+            "An unloaded vision-capable local model must load first instead of falling back to SmolVLM2"
+        )
+        XCTAssertEqual(
+            VisionRoutingPolicy.chatImageRoute(
+                isVisionChatCapable: false,
+                isLocalDownloaded: true,
+                isResident: true,
+                activeModelSupportsVision: true
+            ),
+            .externalGrounding,
+            "A resident vision model that had to load text-only should ground externally"
+        )
+        XCTAssertEqual(
+            VisionRoutingPolicy.chatImageRoute(
+                isVisionChatCapable: false,
+                isLocalDownloaded: true,
+                isResident: false,
+                activeModelSupportsVision: false
+            ),
+            .externalGrounding
+        )
+        XCTAssertEqual(
+            VisionRoutingPolicy.chatImageRoute(
+                isVisionChatCapable: false,
+                isLocalDownloaded: false,
+                isResident: false,
+                activeModelSupportsVision: true
+            ),
+            .externalGrounding
+        )
+    }
+
+    func test_groundingCandidates_deprioritizeBundledSmolVLMBelowFittingInstalledVLMs() {
+        let smol = VisionRoutingPolicy.VisionCandidate(
+            repoID: BundledVLMInstaller.bundledRepoID,
+            runtime: .llamaCpp,
+            requiredBytes: 900_000_000,
+            isBundledFallback: true,
+            isSelectedLensModel: true
+        )
+        let lfm3VL = VisionRoutingPolicy.VisionCandidate(
+            repoID: "LiquidAI/LFM3-VL-2B-GGUF",
+            runtime: .llamaCpp,
+            requiredBytes: 1_900_000_000,
+            isBundledFallback: false,
+            isSelectedLensModel: false
+        )
+        let qwen4B = VisionRoutingPolicy.VisionCandidate(
+            repoID: "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+            runtime: .mlx,
+            requiredBytes: 4_600_000_000,
+            isBundledFallback: false,
+            isSelectedLensModel: false
+        )
+        let bonsai27 = VisionRoutingPolicy.VisionCandidate(
+            repoID: "prism-ml/Bonsai-27B-mlx-1bit",
+            runtime: .mlx,
+            requiredBytes: 8_700_000_000,
+            isBundledFallback: false,
+            isSelectedLensModel: false
+        )
+        let brokenMLXSmol = VisionRoutingPolicy.VisionCandidate(
+            repoID: "HuggingFaceTB/SmolVLM2-500M-Video-Instruct-mlx",
+            runtime: .mlx,
+            requiredBytes: 1_200_000_000,
+            isBundledFallback: false,
+            isSelectedLensModel: false,
+            isMLXVLMCompatible: false
+        )
+
+        // Even when SmolVLM2 is the stored Lens default, installed fitting VLMs
+        // take priority; oversized Bonsai 27B and broken MLX SmolVLM are skipped.
+        let ordered = VisionRoutingPolicy.orderedGroundingCandidates(
+            candidates: [smol, lfm3VL, qwen4B, bonsai27, brokenMLXSmol],
+            availableBytes: 5_500_000_000
+        )
+        XCTAssertEqual(ordered.map(\.repoID), [
+            "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+            "LiquidAI/LFM3-VL-2B-GGUF",
+            BundledVLMInstaller.bundledRepoID,
+        ])
+
+        // When user explicitly selected LFM3-VL in Lens, it beats Qwen3-VL-4B.
+        let lfm3Selected = VisionRoutingPolicy.VisionCandidate(
+            repoID: "LiquidAI/LFM3-VL-2B-GGUF",
+            runtime: .llamaCpp,
+            requiredBytes: 1_900_000_000,
+            isBundledFallback: false,
+            isSelectedLensModel: true
+        )
+        let orderedWithSelection = VisionRoutingPolicy.orderedGroundingCandidates(
+            candidates: [smol, lfm3Selected, qwen4B],
+            availableBytes: 5_500_000_000
+        )
+        XCTAssertEqual(orderedWithSelection.map(\.repoID), [
+            "LiquidAI/LFM3-VL-2B-GGUF",
+            "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+            BundledVLMInstaller.bundledRepoID,
+        ])
+
+        // Tight memory: only SmolVLM2 fits, so it serves cleanly as fallback.
+        let tightOrdered = VisionRoutingPolicy.orderedGroundingCandidates(
+            candidates: [smol, lfm3VL, qwen4B],
+            availableBytes: 1_200_000_000
+        )
+        XCTAssertEqual(tightOrdered.map(\.repoID), [BundledVLMInstaller.bundledRepoID])
+    }
+
+    func test_lensMemoryFallback_prefersFittingInstalledVLMOverSmolVLM() {
+        let smol = VisionRoutingPolicy.VisionCandidate(
+            repoID: BundledVLMInstaller.bundledRepoID,
+            runtime: .llamaCpp,
+            requiredBytes: 900_000_000,
+            isBundledFallback: true
+        )
+        let qwen2B = VisionRoutingPolicy.VisionCandidate(
+            repoID: "mlx-community/Qwen3-VL-2B-Instruct-4bit",
+            runtime: .mlx,
+            requiredBytes: 3_000_000_000
+        )
+        let bonsai27 = VisionRoutingPolicy.VisionCandidate(
+            repoID: "prism-ml/Bonsai-27B-mlx-1bit",
+            runtime: .mlx,
+            requiredBytes: 8_700_000_000
+        )
+
+        XCTAssertEqual(
+            VisionRoutingPolicy.lensMemoryFallbackSelection(
+                requestedRepoID: bonsai27.repoID,
+                candidates: [bonsai27, smol, qwen2B],
+                availableBytes: 4_000_000_000,
+                defaultVisionSelectionID: LocalModelRegistry.defaultVisionSelectionID
+            ),
+            qwen2B.repoID
+        )
+        XCTAssertEqual(
+            VisionRoutingPolicy.lensMemoryFallbackSelection(
+                requestedRepoID: bonsai27.repoID,
+                candidates: [bonsai27, smol, qwen2B],
+                availableBytes: 1_200_000_000,
+                defaultVisionSelectionID: LocalModelRegistry.defaultVisionSelectionID
+            ),
+            BundledVLMInstaller.bundledRepoID
+        )
+        XCTAssertEqual(
+            VisionRoutingPolicy.lensMemoryFallbackSelection(
+                requestedRepoID: bonsai27.repoID,
+                candidates: [bonsai27],
+                availableBytes: 1_200_000_000,
+                defaultVisionSelectionID: LocalModelRegistry.defaultVisionSelectionID
+            ),
+            LocalModelRegistry.defaultVisionSelectionID
+        )
+    }
 }

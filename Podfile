@@ -5,15 +5,19 @@ project 'IOSLocalLLM.xcodeproj'
 target 'IOSLocalLLM' do
   # Native ONNX inference for the official KittenTTS 0.8 artifacts.
   # Pinned so a catalog download can never change the runtime ABI beneath it.
-  # Use the local gitignored vendored pods when present (offline fallback while
-  # Microsoft's download.onnxruntime.ai CDN certificate is unavailable).
+  # ONNX Runtime 1.23.0 is consumed from the gitignored vendored pods staged by
+  # scripts/fetch_onnxruntime_pods.sh. The CocoaPods registry copy downloads
+  # from download.onnxruntime.ai, which currently serves a mismatched TLS
+  # certificate and 404s for every archive, so a clean checkout must not fall
+  # back to the registry (that would also break Podfile.lock parity).
   local_ort_rel = './vendor/onnxruntime-1.23.0'
-  if File.exist?(File.expand_path("#{local_ort_rel}/onnxruntime-objc/onnxruntime-objc.podspec.json", __dir__))
-    pod 'onnxruntime-c',    :path => "#{local_ort_rel}/onnxruntime-c"
-    pod 'onnxruntime-objc', :path => "#{local_ort_rel}/onnxruntime-objc"
-  else
-    pod 'onnxruntime-objc', '1.29.0'
+  local_podspec = File.expand_path("#{local_ort_rel}/onnxruntime-objc/onnxruntime-objc.podspec.json", __dir__)
+  unless File.exist?(local_podspec)
+    raise "Missing vendored ONNX Runtime 1.23.0 pods at #{local_ort_rel}. " \
+          "Run scripts/fetch_onnxruntime_pods.sh first."
   end
+  pod 'onnxruntime-c',    :path => "#{local_ort_rel}/onnxruntime-c"
+  pod 'onnxruntime-objc', :path => "#{local_ort_rel}/onnxruntime-objc"
 
   target 'IOSLocalLLMTests' do
     inherit! :search_paths

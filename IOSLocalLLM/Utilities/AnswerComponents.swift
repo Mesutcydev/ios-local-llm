@@ -156,6 +156,8 @@ enum AnswerComponent: Equatable, Sendable {
     /// The components in a fenced block's body. Empty when it is not one this
     /// app knows — the caller then renders the block as a plain code fence.
     static func parse(_ body: String) -> [AnswerComponent] {
+        // Fast reject oversized payloads before scanning/merging repeated keys.
+        guard body.utf8.count <= maximumBlock + 2_048 else { return [] }
         // Small models repeat array keys ("nodes":[…] … "nodes":[…]) instead
         // of writing one array; JSONSerialization keeps only the last value,
         // which usually fails the component minimums. Merge the repeats.
@@ -810,8 +812,13 @@ enum AnswerComponents {
             var inString = false
             var escaped = false
             var cursor = open
-            while cursor < text.endIndex {
+            // Bound brace scanning to the maximum valid component size so
+            // unfenced CSS/JS/HTML blocks with many `{` cannot degrade to O(N²).
+            var scannedBytes = 0
+            let maxScanBytes = AnswerComponent.maximumBlock + 2_048
+            while cursor < text.endIndex, scannedBytes <= maxScanBytes {
                 let ch = text[cursor]
+                scannedBytes += ch.utf8.count
                 if escaped {
                     escaped = false
                 } else if ch == "\\" && inString {

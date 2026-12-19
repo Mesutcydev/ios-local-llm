@@ -497,15 +497,22 @@ final class AnalysisService: ObservableObject {
         let available = UInt64(max(0, MemoryAdvisor.availableMemoryForModel))
         guard available < required else { return storedSelection }
 
-        let bundled = BundledVLMInstaller.bundledRepoID
-        let fallbackSelection: String
-        if LlamaCppVLMService.stagedDirectory(for: bundled) != nil {
-            fallbackSelection = bundled
-        } else {
-            // FastVLM is the zero-download last resort and still falls through
-            // to OCR if one of its optional components is unavailable.
-            fallbackSelection = LocalModelRegistry.defaultVisionSelectionID
-        }
+        let candidates = VisionRoutingPolicy.installedCandidates(includeFastVLMDefault: false)
+        let fallbackSelection = VisionRoutingPolicy.lensMemoryFallbackSelection(
+            requestedRepoID: descriptor.repoID,
+            candidates: candidates,
+            availableBytes: available,
+            defaultVisionSelectionID: LocalModelRegistry.defaultVisionSelectionID
+        )
+        let fallbackLabel: String = {
+            if LocalModelRegistry.isDefaultVisionSelection(fallbackSelection) {
+                return "text recognition"
+            }
+            return LocalModelRegistry.visualDescriptor(
+                forStoredSelectionID: fallbackSelection,
+                catalog: catalog
+            ).displayName
+        }()
 
         LocalModelRegistry.setVisionSelection(fallbackSelection)
         Diagnostics.shared.notice(
@@ -514,7 +521,7 @@ final class AnalysisService: ObservableObject {
         )
         ToastCenter.shared.info(
             "Lens switched to a safe model",
-            detail: "\(descriptor.displayName) remains available in Assistant. Lens is using \(fallbackSelection == bundled ? "SmolVLM2" : "text recognition") to avoid an out-of-memory restart."
+            detail: "\(descriptor.displayName) remains available in Assistant. Lens is using \(fallbackLabel) to avoid an out-of-memory restart."
         )
         return fallbackSelection
     }

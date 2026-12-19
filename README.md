@@ -74,7 +74,8 @@ External development tools and agents can use the opt-in local server through:
 - A versioned, pairing-authenticated iPhone-to-Mac tool protocol with explicit
   risk levels
 
-The local API is bearer-authenticated HTTPS intended for a trusted LAN and
+The local API is bearer-authenticated HTTPS (with an opt-in plain HTTP mode
+for clients that cannot pin the certificate) intended for a trusted LAN and
 stops when iOS backgrounds the app. Compatibility is intentionally scoped;
 unsupported options fail explicitly. See
 [AI and agent integration](Docs/AGENT_INTEGRATION.md) for routes, examples,

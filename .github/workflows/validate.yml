@@ -50,6 +50,8 @@ jobs:
           sudo gem install cocoapods --version 1.17.0 --no-document
       - name: Build pinned native frameworks
         run: ./scripts/build_native_frameworks.sh
+      - name: Fetch vendored ONNX Runtime pods
+        run: ./scripts/fetch_onnxruntime_pods.sh
       - name: Generate workspace using locked dependencies
         run: |
           xcodegen generate

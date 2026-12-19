@@ -39,6 +39,18 @@ tokens, local-network addresses, notifications, or downloaded model weights.
 Apple's simulated iPhone chrome and SF Symbols appear only as necessary
 interface context; Apple does not sponsor or endorse this project.
 
+## Model family brand icons
+
+`IOSLocalLLM/Assets.xcassets/ModelLogos/*.imageset/*.svg` are vector SVG icons
+sourced from `@lobehub/icons-static-svg` ([lobehub/lobe-icons](https://github.com/lobehub/lobe-icons),
+`qwen-color.svg` from v1.70.0; all other model family icons from v1.107.0),
+copyright 2023 LobeHub, licensed under the MIT License
+(`LICENSES/Lobe-Icons-MIT.txt`). Relative `1em` dimensions and `currentColor`
+attributes were normalized to explicit `24`×`24` dimensions and template fill
+values for Xcode `actool` compatibility. Icons depict third-party AI model
+trademarks solely for nominative identification of models in the picker and
+library; no affiliation or endorsement is implied.
+
 ## Excluded assets
 
 AI model weights, compiled Core ML models, generated XCFrameworks, installers,

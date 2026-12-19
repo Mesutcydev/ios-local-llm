@@ -429,4 +429,226 @@ final class HFDownloadReadinessTests: XCTestCase {
         XCTAssertFalse(HFTokenStore.isHuggingFaceURL(URL(string: "https://evil-huggingface.co/api/models")))
         XCTAssertFalse(HFTokenStore.isHuggingFaceURL(URL(string: "https://example.com/model")))
     }
+
+    func testIncrementalSHA256MatchesFileDigestAcrossSerialization() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let chunk1 = Data((0..<131_071).map { UInt8($0 & 0xFF) })
+        let chunk2 = Data((0..<99_991).map { UInt8(($0 &* 7) & 0xFF) })
+        let chunk3 = Data((0..<4_099).map { UInt8(($0 &* 13) & 0xFF) })
+        var full = Data()
+        full.append(chunk1)
+        full.append(chunk2)
+        full.append(chunk3)
+        let fileURL = dir.appendingPathComponent("full.bin")
+        try full.write(to: fileURL)
+
+        var h1 = IncrementalSHA256()
+        h1.update(chunk1)
+        let saved1 = h1.serialized
+        XCTAssertNil(IncrementalSHA256(serialized: Data([1, 2, 3])))
+
+        var h2 = try XCTUnwrap(IncrementalSHA256(serialized: saved1))
+        h2.update(chunk2)
+        let saved2 = h2.serialized
+
+        var h3 = try XCTUnwrap(IncrementalSHA256(serialized: saved2))
+        h3.update(chunk3)
+
+        let expected = try HFHubMetadata.sha256Hex(ofFileAt: fileURL)
+        XCTAssertEqual(h3.finalizedHex(), expected)
+    }
+
+    func testChunkedPartAppendCrashRecoveryETagValidationAndFinalization() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sourceURL = try XCTUnwrap(URL(string: "https://huggingface.co/Hugme06/Qwen4-35B-A3B-NVFP4-GGUF/resolve/test/shard.gguf"))
+        let dest = dir.appendingPathComponent("shard.gguf")
+        let part1 = Data((0..<65_536).map { UInt8($0 & 0xFF) })
+        let part2 = Data((0..<65_536).map { UInt8(($0 &* 3) & 0xFF) })
+        let part3 = Data((0..<12_345).map { UInt8(($0 &* 5) & 0xFF) })
+        let totalSize = Int64(part1.count + part2.count + part3.count)
+
+        let stage1 = dir.appendingPathComponent("stage1.tmp")
+        try part1.write(to: stage1)
+        let r1 = try BackgroundDownloadCoordinator.appendChunk(
+            stagingURL: stage1,
+            destination: dest,
+            sourceURL: sourceURL,
+            expectedSize: totalSize,
+            rangeStart: 0,
+            rangeEnd: Int64(part1.count - 1),
+            chunkSize: 65_536,
+            responseETag: "\"etag-v1\""
+        )
+        XCTAssertEqual(r1.committedOffset, Int64(part1.count))
+        XCTAssertNil(r1.finalizedSHA256)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stage1.path))
+        XCTAssertEqual(
+            BackgroundDownloadCoordinator.partialBytesOnDisk(for: dest, expectedSize: totalSize, sourceURL: sourceURL),
+            Int64(part1.count)
+        )
+
+        // Simulate a crash mid-append leaving uncommitted trailing garbage in `.part`.
+        let handle = try FileHandle(forUpdating: BackgroundDownloadCoordinator.partURL(for: dest))
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(repeating: 0xAA, count: 4096))
+        try handle.close()
+
+        let recovered = BackgroundDownloadCoordinator.preparePartState(
+            for: dest,
+            sourceURL: sourceURL,
+            expectedSize: totalSize
+        )
+        XCTAssertEqual(recovered.committedOffset, Int64(part1.count))
+        let trimmedSize = (try FileManager.default.attributesOfItem(
+            atPath: BackgroundDownloadCoordinator.partURL(for: dest).path
+        )[.size] as? NSNumber)?.int64Value
+        XCTAssertEqual(trimmedSize, Int64(part1.count))
+
+        // ETag change between chunks must fail with etagChangedCode instead of corrupting `.part`.
+        let stageBadETag = dir.appendingPathComponent("stage-bad-etag.tmp")
+        try part2.write(to: stageBadETag)
+        XCTAssertThrowsError(try BackgroundDownloadCoordinator.appendChunk(
+            stagingURL: stageBadETag,
+            destination: dest,
+            sourceURL: sourceURL,
+            expectedSize: totalSize,
+            rangeStart: Int64(part1.count),
+            rangeEnd: Int64(part1.count + part2.count - 1),
+            chunkSize: 65_536,
+            responseETag: "\"etag-v2\""
+        )) { error in
+            XCTAssertEqual((error as NSError).code, BackgroundDownloadCoordinator.etagChangedCode)
+        }
+
+        // Continue chunk 2 & final chunk 3 cleanly.
+        let stage2 = dir.appendingPathComponent("stage2.tmp")
+        try part2.write(to: stage2)
+        let r2 = try BackgroundDownloadCoordinator.appendChunk(
+            stagingURL: stage2,
+            destination: dest,
+            sourceURL: sourceURL,
+            expectedSize: totalSize,
+            rangeStart: Int64(part1.count),
+            rangeEnd: Int64(part1.count + part2.count - 1),
+            chunkSize: 65_536,
+            responseETag: "\"etag-v1\""
+        )
+        XCTAssertEqual(r2.committedOffset, Int64(part1.count + part2.count))
+
+        let stage3 = dir.appendingPathComponent("stage3.tmp")
+        try part3.write(to: stage3)
+        let r3 = try BackgroundDownloadCoordinator.appendChunk(
+            stagingURL: stage3,
+            destination: dest,
+            sourceURL: sourceURL,
+            expectedSize: totalSize,
+            rangeStart: Int64(part1.count + part2.count),
+            rangeEnd: totalSize - 1,
+            chunkSize: 65_536,
+            responseETag: "\"etag-v1\""
+        )
+        XCTAssertEqual(r3.committedOffset, totalSize)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dest.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: BackgroundDownloadCoordinator.partURL(for: dest).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: BackgroundDownloadCoordinator.partMetaURL(for: dest).path))
+
+        let expectedSHA = try HFHubMetadata.sha256Hex(ofFileAt: dest)
+        XCTAssertEqual(r3.finalizedSHA256, expectedSHA)
+        var assembled = Data()
+        assembled.append(part1)
+        assembled.append(part2)
+        assembled.append(part3)
+        XCTAssertEqual(try Data(contentsOf: dest), assembled)
+    }
+
+    func testContentRangeParsingSignedCDNDetectionAndTempFileCleanup() throws {
+        let parsed = try XCTUnwrap(
+            BackgroundDownloadCoordinator.parseContentRange("bytes 10000000000-11073741823/21760487616")
+        )
+        XCTAssertEqual(parsed.start, 10_000_000_000)
+        XCTAssertEqual(parsed.end, 11_073_741_823)
+        XCTAssertEqual(parsed.total, 21_760_487_616)
+        XCTAssertNil(BackgroundDownloadCoordinator.parseContentRange("bytes */21760487616"))
+        XCTAssertNil(BackgroundDownloadCoordinator.parseContentRange("bytes 10-5/100"))
+        XCTAssertNil(BackgroundDownloadCoordinator.parseContentRange("items 0-10/100"))
+
+        let origin = try XCTUnwrap(URL(string: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/rev/file.gguf"))
+        let xetCDN = try XCTUnwrap(URL(string: "https://us.aws.cdn.hf.co/xet-bridge-us/abc?Expires=1796579000&Signature=xyz"))
+        let casCDN = try XCTUnwrap(URL(string: "https://cas-bridge.xethub.hf.co/blob?Expires=1796579000"))
+        XCTAssertTrue(BackgroundDownloadCoordinator.isSignedCDNRedirect(responseURL: xetCDN, sourceURL: origin))
+        XCTAssertTrue(BackgroundDownloadCoordinator.isSignedCDNRedirect(responseURL: casCDN, sourceURL: origin))
+        // Direct origin 401/403 must still be treated as HF repo auth, not CDN expiry.
+        XCTAssertFalse(BackgroundDownloadCoordinator.isSignedCDNRedirect(responseURL: origin, sourceURL: origin))
+
+        // Discarding expired resume data deletes its orphaned CFNetworkDownload_*.tmp file.
+        let tempName = "CFNetworkDownload_\(UUID().uuidString).tmp"
+        let tempFile = FileManager.default.temporaryDirectory.appendingPathComponent(tempName)
+        try Data([1, 2, 3, 4]).write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let expiredWithTemp = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "NSURLSessionDownloadURL": "https://us.aws.cdn.hf.co/xet-bridge-us/abc?Expires=1000&Signature=xyz",
+                "NSURLSessionResumeInfoTempFileName": tempName,
+            ],
+            format: .binary,
+            options: 0
+        )
+        XCTAssertEqual(BackgroundDownloadCoordinator.extractTempFileName(fromResumeData: expiredWithTemp), tempName)
+        BackgroundDownloadCoordinator.storeResumeData(expiredWithTemp, for: origin)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempFile.path))
+
+        // Path traversal temp names are rejected.
+        let unsafePlist = try PropertyListSerialization.data(
+            fromPropertyList: ["NSURLSessionResumeInfoTempFileName": "../CFNetworkDownload_bad.tmp"],
+            format: .binary,
+            options: 0
+        )
+        XCTAssertNil(BackgroundDownloadCoordinator.extractTempFileName(fromResumeData: unsafePlist))
+    }
+
+    func testTaskDescriptorRoundTripsAndDecodesLegacyPaths() throws {
+        let desc = BackgroundDownloadCoordinator.TaskDescriptor(
+            destinationPath: "/var/mobile/Documents/LLMModels/Qwen4/shard.gguf",
+            relativePath: "Documents/LLMModels/Qwen4/shard.gguf",
+            sourceURL: "https://huggingface.co/Hugme06/Qwen4-35B-A3B-NVFP4-GGUF/resolve/rev/shard.gguf",
+            expectedSize: 21_760_487_616,
+            rangeStart: 1_073_741_824,
+            rangeEnd: 2_147_483_647,
+            chunkSize: 1_073_741_824,
+            retriedInBackground: false
+        )
+        let decoded = try XCTUnwrap(BackgroundDownloadCoordinator.TaskDescriptor.decode(from: desc.encode()))
+        XCTAssertEqual(decoded, desc)
+        XCTAssertTrue(decoded.isChunked)
+
+        let legacy = try XCTUnwrap(BackgroundDownloadCoordinator.TaskDescriptor.decode(from: "/tmp/legacy.gguf"))
+        XCTAssertEqual(legacy.destinationPath, "/tmp/legacy.gguf")
+        XCTAssertFalse(legacy.isChunked)
+    }
+
+    @MainActor
+    func testDownloadManagerRetriesBackgroundDisconnectPOSIXAndCDNExpiry() {
+        let bgDisconnected = NSError(domain: NSURLErrorDomain, code: NSURLErrorBackgroundSessionWasDisconnected)
+        let callActive = NSError(domain: NSURLErrorDomain, code: NSURLErrorCallIsActive)
+        let posixReset = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNRESET))
+        let cdnExpired = NSError(domain: "HFDownload", code: BackgroundDownloadCoordinator.cdnExpiredCode)
+        let truncated = NSError(domain: "HFDownload", code: BackgroundDownloadCoordinator.truncatedTransferCode)
+        let stalled = NSError(domain: "HFDownload", code: BackgroundDownloadCoordinator.backgroundStalledCode)
+        let origin403 = NSError(domain: "HFDownload", code: 403)
+
+        XCTAssertTrue(HFModelDownloadManager.isRetryable(bgDisconnected))
+        XCTAssertTrue(HFModelDownloadManager.isRetryable(callActive))
+        XCTAssertTrue(HFModelDownloadManager.isRetryable(posixReset))
+        XCTAssertTrue(HFModelDownloadManager.isRetryable(cdnExpired))
+        XCTAssertTrue(HFModelDownloadManager.isRetryable(truncated))
+        XCTAssertTrue(HFModelDownloadManager.isRetryable(stalled))
+        XCTAssertFalse(HFModelDownloadManager.isRetryable(origin403))
+    }
 }

@@ -158,9 +158,13 @@ final class LlamaCppVLM: @unchecked Sendable {
     }
     private let tokenCacheLock = OSAllocatedUnfairLock(initialState: TokenCacheState())
 
+    private var hasLFM3AudioGenerator: Bool {
+        mtmdCtx.map { mtmd_gen_audio_get_info($0).type == MTMD_GEN_AUDIO_TYPE_LFM3A } ?? false
+    }
+
     var hasContinuableCache: Bool {
         let state = tokenCacheLock.withLock { $0 }
-        return state.usableForContinue && ctx != nil && !state.sequence.isEmpty && mtmdCtx == nil
+        return state.usableForContinue && ctx != nil && !state.sequence.isEmpty && !hasLFM3AudioGenerator
     }
 
     func invalidateTokenCache() {
@@ -194,6 +198,10 @@ final class LlamaCppVLM: @unchecked Sendable {
     }
 
     var supportsVision: Bool { mtmdCtx.map { mtmd_support_vision($0) } ?? false }
+
+    /// Media placeholder token expected by the loaded `mtmd` projector
+    /// (typically `<__media__>`), or nil when no projector is loaded.
+    var mediaMarker: String? { mtmdCtx.map { String(cString: mtmd_get_marker($0)) } }
 
     // MARK: - Cancellation
 
@@ -556,6 +564,7 @@ final class LlamaCppVLM: @unchecked Sendable {
                 return true
             }
         }
+        let modelLoadStart = DispatchTime.now().uptimeNanoseconds
         let loadedModel: OpaquePointer?
         if streamMoEExpertsFromStorage && gpuLayers > 0 {
             let pattern = strdup(#"\.ffn_(gate|up|down|gate_up)_exps\.weight$"#)
@@ -581,6 +590,7 @@ final class LlamaCppVLM: @unchecked Sendable {
         guard let m = loadedModel else {
             throw LlamaCppError.modelLoadFailed(llmPath)
         }
+        let modelLoadMs = (DispatchTime.now().uptimeNanoseconds - modelLoadStart) / 1_000_000
         onProgress?(0.88)
         if let arch = metaString(m, "general.architecture"),
            LocalModelFileValidator.isNonStandaloneGGUFArchitecture(arch) {
@@ -620,6 +630,7 @@ final class LlamaCppVLM: @unchecked Sendable {
             ctxParams.embeddings = true
             ctxParams.pooling_type = LLAMA_POOLING_TYPE_NONE
         }
+        let contextStart = DispatchTime.now().uptimeNanoseconds
         var created = llama_init_from_model(m, ctxParams)
         if created == nil, activeQ4KV {
             // Some architectures lack a q4_0 flash-attention path; retry at
@@ -650,6 +661,10 @@ final class LlamaCppVLM: @unchecked Sendable {
             llama_model_free(m)
             throw LlamaCppError.contextInitFailed
         }
+        Diagnostics.shared.breadcrumb(
+            "GGUF load phases · mapMs=\(modelLoadMs) · contextMs=\((DispatchTime.now().uptimeNanoseconds - contextStart) / 1_000_000) · ctx=\(nCtx) · batch=\(ctxParams.n_batch) · moeCache=\(activeMoECache)",
+            category: "assistant"
+        )
         return (m, c, nCtx, ctxParams.n_batch, quantizedKV, activeQ4KV)
     }
 
@@ -810,7 +825,13 @@ final class LlamaCppVLM: @unchecked Sendable {
             do {
                 let candidate = try load()
                 onLoadProgress?(0.93)
-                if layers == 0 || Self.decodesOneToken(ctx: candidate.ctx, model: candidate.model) {
+                let proofStart = DispatchTime.now().uptimeNanoseconds
+                let proven = layers == 0 || Self.decodesOneToken(ctx: candidate.ctx, model: candidate.model)
+                Diagnostics.shared.breadcrumb(
+                    "GGUF residency proof · ok=\(proven) · ms=\((DispatchTime.now().uptimeNanoseconds - proofStart) / 1_000_000)",
+                    category: "assistant"
+                )
+                if proven {
                     loaded = candidate
                     break
                 }
@@ -1101,11 +1122,11 @@ final class LlamaCppVLM: @unchecked Sendable {
             active = true
             return true
         }
-        guard acquired else { return }
+        guard acquired else { return Self.prewarmSkipped("context busy") }
         defer { textGenerationActive.withLock { $0 = false } }
         prewarmCancelFlag.withLock { $0 = false }
         if Task.isCancelled || prewarmCancelFlag.withLock({ $0 }) || cancelFlag.withLock({ $0 }) {
-            return
+            return Self.prewarmSkipped("cancelled before start")
         }
         prepareMTPDraftIfNeeded()
         guard !prefixPrompt.isEmpty else { return }
@@ -1132,12 +1153,15 @@ final class LlamaCppVLM: @unchecked Sendable {
         guard written > 0 else { return }
         tokens.removeSubrange(Int(written)..<tokens.count)
         let maxWarmTokens = Int(configuredContextSize) / 2
-        guard !tokens.isEmpty, tokens.count <= maxWarmTokens else { return }
+        guard !tokens.isEmpty, tokens.count <= maxWarmTokens else {
+            return Self.prewarmSkipped("prefix \(tokens.count) tokens > \(maxWarmTokens)")
+        }
         let vocabularySize = llama_vocab_n_tokens(vocab)
-        guard tokens.allSatisfy({ $0 >= 0 && $0 < vocabularySize }) else { return }
+        guard tokens.allSatisfy({ $0 >= 0 && $0 < vocabularySize }) else { return Self.prewarmSkipped("token out of vocabulary") }
 
         let alreadyWarm = tokenCacheLock.withLock { $0.sequence.starts(with: tokens) }
         if alreadyWarm { return }
+        Diagnostics.shared.breadcrumb("GGUF prewarm start · tokens=\(tokens.count)", category: "assistant")
 
         let mem = llama_get_memory(c)
         llama_memory_clear(mem, false)
@@ -1172,7 +1196,7 @@ final class LlamaCppVLM: @unchecked Sendable {
             guard status == 0 else {
                 llama_memory_clear(mem, false)
                 invalidateTokenCache()
-                return
+                return Self.prewarmSkipped("decode failed · status=\(status) · chunk=\(chunkIndex + 1)/\(chunkCount)")
             }
             if mtpActive {
                 // Keep the draft context aligned chunk-by-chunk so its
@@ -1206,6 +1230,10 @@ final class LlamaCppVLM: @unchecked Sendable {
                 category: "assistant"
             )
         }
+    }
+
+    private static func prewarmSkipped(_ reason: String) {
+        Diagnostics.shared.breadcrumb("GGUF prewarm skipped · \(reason)", category: "assistant")
     }
 
     // MARK: - Embedded MTP speculative decoding
@@ -1571,7 +1599,7 @@ final class LlamaCppVLM: @unchecked Sendable {
         reuseContext: Bool = false,
         onToken: @escaping (String) -> Void
     ) throws -> GGUFTextResult {
-        guard mtmdCtx == nil, let m = model else {
+        guard !hasLFM3AudioGenerator, let m = model else {
             throw LlamaCppError.contextInitFailed
         }
         let acquired = textGenerationActive.withLock { active -> Bool in
@@ -1939,7 +1967,7 @@ final class LlamaCppVLM: @unchecked Sendable {
         sampler spec: GGUFSamplerSpec = .init(),
         onToken: @escaping (String) -> Void
     ) throws -> GGUFTextResult {
-        guard mtmdCtx == nil, let m = model, let c = ctx, hasContinuableCache else {
+        guard !hasLFM3AudioGenerator, let m = model, let c = ctx, hasContinuableCache else {
             throw LlamaCppError.contextInitFailed
         }
         let acquired = textGenerationActive.withLock { active -> Bool in
@@ -2252,6 +2280,218 @@ final class LlamaCppVLM: @unchecked Sendable {
         return GGUFTextResult(tokensPerSecond: Double(count) / max(0.001, Date().timeIntervalSince(started)),
             hitTokenLimit: !stopped, promptTokens: Int(past), outputTokens: count,
             audioSamples: samples, audioSampleRate: Double(sampleRate))
+    }
+
+    /// Injects exact `mtmd` media markers into user messages carrying attached
+    /// images and returns the paired `[UIImage]` sequence in exact prompt order.
+    /// Any accidental literal `marker` text in user content is stripped first so
+    /// the marker count passed to `mtmd_tokenize` always equals `images.count`.
+    static func messagesWithMediaMarkers(
+        _ messages: [ChatMessage],
+        marker: String
+    ) -> (messages: [ChatMessage], images: [UIImage]) {
+        guard !marker.isEmpty else { return (messages, []) }
+        var collectedImages: [UIImage] = []
+        let updatedMessages: [ChatMessage] = messages.map { message in
+            guard message.role == .user else { return message }
+            let rawDatas = !message.imageThumbnails.isEmpty
+                ? message.imageThumbnails.map(\.data)
+                : (message.imageThumbnailData.map { [$0] } ?? [])
+            let turnImages = rawDatas.compactMap(UIImage.init(data:))
+            var copy = message
+            let sanitizedContent = copy.contentForModel.replacingOccurrences(of: marker, with: "")
+            guard !turnImages.isEmpty else {
+                if sanitizedContent != copy.contentForModel {
+                    copy.modelContent = sanitizedContent
+                }
+                return copy
+            }
+            collectedImages.append(contentsOf: turnImages)
+            let prefix = String(repeating: "\(marker)\n", count: turnImages.count)
+            copy.modelContent = prefix + sanitizedContent
+            return copy
+        }
+        return (updatedMessages, collectedImages)
+    }
+
+    /// Multi-turn multimodal chat generation for any non-audio vision GGUF
+    /// loaded with a vision `mmproj`. Expects `prompt` to contain exactly
+    /// `images.count` occurrences of `mediaMarker` (produced via
+    /// `messagesWithMediaMarkers`).
+    func generateVisionChat(
+        prompt: String,
+        images: [UIImage],
+        addSpecial: Bool = true,
+        maxTokens: Int,
+        sampler spec: GGUFSamplerSpec = .init(),
+        onToken: @escaping (String) -> Void
+    ) throws -> GGUFTextResult {
+        guard let mc = mtmdCtx, let c = ctx, let m = model else {
+            throw LlamaCppError.contextInitFailed
+        }
+        guard mtmd_support_vision(mc) else {
+            throw LlamaCppError.visionUnsupported
+        }
+        guard !images.isEmpty else {
+            return try generateText(
+                prompt: prompt,
+                maxTokens: maxTokens,
+                sampler: spec,
+                reuseContext: true,
+                onToken: onToken
+            )
+        }
+        let acquired = textGenerationActive.withLock { active -> Bool in
+            guard !active else { return false }
+            active = true
+            return true
+        }
+        guard acquired else { throw LlamaCppError.generationInProgress }
+        defer { textGenerationActive.withLock { $0 = false } }
+        cancelFlag.withLock { $0 = false }
+        if Task.isCancelled { throw LlamaCppError.cancelled }
+
+        llama_memory_clear(llama_get_memory(c), false)
+        invalidateTokenCache()
+
+        var bitmaps: [OpaquePointer?] = []
+        defer { bitmaps.compactMap { $0 }.forEach(mtmd_bitmap_free) }
+        for image in images {
+            if Task.isCancelled || cancelFlag.withLock({ $0 }) {
+                throw LlamaCppError.cancelled
+            }
+            let rgb = try Self.makeRGBBitmap(from: image)
+            let bitmap = rgb.rgb.withUnsafeBufferPointer { buf -> OpaquePointer? in
+                guard let base = buf.baseAddress else { return nil }
+                return mtmd_bitmap_init(UInt32(rgb.width), UInt32(rgb.height), base)
+            }
+            guard let bitmap else { throw LlamaCppError.bitmapInitFailed }
+            bitmaps.append(bitmap)
+        }
+
+        guard let chunks = mtmd_input_chunks_init() else {
+            throw LlamaCppError.contextInitFailed
+        }
+        defer { mtmd_input_chunks_free(chunks) }
+
+        let tokenizeStatus: Int32 = prompt.withCString { ptr -> Int32 in
+            var inputText = mtmd_input_text(
+                text: ptr,
+                text_len: prompt.utf8.count,
+                add_special: addSpecial,
+                parse_special: true
+            )
+            return bitmaps.withUnsafeMutableBufferPointer { bp -> Int32 in
+                mtmd_tokenize(mc, chunks, &inputText, bp.baseAddress, bp.count)
+            }
+        }
+        guard tokenizeStatus == 0 else {
+            throw LlamaCppError.tokenizeFailed(tokenizeStatus)
+        }
+
+        var totalPositions = 0
+        for index in 0..<mtmd_input_chunks_size(chunks) {
+            if let chunk = mtmd_input_chunks_get(chunks, index) {
+                totalPositions += Int(mtmd_input_chunk_get_n_pos(chunk))
+            }
+        }
+        guard totalPositions > 0, totalPositions < Int(configuredContextSize) - 1 else {
+            throw LlamaCppError.promptTooLong(totalPositions)
+        }
+        if Task.isCancelled || cancelFlag.withLock({ $0 }) {
+            throw LlamaCppError.cancelled
+        }
+
+        var nPast: llama_pos = 0
+        let evalBatch = Int32(max(1, min(configuredBatchSize, 512)))
+        let evalStatus = mtmd_helper_eval_chunks(
+            mc,
+            c,
+            chunks,
+            /* n_past */ 0,
+            /* seq_id */ 0,
+            /* n_batch */ evalBatch,
+            /* logits_last */ true,
+            &nPast
+        )
+        guard evalStatus == 0 else {
+            throw LlamaCppError.decodeFailed(evalStatus)
+        }
+
+        let availableOutputSlots = Int(configuredContextSize) - Int(nPast) - 1
+        guard availableOutputSlots > 0 else {
+            throw LlamaCppError.promptTooLong(Int(nPast))
+        }
+        let generationLimit = min(max(1, maxTokens), availableOutputSlots)
+
+        guard let samp = llama_sampler_chain_init(llama_sampler_chain_default_params()) else {
+            throw LlamaCppError.samplerInitFailed
+        }
+        defer { llama_sampler_free(samp) }
+        let vocab = llama_model_get_vocab(m)
+        if spec.repetitionPenalty != 1.0 {
+            llama_sampler_chain_add(samp, llama_sampler_init_penalties(
+                llama_vocab_n_tokens(vocab),
+                Self.repetitionWindow, spec.repetitionPenalty, 0.0, 0.0
+            ))
+        }
+        if spec.topK > 0 {
+            llama_sampler_chain_add(samp, llama_sampler_init_top_k(spec.topK))
+        }
+        llama_sampler_chain_add(samp, llama_sampler_init_top_p(spec.topP, 1))
+        llama_sampler_chain_add(samp, llama_sampler_init_temp(spec.temperature))
+        llama_sampler_chain_add(samp, llama_sampler_init_dist(spec.seed ?? LLAMA_DEFAULT_SEED))
+
+        let startTime = Date()
+        var tokensGenerated = 0
+        var hitTokenLimit = true
+        var pendingUTF8: [UInt8] = []
+        var batch = llama_batch_init(1, 0, 1)
+        defer { llama_batch_free(batch) }
+
+        for _ in 0..<generationLimit {
+            if Task.isCancelled || cancelFlag.withLock({ $0 }) {
+                throw LlamaCppError.cancelled
+            }
+            let tokenID = llama_sampler_sample(samp, c, -1)
+            llama_sampler_accept(samp, tokenID)
+            if llama_vocab_is_eog(vocab, tokenID) {
+                hitTokenLimit = false
+                break
+            }
+
+            let pieceBytes = Self.tokenPieceBytes(vocab: vocab, token: tokenID)
+            if !pieceBytes.isEmpty {
+                pendingUTF8.append(contentsOf: pieceBytes)
+                let (piece, tail) = Self.splitCompleteUTF8Prefix(pendingUTF8)
+                pendingUTF8 = tail
+                if !piece.isEmpty { onToken(piece) }
+            }
+            tokensGenerated += 1
+
+            batch.n_tokens = 1
+            batch.token[0] = tokenID
+            batch.pos[0] = nPast
+            batch.n_seq_id[0] = 1
+            batch.seq_id[0]?.pointee = 0
+            batch.logits[0] = 1
+            let status = llama_decode(c, batch)
+            guard status == 0 else {
+                throw LlamaCppError.decodeFailed(status)
+            }
+            nPast += 1
+        }
+
+        if !pendingUTF8.isEmpty {
+            onToken(String(decoding: pendingUTF8, as: UTF8.self))
+        }
+
+        return GGUFTextResult(
+            tokensPerSecond: Self.tokensPerSec(tokens: tokensGenerated, start: startTime),
+            hitTokenLimit: hitTokenLimit,
+            promptTokens: Int(nPast),
+            outputTokens: tokensGenerated
+        )
     }
 
     /// Encode the image, prepend the prompt, stream tokens via

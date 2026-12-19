@@ -12,6 +12,7 @@ struct AssistantComposer: View {
     let isGenerating: Bool
     let hasCustomSampling: Bool
     let modelName: String
+    var modelVendor: ModelVendor = .generic
     let hasAttachments: Bool
     var thinking: Bool? = nil
     var onThinking: ((Bool) -> Void)? = nil
@@ -287,6 +288,7 @@ struct AssistantComposer: View {
     private var modelButton: some View {
         Button(action: onModel) {
             HStack(spacing: Space.xs) {
+                ModelBrandIcon(vendor: modelVendor, size: ModelBrandIcon.compactSize)
                 Text(verbatim: modelName)
                     .font(.caption.weight(.medium))
                     .lineLimit(textSize.isAccessibilitySize ? 2 : 1)

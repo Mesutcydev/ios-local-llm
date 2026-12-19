@@ -587,6 +587,7 @@ struct WSSpec: Identifiable {
 struct WSSpecCard<Trailing: View>: View {
     let name: String
     let subtitle: String
+    var vendor: ModelVendor? = nil
     var specs: [WSSpec]
     /// Tapping the header opens the model's detail sheet; the trailing
     /// control stays its own hit target.
@@ -636,15 +637,20 @@ struct WSSpecCard<Trailing: View>: View {
 
     @ViewBuilder
     private var headerText: some View {
-        VStack(alignment: .leading, spacing: WS.hairGap) {
-            Text(name)
-                .wsFont(WS.rowTextSize, .semibold)
-                .foregroundStyle(WS.ink)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(subtitle)
-                .wsFont(WS.captionTextSize, .regular)
-                .foregroundStyle(WS.secondary)
-                .lineLimit(1)
+        HStack(alignment: .center, spacing: WS.rowGap) {
+            if let vendor {
+                KVendorThumb(vendor: vendor, size: .tile)
+            }
+            VStack(alignment: .leading, spacing: WS.hairGap) {
+                Text(name)
+                    .wsFont(WS.rowTextSize, .semibold)
+                    .foregroundStyle(WS.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(subtitle)
+                    .wsFont(WS.captionTextSize, .regular)
+                    .foregroundStyle(WS.secondary)
+                    .lineLimit(1)
+            }
         }
     }
 

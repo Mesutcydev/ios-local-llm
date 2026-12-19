@@ -40,11 +40,18 @@ struct AssistantModelPickerView: View {
     /// double up. Uses explicit engine/capability/validation checks instead of
     /// fragile name-based heuristics like `.contains("4bit")`.
     private var downloadedModels: [DownloadableModel] {
-        // 1. Catalog-pipeline downloads (already center.models)
+        // 1. Catalog-pipeline downloads (already center.models). Include
+        //    installed multimodal VLMs (Qwen3-VL, LFM3-VL, Gemma 3, etc.)
+        //    so users can chat directly with their vision models instead of
+        //    routing images through SmolVLM2, while keeping bundled SmolVLM2
+        //    and FastVLM out of the chat picker.
         let catalogReady = center.models.filter { m in
             guard m.isReady else { return false }
             guard !m.isRequired else { return false }
-            guard m.category == .assistant else { return false }
+            guard m.sourceRepoID.caseInsensitiveCompare(BundledVLMInstaller.bundledRepoID) != .orderedSame else {
+                return false
+            }
+            guard m.category == .assistant || m.category == .vlm else { return false }
             return !AssistantModelCatalog.presets.contains {
                 $0.repoID.caseInsensitiveCompare(m.sourceRepoID) == .orderedSame
             }
@@ -62,22 +69,31 @@ struct AssistantModelPickerView: View {
             guard seen.insert(rec.repoID).inserted else { continue }
             guard rec.validationState.isActivatable else { continue }
             guard rec.engine == .mlx || rec.engine == .llamaCpp else { continue }
+            guard rec.repoID.caseInsensitiveCompare(BundledVLMInstaller.bundledRepoID) != .orderedSame else {
+                continue
+            }
+            let inferredCat = LocalModelRegistry.category(repoID: rec.repoID, pipelineTag: nil)
+            guard inferredCat == .assistant || inferredCat == .vlm else { continue }
             guard !AssistantModelCatalog.presets.contains(where: {
                 $0.repoID.caseInsensitiveCompare(rec.repoID) == .orderedSame
             }) else { continue }
 
             let downloader = center.existingDownloader(forRepoID: rec.repoID)
                 ?? untrackedDownloader(repoID: rec.repoID, destination: rec.localURL)
+            var caps = rec.capabilities
+            if inferredCat == .vlm || LocalModelRegistry.supportsVision(repoID: rec.repoID, directory: rec.localURL) {
+                caps.insert(.vision)
+            }
             let wrapper = DownloadableModel(
                 id: rec.repoID,
                 displayName: rec.displayName,
                 subtitle: String("\(rec.engine) · \(rec.quantization ?? "unknown") · \(rec.downloadBytes > 0 ? rec.downloadBytes.formattedBytes : "on disk")"),
                 sizeLabel: rec.downloadBytes > 0 ? rec.downloadBytes.formattedBytes : "—",
-                category: .assistant,
+                category: caps.contains(.vision) ? .vlm : .assistant,
                 isRequired: false,
                 docURL: "https://huggingface.co/\(rec.repoID)",
                 downloader: downloader,
-                capabilities: rec.capabilities,
+                capabilities: caps,
                 runtime: rec.engine
             )
             result.append(wrapper)
@@ -95,35 +111,85 @@ struct AssistantModelPickerView: View {
         return downloader
     }
 
-    /// Complete downloaded-only list used by API/server surfaces. Unlike the
-    /// regular picker section, this includes downloaded catalog presets too.
-    /// The installed registry is authoritative: a valid on-disk preset can
-    /// exist even when its catalog downloader has not republished `.ready`
-    /// yet (the source of valid Bonsai/Nanbeige/Ornith installs disappearing
-    /// from the in-conversation picker).
+    /// Complete downloaded-only list used by chat and API/server surfaces.
+    /// Unlike the regular picker section, this includes downloaded catalog
+    /// presets too. Sibling presets that share one repository/folder (such as
+    /// Qwen4 NVFP4 and NVFP4 Fast) are resolved by their on-disk file
+    /// allowlists and deduplicated by preset id rather than repoID.
     private var downloadedOnlyAssistantModels: [AssistantModel] {
-        var seen = Set<String>()
+        Self.resolveDownloadedAssistantModels(
+            records: registry.records,
+            catalogModels: center.models,
+            coreAIModels: CoreAIInferenceService.availabilityReason == nil
+                ? coreAIStore.installations.compactMap(\.assistantModel)
+                : [],
+            activeModelID: assistant.activeModel.id,
+            existingDownloader: { center.existingDownloader(forRepoID: $0) },
+            untrackedDownloader: { untrackedDownloader(repoID: $0, destination: $1) },
+            wrapDownloadable: { assistantModel(from: $0) }
+        )
+    }
+
+    @MainActor
+    static func resolveDownloadedAssistantModels(
+        records: [InstalledModelRecord],
+        catalogModels: [DownloadableModel],
+        coreAIModels: [AssistantModel] = [],
+        activeModelID: String,
+        existingDownloader: (String) -> HFModelDownloadManager? = { _ in nil },
+        untrackedDownloader: ((String, URL) -> HFModelDownloadManager)? = nil,
+        wrapDownloadable: ((DownloadableModel) -> AssistantModel)? = nil
+    ) -> [AssistantModel] {
+        let makeUntracked: (String, URL) -> HFModelDownloadManager = untrackedDownloader ?? { repoID, destination in
+            let downloader = HFModelDownloadManager(repoID: repoID, destination: destination)
+            downloader.checkIfReady()
+            return downloader
+        }
+        let wrap: (DownloadableModel) -> AssistantModel = wrapDownloadable ?? { model in
+            LocalModelRegistry
+                .descriptor(for: model, forcedRole: .assistant)
+                .assistantModel
+                ?? LocalModelRegistry.customAssistantDescriptor(
+                    repoID: model.id,
+                    origin: LocalModelRegistry.origin(for: model)
+                ).assistantModel!
+        }
+        var seenPresetIDs = Set<String>()
+        var seenCustomRepos = Set<String>()
         var result: [AssistantModel] = []
 
-        for record in registry.records {
+        for record in records {
             guard record.validationState.isActivatable else { continue }
             guard record.engine == .mlx || record.engine == .llamaCpp else { continue }
-            guard LocalModelRegistry.category(
+            guard record.repoID.caseInsensitiveCompare(BundledVLMInstaller.bundledRepoID) != .orderedSame else {
+                continue
+            }
+            let recordCategory = LocalModelRegistry.category(
                 repoID: record.repoID,
                 pipelineTag: nil
-            ) == .assistant else {
+            )
+            guard recordCategory == .assistant || recordCategory == .vlm else {
                 continue
             }
 
-            let key = record.repoID.lowercased()
-            guard seen.insert(key).inserted else { continue }
-            if let preset = AssistantModelCatalog.presets.first(where: {
-                $0.repoID.caseInsensitiveCompare(record.repoID) == .orderedSame
-            }) {
-                result.append(preset)
+            let installedPresets = AssistantModelCatalog.installedPresets(
+                forRepoID: record.repoID,
+                in: record.localURL
+            )
+            if !installedPresets.isEmpty {
+                for preset in installedPresets where seenPresetIDs.insert(preset.id).inserted {
+                    result.append(preset)
+                }
             } else {
-                let downloader = center.existingDownloader(forRepoID: record.repoID)
-                    ?? untrackedDownloader(repoID: record.repoID, destination: record.localURL)
+                let key = record.repoID.lowercased()
+                guard seenCustomRepos.insert(key).inserted else { continue }
+                let downloader = existingDownloader(record.repoID)
+                    ?? makeUntracked(record.repoID, record.localURL)
+                var caps = record.capabilities
+                if recordCategory == .vlm
+                    || LocalModelRegistry.supportsVision(repoID: record.repoID, directory: record.localURL) {
+                    caps.insert(.vision)
+                }
                 let wrapper = DownloadableModel(
                     id: record.repoID,
                     displayName: record.displayName,
@@ -131,37 +197,53 @@ struct AssistantModelPickerView: View {
                     sizeLabel: record.downloadBytes > 0
                         ? record.downloadBytes.formattedBytes
                         : "—",
-                    category: .assistant,
+                    category: caps.contains(.vision) ? .vlm : .assistant,
                     isRequired: false,
                     docURL: "https://huggingface.co/\(record.repoID)",
                     downloader: downloader,
-                    capabilities: record.capabilities,
+                    capabilities: caps,
                     runtime: record.engine
                 )
-                result.append(assistantModel(from: wrapper))
+                result.append(wrap(wrapper))
             }
         }
 
         // Catalog state still contributes ready models that have not reached
-        // the registry yet during a just-finished download.
-        for downloadable in center.models
-        where downloadable.isReady && downloadable.category == .assistant {
-            let key = downloadable.sourceRepoID.lowercased()
-            guard seen.insert(key).inserted else { continue }
-            if let preset = AssistantModelCatalog.presets.first(where: {
-                $0.repoID.caseInsensitiveCompare(downloadable.sourceRepoID) == .orderedSame
-            }) {
-                result.append(preset)
-            } else {
-                result.append(assistantModel(from: downloadable))
+        // the registry yet during a just-finished download. Include installed
+        // multimodal VLMs (excluding bundled SmolVLM2 / required FastVLM) so
+        // vision-capable downloads can run natively in Chat.
+        for downloadable in catalogModels
+        where downloadable.isReady
+            && !downloadable.isRequired
+            && downloadable.sourceRepoID.caseInsensitiveCompare(BundledVLMInstaller.bundledRepoID) != .orderedSame
+            && (downloadable.category == .assistant || downloadable.category == .vlm) {
+            if let preset = AssistantModelCatalog.model(forID: downloadable.id) {
+                if seenPresetIDs.insert(preset.id).inserted {
+                    result.append(preset)
+                }
+                continue
             }
+            if let destination = downloadable.downloader?.destination {
+                let installedPresets = AssistantModelCatalog.installedPresets(
+                    forRepoID: downloadable.sourceRepoID,
+                    in: destination
+                )
+                if !installedPresets.isEmpty {
+                    for preset in installedPresets where seenPresetIDs.insert(preset.id).inserted {
+                        result.append(preset)
+                    }
+                    continue
+                }
+            }
+            let key = downloadable.sourceRepoID.lowercased()
+            guard seenCustomRepos.insert(key).inserted else { continue }
+            result.append(wrap(downloadable))
         }
-        if CoreAIInferenceService.availabilityReason == nil {
-            result.append(contentsOf: coreAIStore.installations.compactMap(\.assistantModel))
-        }
+
+        result.append(contentsOf: coreAIModels)
         return result.sorted {
-            let lhsActive = $0.id == assistant.activeModel.id
-            let rhsActive = $1.id == assistant.activeModel.id
+            let lhsActive = $0.id == activeModelID
+            let rhsActive = $1.id == activeModelID
             if lhsActive != rhsActive { return lhsActive }
             return $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
                 == .orderedAscending
@@ -466,13 +548,16 @@ struct AssistantModelPickerView: View {
     }
 
     private func startDownload(of model: AssistantModel) {
+        let isPreset = AssistantModelCatalog.presets.contains { $0.id == model.id }
         func catalogEntry() -> DownloadableModel? {
-            center.models.first {
-                $0.id == model.id
-                    || $0.sourceRepoID.caseInsensitiveCompare(model.repoID) == .orderedSame
+            if let exact = center.models.first(where: { $0.id == model.id }) {
+                return exact
+            }
+            guard !isPreset else { return nil }
+            return center.models.first {
+                $0.sourceRepoID.caseInsensitiveCompare(model.repoID) == .orderedSame
             }
         }
-        let isPreset = AssistantModelCatalog.presets.contains { $0.id == model.id }
         if catalogEntry() == nil {
             // A repo typed by hand: register it like a search download.
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -545,7 +630,7 @@ struct AssistantModelPickerView: View {
     private func row(for model: AssistantModel) -> some View {
         let isSelected = selectedID == model.id
         let verdict = MemoryAdvisor.verdictWithCurrentlyLoaded(for: model.id)
-        let vendor = ModelVendor.infer(from: model.repoID)
+        let vendor = ModelVendor.infer(from: model.repoID, displayName: model.displayName)
         let footprint = MemoryAdvisor.estimatedFootprint(for: model.id)
         let avgTPS = ModelUsageTracker.shared.avgTPS(for: model.id)
         let isDefault = settings.assistantModelID == model.id

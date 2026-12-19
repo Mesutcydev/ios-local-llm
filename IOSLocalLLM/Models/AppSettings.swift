@@ -179,6 +179,11 @@ final class AppSettings: ObservableObject {
     /// Comma-separated browser origins allowed to read API responses.
     /// Empty keeps CORS off (terminal / native clients only).
     @AppStorage("localAPICORSOrigins") var localAPICORSOrigins: String = ""
+    /// Opt-in plaintext HTTP transport for the LAN listener. Off by default so
+    /// the listener keeps serving the pinned-TLS identity; clients that cannot
+    /// verify a certificate pin can switch to HTTP, where the bearer key is
+    /// still required but sent unencrypted on the trusted LAN.
+    @AppStorage("localAPIAllowPlaintext") var localAPIAllowPlaintext: Bool = false
 
     // FastVLM pipeline
     // OCR fallback defaults OFF: the lens starts in visual (describe) mode, so

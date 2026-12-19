@@ -42,12 +42,13 @@ The tracked root script builds the required slices from pinned submodules:
 ```
 
 Add `--with-catalyst` when you also need the Apple-Silicon Mac Catalyst target.
-The pinned llama.cpp revision (`b13032`) includes native LFM3 (text, vision,
-Audio, Omni) and Qwen 4 (`qwen4exp`) support and accepts iOS slices directly.
-The script applies `Patches/llama.cpp-ptq1_0.patch` (PTQ1_0 type and Metal
-kernels for Ternary Bonsai 2.5 27B) to the submodule's working tree first.
-Rebuild `llama.xcframework` after updating the submodule; an older generated
-binary cannot load LFM3, PTQ1_0, or Qwen 4.
+The pinned llama.cpp revision (`075e6c75d`) includes native LFM3 (text, vision,
+Audio, Omni), Qwen 4 (`qwen4exp`) and the PTQ1_0 type, and accepts iOS slices
+directly. The script applies `Patches/llama.cpp-ptq1_0.patch` (PTQ1_0 Metal
+kernels for Ternary Bonsai 2.5 27B and Pack of Pups) and `Patches/llama.cpp-qwen4-apple-perf.patch`
+(Qwen 4 and Apple Metal/MoE performance picks) to the submodule's working tree
+before building. Rebuild `llama.xcframework` after updating the submodule; an
+older generated binary cannot load LFM3, PTQ1_0, or Qwen 4.
 
 Expected outputs:
 
@@ -63,10 +64,20 @@ These outputs are generated files and must not be committed.
 `project.yml` is the source of truth for the Xcode project:
 
 ```bash
+./scripts/fetch_onnxruntime_pods.sh
 xcodegen generate
 pod install
 open IOSLocalLLM.xcworkspace
 ```
+
+`fetch_onnxruntime_pods.sh` stages the pinned ONNX Runtime 1.23.0 CocoaPods
+(`onnxruntime-c`, `onnxruntime-objc`) under the gitignored
+`vendor/onnxruntime-1.23.0/` directory. The CocoaPods trunk specs download from
+`download.onnxruntime.ai`, which currently serves a mismatched TLS certificate
+and 404s for every archive, so clean checkouts and CI install the vendored pods
+instead (archives pinned by SHA-256 in the script). The script is a no-op when
+the directory is already populated; `Podfile` requires it and stops with an
+actionable error when it is missing.
 
 Open the workspace, not the `.xcodeproj`, so the ONNX Runtime pods are
 available.
@@ -132,6 +143,7 @@ licensed or as part of this open-source distribution.
 After changing `project.yml` or `Podfile`:
 
 ```bash
+./scripts/fetch_onnxruntime_pods.sh
 xcodegen generate
 pod install
 ```

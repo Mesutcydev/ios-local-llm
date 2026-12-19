@@ -808,3 +808,170 @@ enum GGUFGenerationProfile: Equatable, Sendable {
         }
     }
 }
+
+// MARK: - Vision Routing Policy
+
+/// Centralized routing decisions for vision-capable assistant models, chat
+/// image grounding, and Lens memory fallbacks. Keeps native multimodal models
+/// on their own vision runtime and treats bundled SmolVLM2 as a true fallback
+/// rather than the default path when a more capable vision model fits.
+enum VisionRoutingPolicy {
+    enum ChatImageRoute: Equatable, Sendable {
+        /// Resident assistant runtime already accepts native image inputs.
+        case nativeActiveModel
+        /// Local assistant supports vision but is unloaded; load it first and
+        /// re-check `isVisionChatCapable` before considering external grounding.
+        case loadActiveModelFirst
+        /// Active assistant cannot consume pixels directly (text-only model,
+        /// cloud/Core AI backend, or vision model loaded in bounded text-only
+        /// mode due to memory limits). Ground the image with a fitting VLM first.
+        case externalGrounding
+    }
+
+    struct VisionCandidate: Equatable, Hashable, Sendable {
+        let repoID: String
+        let runtime: ModelRuntime
+        /// Total estimated bytes needed to load and run vision safely (0 = unknown).
+        let requiredBytes: UInt64
+        /// True for the bundled SmolVLM2 fallback model.
+        let isBundledFallback: Bool
+        /// True when this candidate matches the user's current Lens selection.
+        let isSelectedLensModel: Bool
+        /// True when this candidate represents the built-in FastVLM default.
+        let isFastVLMDefault: Bool
+        /// False for MLX architectures known to crash upstream (e.g. MLX SmolVLM/Idefics3).
+        let isMLXVLMCompatible: Bool
+
+        init(
+            repoID: String,
+            runtime: ModelRuntime,
+            requiredBytes: UInt64 = 0,
+            isBundledFallback: Bool = false,
+            isSelectedLensModel: Bool = false,
+            isFastVLMDefault: Bool = false,
+            isMLXVLMCompatible: Bool = true
+        ) {
+            self.repoID = repoID
+            self.runtime = runtime
+            self.requiredBytes = requiredBytes
+            self.isBundledFallback = isBundledFallback
+            self.isSelectedLensModel = isSelectedLensModel
+            self.isFastVLMDefault = isFastVLMDefault
+            self.isMLXVLMCompatible = isMLXVLMCompatible
+        }
+    }
+
+    static func chatImageRoute(
+        isVisionChatCapable: Bool,
+        isLocalDownloaded: Bool,
+        isResident: Bool,
+        activeModelSupportsVision: Bool
+    ) -> ChatImageRoute {
+        if isVisionChatCapable {
+            return .nativeActiveModel
+        }
+        if isLocalDownloaded && !isResident && activeModelSupportsVision {
+            return .loadActiveModelFirst
+        }
+        return .externalGrounding
+    }
+
+    /// Orders on-device vision candidates when external visual grounding or
+    /// one-shot image analysis is needed:
+    ///   1. Selected non-SmolVLM Lens VLM (if it fits available memory)
+    ///   2. Other installed non-SmolVLM VLMs that fit available memory
+    ///      (highest-capacity fitting model first, then unmeasured imports)
+    ///   3. Bundled SmolVLM2 as the last-resort VLM fallback
+    ///   4. Built-in FastVLM default (when included)
+    static func orderedGroundingCandidates(
+        candidates: [VisionCandidate],
+        availableBytes: UInt64?,
+        excludedRepoID: String? = nil
+    ) -> [VisionCandidate] {
+        let budget = (availableBytes ?? 0) > 0 ? availableBytes : nil
+
+        // Merge duplicates case-insensitively by repoID so catalog entries and
+        // directory scans don't run the same model twice.
+        var mergedByKey: [String: VisionCandidate] = [:]
+        var keyOrder: [String] = []
+        for candidate in candidates {
+            let key = candidate.isFastVLMDefault
+                ? "__fastvlm_default__"
+                : candidate.repoID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            if let existing = mergedByKey[key] {
+                mergedByKey[key] = VisionCandidate(
+                    repoID: existing.repoID,
+                    runtime: existing.runtime,
+                    requiredBytes: max(existing.requiredBytes, candidate.requiredBytes),
+                    isBundledFallback: existing.isBundledFallback || candidate.isBundledFallback,
+                    isSelectedLensModel: existing.isSelectedLensModel || candidate.isSelectedLensModel,
+                    isFastVLMDefault: existing.isFastVLMDefault || candidate.isFastVLMDefault,
+                    isMLXVLMCompatible: existing.isMLXVLMCompatible && candidate.isMLXVLMCompatible
+                )
+            } else {
+                mergedByKey[key] = candidate
+                keyOrder.append(key)
+            }
+        }
+
+        let excludedLower = excludedRepoID?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        let eligible = keyOrder.compactMap { mergedByKey[$0] }.filter { candidate in
+            if let excludedLower, !excludedLower.isEmpty,
+               !candidate.isFastVLMDefault,
+               candidate.repoID.lowercased() == excludedLower {
+                return false
+            }
+            if candidate.runtime == .mlx && !candidate.isFastVLMDefault && !candidate.isMLXVLMCompatible {
+                return false
+            }
+            if let budget, candidate.requiredBytes > 0, candidate.requiredBytes > budget {
+                return false
+            }
+            return true
+        }
+
+        func bucket(for candidate: VisionCandidate) -> Int {
+            if candidate.isFastVLMDefault { return 3 }
+            if candidate.isBundledFallback { return 2 }
+            if candidate.isSelectedLensModel { return 0 }
+            return 1
+        }
+
+        return eligible.sorted { lhs, rhs in
+            let lb = bucket(for: lhs)
+            let rb = bucket(for: rhs)
+            if lb != rb { return lb < rb }
+
+            // Within the same bucket, prefer models with a known fitting
+            // memory envelope, higher capacity first (higher visual quality
+            // within the safe memory budget).
+            let lhsKnown = lhs.requiredBytes > 0
+            let rhsKnown = rhs.requiredBytes > 0
+            if lhsKnown != rhsKnown { return lhsKnown }
+            if lhs.requiredBytes != rhs.requiredBytes {
+                return lhs.requiredBytes > rhs.requiredBytes
+            }
+            return lhs.repoID.localizedCaseInsensitiveCompare(rhs.repoID) == .orderedAscending
+        }
+    }
+
+    /// Chooses the safest, highest-capability installed fallback when the
+    /// Lens's currently selected MLX model does not fit live memory.
+    static func lensMemoryFallbackSelection(
+        requestedRepoID: String,
+        candidates: [VisionCandidate],
+        availableBytes: UInt64,
+        defaultVisionSelectionID: String
+    ) -> String {
+        let ordered = orderedGroundingCandidates(
+            candidates: candidates.filter { !$0.isFastVLMDefault },
+            availableBytes: availableBytes,
+            excludedRepoID: requestedRepoID
+        )
+        return ordered.first?.repoID ?? defaultVisionSelectionID
+    }
+}

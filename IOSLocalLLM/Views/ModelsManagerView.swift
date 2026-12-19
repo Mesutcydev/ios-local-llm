@@ -564,6 +564,7 @@ struct ModelsManagerView: View {
         let compatible = model.platformCompatibility?.supportsCurrentPlatform ?? true
         detailHeader(
             glyph: section.glyph,
+            vendor: model.vendor,
             name: model.displayName,
             subtitle: [loc.t(section.rawValue), runtime?.label, size].compactMap { $0 }.joined(separator: " · "),
             description: model.longDescription ?? model.subtitle,
@@ -632,8 +633,12 @@ struct ModelsManagerView: View {
                 }
             }
         case .downloading, .enumerating:
-            progressStrip(progress: model.progress, downloaded: model.downloadedBytes,
-                          total: model.totalBytes, file: model.currentFile)
+            if let downloader = model.downloader {
+                ModelDetailProgressStrip(downloader: downloader)
+            } else {
+                progressStrip(progress: model.progress, downloaded: model.downloadedBytes,
+                              total: model.totalBytes, file: model.currentFile)
+            }
             Button {
                 HapticManager.impact(.light)
                 model.pause()
@@ -755,6 +760,7 @@ struct ModelsManagerView: View {
         let installed = imageGen.isInstalled(model)
         detailHeader(
             glyph: Section.image.glyph,
+            vendor: ModelVendor.infer(from: model.id, displayName: model.displayName),
             name: model.displayName,
             subtitle: [loc.t("Image"), ModelRuntime.mlx.label, size].joined(separator: " · "),
             description: model.subtitle,
@@ -821,16 +827,20 @@ struct ModelsManagerView: View {
             .foregroundStyle(T.good)
     }
 
-    private func detailHeader(glyph: String, name: String, subtitle: String,
+    private func detailHeader(glyph: String, vendor: ModelVendor? = nil, name: String, subtitle: String,
                               description: String?, features: String) -> some View {
         VStack(alignment: .leading, spacing: Space.s) {
             HStack(spacing: Space.m) {
-                Image(systemName: glyph)
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: Size.feature, height: Size.feature)
-                    .background(T.accentStrong, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-                    .accessibilityHidden(true)
+                if let vendor, vendor != .generic {
+                    KVendorThumb(vendor: vendor, size: .card)
+                } else {
+                    Image(systemName: glyph)
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: Size.feature, height: Size.feature)
+                        .background(T.accentStrong, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                        .accessibilityHidden(true)
+                }
                 VStack(alignment: .leading, spacing: Space.hair) {
                     Text(name)
                         .font(.title2.weight(.bold))
@@ -1287,8 +1297,12 @@ struct ModelsManagerView: View {
                           role: DownloadableModel.Category) -> Bool {
         switch role {
         case .assistant:
-            return (assistant.state == .ready || assistant.state == .generating)
-                && assistant.activeModel.repoID == model.sourceRepoID
+            guard assistant.state == .ready || assistant.state == .generating else { return false }
+            if AssistantModelCatalog.model(forID: model.id) != nil {
+                return assistant.activeModel.id == model.id
+            }
+            return assistant.activeModel.id == LocalModelRegistry.assistantSelectionID(for: model)
+                || assistant.activeModel.repoID == model.sourceRepoID
         case .vlm:
             guard isActiveModel(model, as: role) else { return false }
             if case .ready = visionLoadPhase { return true }
@@ -1363,6 +1377,7 @@ struct ModelsManagerView: View {
         let card = WSSpecCard(
             name: model.displayName,
             subtitle: subtitle,
+            vendor: model.vendor,
             specs: WorkspaceModelSpec.cells(model: model),
             onTap: { details = .model(model, role) },
             trailing: {
@@ -1555,10 +1570,13 @@ struct ModelsManagerView: View {
             name: model.displayName,
             subtitle: loc.t(sectionFor(role).rawValue) + " · "
                 + ModelsCompactRow.localizedNumbers(model.sizeLabel),
+            vendor: model.vendor,
             specs: WorkspaceModelSpec.cells(model: model),
             onTap: { details = .model(model, role) },
             trailing: {
-                if let progress = downloadProgress(model) {
+                if model.state.isActive, let downloader = model.downloader {
+                    CatalogDownloadPercentBadge(downloader: downloader)
+                } else if let progress = downloadProgress(model) {
                     Text(progress, format: .percent.precision(.fractionLength(0)))
                         .wsFont(WS.captionTextSize, .semibold, mono: true)
                         .foregroundStyle(WS.secondary)
@@ -2221,10 +2239,10 @@ struct ModelsManagerView: View {
         let repositoryID = model.sourceRepoID.isEmpty
             ? model.subtitle
             : model.sourceRepoID
-        let preset = AssistantModelCatalog.presets.first {
-            $0.repoID.caseInsensitiveCompare(repositoryID) == .orderedSame
-                || $0.id == model.id
-        }
+        let preset = AssistantModelCatalog.model(forID: model.id)
+            ?? AssistantModelCatalog.presets.first {
+                $0.repoID.caseInsensitiveCompare(repositoryID) == .orderedSame
+            }
         let inferredCapabilities = ModelCapability.inferred(
             repoID: repositoryID,
             tags: model.capabilities.map(\.rawValue)
@@ -2245,6 +2263,10 @@ struct ModelsManagerView: View {
         switch activationCategory ?? model.category {
         case .assistant:
             let currentSelection = LocalModelRegistry.unwrapAssistantSelectionID(settings.assistantModelID)
+            if AssistantModelCatalog.model(forID: model.id) != nil,
+               AssistantModelCatalog.presets(forRepoID: model.sourceRepoID).count > 1 {
+                return currentSelection == model.id
+            }
             return currentSelection == model.id || currentSelection == model.sourceRepoID
         case .vlm:
             // FastVLM default = empty cameraVisualModelID; for all
@@ -2366,6 +2388,7 @@ struct ModelsManagerView: View {
         return WSSpecCard(
             name: model.displayName,
             subtitle: loc.t("Image") + " · " + ModelsCompactRow.localizedNumbers(model.sizeLabel),
+            vendor: ModelVendor.infer(from: model.id, displayName: model.displayName),
             specs: specs,
             onTap: { details = .image(model) },
             trailing: {
@@ -2446,6 +2469,58 @@ struct ModelsManagerView: View {
 
 // (Int.compactCount lives in HFSearchService.swift.)
 
+/// Live-updating progress strip for the model detail sheet. `ModelsManagerView`
+/// observes `ModelDownloadCenter` (which forwards only `$state`), so observing
+/// the `HFModelDownloadManager` directly here keeps percentage and byte totals
+/// ticking as multi-GB shards transfer.
+private struct ModelDetailProgressStrip: View {
+    @ObservedObject var downloader: HFModelDownloadManager
+    @Environment(\.koduTheme) private var T
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.xxs) {
+            if downloader.state == .enumerating || downloader.totalBytes <= 0 {
+                ProgressView()
+                    .tint(T.accent)
+                    .progressViewStyle(.linear)
+                    .frame(maxWidth: .infinity)
+            } else {
+                ProgressView(value: downloader.progress)
+                    .tint(T.accent)
+                    .progressViewStyle(.linear)
+            }
+            HStack(spacing: Space.xs) {
+                Text("\(Int(downloader.progress * 100))%")
+                    .fontWeight(.semibold)
+                    .foregroundColor(T.ink)
+                if downloader.totalBytes > 0 {
+                    Text("\(downloader.downloadedBytes.formattedBytes) / \(downloader.totalBytes.formattedBytes)")
+                        .foregroundColor(T.ink2)
+                }
+                Spacer(minLength: 0)
+                if downloader.filesTotal > 1 {
+                    Text("\(downloader.filesDone)/\(downloader.filesTotal)")
+                        .foregroundColor(T.ink3)
+                }
+            }
+            .font(.footnote.monospacedDigit())
+        }
+    }
+}
+
+/// Live-updating percentage badge on catalog cards while a model downloads.
+private struct CatalogDownloadPercentBadge: View {
+    @ObservedObject var downloader: HFModelDownloadManager
+
+    var body: some View {
+        Text(downloader.progress, format: .percent.precision(.fractionLength(0)))
+            .wsFont(WS.captionTextSize, .semibold, mono: true)
+            .foregroundStyle(WS.secondary)
+            .padding(.horizontal, WS.cardPaddingV)
+            .frame(minHeight: WS.miniButtonHeight)
+    }
+}
+
 // MARK: - Recommended setup combos
 
 extension ModelsManagerView {
@@ -2513,6 +2588,7 @@ extension ModelsManagerView {
 struct ModelsCompactRow: View {
     let name: String
     let subtitle: String
+    var vendor: ModelVendor? = nil
     var status: String = ""
     var runtime: ModelRuntime? = nil
     let actionTitle: String
@@ -2541,6 +2617,9 @@ struct ModelsCompactRow: View {
         HStack(spacing: Space.s) {
             Button(action: action) {
                 HStack(spacing: Space.s) {
+                    if let vendor {
+                        KVendorThumb(vendor: vendor, size: .tile)
+                    }
                     VStack(alignment: .leading, spacing: Space.hair) {
                         Text(name)
                             .font(.body.weight(.semibold))

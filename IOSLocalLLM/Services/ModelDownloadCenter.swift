@@ -120,7 +120,7 @@ final class DownloadableModel: ObservableObject, Identifiable {
             ?? downloader?.repoID
             ?? subtitle
         self.sourceRepoID = inferenceSource
-        self.vendor   = vendor   ?? ModelVendor.infer(from: inferenceSource)
+        self.vendor   = vendor   ?? ModelVendor.infer(from: inferenceSource, displayName: displayName)
         self.familyID = familyID ?? ModelFamily.inferID(from: inferenceSource)
 
         // Merge explicit capabilities with auto-detected gated flag —
@@ -277,12 +277,19 @@ final class ModelDownloadCenter: ObservableObject {
                 .removeDuplicates()
                 .sink { [weak self] _ in self?.objectWillChange.send() }
                 .store(in: &downloaderBindings)
+            m.downloader?.$isPaused
+                .removeDuplicates()
+                .sink { [weak self] _ in self?.objectWillChange.send() }
+                .store(in: &downloaderBindings)
         }
     }
 
     private init() {
         migrateBackupExclusion()
         buildCatalog()
+        BackgroundDownloadCoordinator.shared.onBackgroundFileCompleted = { [weak self] _ in
+            await self?.resumeInterruptedDownloadsForBackgroundSession()
+        }
         // Defer the custom-download scan (+ role repair + state refresh) off
         // the synchronous launch path: its per-folder allocatedSizeOfDirectory
         // deep-walk blocked the first frame for users with many/large
@@ -327,9 +334,42 @@ final class ModelDownloadCenter: ObservableObject {
         guard !interrupted.isEmpty else { return }
         for model in models {
             guard let downloader = model.downloader,
-                  interrupted.contains(downloader.resumeKey),
-                  downloader.state == .idle else { continue }
-            downloader.start()
+                  interrupted.contains(downloader.resumeKey) else { continue }
+            if downloader.state == .ready {
+                downloader.finalizeBackgroundCompletionIfNeeded()
+            } else if downloader.state == .idle {
+                downloader.start()
+            }
+        }
+    }
+
+    /// Invoked during an iOS `handleEventsForBackgroundURLSession` wake when a
+    /// shard finishes while the app was terminated. Enqueues the next shard
+    /// into `nsurlsessiond` before the system completion handler suspends us.
+    func resumeInterruptedDownloadsForBackgroundSession() async {
+        scanCustomDownloads()
+        for model in models { model.checkIfReady() }
+        let interrupted = HFModelDownloadManager.inFlightKeys()
+        guard !interrupted.isEmpty else {
+            InstalledModelRegistry.shared.reconcileWithDisk()
+            reconcileInstalledRegistry()
+            return
+        }
+        var started: [HFModelDownloadManager] = []
+        for model in models {
+            guard let downloader = model.downloader,
+                  interrupted.contains(downloader.resumeKey) else { continue }
+            if downloader.state == .ready {
+                downloader.finalizeBackgroundCompletionIfNeeded()
+            } else if downloader.state == .idle {
+                downloader.start()
+                started.append(downloader)
+            } else if downloader.state.isActive {
+                started.append(downloader)
+            }
+        }
+        for downloader in started {
+            await downloader.waitUntilEnqueuedOrSettled(timeoutSeconds: 12)
         }
     }
 
@@ -355,12 +395,16 @@ final class ModelDownloadCenter: ObservableObject {
         let settings = AppSettings.shared
 
         func matchingModel(_ storedID: String) -> DownloadableModel? {
-            models.first { $0.id == storedID || $0.sourceRepoID == storedID }
+            models.first { $0.id == storedID }
+                ?? models.first { $0.sourceRepoID == storedID }
         }
 
         let assistantStored = LocalModelRegistry.unwrapAssistantSelectionID(settings.assistantModelID)
         if let assistantModel = matchingModel(assistantStored),
-           !assistantModel.supportsCategory(.assistant) {
+           !assistantModel.supportsCategory(.assistant),
+           !(assistantModel.category == .vlm
+                && !assistantModel.isRequired
+                && assistantModel.sourceRepoID.caseInsensitiveCompare(BundledVLMInstaller.bundledRepoID) != .orderedSame) {
             settings.assistantModelID = AssistantModelCatalog.presets.first?.id ?? ""
             settings.hasPickedAssistantModel = false
         }
@@ -413,6 +457,7 @@ final class ModelDownloadCenter: ObservableObject {
             isCurated: false,
             docURL: docURL,
             downloader: downloader,
+            capabilities: category == .vlm ? [.vision] : [],
             runtime: runtime
         )
         models.append(model)
@@ -446,10 +491,8 @@ final class ModelDownloadCenter: ObservableObject {
     /// HFSearchRow uses this so the search row shares progress state with the
     /// catalog instead of spawning a parallel downloader.
     func existingDownloader(forRepoID repoID: String) -> HFModelDownloadManager? {
-        models.first {
-            $0.id.caseInsensitiveCompare(repoID) == .orderedSame
-                || $0.sourceRepoID.caseInsensitiveCompare(repoID) == .orderedSame
-        }?.downloader
+        models.first { $0.id.caseInsensitiveCompare(repoID) == .orderedSame }?.downloader
+            ?? models.first { $0.sourceRepoID.caseInsensitiveCompare(repoID) == .orderedSame }?.downloader
     }
 
     /// Makes the model center reflect every valid record in the authoritative
@@ -470,9 +513,37 @@ final class ModelDownloadCenter: ObservableObject {
         for storedRecord in records {
             guard let record = InstalledModelRegistry.reanchoredRecord(storedRecord),
                   record.validationState.isActivatable else { continue }
-            let existingIndex = updated.firstIndex {
-                $0.sourceRepoID.caseInsensitiveCompare(record.repoID) == .orderedSame
-                    || $0.id.caseInsensitiveCompare(record.repoID) == .orderedSame
+            let matchingIndices = updated.indices.filter { idx in
+                let candidate = updated[idx]
+                return candidate.sourceRepoID.caseInsensitiveCompare(record.repoID) == .orderedSame
+                    || candidate.id.caseInsensitiveCompare(record.repoID) == .orderedSame
+            }
+            if !matchingIndices.isEmpty {
+                // Re-probe allowlisted curated entries at the record's folder
+                // so sibling presets sharing one repo/directory (e.g. Qwen4
+                // NVFP4 Q8T + Fast, Unsloth IQ1/IQ2/IQ3) reflect only the
+                // allowlist(s) actually present on disk without corrupting
+                // uninstalled siblings.
+                var matchedAllowlistedCurated = false
+                for idx in matchingIndices {
+                    let candidate = updated[idx]
+                    if candidate.isCurated, candidate.downloader?.fileAllowlist != nil {
+                        if candidate.downloader?.destination.standardizedFileURL.path
+                            == record.localURL.standardizedFileURL.path {
+                            candidate.downloader?.checkIfReady()
+                        }
+                        if candidate.isReady || candidate.state.isActive || candidate.isPaused {
+                            matchedAllowlistedCurated = true
+                        }
+                    }
+                }
+                if matchedAllowlistedCurated {
+                    continue
+                }
+            }
+            let existingIndex = matchingIndices.first { idx in
+                let candidate = updated[idx]
+                return !(candidate.isCurated && candidate.downloader?.fileAllowlist != nil)
             }
             if let existingIndex {
                 let current = updated[existingIndex]
@@ -598,6 +669,7 @@ final class ModelDownloadCenter: ObservableObject {
             LocalModelFileValidator.hasValidGGUFTextModel(in: directory)
                 || LocalModelFileValidator.hasCompleteGGUFVLMPair(in: directory)
         ) ? .llamaCpp : nil
+        let category = LocalModelRegistry.category(in: directory)
         let model = DownloadableModel(
             id: repoID,
             displayName: repoID.split(separator: "/").last.map(String.init) ?? repoID,
@@ -607,11 +679,12 @@ final class ModelDownloadCenter: ObservableObject {
             // real category across restarts — otherwise every restored entry
             // came back as .assistant, and VLMs vanished from the vision
             // picker even though the files were on disk.
-            category: LocalModelRegistry.category(in: directory),
+            category: category,
             isRequired: false,
             isCurated: false,
             docURL: "https://huggingface.co/\(repoID)",
             downloader: downloader,
+            capabilities: category == .vlm ? [.vision] : [],
             runtime: runtime
         )
         models.append(model)
@@ -1088,7 +1161,18 @@ final class ModelDownloadCenter: ObservableObject {
             if !model.isCurated {
                 unregisterCustom(repoID: model.id)
             }
-            InstalledModelRegistry.shared.remove(repoID: model.sourceRepoID)
+            // Only remove the shared `sourceRepoID` registry record when no
+            // sibling preset from that repo remains installed on disk.
+            let siblings = models.filter {
+                $0.id != model.id
+                    && $0.sourceRepoID.caseInsensitiveCompare(model.sourceRepoID) == .orderedSame
+            }
+            for sibling in siblings { sibling.checkIfReady() }
+            if siblings.contains(where: \.isReady) {
+                InstalledModelRegistry.shared.reconcileWithDisk()
+            } else {
+                InstalledModelRegistry.shared.remove(repoID: model.sourceRepoID)
+            }
             InstalledModelRegistry.shared.remove(repoID: model.id)
             HapticManager.impact(.medium)
             ToastCenter.shared.info("Deleted \(model.displayName)")
@@ -1102,14 +1186,23 @@ final class ModelDownloadCenter: ObservableObject {
     private func resetActiveSelections(for model: DownloadableModel) {
         let settings = AppSettings.shared
 
+        let isCuratedPreset = AssistantModelCatalog.model(forID: model.id) != nil
+        let matchesAssistant: (String) -> Bool = { selection in
+            if selection == model.id { return true }
+            if !isCuratedPreset || AssistantModelCatalog.presets(forRepoID: model.sourceRepoID).count <= 1 {
+                return selection == model.sourceRepoID
+            }
+            return false
+        }
+
         let assistantSelection = LocalModelRegistry.unwrapAssistantSelectionID(settings.assistantModelID)
-        if assistantSelection == model.id || assistantSelection == model.sourceRepoID {
+        if matchesAssistant(assistantSelection) {
             CodingAssistantService.shared.unload()
             settings.assistantModelID = AssistantModelCatalog.presets.first?.id ?? ""
             settings.hasPickedAssistantModel = false
         }
         let voiceConversationSelection = LocalModelRegistry.unwrapAssistantSelectionID(settings.voiceConversationModelID)
-        if voiceConversationSelection == model.id || voiceConversationSelection == model.sourceRepoID {
+        if matchesAssistant(voiceConversationSelection) {
             settings.voiceConversationModelID = ""
         }
 

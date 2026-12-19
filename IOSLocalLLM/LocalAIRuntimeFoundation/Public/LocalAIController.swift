@@ -389,9 +389,8 @@ public final class LocalAIController {
                 "Text generation through \(model.runtime.label) is not wired behind LocalAIController yet."
             )
         }
-        if let preset = AssistantModelCatalog.presets.first(where: {
-            $0.id == model.id || $0.repoID == model.repoID
-        }) {
+        if let preset = AssistantModelCatalog.model(forID: model.id)
+            ?? AssistantModelCatalog.presets.first(where: { $0.repoID == model.repoID }) {
             return preset
         }
         return AssistantModel(
@@ -409,8 +408,8 @@ public final class LocalAIController {
     }
 
     private func localAssistantModel(id: String) -> LocalModel? {
-        AssistantModelCatalog.presets
-            .first(where: { $0.id == id || $0.repoID == id })
+        (AssistantModelCatalog.model(forID: id)
+            ?? AssistantModelCatalog.presets.first(where: { $0.repoID == id }))
             .map { LocalModel(assistantModel: $0, config: config) }
     }
 

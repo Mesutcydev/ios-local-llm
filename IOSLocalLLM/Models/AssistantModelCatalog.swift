@@ -343,6 +343,35 @@ enum AssistantModelCatalog {
             supportsTools: true,
             runtime: .llamaCpp
         ),
+        // Pack of Pups — LoyalAI's ternary fine-tune of Qwen4-35B-A3B
+        // (Apache-2.0). Loyal ships a custom pack for vLLM; this self-hosted
+        // GGUF starts from DogukanUrker's bit-exact PTQ1_S repack (checked
+        // against Loyal's files): experts decoded, un-rotated with Loyal's
+        // signs + block-512 Hadamard and stored as Q2_K; the Q8_0 trunk and
+        // the ternary PTQ1_0 n-gram table are copied byte for byte. Same
+        // SSD-streamed MoE residency as the Qwen4 presets, lazy n-gram table.
+        AssistantModel(
+            id: "pack-of-pups-q2k-gguf",
+            repoID: "Hugme06/Pack-of-Pups-GGUF",
+            displayName: "Pack of Pups",
+            subtitle: "Q2_K experts · ternary n-gram · 18.6 GB · SSD MoE · 12 GB RAM",
+            approxRAMBytes: 4_600_000_000,
+            tags: ["reason", "thinking", "code", "agent", "fast"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 18_641_671_064,
+            downloadRevision: "364d0f8aa8e71092dfddc8c2fe13369fb9beda31",
+            downloadFiles: [
+                "Pack-of-Pups-Q2_K-00001-of-00004.gguf",
+                "Pack-of-Pups-Q2_K-00002-of-00004.gguf",
+                "Pack-of-Pups-Q2_K-00003-of-00004.gguf",
+                "Pack-of-Pups-Q2_K-00004-of-00004.gguf",
+                "LICENSE",
+            ],
+            platformCompatibility: .highMemoryMobileAndMac,
+            capabilities: [.newRelease, .thinking, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
         // MiniCPM5-15B-A2.5B Q4_K_M — OpenBMB's 15B total / 2.5B active sparse
         // MoE (28 layers: 1 dense + 27 MoE with 160 routed experts, 16 active +
         // 1 shared). Runs natively on llama.cpp b13032 (`minicpm5_moe`). On
@@ -772,6 +801,33 @@ enum AssistantModelCatalog {
 
     static func model(forID id: String) -> AssistantModel? {
         presets.first { $0.id == id }
+    }
+
+    /// All curated presets backed by `repoID` (case-insensitive). Multiple
+    /// sibling presets can share one repository and download folder (e.g.
+    /// Qwen4 NVFP4 Q8T + Fast, Unsloth IQ1/IQ2/IQ3, ggml Q4_K_M/Q8_0).
+    static func presets(forRepoID repoID: String) -> [AssistantModel] {
+        presets.filter { $0.repoID.caseInsensitiveCompare(repoID) == .orderedSame }
+    }
+
+    /// Curated presets backed by `repoID` whose files are actually present in
+    /// `directory`, honoring each preset's `downloadFiles` allowlist.
+    static func installedPresets(forRepoID repoID: String, in directory: URL) -> [AssistantModel] {
+        let matching = presets(forRepoID: repoID)
+        guard !matching.isEmpty else { return [] }
+        return matching.filter { preset in
+            switch preset.runtime {
+            case .llamaCpp:
+                return LocalModelFileValidator.ggufLLM(
+                    in: directory,
+                    allowedFiles: preset.downloadFiles
+                ) != nil
+            case .mlx:
+                return LocalModelFileValidator.validateModelRoot(directory).isSupported
+            case .coreAI:
+                return false
+            }
+        }
     }
 
     // MARK: - Non-preset resolution

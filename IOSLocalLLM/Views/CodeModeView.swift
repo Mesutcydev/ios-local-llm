@@ -30,6 +30,10 @@ struct CodeModeView: View {
                 }
                 .padding(T.pad)
             }
+            .streamingAutoFollow(
+                isActive: controller.isReasoning,
+                followTrigger: "\(controller.selectedTask.rawValue)-\(controller.isReasoning)"
+            )
             .background(LiquidPinkBackdrop())
             .safeAreaInset(edge: .bottom) { actionBar }
             .navigationTitle("Code")

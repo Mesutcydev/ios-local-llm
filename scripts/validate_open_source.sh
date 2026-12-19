@@ -32,6 +32,9 @@ required_files=(
   Docs/VALIDATION.md
   Docs/XCODE_SECURITY_SETTINGS.md
   IOSLocalLLM/LocalAIRuntimeFoundation/README.md
+  scripts/fetch_onnxruntime_pods.sh
+  scripts/onnxruntime-podspecs/onnxruntime-c.podspec.json
+  scripts/onnxruntime-podspecs/onnxruntime-objc.podspec.json
   codemeta.json
   llms.txt
   .github/CODEOWNERS
@@ -101,6 +104,7 @@ python3 - <<'PY'
 import json
 import plistlib
 import re
+import subprocess
 from pathlib import Path
 
 project_text = Path("project.yml").read_text(encoding="utf-8")
@@ -151,6 +155,37 @@ if codemeta.get("version") != version:
     raise SystemExit(
         f"error: codemeta.json version {codemeta.get('version')!r} does not match {version}"
     )
+
+podfile_text = Path("Podfile").read_text(encoding="utf-8")
+podlock_text = Path("Podfile.lock").read_text(encoding="utf-8")
+if "vendor/onnxruntime-1.23.0" not in podfile_text or ":path =>" not in podfile_text:
+    raise SystemExit(
+        "error: Podfile must consume the vendored ONNX Runtime 1.23.0 pods "
+        "staged by scripts/fetch_onnxruntime_pods.sh"
+    )
+if (
+    "onnxruntime-objc (1.23.0)" not in podlock_text
+    or "./vendor/onnxruntime-1.23.0/onnxruntime-objc" not in podlock_text
+):
+    raise SystemExit(
+        "error: Podfile.lock must lock the vendored ONNX Runtime 1.23.0 pods "
+        "(run pod install with scripts/fetch_onnxruntime_pods.sh staged)"
+    )
+
+submodule_ls = subprocess.run(
+    ["git", "ls-tree", "HEAD", "ThirdParty/llama.cpp"],
+    check=True,
+    capture_output=True,
+    text=True,
+).stdout.split()
+if len(submodule_ls) < 3 or submodule_ls[1] != "commit":
+    raise SystemExit("error: cannot resolve the pinned llama.cpp submodule commit")
+llama_revision = submodule_ls[2][:9]
+for doc_path in ("SETUP_INSTRUCTIONS.md", "THIRD_PARTY_NOTICES.md"):
+    if llama_revision not in Path(doc_path).read_text(encoding="utf-8"):
+        raise SystemExit(
+            f"error: {doc_path} does not mention the pinned llama.cpp revision {llama_revision}"
+        )
 PY
 
 unpinned_actions="$(
@@ -192,6 +227,7 @@ fi
 
 for executable_script in \
   scripts/build_native_frameworks.sh \
+  scripts/fetch_onnxruntime_pods.sh \
   scripts/native/build_catalyst_slice.sh \
   scripts/native/build_whisper_ios.sh \
   scripts/validate_app_release.sh \

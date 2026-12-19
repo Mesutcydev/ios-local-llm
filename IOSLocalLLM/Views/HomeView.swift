@@ -179,8 +179,11 @@ struct HomeView: View {
     /// True while any model is actively downloading — so the hero reads
     /// "Preparing…" instead of a misleading "ready"/idle state.
     private var downloadInProgress: Bool {
-        center.models.contains { m in
-            guard m.sourceRepoID == assistant.activeModel.repoID else { return false }
+        let isPreset = AssistantModelCatalog.model(forID: assistant.activeModel.id) != nil
+        return center.models.contains { m in
+            let matches = m.id == assistant.activeModel.id
+                || (!isPreset && m.sourceRepoID == assistant.activeModel.repoID)
+            guard matches else { return false }
             switch m.state {
             case .downloading, .enumerating: return true
             default: return false

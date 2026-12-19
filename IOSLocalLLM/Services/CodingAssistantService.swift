@@ -162,37 +162,71 @@ final class CodingAssistantService: ObservableObject {
     }
 
     private var container: ModelContainer?
+    /// True when `container` was loaded via `VLMModelFactory` (so it carries
+    /// a live vision processor), false for bounded text-only `LLMModelFactory`
+    /// loads.
+    private var containerSupportsVision: Bool = false
+    /// Resolved capabilities for an Assistant-owned MLX VLM container, used to
+    /// size attached images to the architecture's expected patch/tile grid.
+    private var containerVLMCapabilities: VLMCapabilities?
 
-    /// True when the resident MLX runtime is the **dual-role shared vision
-    /// container** — the only Assistant path that can route image inputs
-    /// through the MLXVLM processor. Bounded-text containers (text-only
-    /// MLXLLM load) and GGUF assistants loaded without an mmproj projector
-    /// cannot process images, so they stay `false` and any attached image
-    /// thumbnails are rendered in the chat bubble only, never sent to the
-    /// model. Mirrors how `resolvedMLXContainer`'s fallback only consults
-    /// the shared Lens runtime when our own `container` is nil. The chat
-    /// UI (photo-picker prefill, send-button gating) and `generate()`'s
-    /// chat-array construction both branch on this flag, so a vision-
-    /// capable catalogue model that happened to load as a bounded text
-    /// runtime doesn't claim image viewing it can't honour.
+    /// True when the currently resident Assistant runtime accepts native image
+    /// inputs (either an Assistant-owned `VLMModelFactory` container, a shared
+    /// Lens VLM container, or a GGUF runtime loaded with a vision `mmproj`).
+    /// Text-only MLXLLM containers and GGUF assistants without a vision
+    /// projector stay `false` so callers never send pixels to a text-only
+    /// backend.
     @Published private(set) var isVisionChatCapable: Bool = false
+
+    /// True when `activeModel` has vision capabilities (by catalog metadata,
+    /// on-disk `config.json`, or non-audio GGUF `mmproj` pair), regardless of
+    /// whether it is currently loaded in memory.
+    var activeModelSupportsVision: Bool {
+        Self.modelSupportsVision(
+            activeModel,
+            stagedDirectory: Self.preStagedDirectory(for: activeModel)
+        )
+    }
+
+    nonisolated static func modelSupportsVision(
+        _ model: AssistantModel,
+        stagedDirectory: URL?
+    ) -> Bool {
+        if model.runtime == .coreAI { return false }
+        if model.supportsVision { return true }
+        return LocalModelRegistry.supportsVision(
+            repoID: model.repoID,
+            directory: stagedDirectory,
+            allowedFiles: model.downloadFiles
+        )
+    }
 
     /// Re-evaluate `isVisionChatCapable` against the currently resident
     /// runtime. Called at every load / unload / model-switch state
     /// transition site so the flag tracks what is actually in memory.
-    /// Identity-style check: a supportsVision catalogue entry whose MLX
-    /// container was loaded locally (text-only) returns `false` because
-    /// that container has no vision processor, even though the package is
-    /// nominally a VLM.
     @MainActor
     private func refreshVisionChatCapability() {
+        switch state {
+        case .ready, .generating:
+            break
+        case .unloaded, .loading, .failed:
+            isVisionChatCapable = false
+            return
+        }
         if activeModel.runtime == .llamaCpp {
             isVisionChatCapable = ggufModel?.supportsVision == true
             return
         }
+        guard activeModel.runtime == .mlx else {
+            isVisionChatCapable = false
+            return
+        }
+        if container != nil {
+            isVisionChatCapable = containerSupportsVision
+            return
+        }
         isVisionChatCapable =
-            activeModel.supportsVision && activeModel.runtime == .mlx
-            && container == nil
+            activeModelSupportsVision
             && LensInferenceLoop.shared.sharedContainer(for: activeModel.repoID) != nil
     }
 
@@ -797,6 +831,10 @@ final class CodingAssistantService: ObservableObject {
 
         let installedDirectory = allowDownload ? nil : Self.preStagedDirectory(for: activeModel)
         if !allowDownload, installedDirectory == nil {
+            Diagnostics.shared.error(
+                "assistant load refused · not installed · id=\(activeModel.id) · repoID=\(activeModel.repoID)",
+                category: "assistant"
+            )
             state = .failed("Download this model in Models before loading it for the local API.")
             return
         }
@@ -984,9 +1022,7 @@ final class CodingAssistantService: ObservableObject {
                 // and native model loading off `@MainActor` so "Preparing…"
                 // renders immediately with live progress and cooperative cancel.
                 let audioModel = loadingModel.supportsNativeAudio
-                let context = UInt32(audioModel
-                    ? max(profile.contextTokens, 8_192)
-                    : profile.contextTokens)
+                let vlmProfile = LlamaCppVLMExecutionProfile.resolve(repoID: loadingModel.repoID)
                 let loadTask = Task.detached(priority: .userInitiated) { [weak self] () throws -> LlamaCppVLM in
                     try Task.checkCancellation()
                     guard let modelURL = LocalModelFileValidator.ggufLLM(
@@ -995,23 +1031,65 @@ final class CodingAssistantService: ObservableObject {
                     ) else {
                         throw RuntimeError.modelLoadBlocked(reason: "The imported GGUF file could not be found on disk.")
                     }
-                    let projectorURL = audioModel
-                        ? LocalModelFileValidator.ggufProjector(in: directory, allowedFiles: loadingModel.downloadFiles)
-                        : nil
-                    if audioModel && projectorURL == nil { throw LlamaCppError.mmprojLoadFailed(directory.path) }
-                    let weightLayout = LlamaCppVLM.inspectWeightLayout(
-                        llmPath: modelURL.path,
-                        extraFiles: [projectorURL].compactMap { $0 }
-                    )
-                    try Task.checkCancellation()
+                    // Load any paired projector (`mmproj`) for audio models AND
+                    // vision-capable GGUFs (curated VLMs like LFM3-VL / Gemma 3
+                    // as well as imported GGUF+mmproj pairs). Text-only presets
+                    // whose `downloadFiles` allowlist omits an mmproj stay nil.
+                    let candidateProjectorURL: URL? = {
+                        if audioModel {
+                            return LocalModelFileValidator.ggufProjector(in: directory, allowedFiles: loadingModel.downloadFiles)
+                        }
+                        if LocalModelRegistry.isAudioOnlyGGUF(repoID: loadingModel.repoID) {
+                            return nil
+                        }
+                        return LocalModelFileValidator.ggufProjector(in: directory, allowedFiles: loadingModel.downloadFiles)
+                    }()
+                    if audioModel && candidateProjectorURL == nil { throw LlamaCppError.mmprojLoadFailed(directory.path) }
+
                     let available = MemoryAdvisor.availableMemoryForModel
                     let highMemoryDevice = ProcessInfo.processInfo.physicalMemory >= 11_000_000_000
-                    let loadPolicy = GGUFLoadPolicy.resolve(
-                        layout: weightLayout,
-                        pagingEnabled: pagingEnabled,
-                        allowsAutomaticMoEStreaming: highMemoryDevice && weightLayout.hasMoEExperts
-                    )
-                    let minimumNeeded = max(loadPolicy.minimumAvailableBytes, audioModel ? loadingModel.approxRAMBytes : 0)
+
+                    func resolvePlacement(projector: URL?) -> (layout: GGUFWeightLayout, policy: GGUFLoadPolicy, minimumNeeded: Int64) {
+                        let layout = LlamaCppVLM.inspectWeightLayout(
+                            llmPath: modelURL.path,
+                            extraFiles: [projector].compactMap { $0 }
+                        )
+                        let policy = GGUFLoadPolicy.resolve(
+                            layout: layout,
+                            pagingEnabled: pagingEnabled,
+                            allowsAutomaticMoEStreaming: highMemoryDevice && layout.hasMoEExperts
+                        )
+                        let minimumNeeded = max(
+                            policy.minimumAvailableBytes,
+                            audioModel ? loadingModel.approxRAMBytes : 0
+                        )
+                        return (layout, policy, minimumNeeded)
+                    }
+
+                    var activeProjectorURL = candidateProjectorURL
+                    var placement = resolvePlacement(projector: activeProjectorURL)
+                    try Task.checkCancellation()
+
+                    // Non-audio vision GGUFs degrade gracefully to text-only if
+                    // LLM + projector together exceed live headroom, matching
+                    // the bounded-text fallback used for MLX dual-role models.
+                    if !audioModel,
+                       activeProjectorURL != nil,
+                       (!placement.policy.admits(availableBytes: available) || available < placement.minimumNeeded) {
+                        let textOnly = resolvePlacement(projector: nil)
+                        if textOnly.policy.admits(availableBytes: available) && available >= textOnly.minimumNeeded {
+                            Diagnostics.shared.notice(
+                                "GGUF assistant using text-only runtime · \(loadingModel.id) · vision projector required=\(placement.minimumNeeded.formattedBytes) · available=\(available.formattedBytes)",
+                                category: "assistant"
+                            )
+                            activeProjectorURL = nil
+                            placement = textOnly
+                        }
+                    }
+
+                    let weightLayout = placement.layout
+                    let loadPolicy = placement.policy
+                    let minimumNeeded = placement.minimumNeeded
                     guard loadPolicy.admits(availableBytes: available), available >= minimumNeeded else {
                         throw RuntimeError.modelLoadBlocked(reason: String(
                             format: "This GGUF needs about %.1f GB available in the selected loading mode; the app currently has %.1f GB. Close other apps, enable storage-backed paging, or use a smaller quantization.",
@@ -1038,43 +1116,88 @@ final class CodingAssistantService: ObservableObject {
                         let dirtyBound = GGUFLoadPolicy.moeCacheBudget(spareMetal: liveSpareDirty)
                         return min(metalBound, dirtyBound)
                     }()
-                    let maxContext: UInt32? = (audioModel || profile == .compact) ? nil : contextCap
+                    let hasProjector = activeProjectorURL != nil
+                    let context: UInt32 = {
+                        if audioModel {
+                            return UInt32(max(profile.contextTokens, 8_192))
+                        }
+                        if hasProjector {
+                            // Keep vision-capable GGUF contexts bounded to the
+                            // stricter of the chat profile and VLM profile (e.g.
+                            // Gemma 3 4B's 1K SigLIP-safe window on iOS).
+                            return UInt32(min(profile.contextTokens, Int(vlmProfile.contextSize)))
+                        }
+                        return UInt32(profile.contextTokens)
+                    }()
+                    let maxContext: UInt32? = (audioModel || hasProjector || profile == .compact) ? nil : contextCap
                     let kvBudget = GGUFLoadPolicy.kvBudget(
                         spareMemory: max(0, liveSpareDirty - moeCacheBytes),
                         spareMetal: loadPolicy.storageBacked && gpuLayers > 0
                             ? spareMetalBeforeCache - moeCacheBytes : nil)
                     let threads = GGUFLoadPolicy.threadCounts()
                     Diagnostics.shared.breadcrumb(
-                        "GGUF assistant load · \(modelURL.lastPathComponent) · bytes=\(weightLayout.totalFileBytes) · lazy=\(weightLayout.lazyTensorBytes) · moe=\(weightLayout.moeExpertBytes) · dense=\(weightLayout.denseNonExpertBytes) · embdCPU=\(weightLayout.cpuInputEmbeddingBytes) · available=\(available) · gpuLayers=\(gpuLayers) · storageBacked=\(loadPolicy.storageBacked) · moeStream=\(loadPolicy.streamMoEExpertsFromStorage) · moeCache=\(moeCacheBytes) · cacheOverride=\(cacheOverrideGiB)GiB · kvBudget=\(kvBudget) · threads=\(threads.decode)/\(threads.batch)",
+                        "GGUF assistant load · \(modelURL.lastPathComponent) · mmproj=\(activeProjectorURL?.lastPathComponent ?? "none") · bytes=\(weightLayout.totalFileBytes) · lazy=\(weightLayout.lazyTensorBytes) · moe=\(weightLayout.moeExpertBytes) · dense=\(weightLayout.denseNonExpertBytes) · embdCPU=\(weightLayout.cpuInputEmbeddingBytes) · available=\(available) · gpuLayers=\(gpuLayers) · storageBacked=\(loadPolicy.storageBacked) · moeStream=\(loadPolicy.streamMoEExpertsFromStorage) · moeCache=\(moeCacheBytes) · cacheOverride=\(cacheOverrideGiB)GiB · kvBudget=\(kvBudget) · threads=\(threads.decode)/\(threads.batch)",
                         category: "assistant")
                     let weakSelf = self
-                    let loaded = try LlamaCppVLM(
-                        llmPath: modelURL.path,
-                        mmprojPath: projectorURL?.path,
-                        nThreads: threads.decode,
-                        nThreadsBatch: threads.batch,
-                        contextSize: context,
-                        gpuLayers: gpuLayers,
-                        enableAudio: audioModel,
-                        maxContextSize: maxContext,
-                        kvBudgetBytes: kvBudget,
-                        streamMoEExpertsFromStorage: loadPolicy.streamMoEExpertsFromStorage,
-                        lazyModeOn: loadPolicy.lazyModeOn,
-                        moeCacheBytes: moeCacheBytes,
-                        precomputedLayout: weightLayout,
-                        onLoadProgress: { fraction in
-                            let pct = Int((fraction * 100).rounded())
-                            Task { @MainActor [weakSelf, loadID, fraction, pct] in
-                                guard let weakSelf,
-                                      weakSelf.activeLoadID == loadID,
-                                      fraction >= weakSelf.loadProgressFraction else { return }
-                                weakSelf.loadProgressFraction = fraction
-                                weakSelf.state = .loading("Preparing \(pct)%")
-                            }
-                        },
-                        shouldCancel: { Task.isCancelled }
-                    )
-                    return loaded
+                    let progressCallback: @Sendable (Double) -> Void = { fraction in
+                        let pct = Int((fraction * 100).rounded())
+                        Task { @MainActor [weakSelf, loadID, fraction, pct] in
+                            guard let weakSelf,
+                                  weakSelf.activeLoadID == loadID,
+                                  fraction >= weakSelf.loadProgressFraction else { return }
+                            weakSelf.loadProgressFraction = fraction
+                            weakSelf.state = .loading("Preparing \(pct)%")
+                        }
+                    }
+                    do {
+                        return try LlamaCppVLM(
+                            llmPath: modelURL.path,
+                            mmprojPath: activeProjectorURL?.path,
+                            nThreads: threads.decode,
+                            nThreadsBatch: threads.batch,
+                            contextSize: context,
+                            gpuLayers: gpuLayers,
+                            enableAudio: audioModel,
+                            maxContextSize: maxContext,
+                            kvBudgetBytes: kvBudget,
+                            streamMoEExpertsFromStorage: loadPolicy.streamMoEExpertsFromStorage,
+                            lazyModeOn: loadPolicy.lazyModeOn,
+                            moeCacheBytes: moeCacheBytes,
+                            precomputedLayout: weightLayout,
+                            onLoadProgress: progressCallback,
+                            shouldCancel: { Task.isCancelled }
+                        )
+                    } catch let err as LlamaCppError where !audioModel && activeProjectorURL != nil && {
+                        switch err {
+                        case .mmprojLoadFailed, .visionUnsupported: return true
+                        default: return false
+                        }
+                    }() {
+                        // A mismatched or incompatible projector in an imported
+                        // folder shouldn't prevent text chat with the LLM.
+                        Diagnostics.shared.warning(
+                            "GGUF vision projector failed (\(err.localizedDescription)) — retrying text-only",
+                            category: "assistant"
+                        )
+                        let textLayout = LlamaCppVLM.inspectWeightLayout(llmPath: modelURL.path)
+                        return try LlamaCppVLM(
+                            llmPath: modelURL.path,
+                            mmprojPath: nil,
+                            nThreads: threads.decode,
+                            nThreadsBatch: threads.batch,
+                            contextSize: UInt32(profile.contextTokens),
+                            gpuLayers: gpuLayers,
+                            enableAudio: false,
+                            maxContextSize: profile == .compact ? nil : contextCap,
+                            kvBudgetBytes: kvBudget,
+                            streamMoEExpertsFromStorage: loadPolicy.streamMoEExpertsFromStorage,
+                            lazyModeOn: loadPolicy.lazyModeOn,
+                            moeCacheBytes: moeCacheBytes,
+                            precomputedLayout: textLayout,
+                            onLoadProgress: progressCallback,
+                            shouldCancel: { Task.isCancelled }
+                        )
+                    }
                 }
                 ggufLoadTask = loadTask
                 let loadedGGUF = try await loadTask.value
@@ -1107,10 +1230,15 @@ final class CodingAssistantService: ObservableObject {
                 refreshVisionChatCapability()
                 let elapsedMs = Date().timeIntervalSince(loadStart) * 1_000
                 ModelUsageTracker.shared.recordLoadTime(modelID: activeModel.id, ms: elapsedMs)
-                if !audioModel && ggufProfile == .standard {
+                if !audioModel && !loadedGGUF.supportsVision && ggufProfile == .standard {
                     scheduleGGUFSystemPromptPrewarm(
                         for: loadedGGUF,
                         template: activeModel.chatTemplate
+                    )
+                } else {
+                    Diagnostics.shared.breadcrumb(
+                        "GGUF prewarm skipped · audio=\(audioModel) · vision=\(loadedGGUF.supportsVision) · profile=\(ggufProfile)",
+                        category: "assistant"
                     )
                 }
                 // Readiness is persistent state; the Assistant's inline
@@ -1151,15 +1279,35 @@ final class CodingAssistantService: ObservableObject {
         let loadID = UUID()
         activeLoadID = loadID
 
+        let modelSupportsVision = Self.modelSupportsVision(
+            loadingModel,
+            stagedDirectory: stagedDirectory
+        )
+        let visionCapabilitiesProbe: VLMCapabilities? = modelSupportsVision
+            ? VLMCapabilities.load(
+                modelDirectory: stagedDirectory ?? URL(fileURLWithPath: "/"),
+                repoID: loadingModel.repoID
+            )
+            : nil
+        let isMLXVLMCompatible = visionCapabilitiesProbe?.isLensPipelineCompatible ?? true
         let isDualRole = DualRoleModelPolicy.isTextAndVision(repoID: loadingModel.repoID)
-        let requiredVisionBytes = isDualRole
-            ? LensInferenceLoop.requiredVisionLoadBytes(repoID: loadingModel.repoID)
+        let requiredVisionBytes = modelSupportsVision
+            ? LensInferenceLoop.requiredVisionLoadBytes(
+                repoID: loadingModel.repoID,
+                stagedDirectory: stagedDirectory
+            )
             : 0
         let availableBytes = UInt64(max(0, MemoryAdvisor.availableMemoryForModel))
         let shouldShareVisionRuntime = DualRoleModelPolicy.shouldShareRuntime(
             isDualRole: isDualRole,
             selectionsMatch: isDualRole
                 && DualRoleModelPolicy.selectionsMatch(repoID: loadingModel.repoID),
+            requiredVisionBytes: requiredVisionBytes,
+            availableBytes: availableBytes
+        )
+        let shouldLoadNativeVision = DualRoleModelPolicy.shouldLoadNativeMLXVision(
+            supportsVision: modelSupportsVision,
+            isCompatibleWithMLXVLM: isMLXVLMCompatible,
             requiredVisionBytes: requiredVisionBytes,
             availableBytes: availableBytes
         )
@@ -1174,6 +1322,8 @@ final class CodingAssistantService: ObservableObject {
             guard activeLoadID == loadID, activeModel.id == loadingModel.id else { return }
             activeLoadID = nil
             if LensInferenceLoop.shared.sharedContainer(for: loadingModel.repoID) != nil {
+                containerSupportsVision = false
+                containerVLMCapabilities = nil
                 state = .ready
                 refreshVisionChatCapability()
                 let elapsedMs = Date().timeIntervalSince(loadStart) * 1_000
@@ -1189,9 +1339,9 @@ final class CodingAssistantService: ObservableObject {
                 state = .failed("The shared text + vision runtime could not be prepared.")
             }
             return
-        } else if isDualRole {
+        } else if modelSupportsVision && !shouldLoadNativeVision {
             Diagnostics.shared.notice(
-                "assistant using bounded text runtime · \(loadingModel.id) · vision required=\(Int64(requiredVisionBytes).formattedBytes) · available=\(Int64(availableBytes).formattedBytes)",
+                "assistant using bounded text runtime · \(loadingModel.id) · visionCompatible=\(isMLXVLMCompatible) · vision required=\(Int64(requiredVisionBytes).formattedBytes) · available=\(Int64(availableBytes).formattedBytes)",
                 category: "assistant"
             )
         }
@@ -1207,9 +1357,35 @@ final class CodingAssistantService: ObservableObject {
                 physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
                 processCeilingBytes: MemoryAdvisor.processMemoryCeiling
             )
+            let vlmProfile = MLXVLMExecutionProfile.resolve(repoID: loadingModel.repoID)
+            let progressHandler: @Sendable (Progress) -> Void = { [weak self, latch, loadID] progress in
+                let fraction = progress.fractionCompleted
+                let pct = Int(fraction * 100)
+                let elapsed = Date().timeIntervalSince(loadStart)
+                // Network-slow detection: ≥3 seconds elapsed AND
+                // less than 20% complete means this is a real
+                // download (cached loads finish their progress
+                // sweep in well under 3 s on every device class).
+                if !latch.isNetwork,
+                   !probedWarm,
+                   elapsed > 3.0,
+                   progress.fractionCompleted < 0.20 {
+                    latch.markNetwork()
+                }
+                let isNetwork = latch.isNetwork
+                let weakSelf = self
+                Task { @MainActor [weakSelf, isNetwork, pct, fraction, loadID] in
+                    guard let weakSelf,
+                          weakSelf.activeLoadID == loadID,
+                          fraction >= weakSelf.loadProgressFraction else { return }
+                    weakSelf.loadProgressFraction = fraction
+                    let verb = isNetwork ? "Downloading" : "Preparing"
+                    weakSelf.state = .loading("\(verb) \(pct)%")
+                }
+            }
             // Gated so weight uploads can't race a concurrent MLXVision /
             // FastVLM load or another service's in-flight generate.
-            let loadedContainer = try await MLXGenerationGate.shared.run { [weak self, latch, loadID] in
+            let (loadedContainer, loadedWithVision): (ModelContainer, Bool) = try await MLXGenerationGate.shared.run {
                 let previousMemoryLimit = MLX.Memory.memoryLimit
                 let previousCacheLimit = MLX.Memory.cacheLimit
                 if let limit = lowMemoryPolicy.memoryLimitBytes {
@@ -1222,51 +1398,46 @@ final class CodingAssistantService: ObservableObject {
                     MLX.Memory.memoryLimit = previousMemoryLimit
                     MLX.Memory.cacheLimit = previousCacheLimit
                 }
-                // Bind the weak self into a `let` here so the inner Task
-                // captures an immutable binding, not the outer closure's
-                // implicitly-mutable `[weak self]` slot. Without this
-                // shim Swift 6 flags "captured var 'self' in
-                // concurrently-executing code" at the Task closure.
-                let weakSelf = self
-                return try await LLMModelFactory.shared.loadContainer(
-                    from: HubApiDownloader(),
-                    configuration: modelConfig
-                ) { progress in
-                    let fraction = progress.fractionCompleted
-                    let pct = Int(fraction * 100)
-                    let elapsed = Date().timeIntervalSince(loadStart)
-                    // Network-slow detection: ≥3 seconds elapsed AND
-                    // less than 20% complete means this is a real
-                    // download (cached loads finish their progress
-                    // sweep in well under 3 s on every device class).
-                    // Probe hint plus this rule together cover both
-                    // the easy case (probe correctly says "not cached")
-                    // and the hard case (probe missed an MLX hub
-                    // cache variant — we still detect from speed).
-                    if !latch.isNetwork,
-                       !probedWarm,
-                       elapsed > 3.0,
-                       progress.fractionCompleted < 0.20 {
-                        latch.markNetwork()
-                    }
-                    let isNetwork = latch.isNetwork
-                    Task { @MainActor [weakSelf, isNetwork, pct, fraction, loadID] in
-                        // Hops are unordered — drop stale fractions so the
-                        // percentage can't render backwards. An unload/model
-                        // switch also invalidates this load ID, preventing an
-                        // old download from overwriting the new model's state.
-                        guard let weakSelf,
-                              weakSelf.activeLoadID == loadID,
-                              fraction >= weakSelf.loadProgressFraction else { return }
-                        weakSelf.loadProgressFraction = fraction
-                        // progress.localizedDescription is unreliable across MLX
-                        // versions — sometimes "Loading", sometimes empty,
-                        // sometimes already contains a %. Pick the verb here
-                        // based on the latch (snapshot above into a `let`).
-                        let verb = isNetwork ? "Downloading" : "Preparing"
-                        weakSelf.state = .loading("\(verb) \(pct)%")
+                if shouldLoadNativeVision {
+                    let visionCacheLimit = min(
+                        lowMemoryPolicy.cacheLimitBytes ?? .max,
+                        vlmProfile.cacheLimitBytes
+                    )
+                    MLX.Memory.cacheLimit = max(0, visionCacheLimit)
+                    do {
+                        let vlmContainer = try await VLMModelFactory.shared.loadContainer(
+                            from: HubApiDownloader(),
+                            configuration: modelConfig,
+                            progressHandler: progressHandler
+                        )
+                        mlxClearCache()
+                        return (vlmContainer, true)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch is MLXGenerationGate.Cancelled {
+                        throw MLXGenerationGate.Cancelled()
+                    } catch {
+                        // A model whose config.json wasn't registered in
+                        // VLMModelFactory can still serve text through
+                        // LLMModelFactory rather than failing outright.
+                        Diagnostics.shared.warning(
+                            "assistant native VLM load fell back to text runtime · \(loadingModel.id) · \(error.localizedDescription)",
+                            category: "assistant"
+                        )
+                        mlxClearCache()
+                        if let cache = lowMemoryPolicy.cacheLimitBytes {
+                            MLX.Memory.cacheLimit = cache
+                        } else {
+                            MLX.Memory.cacheLimit = previousCacheLimit
+                        }
                     }
                 }
+                let textContainer = try await LLMModelFactory.shared.loadContainer(
+                    from: HubApiDownloader(),
+                    configuration: modelConfig,
+                    progressHandler: progressHandler
+                )
+                return (textContainer, false)
             }
             guard activeLoadID == loadID, activeModel.id == loadingModel.id else {
                 Diagnostics.shared.breadcrumb(
@@ -1278,6 +1449,18 @@ final class CodingAssistantService: ObservableObject {
             }
             activeLoadID = nil
             container = loadedContainer
+            containerSupportsVision = loadedWithVision
+            if loadedWithVision {
+                let resolvedDir = stagedDirectory
+                    ?? Self.preStagedDirectory(for: loadingModel)
+                    ?? LensInferenceLoop.stagedDirectory(for: loadingModel.repoID)
+                containerVLMCapabilities = VLMCapabilities.load(
+                    modelDirectory: resolvedDir ?? URL(fileURLWithPath: "/"),
+                    repoID: loadingModel.repoID
+                )
+            } else {
+                containerVLMCapabilities = nil
+            }
             state = .ready
             peakProbe = loadPeakProbe
             MemoryAdvisor.recordPeak(since: loadPeakProbe)
@@ -1918,7 +2101,9 @@ final class CodingAssistantService: ObservableObject {
         // image thumbnails only become `UserInput.Image`s on user turns when
         // a vision runtime actually consumed them.
         let useVisionChat = isVisionChatCapable
-            && trimmedMessages.contains { $0.role == .user && !$0.imageThumbnails.isEmpty }
+            && trimmedMessages.contains {
+                $0.role == .user && (!$0.imageThumbnails.isEmpty || $0.imageThumbnailData != nil)
+            }
 
         if let ggufModel, activeModel.runtime == .llamaCpp {
             let service = self
@@ -1946,11 +2131,34 @@ final class CodingAssistantService: ObservableObject {
             let nativeAudio = activeModel.supportsNativeAudio
             // Audio-only checkpoints have an audio projector without vision.
             // Never forward an attached thumbnail to a runtime that would
-            // reject it; Omni keeps image support through the same pipeline.
-            let nativeImage = nativeAudio && ggufModel.supportsVision
-                ? trimmedMessages.last(where: { $0.role == .user })?
-                    .imageThumbnails.first.flatMap { UIImage(data: $0.data) }
-                : nil
+            // reject it; Omni keeps image support through the same pipeline,
+            // and non-audio vision GGUFs route through `generateVisionChat`.
+            let nativeImage: UIImage? = {
+                guard nativeAudio && ggufModel.supportsVision,
+                      let lastUser = trimmedMessages.last(where: { $0.role == .user }) else {
+                    return nil
+                }
+                if let firstData = lastUser.imageThumbnails.first?.data {
+                    return UIImage(data: firstData)
+                }
+                return lastUser.imageThumbnailData.flatMap(UIImage.init(data:))
+            }()
+            let visionChatPayload: (prompt: String, images: [UIImage])? = {
+                guard !nativeAudio, useVisionChat, ggufModel.supportsVision else { return nil }
+                let marker = ggufModel.mediaMarker ?? "<__media__>"
+                let (markedMessages, images) = LlamaCppVLM.messagesWithMediaMarkers(
+                    trimmedMessages,
+                    marker: marker
+                )
+                guard !images.isEmpty else { return nil }
+                let formatted = ggufProfile.prompt(
+                    from: markedMessages,
+                    template: template,
+                    enableThinking: enableThinking,
+                    leaveLastAssistantOpen: resumeTruncatedReply
+                )
+                return (formatted, images)
+            }()
             let reuseGGUFContext = ggufProfile == .standard
             Diagnostics.shared.breadcrumb(
                 "GGUF generation start · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
@@ -2009,6 +2217,16 @@ final class CodingAssistantService: ObservableObject {
                                 maxTokens: ggufMaxTokens,
                                 sampler: ggufSampler, onToken: emitToken,
                                 onAudioChunk: onAudioChunk)
+                        }
+                        if let visionChatPayload {
+                            return try ggufModel.generateVisionChat(
+                                prompt: visionChatPayload.prompt,
+                                images: visionChatPayload.images,
+                                addSpecial: !visionChatPayload.prompt.hasPrefix("<|startoftext|>"),
+                                maxTokens: ggufMaxTokens,
+                                sampler: ggufSampler,
+                                onToken: emitToken
+                            )
                         }
                         if resumeFromCache {
                             return try ggufModel.continueText(
@@ -2108,6 +2326,68 @@ final class CodingAssistantService: ObservableObject {
             return
         }
 
+        let activeVisionCaps: VLMCapabilities? = useVisionChat
+            ? (self.container != nil ? containerVLMCapabilities : LensInferenceLoop.shared.capabilities)
+            : nil
+        let vlmExecutionProfile: MLXVLMExecutionProfile? = useVisionChat
+            ? MLXVLMExecutionProfile.resolve(
+                repoID: activeModel.repoID,
+                architecture: activeVisionCaps?.architecture
+            )
+            : nil
+        if useVisionChat {
+            let footprintBefore = MemoryAdvisor.physFootprint
+            let activationReserve = Int64(LensInferenceLoop.visionActivationReserveBytes(
+                repoID: activeModel.repoID
+            ))
+            let inferenceNeeded = footprintBefore + activationReserve + MemoryAdvisor.loadHeadroomReserve
+            let processCeiling = MemoryAdvisor.processMemoryCeiling
+            if footprintBefore > 0, processCeiling > 0, inferenceNeeded > processCeiling {
+                let message = String(
+                    format: "Image analysis with %@ would exceed this device's safe memory budget (~%.1f GB needed, ~%.1f GB budget).",
+                    activeModel.displayName,
+                    Double(inferenceNeeded) / 1_000_000_000,
+                    Double(processCeiling) / 1_000_000_000
+                )
+                Diagnostics.shared.warning(
+                    "assistant vision inference refused · \(activeModel.repoID) · footprint=\(footprintBefore.formattedBytes) · activation=\(activationReserve.formattedBytes) · ceiling=\(processCeiling.formattedBytes)",
+                    category: "assistant"
+                )
+                state = .ready
+                onError?(message)
+                onComplete(0)
+                return
+            }
+        }
+        let effectiveParams: GenerateParameters = {
+            guard let vlmProfile = vlmExecutionProfile else { return params }
+            let mergedKVSize: Int? = {
+                switch (executionProfile.maxKVSize, vlmProfile.maxKVSize) {
+                case (let a?, let b?): return min(a, b)
+                case (let a?, nil):    return a
+                case (nil, let b?):    return b
+                case (nil, nil):       return nil
+                }
+            }()
+            let mergedKVBits: Int = vlmProfile.kvBits.map { min(executionProfile.kvBits, $0) }
+                ?? executionProfile.kvBits
+            let mergedMaxTokens = min(safeMaxTokens, vlmProfile.maxOutputTokens ?? .max)
+            return GenerateParameters(
+                maxTokens: mergedMaxTokens,
+                maxKVSize: mergedKVSize,
+                kvBits: mergedKVBits,
+                temperature: Float(temp),
+                topP: Float(topP),
+                topK: topK,
+                minP: Float(minP),
+                repetitionPenalty: Float(repPenalty),
+                presencePenalty: Float(presPenalty),
+                frequencyPenalty: Float(freqPenalty),
+                prefillStepSize: min(executionProfile.prefillStepSize, vlmProfile.prefillStepSize),
+                seed: seed
+            )
+        }()
+
         generateTask = Task { [self] in
             // Watch for iOS memory warnings — bail out gracefully instead of
             // getting Jetsam-killed silently.
@@ -2182,14 +2462,17 @@ final class CodingAssistantService: ObservableObject {
                 // Funnel through MLXGenerationGate to serialize against
                 // FastVLM / MLXVision — concurrent submits to Metal's
                 // command queue cause the C++ check_error abort.
-                try await MLXGenerationGate.shared.run { [container] in
+                try await MLXGenerationGate.shared.run { [container, activeVisionCaps, vlmExecutionProfile, effectiveParams] in
                     let previousMemoryLimit = MLX.Memory.memoryLimit
                     let previousCacheLimit = MLX.Memory.cacheLimit
                     if let limit = lowMemoryPolicy.memoryLimitBytes {
                         MLX.Memory.memoryLimit = limit
                     }
-                    MLX.Memory.cacheLimit = lowMemoryPolicy.cacheLimitBytes
+                    let baseCacheLimit = lowMemoryPolicy.cacheLimitBytes
                         ?? executionProfile.cacheLimitBytes
+                    MLX.Memory.cacheLimit = vlmExecutionProfile.map {
+                        min(baseCacheLimit, $0.cacheLimitBytes)
+                    } ?? baseCacheLimit
                     defer {
                         MLX.Memory.memoryLimit = previousMemoryLimit
                         MLX.Memory.cacheLimit = previousCacheLimit
@@ -2214,14 +2497,11 @@ final class CodingAssistantService: ObservableObject {
                             // the non-Sendable [Chat.Message] never crosses the
                             // @Sendable boundary. When `useVisionChat`, attach
                             // each user turn's `imageThumbnails` as MLXVLM
-                            // `.ciImage` inputs so the dual-role vision container
-                            // actually sees the pixels. Images ride ONLY user
-                            // turns — Qwen-VL's chat template emits the
-                            // `<|image_pad|>` placeholder for user content, and
-                            // an image embedded in an assistant turn leaves the
-                            // processor with a frame and no matching placeholder
-                            // ("Number of placeholder tokens does not match
-                            // number of frames").
+                            // `.ciImage` inputs so the vision container actually
+                            // sees the pixels. Images ride ONLY user turns —
+                            // Qwen-VL's chat template emits `<|image_pad|>` for
+                            // user content, and an image in an assistant turn
+                            // causes a placeholder-count mismatch.
                             let chatMessages: [Chat.Message] = trimmedMessages.compactMap { msg -> Chat.Message? in
                                 switch msg.role {
                                 case .system:    return .system(msg.contentForModel)
@@ -2229,25 +2509,33 @@ final class CodingAssistantService: ObservableObject {
                                 case .tool:      return .user("Tool result:\n\(msg.contentForModel)")
                                 case .user:
                                     guard useVisionChat else { return .user(msg.contentForModel) }
-                                    let imgs: [UserInput.Image] = msg.imageThumbnails.compactMap { att -> UserInput.Image? in
-                                        guard let ui = UIImage(data: att.data),
-                                              let ci = Self.ciImage(from: ui) else { return nil }
+                                    let imageDatas = !msg.imageThumbnails.isEmpty
+                                        ? msg.imageThumbnails.map(\.data)
+                                        : (msg.imageThumbnailData.map { [$0] } ?? [])
+                                    let imgs: [UserInput.Image] = imageDatas.compactMap { data -> UserInput.Image? in
+                                        guard let ui = UIImage(data: data),
+                                              let ci = Self.ciImage(from: ui, capabilities: activeVisionCaps) else { return nil }
                                         return .ciImage(ci)
                                     }
                                     return .user(msg.contentForModel, images: imgs)
                                 }
                             }
-                            userInput = UserInput(chat: chatMessages)
+                            var built = UserInput(chat: chatMessages)
+                            if useVisionChat {
+                                let hintSide = activeVisionCaps.map(LensInferenceLoop.resizeHintSide(for:)) ?? 448
+                                built.processing.resize = .init(width: hintSide, height: hintSide)
+                            }
+                            userInput = built
                         }
                         let lmInput = try await context.processor.prepare(input: userInput)
-                        let cache = try context.model.newCache(parameters: params)
+                        let cache = try context.model.newCache(parameters: effectiveParams)
 
                         var tokenIndex = 0
                         var emittedChunks: Int64 = 0
                         for await generation in try MLXLMCommon.generate(
                             input: lmInput,
                             cache: cache,
-                            parameters: params,
+                            parameters: effectiveParams,
                             context: context
                         ) {
                             if Task.isCancelled { break }
@@ -2911,16 +3199,73 @@ final class CodingAssistantService: ObservableObject {
 
     // MARK: - Vision input helper
 
-    /// Safely convert a `UIImage` into a `CIImage` for MLX-VLM image input.
-    /// Returns `nil` (rather than force-unwrapping) for images backed by
-    /// neither a `CGImage` nor a `CIImage` — e.g. some symbol/vector or
-    /// filtered sources that would otherwise crash the vision processor.
-    /// Mirrors the helper in TokenAI's `MLXEngine` so a degenerate
-    /// thumbnail is skipped instead of poisoning the chat-array build.
-    nonisolated static func ciImage(from image: UIImage) -> CIImage? {
+    /// Safely convert a `UIImage` into a `CIImage` for MLX-VLM image input,
+    /// applying architecture-aware still sizing when `capabilities` is
+    /// available so large images don't overflow patch/tile budgets.
+    nonisolated static func ciImage(
+        from image: UIImage,
+        capabilities: VLMCapabilities? = nil
+    ) -> CIImage? {
+        if let cg = image.cgImage {
+            let sized = capabilities != nil
+                ? LensInferenceLoop.sizedForStill(cg, capabilities: capabilities)
+                : cg
+            return CIImage(cgImage: sized)
+        }
         if let ci = image.ciImage { return ci }
-        if let cg = image.cgImage { return CIImage(cgImage: cg) }
         return nil
+    }
+
+    /// Describes an image using the currently resident vision-capable
+    /// assistant runtime (MLX VLM or GGUF+mmproj) without unloading it or
+    /// touching SmolVLM2. Returns `nil` when the resident assistant is not
+    /// ready or does not support vision.
+    func describeImageWithResidentRuntime(
+        image: UIImage,
+        prompt: String,
+        maxTokens: Int = 256,
+        maxCharacters: Int = 800
+    ) async -> String? {
+        guard isVisionChatCapable, case .ready = state else { return nil }
+        guard let jpeg = image.jpegData(compressionQuality: 0.85) else { return nil }
+
+        let message = ChatMessage(
+            role: .user,
+            content: prompt,
+            imageThumbnailData: jpeg,
+            imageThumbnails: [ChatMessage.ImageAttachment(data: jpeg, caption: nil)]
+        )
+        let output = OSAllocatedUnfairLock(initialState: "")
+        let text: String = await withCheckedContinuation { continuation in
+            let finished = OSAllocatedUnfairLock(initialState: false)
+            let resumeOnce: @Sendable (String) -> Void = { value in
+                let shouldResume = finished.withLock { done -> Bool in
+                    guard !done else { return false }
+                    done = true
+                    return true
+                }
+                if shouldResume { continuation.resume(returning: value) }
+            }
+            generate(
+                messages: [message],
+                maxTokensOverride: maxTokens,
+                forceNoThinking: true,
+                onToken: { chunk in
+                    output.withLock { acc in
+                        let remaining = max(0, maxCharacters - acc.count)
+                        if remaining > 0 { acc += String(chunk.prefix(remaining)) }
+                    }
+                },
+                onComplete: { _ in
+                    resumeOnce(output.withLock { $0 })
+                },
+                onError: { _ in
+                    resumeOnce(output.withLock { $0 })
+                }
+            )
+        }
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
     }
 
     /// Pre-warms the static Turn-1 system prompt in the background once a
@@ -2929,13 +3274,16 @@ final class CodingAssistantService: ObservableObject {
     private func scheduleGGUFSystemPromptPrewarm(for model: LlamaCppVLM, template: ChatTemplate) {
         ggufPrewarmTask?.cancel()
         ggufPrewarmTask = nil
+        func skipped(_ reason: String) {
+            Diagnostics.shared.breadcrumb("GGUF prewarm skipped · \(reason)", category: "assistant")
+        }
         #if os(iOS) && !targetEnvironment(macCatalyst)
-        guard UIApplication.shared.applicationState == .active else { return }
+        guard UIApplication.shared.applicationState == .active else { return skipped("app not active") }
         #endif
-        guard LensInferenceLoop.shared.activeRepoID == nil else { return }
-        guard DeviceSafetyMonitor.shared.stopReason == nil else { return }
+        guard LensInferenceLoop.shared.activeRepoID == nil else { return skipped("Lens model resident") }
+        guard DeviceSafetyMonitor.shared.stopReason == nil else { return skipped("device safety stop") }
         let thermal = ProcessInfo.processInfo.thermalState
-        guard thermal == .nominal || thermal == .fair else { return }
+        guard thermal == .nominal || thermal == .fair else { return skipped("thermal \(thermal.rawValue)") }
         let persona = PersonaStore.shared.active
         var prompt = persona.systemPrompt
         prompt += "\n\n" + Self.groundingPrompt
@@ -2949,6 +3297,7 @@ final class CodingAssistantService: ObservableObject {
             ChatMessage(role: .system, content: prompt)
         ])
         let prefix = template.formatSystemPrefix(messages: systemMessages, enableThinking: thinkingEnabled()) ?? ""
+        if prefix.isEmpty { skipped("template has no system prefix") }
         ggufPrewarmTask = Task.detached(priority: .utility) {
             model.prewarmPrefix(prefix)
         }
@@ -3111,6 +3460,8 @@ final class CodingAssistantService: ObservableObject {
         // command buffers and llama.cpp's native decode context.
         ggufModel = nil
         container = nil
+        containerSupportsVision = false
+        containerVLMCapabilities = nil
         await MLXGenerationGate.shared.clearCacheWhenIdle()
         autoreleasepool { }
 
@@ -3334,5 +3685,142 @@ final class CodingAssistantService: ObservableObject {
         LoRAAdapterStore.shared.activeAdapterID = nil
         LoRAAdapterStore.shared.activeAdapterIDs = []
         ToastCenter.shared.info("LoRA removed")
+    }
+}
+
+// MARK: - VisionRoutingPolicy live inventory
+
+extension VisionRoutingPolicy {
+    /// Builds the live list of runnable on-device vision candidates from the
+    /// user's Lens selection, installed catalog VLMs, discovered GGUF+mmproj
+    /// folders, and (as last-resort fallback) bundled SmolVLM2.
+    @MainActor
+    static func installedCandidates(
+        includeFastVLMDefault: Bool
+    ) -> [VisionCandidate] {
+        let catalog = ModelDownloadCenter.shared.models
+        let storedSelection = AppSettings.shared.cameraVisualModelID
+        let selectionID = LocalModelRegistry.storedVisionSelectionID(storedSelection)
+        let bundledID = BundledVLMInstaller.bundledRepoID
+        var candidates: [VisionCandidate] = []
+
+        func makeCandidate(
+            repoID: String,
+            runtime: ModelRuntime
+        ) -> VisionCandidate? {
+            guard !repoID.isEmpty, ConsumerModelPolicy.allows(repoID: repoID) else {
+                return nil
+            }
+            let isBundled = repoID.caseInsensitiveCompare(bundledID) == .orderedSame
+            let isSelected = !LocalModelRegistry.isDefaultVisionSelection(selectionID)
+                && repoID.caseInsensitiveCompare(selectionID) == .orderedSame
+
+            let requiredBytes: UInt64
+            let isCompatible: Bool
+            switch runtime {
+            case .llamaCpp:
+                let estimated = LlamaCppVLMService.estimatedWeightBytes(repoID: repoID)
+                let peak = UInt64(Double(estimated) * MemoryAdvisor.loadSpikeMultiplier)
+                requiredBytes = peak + UInt64(MemoryAdvisor.loadHeadroomReserve)
+                isCompatible = true
+            case .mlx:
+                let staged = LensInferenceLoop.stagedDirectory(for: repoID)
+                requiredBytes = LensInferenceLoop.requiredVisionLoadBytes(
+                    repoID: repoID,
+                    stagedDirectory: staged
+                )
+                let caps = VLMCapabilities.load(
+                    modelDirectory: staged ?? URL(fileURLWithPath: "/"),
+                    repoID: repoID
+                )
+                isCompatible = caps.isLensPipelineCompatible
+            case .coreAI:
+                return nil
+            }
+            return VisionCandidate(
+                repoID: repoID,
+                runtime: runtime,
+                requiredBytes: requiredBytes,
+                isBundledFallback: isBundled,
+                isSelectedLensModel: isSelected,
+                isFastVLMDefault: false,
+                isMLXVLMCompatible: isCompatible
+            )
+        }
+
+        // 1. User's stored Lens selection (if installed and runnable).
+        if !LocalModelRegistry.isDefaultVisionSelection(selectionID) {
+            let descriptor = LocalModelRegistry.visualDescriptor(
+                forStoredSelectionID: storedSelection,
+                catalog: catalog
+            )
+            let runtime = LocalModelRegistry.visionRuntime(
+                forStoredSelectionID: storedSelection,
+                catalog: catalog
+            )
+            let isInstalled: Bool = {
+                switch runtime {
+                case .llamaCpp:
+                    return LlamaCppVLMService.stagedDirectory(for: descriptor.repoID) != nil
+                case .mlx:
+                    if let model = catalog.first(where: {
+                        $0.id.caseInsensitiveCompare(descriptor.repoID) == .orderedSame
+                            || $0.sourceRepoID.caseInsensitiveCompare(descriptor.repoID) == .orderedSame
+                    }) {
+                        return VisualModelInstallStatus.runStatus(for: model).isReady
+                    }
+                    return LensInferenceLoop.stagedDirectory(for: descriptor.repoID) != nil
+                case .coreAI:
+                    return false
+                }
+            }()
+            if isInstalled, let candidate = makeCandidate(repoID: descriptor.repoID, runtime: runtime) {
+                candidates.append(candidate)
+            }
+        }
+
+        // 2. Installed catalog VLMs (Qwen3-VL, LFM3-VL, LFM3-Omni, Gemma 3, etc.).
+        for model in catalog where model.supportsCategory(.vlm) && !model.isRequired {
+            guard VisualModelInstallStatus.runStatus(for: model).isReady else { continue }
+            let runtime: ModelRuntime
+            switch VisualModelInstallStatus.backend(for: model) {
+            case .gguf:    runtime = .llamaCpp
+            case .mlx:     runtime = .mlx
+            case .fastVLM: continue
+            }
+            if let candidate = makeCandidate(repoID: model.sourceRepoID, runtime: runtime) {
+                candidates.append(candidate)
+            }
+        }
+
+        // 3. Imported/copied GGUF+mmproj pairs discovered directly on disk.
+        for discovered in LlamaCppVLMService.discoveredGGUFVLMDirectories() {
+            guard !LocalModelRegistry.isAudioOnlyGGUF(repoID: discovered.repoID) else { continue }
+            if let candidate = makeCandidate(repoID: discovered.repoID, runtime: .llamaCpp) {
+                candidates.append(candidate)
+            }
+        }
+
+        // 4. Bundled SmolVLM2 (last-resort VLM fallback).
+        if BundledVLMInstaller.isInstalled
+            || LlamaCppVLMService.stagedDirectory(for: bundledID) != nil,
+           let candidate = makeCandidate(repoID: bundledID, runtime: .llamaCpp) {
+            candidates.append(candidate)
+        }
+
+        // 5. Built-in FastVLM default (when opted in and requested).
+        if includeFastVLMDefault && AppSettings.shared.fastVLMEnabled {
+            candidates.append(VisionCandidate(
+                repoID: LocalModelRegistry.defaultVisionSelectionID,
+                runtime: .mlx,
+                requiredBytes: 0,
+                isBundledFallback: false,
+                isSelectedLensModel: LocalModelRegistry.isDefaultVisionSelection(selectionID),
+                isFastVLMDefault: true,
+                isMLXVLMCompatible: true
+            ))
+        }
+
+        return candidates
     }
 }

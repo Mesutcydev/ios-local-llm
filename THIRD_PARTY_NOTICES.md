@@ -30,7 +30,7 @@ dependencies are included in this design adaptation.
 
 | Component | Upstream | License |
 | --- | --- | --- |
-| llama.cpp b13032 (`845648f8a0a74c018feeb2209df046b16cb7522a`) | <https://github.com/ggml-org/llama.cpp> | MIT |
+| llama.cpp `075e6c75d` (`075e6c75d97b12089026c8cfa78256ae3ba183da`) | <https://github.com/ggml-org/llama.cpp> | MIT |
 | whisper.cpp | <https://github.com/ggerganov/whisper.cpp> | MIT |
 
 Each submodule retains its upstream notices and license.
@@ -69,6 +69,20 @@ The silver eye app icon and matching in-app logo were supplied by the project
 maintainer on 5 September 2026 for use as the app's branding. The checked-in
 images are resized copies of that supplied artwork, not assets obtained from
 a third-party catalog.
+
+## Model family brand icons
+
+| Component | Location | License |
+| --- | --- | --- |
+| LobeHub AI/LLM brand SVG icons (`@lobehub/icons-static-svg` v1.70.0 `qwen-color`, v1.107.0 other families) | `IOSLocalLLM/Assets.xcassets/ModelLogos/` | [MIT](LICENSES/Lobe-Icons-MIT.txt) |
+
+The SVG icon files in `IOSLocalLLM/Assets.xcassets/ModelLogos/` are sourced
+from [lobehub/lobe-icons](https://github.com/lobehub/lobe-icons) under the MIT
+License (`LICENSES/Lobe-Icons-MIT.txt`) and normalized to explicit 24×24 SVG
+dimensions for Xcode asset compilation. They are used solely for nominative
+identification of the corresponding model families inside the app; the
+respective organizations retain all trademark rights and do not endorse or
+sponsor iOS Local LLM.
 
 ## Models and generated artifacts not included
 
@@ -123,7 +137,24 @@ licenses of every model and binary they add.
   Git.
 - Runtime: native Qwen 4 (`qwen4exp`, `qwen4` pre-tokenizer, lazy PLE, and
   `qwen3vl_merger` vision projector) support ships directly in the pinned
-  `ThirdParty/llama.cpp` submodule (`b13032`).
+  `ThirdParty/llama.cpp` submodule (`075e6c75d`).
+
+### Pack of Pups (optional GGUF download)
+
+- Preset (`pack-of-pups-q2k-gguf`, high-memory iPhone/iPad & Mac): self-hosted
+  at [Hugme06/Pack-of-Pups-GGUF](https://huggingface.co/Hugme06/Pack-of-Pups-GGUF),
+  revision `364d0f8aa8e71092dfddc8c2fe13369fb9beda31`. Selects four shards
+  (`Pack-of-Pups-Q2_K-00001-of-00004.gguf` through `00004-of-00004.gguf`) and
+  `LICENSE`, 18,641,671,064 bytes total, at that revision.
+- Source: [LoyalAI/Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups)
+  @ `0fd0bfd5`, a ternary fine-tune of
+  [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), via the
+  container repack
+  [DogukanUrker/Pack-of-Pups-PTQ1_S-GGUF](https://huggingface.co/DogukanUrker/Pack-of-Pups-PTQ1_S-GGUF)
+  @ `e74a73f3`. The routed experts were un-rotated and re-quantized to Q2_K;
+  all other tensors are unchanged.
+- License: [Apache-2.0](LICENSES/Apache-2.0.txt) (Loyal's `LICENSE` ships in
+  the download). Model weights remain outside Git.
 
 ### MiniCPM5-15B-A2.5B (optional GGUF download)
 
@@ -136,7 +167,7 @@ licenses of every model and binary they add.
   Git.
 - Runtime: native MiniCPM5 MoE (`minicpm5_moe`, `minicpm5` pre-tokenizer)
   support ships directly in the pinned `ThirdParty/llama.cpp` submodule
-  (`b13032`).
+  (`075e6c75d`).
 
 ### Official KittenTTS 0.8 variants
 
@@ -229,9 +260,15 @@ The generator rejects package checkouts that do not match `Package.resolved`.
 It does not certify licenses of arbitrary user-downloaded models.
 
 ONNX Runtime 1.23.0 is resolved from the official `onnxruntime-objc` and
-`onnxruntime-c` CocoaPods (Microsoft, MIT). The runtime environment disables
-optional POSIX telemetry before initialization with `ORT_DISABLE_TELEMETRY=1`.
-The upstream license from the resolved pod is preserved in
+`onnxruntime-c` CocoaPods (Microsoft, MIT), consumed as vendored pods under
+`vendor/onnxruntime-1.23.0/` and staged by `scripts/fetch_onnxruntime_pods.sh`.
+The archive downloads come from a community mirror
+(`BasedHardware/omi` release `mobile-build-deps-onnx-1.23.0`) pinned by SHA-256
+because the upstream `download.onnxruntime.ai` host currently serves a
+mismatched TLS certificate and 404s for every pod archive. The runtime
+environment disables optional POSIX telemetry before initialization with
+`ORT_DISABLE_TELEMETRY=1`. The upstream license from the resolved pod is
+preserved in
 [`LICENSES/ONNX-Runtime-MIT.txt`](LICENSES/ONNX-Runtime-MIT.txt).
 
 ### Core AI text runtime (Apple coreai-models)

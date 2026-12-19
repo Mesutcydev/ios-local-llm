@@ -734,56 +734,14 @@ enum ToolRunner {
 
     // MARK: - Image description
 
-    /// Describes the recent image using an already loaded, selected vision model.
+    /// Describes the recent image. Prefers the resident vision-capable
+    /// assistant directly (avoiding an unnecessary unload or SmolVLM handoff),
+    /// otherwise selects the best fitting installed on-device VLM via
+    /// `VisionRoutingPolicy`.
     @MainActor
     private static func runDescribeImage(args: [String: Any]) async -> String {
         guard let image = ToolBridge.shared.lastImage else {
             return "Error: no recent image. Ask the user to attach one or open the camera tab."
-        }
-        var selection = LocalModelRegistry.storedVisionSelectionID(AppSettings.shared.cameraVisualModelID)
-        if LocalModelRegistry.isDefaultVisionSelection(selection)
-            || !ConsumerModelPolicy.allows(repoID: selection) {
-            // The seller default is Apple Vision OCR, which cannot describe
-            // scenes. If the user has any installed VLM, use it so this tool
-            // still produces a real description instead of failing.
-            if let fallback = ModelDownloadCenter.shared.models.first(where: {
-                $0.supportsCategory(.vlm)
-                    && !$0.isRequired
-                    && VisualModelInstallStatus.runStatus(for: $0).isReady
-            }) {
-                selection = fallback.sourceRepoID
-            } else if let imported = LlamaCppVLMService.discoveredGGUFVLMDirectories().first {
-                selection = imported.repoID
-            } else {
-                return "Error: choose and download a vision model in Models → Lens first. Built-in OCR recognizes text only."
-            }
-        }
-        let descriptor = LocalModelRegistry.visualDescriptor(forStoredSelectionID: selection,
-                                                             catalog: ModelDownloadCenter.shared.models)
-        let isGGUF = descriptor.runtime == .llamaCpp
-            || LlamaCppVLMService.discoveredGGUFVLMDirectories().contains { $0.repoID == selection }
-        if isGGUF {
-            let service = LlamaCppVLMService.shared
-            let isReady: Bool
-            if case .ready = service.state { isReady = true } else { isReady = false }
-            if service.activeRepoID != selection || !isReady {
-                await service.switchTo(repoID: selection)
-            }
-            guard LlamaCppVLMService.shared.activeRepoID == selection,
-                  case .ready = LlamaCppVLMService.shared.state else {
-                return "Error: could not load the selected vision model. Check Models → Lens and try again."
-            }
-        } else {
-            let service = MLXVisionService.shared
-            let isReady: Bool
-            if case .ready = service.state { isReady = true } else { isReady = false }
-            if service.activeRepoID != selection || !isReady {
-                await service.switchTo(repoID: selection)
-            }
-            guard MLXVisionService.shared.activeRepoID == selection,
-                  case .ready = MLXVisionService.shared.state else {
-                return "Error: could not load the selected vision model. Check Models → Lens and try again."
-            }
         }
         let requested = (args["prompt"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -796,23 +754,84 @@ enum ToolRunner {
             }
             return requested
         }()
-        let output = OSAllocatedUnfairLock(initialState: "")
-        let description: String = await withCheckedContinuation { continuation in
-            let token: @Sendable (String) -> Void = { chunk in
-                output.withLock { text in text += String(chunk.prefix(max(0, 800 - text.count))) }
-            }
-            let complete: @Sendable (Double) -> Void = { _ in
-                continuation.resume(returning: output.withLock { $0 })
-            }
+
+        // 1. If the active assistant is already vision-capable, describe the
+        //    image directly with its resident runtime — zero unload, zero SmolVLM.
+        let assistant = CodingAssistantService.shared
+        if assistant.isVisionChatCapable,
+           let nativeDescription = await assistant.describeImageWithResidentRuntime(
+                image: image,
+                prompt: prompt,
+                maxTokens: 256,
+                maxCharacters: 800
+           ) {
+            return nativeDescription
+        }
+
+        // 2. Otherwise unload a resident local text-only assistant first so
+        //    live memory reflects the real headroom for the vision model.
+        let excludedRepoID = assistant.activeExecutionLocation == .localDownloaded
+            && assistant.activeModelSupportsVision
+            ? assistant.activeModel.repoID
+            : nil
+        if assistant.activeExecutionLocation == .localDownloaded
+            && assistant.isSelectedLocalModelResident {
+            await assistant.unloadAndWaitForCleanup()
+        }
+
+        let availableBytes = UInt64(max(0, MemoryAdvisor.availableMemoryForModel))
+        let candidates = VisionRoutingPolicy.orderedGroundingCandidates(
+            candidates: VisionRoutingPolicy.installedCandidates(includeFastVLMDefault: false),
+            availableBytes: availableBytes,
+            excludedRepoID: excludedRepoID
+        )
+        guard !candidates.isEmpty else {
+            return "Error: choose and download a vision model in Models → Lens first. Built-in OCR recognizes text only."
+        }
+
+        for candidate in candidates {
+            let isGGUF = candidate.runtime == .llamaCpp
             if isGGUF {
-                LlamaCppVLMService.shared.describe(image: image, prompt: prompt, maxTokens: 256,
-                                                   onToken: token, onComplete: complete)
+                let service = LlamaCppVLMService.shared
+                let isReady: Bool
+                if case .ready = service.state { isReady = true } else { isReady = false }
+                if service.activeRepoID != candidate.repoID || !isReady {
+                    await service.switchTo(repoID: candidate.repoID)
+                }
+                guard service.activeRepoID == candidate.repoID,
+                      case .ready = service.state else { continue }
             } else {
-                MLXVisionService.shared.describe(image: image, prompt: prompt, maxTokens: 256,
-                                                onToken: token, onComplete: complete)
+                let service = MLXVisionService.shared
+                let isReady: Bool
+                if case .ready = service.state { isReady = true } else { isReady = false }
+                if service.activeRepoID != candidate.repoID || !isReady {
+                    await service.switchTo(repoID: candidate.repoID)
+                }
+                guard service.activeRepoID == candidate.repoID,
+                      case .ready = service.state else { continue }
+            }
+
+            let output = OSAllocatedUnfairLock(initialState: "")
+            let description: String = await withCheckedContinuation { continuation in
+                let token: @Sendable (String) -> Void = { chunk in
+                    output.withLock { text in text += String(chunk.prefix(max(0, 800 - text.count))) }
+                }
+                let complete: @Sendable (Double) -> Void = { _ in
+                    continuation.resume(returning: output.withLock { $0 })
+                }
+                if isGGUF {
+                    LlamaCppVLMService.shared.describe(image: image, prompt: prompt, maxTokens: 256,
+                                                       onToken: token, onComplete: complete)
+                } else {
+                    MLXVisionService.shared.describe(image: image, prompt: prompt, maxTokens: 256,
+                                                    onToken: token, onComplete: complete)
+                }
+            }
+            if !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return description
             }
         }
-        return description.isEmpty ? "No description produced." : description
+        return "Error: could not load a compatible vision model. Check Models → Lens and try again."
     }
 
 }

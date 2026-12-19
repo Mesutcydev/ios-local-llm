@@ -112,6 +112,7 @@ if [[ "$framework_name" == llama ]]; then
     "${build_dir}/ggml/src/ggml-blas/libggml-blas.a"
     "${build_dir}/tools/mtmd/libmtmd.a"
     "${build_dir}/vendor/hash/libvendor-hash.a"
+    "${build_dir}/vendor/wuffs/libvendor-wuffs.a"
   )
 else
   header_sources=(

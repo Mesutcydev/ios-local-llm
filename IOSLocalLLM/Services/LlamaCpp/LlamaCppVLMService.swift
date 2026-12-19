@@ -201,6 +201,7 @@ final class LlamaCppVLMService: ObservableObject {
             docs.appendingPathComponent("HFModels").appendingPathComponent(tail),
             docs.appendingPathComponent("GGUFModels").appendingPathComponent(flattened),
             docs.appendingPathComponent("GGUFModels").appendingPathComponent(tail),
+            docs.appendingPathComponent("LLMModels").appendingPathComponent(flattened),
             docs.appendingPathComponent("LLMModels").appendingPathComponent(tail),
         ]
         for dir in candidates {

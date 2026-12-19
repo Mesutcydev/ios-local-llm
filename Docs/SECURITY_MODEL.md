@@ -36,10 +36,12 @@ hostile.
 
 ## Known limitations
 
-- The Local API uses bearer-authenticated HTTP and is intended only for a
-  trusted local network. The bearer token protects authorization but does not
-  encrypt LAN traffic. Do not expose the port to the public internet, and use
-  a trusted tunnel when transport confidentiality is required.
+- The Local API uses bearer-authenticated HTTPS by default and is intended
+  only for a trusted local network. **Allow plain HTTP** in the server's
+  settings opts into unencrypted HTTP for clients that cannot verify the
+  certificate pin; the bearer token then protects authorization only and does
+  not encrypt LAN traffic. Do not expose the port to the public internet, and
+  use a trusted tunnel when transport confidentiality is required.
 - Third-party model and search endpoints observe normal network metadata and
   receive user-requested queries or downloads as documented.
 - AI output is untrusted data. Generated code and tool arguments require human

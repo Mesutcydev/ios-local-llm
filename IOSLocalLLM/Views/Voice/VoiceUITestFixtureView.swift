@@ -188,7 +188,9 @@ private struct ComposerUITestFixtureView: View {
             AssistantComposer(
                 text: $text, isFocused: $focused, canSend: !text.isEmpty,
                 isGenerating: generating, hasCustomSampling: true,
-                modelName: "Qwen3-Long-Model-Name-For-Accessible-Layouts", hasAttachments: false,
+                modelName: "Qwen3-Long-Model-Name-For-Accessible-Layouts",
+                modelVendor: .qwen,
+                hasAttachments: false,
                 onModel: {}, onVoice: {}, onAdd: {}, onPhoto: {}, onFile: {}, onSampling: {},
                 onSend: { text = "" }, onStop: { generating = false }
             )

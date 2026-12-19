@@ -1386,6 +1386,13 @@ actor LocalAPIServer {
         onEvent = handler
     }
 
+    /// Transport for the LAN listener. TLS is the default; plaintext HTTP is an
+    /// explicit user opt-in for clients that cannot verify the certificate pin.
+    enum Transport {
+        case tls(SecIdentity)
+        case plaintext
+    }
+
     static func encryptedParameters(identity: SecIdentity) throws -> NWParameters {
         let tls = NWProtocolTLS.Options()
         guard let securityIdentity = sec_identity_create(identity) else {
@@ -1397,9 +1404,22 @@ actor LocalAPIServer {
         return NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
     }
 
-    func start(port: UInt16, identity: SecIdentity) throws {
+    /// Fresh TCP-only parameters so opting into plain HTTP never shares the
+    /// TLS parameters (bearer authentication still runs on every request).
+    static func plaintextParameters() -> NWParameters {
+        NWParameters(tls: nil, tcp: NWProtocolTCP.Options())
+    }
+
+    static func parameters(for transport: Transport) throws -> NWParameters {
+        switch transport {
+        case .tls(let identity): return try encryptedParameters(identity: identity)
+        case .plaintext: return plaintextParameters()
+        }
+    }
+
+    func start(port: UInt16, transport: Transport) throws {
         guard listener == nil else { return }
-        let params = try Self.encryptedParameters(identity: identity)
+        let params = try Self.parameters(for: transport)
         params.allowLocalEndpointReuse = true
         // Opt-in: AWDL advertisement reaches nearby devices that are not
         // on the user's network. The API is designed for the trusted LAN.
@@ -1418,6 +1438,10 @@ actor LocalAPIServer {
         listener = newListener
         listenerID = newListenerID
         newListener.start(queue: .global(qos: .userInitiated))
+    }
+
+    func start(port: UInt16, identity: SecIdentity) throws {
+        try start(port: port, transport: .tls(identity))
     }
 
     func stop() {
@@ -2994,8 +3018,12 @@ final class LocalAPIManager: ObservableObject {
         pathMonitor.start(queue: pathQueue)
     }
 
-    /// Prepare copyable TLS details without opening a network listener.
+    /// Prepare copyable connection details without opening a network listener.
     func prepareClientSetup() throws {
+        if AppSettings.shared.localAPIAllowPlaintext {
+            publicKeyPin = ""
+            return
+        }
         try BridgeIdentity.shared.generateIfNeeded()
         guard !BridgeIdentity.shared.publicKeyPin.isEmpty else {
             throw LocalAPIProtocolError.malformed("TLS identity is unavailable")
@@ -3024,14 +3052,22 @@ final class LocalAPIManager: ObservableObject {
             }
         }
         do {
-            try BridgeIdentity.shared.generateIfNeeded()
-            guard let identity = BridgeIdentity.shared.identity,
-                  !BridgeIdentity.shared.publicKeyPin.isEmpty else {
-                throw LocalAPIProtocolError.malformed("TLS identity is unavailable")
+            let transport: LocalAPIServer.Transport
+            if AppSettings.shared.localAPIAllowPlaintext {
+                // Opt-in plaintext HTTP: no TLS identity or pin is involved.
+                publicKeyPin = ""
+                transport = .plaintext
+            } else {
+                try BridgeIdentity.shared.generateIfNeeded()
+                guard let identity = BridgeIdentity.shared.identity,
+                      !BridgeIdentity.shared.publicKeyPin.isEmpty else {
+                    throw LocalAPIProtocolError.malformed("TLS identity is unavailable")
+                }
+                publicKeyPin = BridgeIdentity.shared.publicKeyPin
+                transport = .tls(identity)
             }
-            publicKeyPin = BridgeIdentity.shared.publicKeyPin
             apiKey = LocalAPIKeyStore.key()
-            try await server.start(port: port, identity: identity)
+            try await server.start(port: port, transport: transport)
         } catch {
             state = .failed(error.localizedDescription)
             updateIdleTimer(running: false)

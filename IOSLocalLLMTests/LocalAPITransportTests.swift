@@ -95,4 +95,34 @@ final class LocalAPITransportTests: XCTestCase {
             throw error
         }
     }
+
+    @MainActor
+    func testPlaintextTransportServesHTTPWithBearerEvenWithoutTLS() async throws {
+        let server = LocalAPIServer()
+        let ready = expectation(description: "plaintext listener ready")
+        await server.setEventHandler { event in
+            if case .ready = event { ready.fulfill() }
+        }
+        let port = UInt16.random(in: 49_152...60_000)
+        try await server.start(port: port, transport: .plaintext)
+        await fulfillment(of: [ready], timeout: 5)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 3
+        configuration.timeoutIntervalForResource = 5
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        do {
+            let url = URL(string: "http://127.0.0.1:\(port)/v1/models")!
+            let (_, unauthorized) = try await session.data(from: url)
+            XCTAssertEqual((unauthorized as? HTTPURLResponse)?.statusCode, 401)
+            var request = URLRequest(url: url)
+            request.setValue("Bearer " + LocalAPIKeyStore.key(), forHTTPHeaderField: "Authorization")
+            let (_, authorized) = try await session.data(for: request)
+            XCTAssertEqual((authorized as? HTTPURLResponse)?.statusCode, 200)
+            await server.stop()
+        } catch {
+            await server.stop()
+            throw error
+        }
+    }
 }

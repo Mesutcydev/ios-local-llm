@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import IOSLocalLLM
 
@@ -1133,6 +1134,17 @@ final class HFSearchReleaseTests: XCTestCase {
         XCTAssertEqual(fast.runtime, .llamaCpp)
     }
 
+    func test_packOfPupsPreset_pinsRevisionShardsAndQwen4Template() throws {
+        let pups = try XCTUnwrap(AssistantModelCatalog.model(forID: "pack-of-pups-q2k-gguf"))
+        XCTAssertEqual(pups.repoID, "Hugme06/Pack-of-Pups-GGUF")
+        XCTAssertEqual(pups.downloadRevision?.count, 40)
+        XCTAssertEqual(pups.downloadFiles?.filter { $0.hasSuffix(".gguf") }.count, 4)
+        XCTAssertEqual(pups.platformCompatibility, .highMemoryMobileAndMac)
+        XCTAssertEqual(pups.runtime, .llamaCpp)
+        // A Qwen4-35B-A3B fine-tune with Qwen 4's chat template, though "qwen4" is not in its repo id.
+        XCTAssertEqual(pups.chatTemplate.format, "qwen4")
+    }
+
     func test_assistantOutputSanitizer_cutsLeakedTurnWithoutTruncatingProse() {
         let leaked = "Here is your answer.\n\nuser\nNow ask another question."
         XCTAssertEqual(AssistantOutputSanitizer.clean(leaked), "Here is your answer.")
@@ -1181,5 +1193,300 @@ final class HFSearchReleaseTests: XCTestCase {
         XCTAssertTrue(md.contains("1. One"))
         XCTAssertTrue(md.contains("2. Two"))
         XCTAssertFalse(md.contains("```json"))
+    }
+
+    func test_modelVendorInference_resolvesBrandFamiliesAcrossQuantizerOrgs() {
+        // Converter orgs (`mlx-community/`, `ggml-org/`, `unsloth/`, etc.) must
+        // resolve to the underlying model family brand, not the converter org.
+        XCTAssertEqual(ModelVendor.infer(from: "mlx-community/Qwen3-4B-Instruct-2507-4bit"), .qwen)
+        XCTAssertEqual(ModelVendor.infer(from: "ggml-org/Qwen4-35B-A3B-GGUF"), .qwen)
+        XCTAssertEqual(ModelVendor.infer(from: "unsloth/Qwen4-35B-A3B-GGUF"), .qwen)
+        XCTAssertEqual(ModelVendor.infer(from: "Hugme06/Qwen4-35B-A3B-NVFP4-GGUF"), .qwen)
+
+        // DeepSeek distills mention both DeepSeek and Qwen/Llama — DeepSeek wins.
+        XCTAssertEqual(ModelVendor.infer(from: "deepseek-ai/DeepSeek-R1"), .deepseek)
+        XCTAssertEqual(ModelVendor.infer(from: "mlx-community/DeepSeek-R1-Distill-Qwen-7B-4bit"), .deepseek)
+        XCTAssertEqual(ModelVendor.infer(from: "bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF"), .deepseek)
+
+        // Other major families across converter and publisher orgs.
+        XCTAssertEqual(ModelVendor.infer(from: "mlx-community/Llama-3.2-3B-Instruct-4bit"), .meta)
+        XCTAssertEqual(ModelVendor.infer(from: "mlx-community/gemma-2-2b-it-4bit"), .google)
+        XCTAssertEqual(ModelVendor.infer(from: "mlx-community/Phi-3.5-mini-instruct-4bit"), .microsoft)
+        XCTAssertEqual(ModelVendor.infer(from: "mistralai/Mistral-7B-Instruct-v0.3"), .mistral)
+        XCTAssertEqual(ModelVendor.infer(from: "LiquidAI/LFM3-1.7B-GGUF"), .liquid)
+        XCTAssertEqual(ModelVendor.infer(from: "openbmb/MiniCPM5-15B-A2.5B-GGUF"), .openbmb)
+        XCTAssertEqual(ModelVendor.infer(from: "ibm-granite/granite-4.0-h-1b"), .ibm)
+        XCTAssertEqual(ModelVendor.infer(from: "nvidia/Nemotron-3-Nano-4B"), .nvidia)
+        XCTAssertEqual(ModelVendor.infer(from: "openai/whisper-large-v3-turbo"), .openai)
+        XCTAssertEqual(ModelVendor.infer(from: "stabilityai/sdxl-turbo"), .stability)
+        XCTAssertEqual(ModelVendor.infer(from: "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"), .huggingFace)
+        XCTAssertEqual(ModelVendor.infer(from: "local/custom", displayName: "DeepSeek R1 Local"), .deepseek)
+
+        // Unrecognized models under converter orgs still fall back cleanly.
+        XCTAssertEqual(ModelVendor.infer(from: "mlx-community/Ornith-1.0-9B-4bit"), .mlxCommunity)
+        XCTAssertEqual(ModelVendor.infer(from: "ggml-org/custom-test-model"), .ggmlOrg)
+        XCTAssertEqual(ModelVendor.infer(from: "unknown/mystery-model"), .generic)
+
+        // Bundled brand icons load cleanly from the main app asset catalog.
+        let expectedAssetVendors: [ModelVendor] = [
+            .qwen, .deepseek, .google, .meta, .mistral, .microsoft,
+            .huggingFace, .nvidia, .stability, .tencent, .anthropic,
+            .cohere, .zhipu, .kimi, .minimax, .liquid, .ibm, .openai, .xai,
+        ]
+        for vendor in expectedAssetVendors {
+            let assetName = vendor.logoAssetName
+            XCTAssertNotNil(assetName, "Expected bundled logo asset name for \(vendor)")
+            if let assetName {
+                XCTAssertNotNil(
+                    UIImage(named: assetName),
+                    "Expected UIImage asset '\(assetName)' to load for \(vendor)"
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func test_siblingPresetSharingRepoID_resolvesFastPresetInSelectionPickerAndReconciliation() throws {
+        // Regression: Qwen4-35B-A3B NVFP4 (44 GB) and NVFP4 Fast (36 GB) share
+        // `Hugme06/Qwen4-35B-A3B-NVFP4-GGUF` and the same storage directory.
+        // Matching by repoID before preset id mapped Fast to the 44 GB preset
+        // in LocalModelRegistry, AssistantModelPickerView, and
+        // ModelDownloadCenter.reconcileInstalledRegistry, making Fast
+        // unselectable / unactivatable when only the Fast shards were on disk.
+        let fastPreset = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-fast-gguf"))
+        let q8tPreset = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-gguf"))
+        let iq2Preset = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-iq2-gguf"))
+
+        let fastCatalogEntry = try XCTUnwrap(
+            ModelDownloadCenter.shared.models.first { $0.id == fastPreset.id }
+        )
+        let q8tCatalogEntry = try XCTUnwrap(
+            ModelDownloadCenter.shared.models.first { $0.id == q8tPreset.id }
+        )
+        let iq2CatalogEntry = try XCTUnwrap(
+            ModelDownloadCenter.shared.models.first { $0.id == iq2Preset.id }
+        )
+
+        // 1. Selection ID and descriptor preserve the exact sibling preset id.
+        XCTAssertEqual(LocalModelRegistry.assistantSelectionID(for: fastCatalogEntry), fastPreset.id)
+        XCTAssertEqual(LocalModelRegistry.assistantSelectionID(for: q8tCatalogEntry), q8tPreset.id)
+        XCTAssertEqual(LocalModelRegistry.assistantSelectionID(for: iq2CatalogEntry), iq2Preset.id)
+        XCTAssertEqual(
+            LocalModelRegistry.descriptor(for: fastCatalogEntry, forcedRole: .assistant).id,
+            fastPreset.id
+        )
+
+        // 2. On-disk allowlist resolution distinguishes Fast from Q8T.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nvfp4-fast-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let ggufMagic = Data([0x47, 0x47, 0x55, 0x46])
+        for file in try XCTUnwrap(fastPreset.downloadFiles) {
+            try ggufMagic.write(to: tempDir.appendingPathComponent(file))
+        }
+
+        let onlyFast = AssistantModelCatalog.installedPresets(
+            forRepoID: fastPreset.repoID,
+            in: tempDir
+        )
+        XCTAssertEqual(onlyFast.map(\.id), [fastPreset.id])
+
+        // 3. Downloaded-only picker surfaces ONLY Fast when only Fast shards
+        //    are installed, whether sourced from the registry or catalog.
+        let record = try XCTUnwrap(
+            InstalledModelRegistry.validateDirectory(tempDir, repoID: fastPreset.repoID)
+        )
+        let fastDownloader = HFModelDownloadManager(
+            repoID: fastPreset.repoID,
+            destination: tempDir,
+            branch: fastPreset.downloadRevision ?? "main",
+            fileAllowlist: fastPreset.downloadFiles
+        )
+        fastDownloader.checkIfReady()
+        XCTAssertEqual(fastDownloader.state, .ready)
+        let fastDownloadable = DownloadableModel(
+            id: fastPreset.id,
+            displayName: fastPreset.displayName,
+            subtitle: fastPreset.subtitle,
+            sizeLabel: "~36.3 GB",
+            category: .assistant,
+            isRequired: false,
+            docURL: "https://huggingface.co/\(fastPreset.repoID)",
+            downloader: fastDownloader,
+            repoID: fastPreset.repoID,
+            capabilities: fastPreset.capabilities,
+            runtime: fastPreset.runtime
+        )
+
+        let pickerFromRegistry = AssistantModelPickerView.resolveDownloadedAssistantModels(
+            records: [record],
+            catalogModels: [],
+            activeModelID: ""
+        )
+        XCTAssertEqual(pickerFromRegistry.map(\.id), [fastPreset.id])
+
+        let pickerFromCatalogOnly = AssistantModelPickerView.resolveDownloadedAssistantModels(
+            records: [],
+            catalogModels: [fastDownloadable],
+            activeModelID: ""
+        )
+        XCTAssertEqual(pickerFromCatalogOnly.map(\.id), [fastPreset.id])
+
+        // 4. When BOTH siblings are installed in the shared folder, BOTH appear.
+        for file in try XCTUnwrap(q8tPreset.downloadFiles) {
+            try ggufMagic.write(to: tempDir.appendingPathComponent(file))
+        }
+        let bothPresets = AssistantModelCatalog.installedPresets(
+            forRepoID: fastPreset.repoID,
+            in: tempDir
+        )
+        XCTAssertEqual(Set(bothPresets.map(\.id)), Set([q8tPreset.id, fastPreset.id]))
+
+        let pickerBoth = AssistantModelPickerView.resolveDownloadedAssistantModels(
+            records: [record],
+            catalogModels: [fastDownloadable],
+            activeModelID: ""
+        )
+        XCTAssertEqual(Set(pickerBoth.map(\.id)), Set([q8tPreset.id, fastPreset.id]))
+
+        // 5. Reconciling an on-disk record in LLMModels/Qwen4-35B-A3B-NVFP4-GGUF
+        //    with ONLY Fast shards marks Fast ready without mutating the 44 GB sibling.
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let sharedDir = docs
+            .appendingPathComponent("LLMModels", isDirectory: true)
+            .appendingPathComponent(AssistantModelCatalog.storageDirectoryName(for: fastPreset), isDirectory: true)
+        let dirExistedBefore = FileManager.default.fileExists(atPath: sharedDir.path)
+        if !dirExistedBefore {
+            try FileManager.default.createDirectory(at: sharedDir, withIntermediateDirectories: true)
+            defer {
+                try? FileManager.default.removeItem(at: sharedDir)
+                q8tCatalogEntry.checkIfReady()
+                fastCatalogEntry.checkIfReady()
+            }
+            for file in try XCTUnwrap(fastPreset.downloadFiles) {
+                try ggufMagic.write(to: sharedDir.appendingPathComponent(file))
+            }
+            try Data(fastPreset.repoID.utf8).write(to: sharedDir.appendingPathComponent(".repoID"))
+            let originalQ8TSizeLabel = q8tCatalogEntry.sizeLabel
+            let sharedRecord = try XCTUnwrap(
+                InstalledModelRegistry.validateDirectory(sharedDir, repoID: fastPreset.repoID)
+            )
+            ModelDownloadCenter.shared.reconcileInstalledRegistry(records: [sharedRecord])
+
+            let updatedQ8T = try XCTUnwrap(ModelDownloadCenter.shared.models.first { $0.id == q8tPreset.id })
+            let updatedFast = try XCTUnwrap(ModelDownloadCenter.shared.models.first { $0.id == fastPreset.id })
+            XCTAssertTrue(updatedFast.isReady)
+            XCTAssertFalse(updatedQ8T.isReady)
+            XCTAssertEqual(updatedQ8T.sizeLabel, originalQ8TSizeLabel)
+        }
+    }
+
+    @MainActor
+    func test_visionCapabilitiesPreservedForDownloadedAndImportedModels() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("vision-cap-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        // 1. Imported MLX VLM folder with vision_config gets .vision capability.
+        let mlxDir = tempRoot.appendingPathComponent("local_CustomMultimodal", isDirectory: true)
+        try fm.createDirectory(at: mlxDir, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"qwen3_vl","vision_config":{"hidden_size":1152}}"#.utf8)
+            .write(to: mlxDir.appendingPathComponent("config.json"))
+        try Data("{}".utf8).write(to: mlxDir.appendingPathComponent("tokenizer.json"))
+        try Data([1, 2, 3, 4]).write(to: mlxDir.appendingPathComponent("model.safetensors"))
+
+        let mlxRecord = try XCTUnwrap(
+            InstalledModelRegistry.validateDirectory(mlxDir, repoID: "local/local_CustomMultimodal")
+        )
+        XCTAssertTrue(mlxRecord.capabilities.contains(.vision))
+
+        // 2. Imported GGUF + *-mmproj-*.gguf pair gets .vision capability.
+        let ggufDir = tempRoot.appendingPathComponent("local_CustomGGUFVLM", isDirectory: true)
+        try fm.createDirectory(at: ggufDir, withIntermediateDirectories: true)
+        let ggufMagic = Data([0x47, 0x47, 0x55, 0x46]) + Data(repeating: 1, count: 60)
+        try ggufMagic.write(to: ggufDir.appendingPathComponent("custom-Q4_K_M.gguf"))
+        try ggufMagic.write(to: ggufDir.appendingPathComponent("custom-mmproj-Q8_0.gguf"))
+
+        let ggufRecord = try XCTUnwrap(
+            InstalledModelRegistry.validateDirectory(ggufDir, repoID: "local/local_CustomGGUFVLM")
+        )
+        XCTAssertTrue(ggufRecord.capabilities.contains(.vision))
+        XCTAssertEqual(LocalModelRegistry.category(in: ggufDir), .vlm)
+
+        // 3. LFM3 Audio (audio-only mmproj) must NOT be tagged with .vision.
+        let audioDir = tempRoot.appendingPathComponent("LFM3-Audio-2B-GGUF", isDirectory: true)
+        try fm.createDirectory(at: audioDir, withIntermediateDirectories: true)
+        try ggufMagic.write(to: audioDir.appendingPathComponent("LFM3-Audio-2B-Q4_K_M.gguf"))
+        try ggufMagic.write(to: audioDir.appendingPathComponent("mmproj-LFM3-Audio-2B-Q4_K_M.gguf"))
+        try Data("LiquidAI/LFM3-Audio-2B-GGUF".utf8).write(to: audioDir.appendingPathComponent(".repoID"))
+
+        let audioRecord = try XCTUnwrap(
+            InstalledModelRegistry.validateDirectory(audioDir, repoID: "LiquidAI/LFM3-Audio-2B-GGUF")
+        )
+        XCTAssertFalse(audioRecord.capabilities.contains(.vision))
+        XCTAssertEqual(LocalModelRegistry.category(in: audioDir), .assistant)
+
+        // 4. Wrapping a .vlm DownloadableModel as an assistant preserves .vision.
+        let vlmEntry = DownloadableModel(
+            id: "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+            displayName: "Qwen 3 VL 4B",
+            subtitle: "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+            sizeLabel: "~2.9 GB",
+            category: .vlm,
+            runtime: .mlx
+        )
+        let wrapped = LocalModelRegistry.descriptor(for: vlmEntry, forcedRole: .assistant).assistantModel
+        XCTAssertEqual(wrapped?.supportsVision, true)
+
+        // 5. Downloaded assistant picker surfaces installed VLMs with .vision
+        //    while keeping bundled SmolVLM2 out of the chat model list.
+        let smolDir = tempRoot.appendingPathComponent("SmolVLM2", isDirectory: true)
+        try fm.createDirectory(at: smolDir, withIntermediateDirectories: true)
+        try ggufMagic.write(to: smolDir.appendingPathComponent("SmolVLM2-500M-Video-Instruct-Q8_0.gguf"))
+        try ggufMagic.write(to: smolDir.appendingPathComponent("mmproj-SmolVLM2-500M-Video-Instruct-Q8_0.gguf"))
+        let smolRecord = try XCTUnwrap(
+            InstalledModelRegistry.validateDirectory(smolDir, repoID: BundledVLMInstaller.bundledRepoID)
+        )
+        let resolved = AssistantModelPickerView.resolveDownloadedAssistantModels(
+            records: [mlxRecord, ggufRecord, smolRecord],
+            catalogModels: [],
+            activeModelID: ""
+        )
+        XCTAssertTrue(resolved.contains { $0.repoID == "local/local_CustomMultimodal" && $0.supportsVision })
+        XCTAssertTrue(resolved.contains { $0.repoID == "local/local_CustomGGUFVLM" && $0.supportsVision })
+        XCTAssertFalse(resolved.contains { $0.repoID == BundledVLMInstaller.bundledRepoID })
+    }
+
+    func test_ggufVisionChat_injectsExactMediaMarkersAcrossTurns() throws {
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16))
+        let img1 = renderer.image { ctx in UIColor.red.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16)) }
+        let img2 = renderer.image { ctx in UIColor.blue.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16)) }
+        let data1 = try XCTUnwrap(img1.pngData())
+        let data2 = try XCTUnwrap(img2.pngData())
+
+        let messages = [
+            ChatMessage(role: .system, content: "Be concise."),
+            ChatMessage(
+                role: .user,
+                content: "Compare these two images <__media__>.",
+                imageThumbnailData: data1,
+                imageThumbnails: [
+                    ChatMessage.ImageAttachment(data: data1, caption: nil),
+                    ChatMessage.ImageAttachment(data: data2, caption: nil),
+                ]
+            ),
+        ]
+
+        let (marked, images) = LlamaCppVLM.messagesWithMediaMarkers(messages, marker: "<__media__>")
+        XCTAssertEqual(images.count, 2)
+        let prompt = ChatTemplate.lfm3.format(messages: marked, enableThinking: false)
+        // Two images → exactly two markers (the stray literal marker in text was stripped).
+        XCTAssertEqual(prompt.components(separatedBy: "<__media__>").count - 1, 2)
+        XCTAssertTrue(prompt.hasPrefix("<|startoftext|>"))
+        XCTAssertTrue(prompt.contains("<__media__>\n<__media__>\nCompare these two images ."))
     }
 }

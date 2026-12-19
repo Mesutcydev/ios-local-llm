@@ -164,8 +164,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // UIKit calls this delegate method on the main thread and requires the
         // background URLSession to be recreated synchronously before returning.
         MainActor.assumeIsolated {
-            BackgroundDownloadCoordinator.shared.systemCompletionHandler = completionHandler
-            BackgroundDownloadCoordinator.shared.reattach()
+            BackgroundDownloadCoordinator.shared.onBackgroundFileCompleted = { _ in
+                await ModelDownloadCenter.shared.resumeInterruptedDownloadsForBackgroundSession()
+            }
+            BackgroundDownloadCoordinator.shared.handleBackgroundSessionEvents(
+                completionHandler: completionHandler
+            )
         }
     }
 }

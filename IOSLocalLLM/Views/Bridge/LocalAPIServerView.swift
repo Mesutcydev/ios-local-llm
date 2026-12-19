@@ -16,6 +16,9 @@ struct LocalAPIServerView: View {
     @State private var stoppingServer = false
     @State private var setupError: String?
     @State private var showQuickHelp = false
+    /// View-level mirror of AppSettings.localAPIAllowPlaintext: AppSettings is a
+    /// plain ObservableObject, so its @AppStorage write does not republish here.
+    @AppStorage("localAPIAllowPlaintext") private var allowPlaintext = false
 
     private var port: UInt16 {
         if case .running(let activePort) = manager.state { return activePort }
@@ -26,7 +29,8 @@ struct LocalAPIServerView: View {
         LocalAPIClientSetup(
             host: manager.addresses.contains(selectedHost)
                 ? selectedHost : manager.addresses.first ?? "IPHONE_IP",
-            port: port, modelID: assistant.activeModel.id, publicKeyPin: manager.publicKeyPin
+            port: port, modelID: assistant.activeModel.id, publicKeyPin: manager.publicKeyPin,
+            usesPlaintext: allowPlaintext
         )
     }
 
@@ -75,7 +79,7 @@ struct LocalAPIServerView: View {
                 KSection(title: "server") {
                     LocalAPIServerControls(
                         activity: activity, listenerState: manager.state, port: port,
-                        changing: changingServer,
+                        usesPlaintext: allowPlaintext, changing: changingServer,
                         onStart: { changeServer(.start) },
                         onStop: { changeServer(.stop) },
                         onRestart: { changeServer(.restart) }
@@ -105,8 +109,10 @@ struct LocalAPIServerView: View {
                 KSection(title: "supported endpoints") {
                     LocalAPIEndpointsSection()
                 }
-                Label("HTTPS encrypts traffic. Verify this device’s public-key pin before connecting. SDKs must trust the certificate or support pinning. The server stops when the app backgrounds.",
-                      systemImage: "lock.shield")
+                Label(allowPlaintext
+                      ? LocalizationService.shared.t("Plain HTTP is unencrypted on your local network. Anyone on it can read your API key, prompts, and replies. The server stops when the app backgrounds.")
+                      : LocalizationService.shared.t("HTTPS encrypts traffic. Verify this device’s public-key pin before connecting. SDKs must trust the certificate or support pinning. The server stops when the app backgrounds."),
+                      systemImage: allowPlaintext ? "exclamationmark.triangle" : "lock.shield")
                     .font(theme.sans(12)).foregroundStyle(theme.ink2)
                     .padding(Space.m)
             }
@@ -136,6 +142,7 @@ struct LocalAPIServerView: View {
         }
         .task { prepareSetup() }
         .onDisappear { revealsKey = false }
+        .onChange(of: allowPlaintext) { _, _ in prepareSetup() }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { revealsKey = false }
         }
@@ -183,6 +190,7 @@ private struct LocalAPIServerControls: View {
     let activity: LocalAPIWorkspaceActivity
     let listenerState: LocalAPIManager.State
     let port: UInt16
+    let usesPlaintext: Bool
     let changing: Bool
     let onStart: () -> Void
     let onStop: () -> Void
@@ -247,11 +255,17 @@ private struct LocalAPIServerControls: View {
         if case .failed(let message) = listenerState { return message }
         switch activity {
         case .offline: return LocalizationService.shared.t("Start when you’re ready to connect a client.")
-        case .starting: return LocalizationService.shared.t("Opening the HTTPS listener on port \(port).")
+        case .starting:
+            if usesPlaintext { return LocalizationService.shared.t("Opening the HTTP listener on port \(port).") }
+            return LocalizationService.shared.t("Opening the HTTPS listener on port \(port).")
         case .stopping: return LocalizationService.shared.t("Closing connections and stopping API work.")
-        case .listening: return LocalizationService.shared.t("HTTPS is listening on port \(port). Load an installed model below.")
+        case .listening:
+            if usesPlaintext { return LocalizationService.shared.t("HTTP is listening on port \(port). Load an installed model below.") }
+            return LocalizationService.shared.t("HTTPS is listening on port \(port). Load an installed model below.")
         case .loading: return LocalizationService.shared.t("The listener is open. Wait for the model to finish loading.")
-        case .ready: return LocalizationService.shared.t("HTTPS is listening on port \(port). Keep this app in the foreground.")
+        case .ready:
+            if usesPlaintext { return LocalizationService.shared.t("HTTP is listening on port \(port). Keep this app in the foreground.") }
+            return LocalizationService.shared.t("HTTPS is listening on port \(port). Keep this app in the foreground.")
         case .generating: return LocalizationService.shared.t("The shared model is busy. New requests may need to wait.")
         case .localModelRequired: return LocalizationService.shared.t("The local API serves downloaded models. Apple Private Cloud is available in chat.")
         case .listenerFailed: return LocalizationService.shared.t("Check the port and try again.")
@@ -439,9 +453,11 @@ private struct LocalAPIConnectionSection: View {
                     .font(theme.sans(12)).foregroundStyle(theme.warn)
             }
             LocalAPICopyValue(label: "Base URL", value: setup.baseURL(for: format), identifier: "api.connection.url")
-            LocalAPICopyValue(label: "TLS public-key pin",
-                              value: setup.hasValidPin ? setup.publicKeyPin : "Pin unavailable",
-                              identifier: "api.connection.pin", copyEnabled: setup.hasValidPin)
+            if !setup.usesPlaintext {
+                LocalAPICopyValue(label: "TLS public-key pin",
+                                  value: setup.hasValidPin ? setup.publicKeyPin : "Pin unavailable",
+                                  identifier: "api.connection.pin", copyEnabled: setup.hasValidPin)
+            }
             if let setupError {
                 Text(setupError).font(theme.sans(12)).foregroundStyle(theme.bad)
             }
@@ -498,7 +514,9 @@ private struct LocalAPIQuickStartSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s) {
-            Text("1. Start the server and load an installed model.\n2. Verify the TLS pin through a trusted channel.\n3. Run these commands on your client.")
+            Text(setup.usesPlaintext
+                 ? LocalizationService.shared.t("1. Start the server and load an installed model.\n2. Run these commands on your client.")
+                 : LocalizationService.shared.t("1. Start the server and load an installed model.\n2. Verify the TLS pin through a trusted channel.\n3. Run these commands on your client."))
                 .font(theme.sans(13)).foregroundStyle(theme.ink2)
                 .fixedSize(horizontal: false, vertical: true)
             Text(setup.example(for: format, apiKey: revealsKey ? apiKey : "YOUR_API_KEY"))
@@ -512,10 +530,12 @@ private struct LocalAPIQuickStartSection: View {
                 .accessibilityLabel(revealsKey
                     ? "Setup commands include your API key. Use Copy setup commands."
                     : setup.example(for: format, apiKey: "YOUR_API_KEY"))
-            LocalAPIActionButton(title: "Copy setup commands", symbol: "terminal", disabled: !setup.hasValidPin) {
+            LocalAPIActionButton(title: "Copy setup commands", symbol: "terminal", disabled: !setup.canCopySetup) {
                 LocalAPIClipboard.copy(setup.example(for: format, apiKey: apiKey), message: "Setup commands copied")
             }.accessibilityIdentifier("api.setup.copy")
-            Text("Copied commands include your API key. Keep both --insecure and --pinnedpubkey together; the pin verifies this device’s certificate.")
+            Text(setup.usesPlaintext
+                 ? LocalizationService.shared.t("Copied commands include your API key. Plain HTTP sends it unencrypted; use only on a trusted network.")
+                 : LocalizationService.shared.t("Copied commands include your API key. Keep both --insecure and --pinnedpubkey together; the pin verifies this device’s certificate."))
                 .font(theme.sans(12)).foregroundStyle(theme.ink3)
         }.padding(Space.m)
     }
@@ -529,6 +549,8 @@ private struct LocalAPISettingsSection: View {
     @State private var portText = String(AppSettings.shared.localAPIPort)
     @State private var portError: String?
     @FocusState private var editingPort: Bool
+    /// View-level mirror so the toggle re-renders (AppSettings does not publish).
+    @AppStorage("localAPIAllowPlaintext") private var allowPlaintext = false
 
     private var controlsBusy: Bool { changingServer || manager.state == .starting }
 
@@ -561,10 +583,23 @@ private struct LocalAPISettingsSection: View {
             .disabled(controlsBusy).accessibilityIdentifier("api.settings.peerToPeer")
             Text("Off by default. Peer-to-peer / AWDL can accept nearby devices outside your network. Authentication is still required.")
                 .font(theme.sans(12)).foregroundStyle(theme.ink3)
+            Divider().overlay(theme.rule)
+            Toggle("Allow plain HTTP", isOn: $allowPlaintext)
+                .disabled(controlsBusy).accessibilityIdentifier("api.settings.plaintext")
+            Text("Off by default. Serves the API without TLS for clients that cannot verify the certificate pin. Anyone on your network can read prompts, replies, and your API key. Use only on a network you trust.")
+                .font(theme.sans(12)).foregroundStyle(theme.ink3)
         }
         .font(theme.sans(14)).tint(theme.accent).padding(Space.m)
         .onChange(of: settings.localAPIPort) { _, value in
             if !editingPort { portText = String(value) }
+        }
+        .onChange(of: allowPlaintext) { _, enabled in
+            // Keep AppSettings (read by LocalAPIManager at start) in sync, then
+            // restart an enabled listener so the transport change takes effect.
+            settings.localAPIAllowPlaintext = enabled
+            guard settings.localAPIEnabled else { return }
+            changingServer = true
+            Task { await manager.restart(); changingServer = false }
         }
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {

@@ -131,13 +131,8 @@ enum AssistantOutputSanitizer {
         return result
     }
 
-    /// Some small converted models omit whitespace at semantic boundaries
-    /// even though their token stream looked acceptable while arriving.
-    /// Repair only strong prose signals here; fenced code is separated before
-    /// this formatter is called, so identifiers and source code stay intact.
-    private static func repairingRunTogetherBoundaries(in output: String) -> String {
-        var repaired = output
-        let replacements: [(String, String)] = [
+    private static let boundaryRegexes: [(regex: NSRegularExpression, template: String)] = {
+        let specs: [(String, String)] = [
             (#"([.!?])([A-Z])"#, "$1\n\n$2"),
             (#"([.!?])([—–]{1,3})([A-Z])"#, "$1\n\n—$3"),
             (#":([A-Z])"#, ":\n$1"),
@@ -151,8 +146,19 @@ enum AssistantOutputSanitizer {
                 "$1\n"
             ),
         ]
-        for (pattern, template) in replacements {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+        return specs.compactMap { pattern, template in
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            return (regex, template)
+        }
+    }()
+
+    /// Some small converted models omit whitespace at semantic boundaries
+    /// even though their token stream looked acceptable while arriving.
+    /// Repair only strong prose signals here; fenced code is separated before
+    /// this formatter is called, so identifiers and source code stay intact.
+    private static func repairingRunTogetherBoundaries(in output: String) -> String {
+        var repaired = output
+        for (regex, template) in boundaryRegexes {
             let range = NSRange(repaired.startIndex..., in: repaired)
             repaired = regex.stringByReplacingMatches(
                 in: repaired,
@@ -531,7 +537,9 @@ struct ChatTemplate: Codable, Hashable {
         if lower.contains("lfm3-audio") { return .lfm3Audio }
         if lower.contains("lfm3-omni") { return .lfm3Omni }
         if lower.contains("lfm3") { return .lfm3 }
-        if lower.contains("qwen4") || lower.contains("qwen-4") || lower.contains("qwen_4") {
+        // Pack of Pups is a Qwen4-35B-A3B fine-tune that ships Qwen 4's template.
+        if lower.contains("qwen4") || lower.contains("qwen-4") || lower.contains("qwen_4")
+            || lower.contains("pack-of-pups") {
             return .qwen4
         }
         if lower.contains("minicpm5") || lower.contains("minicpm-5") || lower.contains("minicpm_5") {
@@ -850,7 +858,11 @@ enum LFM3ToolCodec {
 
     private static func definition(_ name: String, _ description: String, _ fields: [String: String], required: [String] = []) -> LocalAPIToolDefinition {
         let schema: [String: Any] = ["type": "object", "properties": fields.mapValues { ["type": $0] }, "required": required]
-        let data = try! JSONSerialization.data(withJSONObject: schema, options: [.sortedKeys])
+        // `name`, `description`, `fields` and `required` are literal Swift strings,
+        // so serialization cannot fail in practice; fall back to a valid empty
+        // object schema instead of trapping if that assumption ever breaks.
+        let data = (try? JSONSerialization.data(withJSONObject: schema, options: [.sortedKeys]))
+            ?? Data(#"{"type":"object","properties":{},"required":[]}"#.utf8)
         return .init(name: name, description: description, parametersJSON: String(decoding: data, as: UTF8.self))
     }
 

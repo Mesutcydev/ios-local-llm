@@ -96,6 +96,7 @@ private struct CoreAIInstalledPackRow: View {
         ModelsCompactRow(
             name: installed.manifest.displayName,
             subtitle: loc.t("Assistant") + " · " + installed.manifest.totalDownloadBytes.formattedBytes,
+            vendor: ModelVendor.infer(from: installed.id, displayName: installed.manifest.displayName),
             status: status,
             runtime: .coreAI,
             actionTitle: loc.t("Details"),
@@ -131,7 +132,13 @@ private struct CoreAICatalogPackRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s) {
-            Text(pack.displayName).font(.headline)
+            HStack(spacing: Space.s) {
+                KVendorThumb(
+                    vendor: ModelVendor.infer(from: pack.hfRepo, displayName: pack.displayName),
+                    size: .tile
+                )
+                Text(pack.displayName).font(.headline)
+            }
             Text(pack.subtitle).font(.subheadline).foregroundStyle(.secondary)
             Text(pack.approxDownloadBytes.formattedBytes).font(.caption.monospaced())
             Text(pack.licenseNotice).font(.caption).foregroundStyle(.secondary)

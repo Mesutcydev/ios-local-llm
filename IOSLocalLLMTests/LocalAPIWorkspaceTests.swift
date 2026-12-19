@@ -76,6 +76,35 @@ final class LocalAPIWorkspaceTests: XCTestCase {
         }
     }
 
+    func testTLSSetupNeedsAValidPinToCopyButPlaintextDoesNot() {
+        let tls = LocalAPIClientSetup(host: "192.168.1.7", port: 11434, modelID: "local", publicKeyPin: "")
+        XCTAssertFalse(tls.canCopySetup)
+        XCTAssertTrue(LocalAPIClientSetup(host: "192.168.1.7", port: 11434, modelID: "local",
+                                          publicKeyPin: pin).canCopySetup)
+        let plaintext = LocalAPIClientSetup(host: "192.168.1.7", port: 11434, modelID: "local",
+                                            publicKeyPin: "", usesPlaintext: true)
+        XCTAssertFalse(plaintext.hasValidPin)
+        XCTAssertTrue(plaintext.canCopySetup)
+    }
+
+    func testPlaintextRecipesUseHTTPWithoutPinningForEveryFormat() {
+        let setup = LocalAPIClientSetup(host: "192.168.1.7", port: 11434, modelID: "local-model",
+                                        publicKeyPin: pin, usesPlaintext: true)
+        XCTAssertEqual(setup.openAIBaseURL, "http://192.168.1.7:11434/v1")
+        XCTAssertEqual(setup.baseURL(for: .anthropic), "http://192.168.1.7:11434")
+        XCTAssertEqual(setup.baseURL(for: .ollama), setup.origin)
+        for format in LocalAPIClientSetup.Format.allCases {
+            let command = setup.example(for: format, apiKey: "example-key")
+            XCTAssertTrue(command.contains("http://192.168.1.7:11434"))
+            XCTAssertFalse(command.contains("https://"))
+            XCTAssertFalse(command.contains("--insecure"))
+            XCTAssertFalse(command.contains("--pinnedpubkey"))
+            XCTAssertFalse(command.contains("IOS_LOCAL_LLM_TLS_PIN"))
+            XCTAssertTrue(command.contains(LocalAPIClientSetup.shellQuote("example-key")))
+            XCTAssertTrue(command.contains(#""model":"local-model""#))
+        }
+    }
+
     func testCatalogMatchesImplementedRoutesWithoutAdvertisingUnsupportedAPIs() {
         XCTAssertEqual(Set(LocalAPIClientSetup.routes.map(\.id)), [
             "GET /v1/models", "POST /v1/chat/completions", "POST /v1/responses", "POST /v1/messages",

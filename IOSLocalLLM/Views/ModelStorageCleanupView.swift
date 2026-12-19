@@ -182,8 +182,13 @@ private struct ModelStorageCleanupItem: Identifiable {
         let assistant = LocalModelRegistry.unwrapAssistantSelectionID(settings.assistantModelID)
         let voiceAssistant = LocalModelRegistry.unwrapAssistantSelectionID(settings.voiceConversationModelID)
         let vision = LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-        let ids = Set([model.id, model.sourceRepoID])
-        if ids.contains(assistant) || ids.contains(voiceAssistant) || ids.contains(vision) { return true }
+        let isSharedCuratedPreset = AssistantModelCatalog.model(forID: model.id) != nil
+            && AssistantModelCatalog.presets(forRepoID: model.sourceRepoID).count > 1
+        let assistantIDs = isSharedCuratedPreset ? Set([model.id]) : Set([model.id, model.sourceRepoID])
+        let visionIDs = Set([model.id, model.sourceRepoID])
+        if assistantIDs.contains(assistant) || assistantIDs.contains(voiceAssistant) || visionIDs.contains(vision) {
+            return true
+        }
         if let engine = model.supportedVoiceEngine,
            settings.voiceEngine == engine.rawValue { return true }
         return false

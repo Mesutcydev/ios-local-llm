@@ -1,7 +1,8 @@
 import Foundation
 
-/// Connection recipes for the HTTPS listener. Keep this catalog scoped to the
-/// routes implemented by LocalAPIServer; the Mac pairing bridge is separate.
+/// Connection recipes for the LAN listener (pinned HTTPS by default, or
+/// opt-in plain HTTP). Keep this catalog scoped to the routes implemented by
+/// LocalAPIServer; the Mac pairing bridge is separate.
 struct LocalAPIClientSetup {
     enum Format: String, CaseIterable, Identifiable {
         case openAI = "OpenAI", anthropic = "Anthropic", ollama = "Ollama"
@@ -19,14 +20,29 @@ struct LocalAPIClientSetup {
     let port: UInt16
     let modelID: String
     let publicKeyPin: String
+    /// True when the listener is explicitly serving plaintext HTTP without TLS.
+    let usesPlaintext: Bool
 
-    var origin: String { "https://\(host):\(port)" }
+    init(host: String, port: UInt16, modelID: String, publicKeyPin: String,
+         usesPlaintext: Bool = false) {
+        self.host = host
+        self.port = port
+        self.modelID = modelID
+        self.publicKeyPin = publicKeyPin
+        self.usesPlaintext = usesPlaintext
+    }
+
+    var origin: String { "\(usesPlaintext ? "http" : "https")://\(host):\(port)" }
     var openAIBaseURL: String { origin + "/v1" }
 
     var hasValidPin: Bool {
         publicKeyPin.hasPrefix("sha256//")
             && Data(base64Encoded: String(publicKeyPin.dropFirst(8)))?.count == 32
     }
+
+    /// Plain HTTP recipes carry no pin, so they are always copyable; TLS ones
+    /// only work when a valid pin was prepared.
+    var canCopySetup: Bool { usesPlaintext || hasValidPin }
 
     func baseURL(for format: Format) -> String {
         format == .openAI ? openAIBaseURL : origin
@@ -36,12 +52,16 @@ struct LocalAPIClientSetup {
     /// interpolate a model ID or credential into executable shell syntax.
     func example(for format: Format, apiKey: String) -> String {
         let pin = hasValidPin ? publicKeyPin : "COPY_PIN_FROM_THIS_DEVICE"
-        let exports = """
+        var exports = """
         export OPENAI_BASE_URL=\(Self.shellQuote(openAIBaseURL))
         export OPENAI_API_KEY=\(Self.shellQuote(apiKey))
-        export IOS_LOCAL_LLM_TLS_PIN=\(Self.shellQuote(pin))
         """
-        let tls = #"curl --insecure --pinnedpubkey "$IOS_LOCAL_LLM_TLS_PIN""#
+        if !usesPlaintext {
+            exports += "\nexport IOS_LOCAL_LLM_TLS_PIN=\(Self.shellQuote(pin))"
+        }
+        // Plain HTTP needs no pinning flags: the URL itself is http:// and the
+        // bearer key is still sent, just unencrypted on the trusted LAN.
+        let tls = usesPlaintext ? "curl" : #"curl --insecure --pinnedpubkey "$IOS_LOCAL_LLM_TLS_PIN""#
         switch format {
         case .openAI:
             return exports + "\n" + tls + " \"$OPENAI_BASE_URL/chat/completions\" \\\n  -H \"Authorization: Bearer $OPENAI_API_KEY\" \\\n  -H 'Content-Type: application/json' \\\n  -d " + Self.shellQuote(Self.json([
@@ -77,8 +97,13 @@ struct LocalAPIClientSetup {
     }
 
     private static func json(_ object: [String: Any]) -> String {
-        // Only strings, integers, booleans, and arrays are accepted above.
-        let data = try! JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
+        // Only strings, integers, booleans, and arrays are accepted above, so
+        // serialization cannot fail in practice; degrade to an empty object
+        // instead of trapping if a caller ever passes something unsupported.
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]) else {
+            assertionFailure("LocalAPIClientSetup.json: unsupported JSON value")
+            return "{}"
+        }
         return String(decoding: data, as: UTF8.self)
     }
 }

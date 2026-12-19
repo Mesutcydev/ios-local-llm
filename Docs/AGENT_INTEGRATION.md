@@ -20,7 +20,8 @@ API model controls never download weights implicitly and do not offer Apple
 Private Cloud. The model shares the chat runtime and retains the same memory,
 thermal, cancellation, and background-cleanup policies.
 
-Choose OpenAI, Anthropic, or Ollama to copy a pinned HTTPS setup recipe. The
+Choose OpenAI, Anthropic, or Ollama to copy a pinned HTTPS setup recipe (or a
+plain HTTP recipe when **Allow plain HTTP** is on). The
 displayed recipe masks the API key until revealed; **Copy setup commands**
 includes the actual key. Credential copies use the device-only clipboard.
 Revealed credentials hide when leaving the page or backgrounding the app.
@@ -40,7 +41,12 @@ x-api-key: YOUR_IOS_LOCAL_LLM_KEY
 
 The key is generated locally, stored in Keychain, and can be rotated from the
 app. Traffic uses HTTPS with a locally generated device certificate; clients
-must trust that certificate or verify its public-key pin. Use the server only
+must trust that certificate or verify its public-key pin. Clients that cannot
+verify a pin can enable **Allow plain HTTP** under the Local API page's Server
+settings: the same bearer-authenticated routes then listen on
+`http://IPHONE_IP:11434`, the connection card and copyable recipes switch to
+`http://` without pinning flags, and no TLS pin is shown. Plain HTTP is off by
+default and sends the API key, prompts, and replies unencrypted — use it only
 on a trusted network. The listener stops when iOS backgrounds the app.
 
 ### Implemented routes

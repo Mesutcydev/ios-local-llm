@@ -250,11 +250,11 @@ final class LensInferenceLoop: ObservableObject {
     /// fallback-list walk as the old MLXVisionService.switchTo —
     /// preserves the "primary failed, trying SmolVLM2" UX so a
     /// 404 on the user's primary doesn't dead-end the camera tab.
-    /// Returns the unified VLM container only for a declared dual-role model.
-    /// Assistant uses this accessor instead of loading a second LLM copy.
+    /// Returns the resident VLM container when it already matches `repoID`.
+    /// Assistant uses this accessor instead of unloading and loading a second
+    /// copy of identical weights.
     func sharedContainer(for repoID: String) -> ModelContainer? {
-        guard DualRoleModelPolicy.isTextAndVision(repoID: repoID),
-              activeRepoID?.caseInsensitiveCompare(repoID) == .orderedSame else {
+        guard activeRepoID?.caseInsensitiveCompare(repoID) == .orderedSame else {
             return nil
         }
         return container
@@ -1056,7 +1056,11 @@ final class LensInferenceLoop: ObservableObject {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dirName = repoID.split(separator: "/").last.map(String.init) ?? repoID
         let flattened = repoID.replacingOccurrences(of: "/", with: "_")
-        let candidates: [URL] = [
+        let dashedRepo = repoID.replacingOccurrences(of: "/", with: "--")
+        let hfHubBase = docs.appendingPathComponent("huggingface")
+            .appendingPathComponent("hub")
+            .appendingPathComponent("models--\(dashedRepo)")
+        var candidates: [URL] = [
             docs.appendingPathComponent("huggingface")
                 .appendingPathComponent("models")
                 .appendingPathComponent(repoID),
@@ -1065,9 +1069,17 @@ final class LensInferenceLoop: ObservableObject {
             docs.appendingPathComponent("HFModels").appendingPathComponent(dirName),
             // Assistant catalog downloads land here. Dual-role packages must
             // be consumed in place by Lens instead of downloaded again.
+            docs.appendingPathComponent("LLMModels").appendingPathComponent(flattened),
             docs.appendingPathComponent("LLMModels").appendingPathComponent(dirName),
             docs.appendingPathComponent("FastVLMModels").appendingPathComponent(dirName),
+            hfHubBase,
         ]
+        let snapshotsDir = hfHubBase.appendingPathComponent("snapshots")
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: snapshotsDir.path) {
+            for snap in entries {
+                candidates.append(snapshotsDir.appendingPathComponent(snap))
+            }
+        }
         return candidates.first(where: ModelCacheProbe.isUsableModelDirectory)
     }
 
@@ -1136,8 +1148,11 @@ final class LensInferenceLoop: ObservableObject {
     ///
     /// `static` and `nonisolated` so ModelResidency can call it from
     /// any actor context — it's pure file-IO + arithmetic.
-    static nonisolated func estimatedWeightBytes(repoID: String) -> UInt64 {
-        if let dir = stagedDirectory(for: repoID) {
+    static nonisolated func estimatedWeightBytes(
+        repoID: String,
+        stagedDirectory overrideDirectory: URL? = nil
+    ) -> UInt64 {
+        if let dir = overrideDirectory ?? stagedDirectory(for: repoID) {
             let measured = cachedWeightBytes(dir)
             if measured > 0 { return measured }
         }
@@ -1149,8 +1164,14 @@ final class LensInferenceLoop: ObservableObject {
     /// and the fixed app/camera reserve. The catalog lookup accepts either an
     /// app preset slug or its canonical repository ID.
     @MainActor
-    static func requiredVisionLoadBytes(repoID: String) -> UInt64 {
-        let estimated = estimatedWeightBytes(repoID: repoID)
+    static func requiredVisionLoadBytes(
+        repoID: String,
+        stagedDirectory overrideDirectory: URL? = nil
+    ) -> UInt64 {
+        let estimated = estimatedWeightBytes(
+            repoID: repoID,
+            stagedDirectory: overrideDirectory
+        )
         let activationReserve = visionActivationReserveBytes(repoID: repoID)
         let measuredPeak = phaseAwarePeakBytes(
             weightBytes: estimated,
@@ -1278,7 +1299,7 @@ final class LensInferenceLoop: ObservableObject {
     /// nil-caps fallback: assume `.dynamicPatchAligned`-ish behavior
     /// with conservative ~512² pixel budget — better than no resize
     /// when the caps file failed to load.
-    private static func sizedForStill(_ cg: CGImage, capabilities: VLMCapabilities?) -> CGImage {
+    nonisolated static func sizedForStill(_ cg: CGImage, capabilities: VLMCapabilities?) -> CGImage {
         guard let caps = capabilities else {
             // No caps → conservative fit: long edge to 1024 px, no
             // alignment. Should never happen in production since
@@ -1327,7 +1348,7 @@ final class LensInferenceLoop: ObservableObject {
     /// is `patch * merge` for Qwen-VL). If the resulting pixel count
     /// would fall below `minPixels`, scale UP first and re-align.
     /// Mirrors `LensFramePreparer.alignedToPatchGrid` for CGImage.
-    private static func alignedToPatchGrid(_ cg: CGImage, alignment: Int, minPixels: Int) -> CGImage {
+    nonisolated private static func alignedToPatchGrid(_ cg: CGImage, alignment: Int, minPixels: Int) -> CGImage {
         let w = cg.width, h = cg.height
         let alignedW = Swift.max(alignment, (w / alignment) * alignment)
         let alignedH = Swift.max(alignment, (h / alignment) * alignment)
@@ -1350,7 +1371,7 @@ final class LensInferenceLoop: ObservableObject {
 
     /// CG resample wrapper. Used by sizedForStill / alignedToPatchGrid.
     /// Returns the input unchanged for scale ≈ 1.
-    private static func resampled(_ cg: CGImage, scale: Double) -> CGImage {
+    nonisolated private static func resampled(_ cg: CGImage, scale: Double) -> CGImage {
         guard scale > 0 else { return cg }
         let w = cg.width, h = cg.height
         let outW = Int((Double(w) * scale).rounded())
@@ -1373,7 +1394,7 @@ final class LensInferenceLoop: ObservableObject {
     /// Top-left aligned crop. Mirrors LensFramePreparer's CIImage crop
     /// — origin-anchored so the orientation step's effect on layout
     /// isn't shifted by an offset.
-    private static func cropped(_ cg: CGImage, width: Int, height: Int) -> CGImage {
+    nonisolated private static func cropped(_ cg: CGImage, width: Int, height: Int) -> CGImage {
         let rect = CGRect(x: 0, y: 0, width: width, height: height)
         return cg.cropping(to: rect) ?? cg
     }
@@ -1393,7 +1414,7 @@ final class LensInferenceLoop: ObservableObject {
     ///
     /// Returns the input unchanged when it's already at exactly
     /// the target long edge — avoids a no-op render.
-    private static func fitToTileLongEdge(_ cg: CGImage, tileSize: Int) -> CGImage {
+    nonisolated private static func fitToTileLongEdge(_ cg: CGImage, tileSize: Int) -> CGImage {
         let w = cg.width, h = cg.height
         let longEdge = Swift.max(w, h)
         guard longEdge > 0, longEdge != tileSize else { return cg }
@@ -1468,7 +1489,7 @@ final class LensInferenceLoop: ObservableObject {
     /// `nonisolated` because it's pure computation called from inside
     /// `container.perform`'s @Sendable closure, which runs off the
     /// MainActor.
-    nonisolated fileprivate static func resizeHintSide(for caps: VLMCapabilities) -> Int {
+    nonisolated static func resizeHintSide(for caps: VLMCapabilities) -> Int {
         switch caps.inputSizingStrategy {
         case .fixed(let s):
             return Int(max(s.width, s.height))

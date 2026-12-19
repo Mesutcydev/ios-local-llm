@@ -3,6 +3,153 @@
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and intends to use semantic version tags for source releases.
 
+## [3.9.5] - Build 212 (llama.cpp update and faster SSD-streamed MoE)
+
+- Upgraded bundled `llama.cpp` from `88405c1af` to upstream `075e6c75d`
+  (346 commits). Relevant to the app: mmap read-ahead is skipped when a model
+  is larger than RAM (upstream #34074), six MoE-cache speedups (prefill scratch
+  reused as decode cache, faster cached `MUL_MAT_ID`, in-graph CPU share), new
+  `qwen4exp` PLE metadata checks, and new architectures (Mistral NemoChonk
+  Nano/Flash with built-in MTP, Glimmer 1.5 vision and video, Aion Instruct,
+  Nemotron 3.5 Decision, clef-2, EXAONE 4 sliding window from GGUF).
+- Why the read-ahead mattered: llama.cpp hinted the OS to read every
+  non-lazy byte of a model at load. On Darwin that hint blocks and reads
+  (5.6 s and 6.2 GB for a 7.5 GB file on a Mac), so on a 12 GB iPhone
+  Pack of Pups pulled about 14 GB, including the 10.6 GB of experts meant to
+  stream on demand, and evicted the pages it needed. TestFlight 211 took
+  22.6 s to prepare it.
+- Rebased the patches: upstream now has the PTQ1_0 type and CPU path with
+  the same type id (143) and block layout, so `Patches/llama.cpp-ptq1_0.patch`
+  keeps only the Metal kernels and lifts upstream's Metal PTQ1_0 refusals;
+  `Patches/llama.cpp-qwen4-apple-perf.patch` drops the macOS direct-I/O part
+  (merged as #34226) and ports the MTP-only cache filter to the new cache.
+- Checked on an M4 Mac against the old runtime: PTQ1_0 Metal `MUL_MAT`,
+  `MUL_MAT_ID`, `GET_ROWS` and `CPY` 32/32 against the CPU, all 1,699 Metal
+  `MUL_MAT_ID` cases pass; greedy output identical on LFM3 1.7B (BF16, Q6_K,
+  Q8_0), LFM3 Omni 2B and SmolVLM2 500M; a 4-layer Pack of Pups slice with
+  its PTQ1_0 n-gram table gives mean KLD 0.000000 (max 0.000002) against the
+  old runtime. On the app's streamed-expert path (CPU experts + MoE cache,
+  lazy table, 4-bit KV) quality is unchanged and prompt processing runs
+  0.41 s per 512 tokens instead of 1.66 s; generation 77 → 84 tok/s.
+- Diagnostics: the GGUF load now logs its phases (mapping, context, residency
+  proof, in ms), and the system-prompt prewarm logs why it skipped or failed
+  instead of returning silently (211 showed no prewarm and re-read the
+  759-token prompt, 7.1 s).
+
+## [3.9.5] - Build 211 (Pack of Pups preset)
+
+- New catalog preset **Pack of Pups** (`pack-of-pups-q2k-gguf`), LoyalAI's
+  ternary fine-tune of Qwen4-35B-A3B. Loyal's custom pack only runs on vLLM,
+  so the preset downloads a self-hosted re-conversion: the ternary experts
+  are un-rotated (Loyal's signs + block-512 Hadamard) and stored as Q2_K,
+  while the Q8_0 trunk and the 4.5 GB ternary (PTQ1_0) n-gram table are kept
+  byte for byte. 18,641,671,064 bytes in 4 shards plus `LICENSE`, pinned to
+  `Hugme06/Pack-of-Pups-GGUF@364d0f8a`. The source repack was
+  checked against Loyal's files (sampled experts, embeddings, merged
+  attention tensors and n-gram rows: exact). Validated through llama.cpp on a
+  4-layer slice: mean KLD 0.0094 vs Q8_0 experts, against 0.118 for a
+  rotation-left-in control. Full-model smoke test on a 16 GB M4 (experts on
+  the CPU side, lazy n-gram table, the app's Qwen 4 prompt format): 17×23 =
+  391, Paris and the Louvre, and the sheep riddle with thinking on; decode
+  4.6–8.1 tok/s. Not yet run on an iPhone.
+- Chat template detection maps `pack-of-pups` repos to Qwen 4's template.
+
+## [3.9.5] - Build 210 (Allow plain HTTP & Discover polish)
+
+- Local API Server: new **Allow plain HTTP** Server setting (off by default)
+  for clients that cannot verify the TLS certificate pin. It serves the same
+  bearer-authenticated routes over unencrypted `http://` on the trusted LAN;
+  while it is on, the connection card hides the TLS pin, the listener status
+  and quick-start recipes switch to plain HTTP without pinning flags, and the
+  copyable server settings explain that traffic is unencrypted.
+- Design polish: the Hugging Face compatibility banner ("may not load",
+  "tight fit", "won't run on this iPhone") is now the app's workspace-card
+  strip — a neutral surface with a hairline rule, a small semantically
+  tinted icon tile, and ink copy — instead of a full-width tinted slab. The
+  state reads from the icon tile, so the model name, format chips and
+  download action keep the hierarchy and the card stays monochrome.
+- Model downloads: a resumed large-shard download whose upstream file keeps
+  changing (repeated ETag mismatches) now stops cleanly after 3 full
+  restarts instead of restarting forever.
+- Assistant response formatting & tool schemas: run-together boundary
+  regexes are compiled once instead of per reply, and tool-definition
+  schema encoding degrades to an empty schema instead of trapping.
+- Build: ONNX Runtime 1.23.0 pods are now required from
+  `scripts/fetch_onnxruntime_pods.sh` (Podfile raises when missing) and CI
+  fetches them before CocoaPods, keeping clean clones on the locked graph.
+
+## [3.9.5] - Build 209 (native vision routing for multimodal models)
+
+- Assistant chat and image tools now route images directly through the selected
+  multimodal model (MLX VLMs via `VLMModelFactory` and GGUF vision models with
+  their `mmproj` projector) instead of falling back to SmolVLM2 when a
+  vision-capable model is active or selected.
+- Added a unified `VisionRoutingPolicy` across Assistant chat, `describe_image`
+  tool calls, and Visual/Lens memory fallbacks so installed high-capability
+  multimodal models (such as Gemma 4, Qwen 3.5 / 3 / 2.5 VL, and custom VLMs)
+  are preferred in deterministic order before using SmolVLM2 as a last-resort
+  fallback.
+- Preserved `.vision` capability metadata on downloaded and custom multimodal
+  models, exposed ready non-bundled multimodal models in the Assistant model
+  picker, fixed `LlamaCppBridge` vision-projector chat continuations, and added
+  memory-bounded VLM pre-encode guards plus unit tests for vision routing.
+
+## [3.9.5] - Build 208 (smooth streaming auto-follow & code block rendering)
+
+- Fixed Assistant chat, Visual analysis/Q&A, and Code Mode failing to smoothly
+  auto-follow and slide down while models stream responses: corrected SwiftUI
+  `ScrollGeometry` inset math (`contentOffsetY + topInset + containerHeight`),
+  replaced the character-bucket scroll trigger with a deterministic
+  post-layout `ConversationAutoFollowState` driven via `ScrollPosition`, and
+  switched the chat transcript container to eager `VStack` (preserving
+  `.equatable()` on completed bubbles) so tall streaming replies no longer
+  trigger `LazyVStack` height-estimation oscillation.
+- User scrolling during live generation now yields immediately on touch/upward
+  drag without fighting your finger, keeps the reading position steady while
+  streaming continues below, and cleanly re-engages when scrolling back to the
+  bottom, tapping Jump to Latest, or starting a new turn.
+- Fixed Markdown/code fence parsing when HTML/JS snippets contain `$$` or
+  `<think>` substrings and ensured large streaming-to-CodeBlock collapses snap
+  cleanly without leaving the viewport stranded over empty space.
+
+## [3.9.4] - Build 207 (resumable large-shard downloads for Qwen 4)
+
+- Switched large model shards (`>= 1 GiB`, including 11.5–42.6 GB Qwen 4 GGUF
+  shards) to crash-safe, resumable HTTP `Range` chunks (`1 GiB` default,
+  auto-halving on slow links) with incremental in-flight SHA-256 verification
+  so Hugging Face's 60-minute Xet-bridge signed CDN URLs no longer reset
+  transfers back to byte 0 or fail with false `403` auth prompts.
+- Held `handleEventsForBackgroundURLSession` completion until finished chunks
+  append and the next chunk/shard is enqueued, fixed the task-adoption
+  completion race, purged orphaned `CFNetworkDownload_*.tmp` files on resume
+  discard, added a foreground stall rescue path, persisted cellular-download
+  confirmation across relaunches, and made catalog/detail download progress
+  update live.
+
+## [3.9.4] - Build 206 (shared-repo sibling preset fix)
+
+- Fixed sibling presets that share one Hugging Face repository and download
+  folder (such as `Qwen4-35B-A3B NVFP4` 44 GB and `Qwen4-35B-A3B NVFP4 Fast`
+  36 GB, Unsloth IQ1/IQ2/IQ3, and ggml Q4_K_M/Q8_0) resolving to the wrong
+  preset in the downloaded model picker, default selection, and catalog
+  reconciliation.
+- Preserved exact preset IDs across `LocalModelRegistry`,
+  `AssistantModelPickerView`, `ModelDownloadCenter`, `ModelsManagerView`,
+  `HomeView`, `ModelStorageCleanupView`, and `LocalAIController`.
+
+## [3.9.4] - Build 205 (model brand logos & Liquid Glass model pill)
+
+- Added bundled MIT-licensed vector brand icons (`@lobehub/icons-static-svg`)
+  for Qwen, DeepSeek, Gemma, Meta/Llama, Mistral, Microsoft/Phi, Liquid AI,
+  IBM Granite, NVIDIA, Hugging Face, OpenAI, Anthropic, xAI, Stability AI,
+  Tencent, Cohere, Zhipu, Kimi, and MiniMax.
+- Upgraded the Assistant navigation bar model selector to an interactive
+  Liquid Glass capsule pill (`[Brand logo]  [Model name]  ⌄`) with a compact
+  circular fallback for narrow/vertical toolbars and accessibility fallbacks.
+- Fixed `ModelVendor.infer` to recognize model families behind converter orgs
+  (`mlx-community/`, `ggml-org/`, `unsloth/`, etc.) and wired brand logos into
+  the composer model button, model pickers, Models tab cards, and detail sheets.
+
 ## [3.9.3] - Build 203 (faster model preparation)
 
 - Faster GGUF "Preparing…" startup: collapsed triple shard-header parsing into

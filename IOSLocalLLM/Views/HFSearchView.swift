@@ -480,8 +480,12 @@ struct HFSearchRow: View {
 
     // MARK: - Sub-views
 
-    /// Compatibility pill — green/orange/red one-liner explaining whether
-    /// the model can actually run on this iPhone.
+    /// Compatibility verdict — the workspace-card strip used by the app's
+    /// other hint banners: neutral surface + hairline rule, a small
+    /// semantically tinted icon tile, and ink copy. The caution reads from
+    /// the icon tile alone; a full-width tinted wash (the old peach slab)
+    /// read as an alien element against the monochrome glass cards and
+    /// format chips.
     @ViewBuilder
     private var compatibilityBadge: some View {
         compatibilityBadge(showDetail: isExpanded)
@@ -491,12 +495,12 @@ struct HFSearchRow: View {
     private func compatibilityBadge(showDetail: Bool) -> some View {
         let verdict = OnDeviceCompatibility.verdict(for: model)
         // The runtime/quant ("MLX 4-bit") is already shown as a chip below the
-        // row, so the verdict pill states only the verdict — no duplication.
+        // row, so the verdict strip states only the verdict — no duplication.
         switch verdict {
         case .runnable(let notes):
-            badgePill(symbol: "checkmark.circle.fill",
-                      text: DeviceCopy.runsOnDevice,
-                      detail: notes, color: T.good, showDetail: showDetail)
+            verdictStrip(symbol: "checkmark.circle.fill",
+                         text: DeviceCopy.runsOnDevice,
+                         detail: notes, color: T.good, showDetail: showDetail)
         case .marginal(let notes):
             // Memory marginals start with "Tight fit (…)" from the RAM gate;
             // unsupported-architecture marginals ("Pipeline matches … but
@@ -505,46 +509,52 @@ struct HFSearchRow: View {
             let label = notes.lowercased().hasPrefix("tight fit")
                 ? "tight fit"
                 : "may not load"
-            badgePill(symbol: "exclamationmark.triangle.fill",
-                      text: label,
-                      detail: notes, color: T.warn, showDetail: showDetail)
+            verdictStrip(symbol: "exclamationmark.triangle.fill",
+                         text: label,
+                         detail: notes, color: T.warn, showDetail: showDetail)
         case .blocked(let reason):
-            badgePill(symbol: "xmark.octagon.fill",
-                      text: DeviceCopy.wontRunOnDevice,
-                      detail: reason, color: T.bad, showDetail: showDetail)
+            verdictStrip(symbol: "xmark.octagon.fill",
+                         text: DeviceCopy.wontRunOnDevice,
+                         detail: reason, color: T.bad, showDetail: showDetail)
         }
     }
 
     @ViewBuilder
-    private func badgePill(symbol: String, text: String, detail: String, color: Color, showDetail: Bool) -> some View {
-        VStack(alignment: .leading, spacing: Space.hair) {
-            HStack(alignment: .top, spacing: Space.xs) {
-                Image(systemName: symbol)
-                    .font(.system(.caption, weight: .semibold))
-                    .padding(.top, 1)
+    private func verdictStrip(symbol: String, text: String, detail: String,
+                              color: Color, showDetail: Bool) -> some View {
+        HStack(alignment: .center, spacing: Space.s) {
+            Image(systemName: symbol)
+                .font(.system(.footnote, weight: .semibold))
+                .foregroundStyle(color)
+                .frame(width: Size.tile, height: Size.tile)
+                .background(
+                    RoundedRectangle(cornerRadius: Radius.inner, style: .continuous)
+                        .fill(color.opacity(0.10))
+                )
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: Space.hair) {
                 Text(text.tr)
-                    .font(T.sans(12, .medium))
+                    .font(T.sans(12.5, .semibold))
+                    .foregroundStyle(T.ink)
                     .fixedSize(horizontal: false, vertical: true)
+                if showDetail {
+                    Text(detail.tr)
+                        .font(T.sans(11.5))
+                        .foregroundStyle(T.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            .foregroundColor(color)
-            if showDetail {
-                Text(detail.tr)
-                    .font(T.sans(11))
-                    .foregroundColor(T.ink3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, Space.m)
-            }
+
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, Space.s)
-        .padding(.vertical, Space.s)
+        .padding(.vertical, Space.xs)
         .frame(maxWidth: .infinity, alignment: .leading)
-        // Same chip construction as the tag capsules above: faint tinted
-        // fill plus a hairline tinted border. A flat untinted slab of pure
-        // color read as an alien element against the glass cards.
         .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-            .fill(color.opacity(0.08)))
+            .fill(T.surface))
         .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-            .stroke(color.opacity(0.22), lineWidth: 0.5))
+            .strokeBorder(T.rule, lineWidth: AppStroke.hairline))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(text.tr)
         .accessibilityHint(detail.tr)

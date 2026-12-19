@@ -2,10 +2,10 @@
   "spdxVersion": "SPDX-2.3",
   "dataLicense": "CC0-1.0",
   "SPDXID": "SPDXRef-DOCUMENT",
-  "name": "ios-local-llm-3.9.3-source",
-  "documentNamespace": "https://github.com/Mesutcydev/ios-local-llm/sbom/3.9.3/2026-12-13",
+  "name": "ios-local-llm-3.9.5-source",
+  "documentNamespace": "https://github.com/Mesutcydev/ios-local-llm/sbom/3.9.5/2026-12-16",
   "creationInfo": {
-    "created": "2026-12-13T00:00:00Z",
+    "created": "2026-12-16T00:00:00Z",
     "creators": [
       "Tool: manual-lockfile-inventory",
       "Organization: iOS Local LLM contributors"
@@ -19,7 +19,7 @@
     {
       "name": "ios-local-llm",
       "SPDXID": "SPDXRef-Package-ios-local-llm",
-      "versionInfo": "3.9.3",
+      "versionInfo": "3.9.5",
       "downloadLocation": "git+https://github.com/Mesutcydev/ios-local-llm.git",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT AND OFL-1.1 AND LicenseRef-Apple-Sample-Code AND LicenseRef-CMUdict",
@@ -29,8 +29,8 @@
     {
       "name": "llama.cpp",
       "SPDXID": "SPDXRef-Package-llama-cpp",
-      "versionInfo": "88405c1afe4557e6e90e078650d94d61a3a568aa",
-      "downloadLocation": "git+https://github.com/ggml-org/llama.cpp.git@88405c1afe4557e6e90e078650d94d61a3a568aa",
+      "versionInfo": "075e6c75d97b12089026c8cfa78256ae3ba183da",
+      "downloadLocation": "git+https://github.com/ggml-org/llama.cpp.git@075e6c75d97b12089026c8cfa78256ae3ba183da",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT",
       "licenseDeclared": "MIT",
@@ -80,8 +80,8 @@
     {
       "name": "onnxruntime-objc",
       "SPDXID": "SPDXRef-Package-onnxruntime-objc",
-      "versionInfo": "1.29.0",
-      "downloadLocation": "https://cdn.cocoapods.org/",
+      "versionInfo": "1.23.0",
+      "downloadLocation": "NOASSERTION",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT",
       "licenseDeclared": "MIT",
@@ -90,7 +90,7 @@
     {
       "name": "VoiceAgentOrb",
       "SPDXID": "SPDXRef-Package-voice-agent-orb",
-      "versionInfo": "3.9.3",
+      "versionInfo": "3.9.4",
       "downloadLocation": "NOASSERTION",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT",

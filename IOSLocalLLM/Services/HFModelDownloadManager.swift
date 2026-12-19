@@ -122,8 +122,16 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
     private var cleanupError: Error?
     private var isDeleting = false
     private var generation = UUID()
-    /// The user agreed to this download over cellular; asked once per app run.
-    var cellularConfirmed = false
+    /// The user agreed to this download over cellular; persisted while the
+    /// download is in flight so background relaunches don't stall on a repeat
+    /// prompt.
+    var cellularConfirmed = false {
+        didSet {
+            if cellularConfirmed {
+                Self.setCellularConfirmed(true, forKey: resumeKey)
+            }
+        }
+    }
     /// Preserves `.isPaused` if a resumed download pauses for the cellular alert.
     private var wasPausedBeforeStart = false
     /// File the background session is writing right now, so `pause()` can
@@ -148,6 +156,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
         self.destination = destination
         self.fileAllowlist = fileAllowlist
         self.fetchData = fetchData
+        self.cellularConfirmed = Self.isCellularConfirmed(forKey: ([repoID, branch] + (fileAllowlist ?? [])).joined(separator: "|"))
     }
 
     // MARK: - Public API
@@ -215,6 +224,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
             // for its delegate/continuation and the old run before deleting.
             await previous?.value
             if !keepingFiles {
+                Self.setCellularConfirmed(false, forKey: resumeKey)
                 do {
                     try removeTrackedFiles()
                     cleanupError = nil
@@ -273,6 +283,17 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
             if hasDirectoryRule && Self.inFlightKeys().contains(resumeKey) {
                 if state != .idle { state = .idle }
                 return
+            }
+            if Self.inFlightKeys().contains(resumeKey) {
+                let hasActivePart = allowlist.contains { rule in
+                    guard !rule.hasSuffix("/") else { return false }
+                    let url = destination.appendingPathComponent(rule)
+                    return fm.fileExists(atPath: BackgroundDownloadCoordinator.partURL(for: url).path)
+                }
+                if hasActivePart {
+                    if state != .idle { state = .idle }
+                    return
+                }
             }
             // For each rule, ensure at least one matching file exists.
             // Directory rules (ending in '/') require the directory to be non-empty.
@@ -444,6 +465,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
     // ModelDownloadCenter restarts it.
 
     private static let inFlightDefaultsKey = "hfDownloadsInFlight"
+    private static let cellularConfirmedDefaultsKey = "hfDownloadsCellularConfirmed"
 
     /// Identifies this download across launches. Catalog entries can share a
     /// repo (the Whisper variants), so the allowlist is part of the key.
@@ -459,6 +481,27 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
         var keys = Self.inFlightKeys()
         if inFlight { keys.insert(resumeKey) } else { keys.remove(resumeKey) }
         UserDefaults.standard.set(Array(keys), forKey: Self.inFlightDefaultsKey)
+    }
+
+    /// Clears a stale in-flight key after a download finished while the app
+    /// was terminated and was discovered ready on the next launch.
+    func finalizeBackgroundCompletionIfNeeded() {
+        guard state == .ready, Self.inFlightKeys().contains(resumeKey) else { return }
+        markInFlight(false)
+        Self.setCellularConfirmed(false, forKey: resumeKey)
+        removeSupersededProjectors()
+        announceCompletion()
+    }
+
+    private static func isCellularConfirmed(forKey key: String) -> Bool {
+        let keys = Set(UserDefaults.standard.stringArray(forKey: cellularConfirmedDefaultsKey) ?? [])
+        return keys.contains(key)
+    }
+
+    private static func setCellularConfirmed(_ confirmed: Bool, forKey key: String) {
+        var keys = Set(UserDefaults.standard.stringArray(forKey: cellularConfirmedDefaultsKey) ?? [])
+        if confirmed { keys.insert(key) } else { keys.remove(key) }
+        UserDefaults.standard.set(Array(keys), forKey: cellularConfirmedDefaultsKey)
     }
 
     // MARK: - GGUF variant selection
@@ -599,6 +642,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                 // Announce it like any completion so storage totals and
                 // pickers refresh.
                 let finishedWhileAway = Self.inFlightKeys().contains(resumeKey)
+                Self.setCellularConfirmed(false, forKey: resumeKey)
                 state = .ready
                 removeSupersededProjectors()
                 filesDone = files.count
@@ -615,22 +659,31 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
             filesTotal  = files.count
             filesDone   = files.count - pending.count
             downloadedBytes = alreadyDownloadedBytes(files)
+            if totalBytes > 0 {
+                progress = min(1.0, Double(downloadedBytes) / Double(totalBytes))
+            }
 
             // Disk space pre-check: refuse if not enough room. Headroom
             // scales with the download — max(200 MB, 5% of pending bytes) —
             // so a 40 GB fetch doesn't squeak by on a 200 MB margin.
-            // A file URLSession will resume already has part of its bytes on
-            // disk (the system holds them), so its full size must not refuse
-            // the resume: a 40 GB file paused at 36 GB needs 4 GB, not 40.
-            // ponytail: such a file counts as 0 here because the fetched byte
-            // count sits in opaque resume data; a real shortfall still fails
-            // at the per-file write. Parse the resume data if an exact figure
-            // is ever needed.
-            let pendingBytes = pending
-                .filter { meta in
-                    fileURL(for: meta.path).map { !BackgroundDownloadCoordinator.willResume($0) } ?? true
+            // Resumable `.part` files count only their remaining bytes (a
+            // 21.76 GB Qwen 4 shard paused at 18 GB needs 3.76 GB, not 21.76).
+            let pendingBytes = pending.reduce(Int64(0)) { sum, meta in
+                if let dest = Self.containedDestination(for: meta.path, in: destination) {
+                    let partial = BackgroundDownloadCoordinator.partialBytesOnDisk(
+                        for: dest,
+                        expectedSize: meta.size,
+                        sourceURL: fileURL(for: meta.path)
+                    )
+                    if partial > 0 {
+                        return sum + max(0, meta.size - partial)
+                    }
                 }
-                .map { max(0, $0.size) }.reduce(0, +)
+                if let url = fileURL(for: meta.path), BackgroundDownloadCoordinator.willResume(url) {
+                    return sum
+                }
+                return sum + max(0, meta.size)
+            }
             // Wi-Fi only is off by default, so without this a 36 GB model
             // (including a resumed single-file download whose bytes sit in
             // opaque resume data) would transfer over cellular with no warning.
@@ -720,9 +773,16 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                 try FileManager.default.createDirectory(
                     at: parent, withIntermediateDirectories: true)
 
-                // Snapshot the byte counter so the per-file progress callback
-                // can update from a stable baseline.
-                alreadyDownloadedBytesSnapshot = downloadedBytes
+                // Snapshot the byte baseline EXCLUDING any `.part` bytes
+                // already on disk for THIS file — BackgroundDownloadCoordinator
+                // reports cumulative progress starting from `filePartial`, so
+                // subtracting it here prevents double-counting resumed shards.
+                let filePartial = BackgroundDownloadCoordinator.partialBytesOnDisk(
+                    for: dest,
+                    expectedSize: meta.size,
+                    sourceURL: fileURL(for: meta.path)
+                )
+                alreadyDownloadedBytesSnapshot = max(0, downloadedBytes - filePartial)
 
                 _ = try await downloadFile(meta: meta, to: dest)
                 try Task.checkCancellation()
@@ -740,6 +800,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                 }
             }
 
+            Self.setCellularConfirmed(false, forKey: resumeKey)
             state = .ready
             removeSupersededProjectors()
             progress = 1.0
@@ -1125,13 +1186,11 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
         currentFileDestination = destination
         defer { if generation == runID { currentFileDestination = nil } }
 
-        // Retry transient failures (dropped connection, timeout, 5xx, 429)
-        // with exponential backoff + jitter (Retry-After honored when the
-        // server sent one). A single flaky packet used to fail the entire
-        // repo download; HuggingFace LFS endpoints in particular drop long
-        // connections under load. Permanent errors (404 / 401 / 403) are not
-        // retried — they won't fix themselves and the user needs to see them.
-        let maxAttempts = 3
+        // Retry transient failures (dropped connection, timeout, 5xx, 429,
+        // CDN expiry, truncated stream) with exponential backoff + jitter
+        // (Retry-After honored when sent). Permanent errors (origin 404/401/403)
+        // are not retried — they won't fix themselves and the user needs to see them.
+        let maxAttempts = 6
         var attempt = 0
         while true {
             do {
@@ -1149,14 +1208,29 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                         }
                     }
                 }
+                // Hold the background wake open across checksum verification
+                // and into the next shard's enqueue so iOS does not suspend
+                // multi-shard Qwen 4 downloads between shards.
+                let transitionToken = BackgroundDownloadCoordinator.shared.beginBackgroundTransition()
+                defer { BackgroundDownloadCoordinator.shared.endBackgroundTransition(transitionToken) }
+
                 // Integrity check: LFS blobs carry their sha256 in the tree
-                // metadata. Verify the bytes on disk match; a mismatch is
-                // deleted and rethrown as retryable so the loop re-fetches.
-                // Skipped when no oid is known (plain git blobs, fallbacks).
+                // metadata. For chunked large files, BackgroundDownloadCoordinator
+                // already computed the exact streaming sha256 during chunk
+                // assembly — avoiding a 20–40 s flash re-read at 100%. If the
+                // streaming hash is absent or disagrees, verify from disk
+                // before discarding a multi-GB shard.
                 if let expected = meta.sha256 {
-                    let actual = try await Self.sha256Hex(of: destination)
+                    let streamed = BackgroundDownloadCoordinator.shared.consumeComputedSHA256(for: destination)
+                    let actual: String
+                    if let streamed, streamed.caseInsensitiveCompare(expected) == .orderedSame {
+                        actual = streamed
+                    } else {
+                        actual = try await Self.sha256Hex(of: destination)
+                    }
                     if actual.caseInsensitiveCompare(expected) != .orderedSame {
                         try? FileManager.default.removeItem(at: destination)
+                        BackgroundDownloadCoordinator.cleanupPartialFiles(for: destination, sourceURL: url)
                         throw NSError(domain: "HFDownload", code: Self.checksumMismatchCode,
                                       userInfo: [NSLocalizedDescriptionKey:
                                         "Checksum mismatch for \(meta.name) — file corrupted in transit."])
@@ -1166,11 +1240,10 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
             } catch {
                 attempt += 1
                 if Task.isCancelled || Self.isUserCancellation(error) { throw CancellationError() }
-                // Per-file 401/403 lose the structured auth classification
-                // the tree fetch has — map them to HFAuthError here so
-                // run()'s handler sets lastFailureKind to the auth kind and
-                // the catalog shows the "Set Token" CTA instead of a
-                // generic Retry.
+                // Per-file 401/403 from Hugging Face origin (never redirected
+                // CDN expiry, which BackgroundDownloadCoordinator maps to
+                // `cdnExpiredCode`) map to HFAuthError so the catalog shows
+                // the "Set Token" CTA instead of a generic Retry.
                 let ns = error as NSError
                 if ns.domain == "HFDownload", ns.code == 401 || ns.code == 403 {
                     if HFTokenStore.authorizationHeaderValue() != nil {
@@ -1184,31 +1257,51 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                     BackgroundDownloadCoordinator.clearResumeData(for: url)
                 }
                 print("[HFDownload] \(meta.name): attempt \(attempt) failed (\(error.localizedDescription)) — retrying")
-                // Reset the live byte counter to the pre-file baseline so the
-                // retry's progress callbacks don't double-count the partial
-                // bytes from the failed attempt.
-                downloadedBytes = snapshot
+                // Preserve committed `.part` bytes on disk so retry progress
+                // does not visually drop to 0 on a multi-GB shard.
+                let committedPartial = BackgroundDownloadCoordinator.partialBytesOnDisk(
+                    for: destination,
+                    expectedSize: meta.size,
+                    sourceURL: url
+                )
+                downloadedBytes = snapshot + committedPartial
+                if totalBytes > 0 {
+                    progress = min(1.0, Double(downloadedBytes) / Double(totalBytes))
+                }
                 try? await Task.sleep(nanoseconds: Self.retryDelayNs(attempt: attempt, error: error))
             }
         }
     }
 
+    /// Waits briefly until this download either enqueues its active
+    /// `URLSessionDownloadTask` or leaves the active state. Used during
+    /// terminated-app background wakes so `systemCompletionHandler` does not
+    /// fire before the next shard has been handed to `nsurlsessiond`.
+    func waitUntilEnqueuedOrSettled(timeoutSeconds: Double = 12) async {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            guard state.isActive else { return }
+            if let dest = currentFileDestination,
+               BackgroundDownloadCoordinator.shared.hasActiveTask(for: dest) {
+                return
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
     /// Whether a download error is worth retrying. Network-layer hiccups,
-    /// server-side throttling/5xx, and stale/corrupt URLSession resume/temp
-    /// format errors (`NSCocoaErrorDomain` 259 / 3840) are retryable; client
-    /// errors (404/401/403) are not.
+    /// background session disconnects, POSIX resets, server-side
+    /// throttling/5xx, CDN signed-URL expirations, truncated streams, and
+    /// stale/corrupt URLSession resume/temp format errors (`NSCocoaErrorDomain`
+    /// 259 / 3840) are retryable; origin client errors (404/401/403) are not.
     static func isRetryable(_ error: Error) -> Bool {
+        if BackgroundDownloadCoordinator.isTransientNetworkError(error) {
+            return true
+        }
         let ns = error as NSError
         if ns.domain == NSURLErrorDomain {
             switch ns.code {
-            case NSURLErrorTimedOut,
-                 NSURLErrorNetworkConnectionLost,
-                 NSURLErrorNotConnectedToInternet,
-                 NSURLErrorCannotConnectToHost,
-                 NSURLErrorDNSLookupFailed,
-                 NSURLErrorResourceUnavailable,
-                 NSURLErrorCannotFindHost,
-                 NSURLErrorCannotDecodeRawData,
+            case NSURLErrorCannotDecodeRawData,
                  NSURLErrorCannotDecodeContentData,
                  NSURLErrorDownloadDecodingFailedMidStream,
                  NSURLErrorDownloadDecodingFailedToComplete:
@@ -1222,11 +1315,16 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                 || ns.code == NSPropertyListReadCorruptError
         }
         // BackgroundDownloadCoordinator surfaces HTTP failures as
-        // domain "HFDownload" with the status code as `code`. A checksum
-        // mismatch is also retryable — re-fetching usually fixes it.
+        // domain "HFDownload" with the status code as `code`. Synthetic
+        // negative codes cover checksum mismatch, CDN signed-URL expiry,
+        // truncated transfers, stalled background sessions, and ETag change.
         if ns.domain == "HFDownload" {
             return ns.code == 429 || (500...599).contains(ns.code)
                 || ns.code == checksumMismatchCode
+                || ns.code == BackgroundDownloadCoordinator.cdnExpiredCode
+                || ns.code == BackgroundDownloadCoordinator.truncatedTransferCode
+                || ns.code == BackgroundDownloadCoordinator.backgroundStalledCode
+                || ns.code == BackgroundDownloadCoordinator.etagChangedCode
         }
         return false
     }
@@ -1243,7 +1341,12 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                 || ns.code == NSURLErrorCannotDecodeRawData
                 || ns.code == NSURLErrorCannotDecodeContentData
         }
-        return ns.domain == "HFDownload" && ns.code == checksumMismatchCode
+        return ns.domain == "HFDownload" && (
+            ns.code == checksumMismatchCode
+                || ns.code == BackgroundDownloadCoordinator.truncatedTransferCode
+                || ns.code == BackgroundDownloadCoordinator.cdnExpiredCode
+                || ns.code == BackgroundDownloadCoordinator.etagChangedCode
+        )
     }
 
     /// Synthetic "HFDownload"-domain code for a post-download sha256
@@ -1295,10 +1398,10 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
     }
 
     /// Streamed sha256 of a file, computed off the main actor so multi-GB
-    /// weights don't stall the UI. Reads in 4 MB chunks via CryptoKit and
-    /// forwards cooperative cancellation into the detached worker.
+    /// weights don't stall the UI. Uses `.userInitiated` priority so Apple
+    /// Silicon verifies on performance cores instead of throttled E-cores.
     private static nonisolated func sha256Hex(of url: URL) async throws -> String {
-        let worker = Task.detached(priority: .utility) {
+        let worker = Task.detached(priority: .userInitiated) {
             try HFHubMetadata.sha256Hex(ofFileAt: url)
         }
         return try await withTaskCancellationHandler {
@@ -1352,6 +1455,12 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
         if let allowlist = fileAllowlist {
             for rule in allowlist {
                 let url = destination.appendingPathComponent(rule)
+                if !rule.hasSuffix("/") {
+                    BackgroundDownloadCoordinator.cleanupPartialFiles(
+                        for: url,
+                        sourceURL: fileURL(for: rule)
+                    )
+                }
                 if fm.fileExists(atPath: url.path) {
                     try fm.removeItem(at: url)
                 }
@@ -1388,7 +1497,20 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
     }
 
     private func alreadyDownloadedBytes(_ files: [HFFileMeta]) -> Int64 {
-        files.filter { isComplete($0) }.map { $0.size }.reduce(0, +)
+        files.reduce(Int64(0)) { sum, meta in
+            if isComplete(meta) {
+                return sum + meta.size
+            }
+            if let dest = Self.containedDestination(for: meta.path, in: destination) {
+                let partial = BackgroundDownloadCoordinator.partialBytesOnDisk(
+                    for: dest,
+                    expectedSize: meta.size,
+                    sourceURL: fileURL(for: meta.path)
+                )
+                return sum + partial
+            }
+            return sum
+        }
     }
 
     private func reset(keepState: Bool = false) {

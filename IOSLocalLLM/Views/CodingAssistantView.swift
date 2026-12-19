@@ -41,6 +41,7 @@ private struct AssistantComposerHost: View {
     let isGenerating: Bool
     let hasCustomSampling: Bool
     let modelName: String
+    let modelVendor: ModelVendor
     let repoID: String
     let supportsThinkingSwitch: Bool
     let hasAttachments: Bool
@@ -85,6 +86,7 @@ private struct AssistantComposerHost: View {
             isGenerating: isGenerating,
             hasCustomSampling: hasCustomSampling,
             modelName: modelName,
+            modelVendor: modelVendor,
             hasAttachments: hasAttachments,
             thinking: supportsThinkingSwitch ? thinkingEnabled : nil,
             onThinking: supportsThinkingSwitch ? setThinkingEnabled : nil,
@@ -117,6 +119,7 @@ struct CodingAssistantView: View {
     @ObservedObject private var loc = LocalizationService.shared
     @ObservedObject private var imageGen = ImageGenerationService.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var immediateReanchorTask: Task<Void, Never>?
     @State private var reanchorTask: Task<Void, Never>?
     @State private var imageGenReloadTask: Task<Void, Never>?
 
@@ -135,7 +138,9 @@ struct CodingAssistantView: View {
     @State private var showSamplerControls = false
     @State private var nextSendJSONMode: Bool = false
     @State private var nextSendCollectLogprobs: Bool = false
-    @State private var scrollProxy: ScrollViewProxy?
+    @State private var scrollPosition = ScrollPosition(edge: .bottom)
+    @State private var scrollTracker = ConversationScrollTracker()
+    @State private var showsJumpToLatest = false
     @State private var showClearConfirm = false
     @State private var showConversationPicker = false
     @State private var showPhotoPicker = false
@@ -258,11 +263,6 @@ struct CodingAssistantView: View {
     @State private var conversationFilter: String = ""
     @State private var showConversationSearch = false
     @FocusState private var inputFocused: Bool
-    @State private var isNearConversationBottom = true
-    /// Remember whether the user was following the live answer before the
-    /// composer left the layout. When it returns, re-anchor only in that case;
-    /// someone who deliberately scrolled up should not be pulled away.
-    @State private var followedGenerationAtBottom = true
     @Environment(\.koduTheme) private var T
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
@@ -327,9 +327,14 @@ struct CodingAssistantView: View {
                 if route == .landing {
                     landingContent
                 } else {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 0) {
+                    ScrollView {
+                            // Eager VStack (not LazyVStack): a single tall
+                            // streaming bubble next to short user prompts
+                            // causes LazyVStack's off-screen height estimator
+                            // to oscillate contentSize.height by thousands of
+                            // points mid-stream. Completed bubbles are gated
+                            // by `.equatable()` so prior turns skip redraws.
+                            VStack(alignment: .leading, spacing: 0) {
                                 if filteredMessages.isEmpty && !inputFocused {
                                     ChatThreadEmptyState(
                                         isFiltering: showConversationSearch
@@ -472,22 +477,6 @@ struct CodingAssistantView: View {
                                         }
                                     }
                                     .id(msg.id)
-                                    // Fade + lift in as each bubble crosses the
-                                    // viewport edge. Identity phase pins the
-                                    // fully-rendered state; the .topLeading and
-                                    // .bottomLeading phases interpolate from a
-                                    // slight y-offset + reduced opacity so new
-                                    // messages "rise into view" instead of just
-                                    // appearing. Default `.threshold(.visible(...))`
-                                    // is what the user actually sees as the
-                                    // animated zone.
-                                    .scrollTransition(.animated.threshold(.visible(0.05))) { content, phase in
-                                        content
-                                            .opacity(phase.isIdentity ? 1 : 0)
-                                            .offset(y: phase.isIdentity ? 0 : 8)
-                                            .scaleEffect(phase.isIdentity ? 1 : 0.985,
-                                                         anchor: .topLeading)
-                                    }
                                 }
                                 activityCards
                                 // The composer row reserves its measured
@@ -501,6 +490,7 @@ struct CodingAssistantView: View {
                             .frame(maxWidth: AppLayout.readingWidth)
                             .frame(maxWidth: .infinity)
                         }
+                        .scrollPosition($scrollPosition)
                         .clipped()
                         .accessibilityIdentifier("assistant.conversation.scroll")
                         .scrollDismissesKeyboard(.interactively)
@@ -508,76 +498,93 @@ struct CodingAssistantView: View {
                         .simultaneousGesture(
                             TapGesture().onEnded { inputFocused = false }
                         )
-                        .onAppear { scrollProxy = proxy }
-                        // Throttle auto-scroll: only react to length-bucket
-                        // changes so we don't redraw on every token (which
-                        // can pile up at 30–50 t/s and starve the UI).
-                        .onChange(of: messages.last?.content.count.bucketed(by: 24)) { _, _ in
-                            if isNearConversationBottom, !messages.isEmpty {
-                                withAnimation(.easeOut(duration: 0.12)) {
-                                    proxy.scrollTo(conversationBottomAnchorID, anchor: .bottom)
+                        .onChange(of: pendingToolWeb?.id) { _, id in
+                            if id != nil { beginFollowingConversationTurn() }
+                        }
+                        .onChange(of: pendingToolFile?.id) { _, id in
+                            if id != nil { beginFollowingConversationTurn() }
+                        }
+                        .onChange(of: pendingToolPersonal?.id) { _, id in
+                            if id != nil { beginFollowingConversationTurn() }
+                        }
+                        .onChange(of: runningToolName) { _, name in
+                            if name != nil, scrollTracker.state.isFollowing {
+                                scrollTracker.state.lastRequestedTargetOffsetY = nil
+                                if let metrics = scrollTracker.state.lastMetrics {
+                                    let action = scrollTracker.state.scrollGeometryChanged(
+                                        to: metrics,
+                                        hasMessages: !messages.isEmpty
+                                    )
+                                    scheduleConversationScroll(action)
                                 }
                             }
                         }
-                        .onChange(of: pendingToolWeb?.id) { _, _ in
-                            withAnimation(.easeOut(duration: 0.12)) {
-                                proxy.scrollTo(conversationBottomAnchorID, anchor: .bottom)
+                        .onScrollPhaseChange { oldPhase, newPhase, context in
+                            let metrics = ConversationScrollMetrics.evaluate(
+                                contentOffsetY: context.geometry.contentOffset.y,
+                                containerHeight: context.geometry.containerSize.height,
+                                contentHeight: context.geometry.contentSize.height,
+                                topInset: context.geometry.contentInsets.top,
+                                bottomInset: context.geometry.contentInsets.bottom
+                            )
+                            let action = scrollTracker.state.scrollPhaseChanged(
+                                from: ConversationScrollPhase(oldPhase),
+                                to: ConversationScrollPhase(newPhase),
+                                metrics: metrics,
+                                hasMessages: !messages.isEmpty
+                            )
+                            if scrollTracker.state.phase.isUserDriven {
+                                scrollTracker.cancelPendingFlush()
                             }
+                            scheduleConversationScroll(action)
                         }
-                        .onChange(of: pendingToolFile?.id) { _, _ in
-                            withAnimation(.easeOut(duration: 0.12)) {
-                                proxy.scrollTo(conversationBottomAnchorID, anchor: .bottom)
-                            }
-                        }
-                        .onChange(of: pendingToolPersonal?.id) { _, _ in
-                            withAnimation(.easeOut(duration: 0.12)) {
-                                proxy.scrollTo(conversationBottomAnchorID, anchor: .bottom)
-                            }
-                        }
-                        .onChange(of: runningToolName) { _, _ in
-                            if isNearConversationBottom {
-                                withAnimation(.easeOut(duration: 0.12)) {
-                                    proxy.scrollTo(conversationBottomAnchorID, anchor: .bottom)
-                                }
-                            }
-                        }
-                        .onScrollGeometryChange(for: Bool.self) { geometry in
-                            let visibleBottom = geometry.contentOffset.y + geometry.containerSize.height
-                            return visibleBottom >= geometry.contentSize.height - 96
-                        } action: { _, nearBottom in
-                            isNearConversationBottom = nearBottom
+                        .onScrollGeometryChange(for: ConversationScrollMetrics.self) { geometry in
+                            ConversationScrollMetrics.evaluate(
+                                contentOffsetY: geometry.contentOffset.y,
+                                containerHeight: geometry.containerSize.height,
+                                contentHeight: geometry.contentSize.height,
+                                topInset: geometry.contentInsets.top,
+                                bottomInset: geometry.contentInsets.bottom
+                            )
+                        } action: { _, metrics in
+                            let action = scrollTracker.state.scrollGeometryChanged(
+                                to: metrics,
+                                hasMessages: !messages.isEmpty
+                            )
+                            scheduleConversationScroll(action)
                         }
                         .onChange(of: inputFocused) { _, focused in
-                            // When focusing, scroll the last message to bottom so it
-                            // doesn't end up behind the composer
+                            // When focusing, re-engage follow so the latest message
+                            // slides cleanly above the keyboard and composer.
                             if focused, !messages.isEmpty {
-                                isNearConversationBottom = true
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    proxy.scrollTo(conversationBottomAnchorID, anchor: .bottom)
-                                }
+                                beginFollowingConversationTurn()
                             }
                         }
-                    }
                     .overlay(alignment: .bottomTrailing) {
-                        if !isNearConversationBottom, !messages.isEmpty {
-                            Button {
-                                isNearConversationBottom = true
-                                if !messages.isEmpty {
-                                    withAnimation(AppAnimation.state) {
-                                        scrollProxy?.scrollTo(conversationBottomAnchorID, anchor: .bottom)
-                                    }
+                        ZStack {
+                            if showsJumpToLatest, !messages.isEmpty {
+                                Button {
+                                    let action = scrollTracker.state.jumpToLatest(hasMessages: !messages.isEmpty)
+                                    syncJumpToLatestVisibility()
+                                    applyConversationScrollAction(
+                                        action,
+                                        metrics: scrollTracker.state.lastMetrics,
+                                        largeJump: true
+                                    )
+                                } label: {
+                                    Image(systemName: "arrow.down")
+                                        .font(.system(.subheadline, weight: .semibold))
+                                        .frame(width: Size.control, height: Size.control)
+                                        .background(.thinMaterial, in: Circle())
+                                        .overlay(Circle().stroke(T.rule, lineWidth: 0.5))
                                 }
-                            } label: {
-                                Image(systemName: "arrow.down")
-                                    .font(.system(.subheadline, weight: .semibold))
-                                    .frame(width: Size.control, height: Size.control)
-                                    .background(.thinMaterial, in: Circle())
-                                    .overlay(Circle().stroke(T.rule, lineWidth: 0.5))
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Jump to latest message")
+                                .padding(Space.m)
+                                .transition(.scale(scale: 0.85).combined(with: .opacity))
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Jump to latest message")
-                            .padding(Space.m)
                         }
+                        .animation(reduceMotion ? nil : AppAnimation.quick, value: showsJumpToLatest)
                     }
                 }
                 // The composer is a measured sibling of the conversation.
@@ -588,21 +595,27 @@ struct CodingAssistantView: View {
                 // button. Showing a real input bar on the landing would
                 // pop the keyboard and defeat the welcome-screen feel.
                 if route == .chat {
-                    if !isGenerating {
-                        inputBar
-                            // Same edge as bubbles, cards and the status row.
-                            .padding(.horizontal, Space.screenMargin)
-                            .avoidingDisplayDivision()
-                            .accessibilityElement(children: .contain)
-                            .accessibilityIdentifier("assistant.composer")
-                            // Once the keyboard is visible the floating tab bar is
-                            // gone, so its full visual gap should disappear too.
-                            .padding(
-                                .bottom,
-                                inputFocused ? Space.s : floatingTabBarVisualGap
-                            )
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    VStack(spacing: 0) {
+                        if !isGenerating {
+                            inputBar
+                                // Same edge as bubbles, cards and the status row.
+                                .padding(.horizontal, Space.screenMargin)
+                                .avoidingDisplayDivision()
+                                .accessibilityElement(children: .contain)
+                                .accessibilityIdentifier("assistant.composer")
+                                // Once the keyboard is visible the floating tab bar is
+                                // gone, so its full visual gap should disappear too.
+                                .padding(
+                                    .bottom,
+                                    inputFocused ? Space.s : floatingTabBarVisualGap
+                                )
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                     }
+                    // Scope the show/hide animation strictly to the composer so
+                    // `isGenerating` transitions never animate the ScrollView or
+                    // LazyVStack layout geometry while a reply swaps blocks.
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isGenerating)
                 } else {
                     // Landing route — pinned "Ask anything…" pill.
                     // Previously placed inside the scroll content with a
@@ -620,26 +633,19 @@ struct CodingAssistantView: View {
             // visible and let the top slide under the navigation bar instead.
             .frame(maxHeight: .infinity, alignment: .bottom)
             .background(LiquidPinkBackdrop())
-            // Leading chat apps dismiss entry focus when a request starts and
-            // retain a dedicated Stop action. Our Stop remains in the top
-            // toolbar, so the large composer can get out of the answer's way.
-            .animation(.easeOut(duration: 0.18), value: isGenerating)
             .onChange(of: isGenerating) { wasGenerating, generating in
-                if !wasGenerating, generating {
-                    followedGenerationAtBottom = isNearConversationBottom
-                } else if wasGenerating, !generating, followedGenerationAtBottom {
-                    reanchorAfterReplyLayout()
+                if wasGenerating, !generating, scrollTracker.state.isFollowing {
+                    reanchorAfterReplyLayout(immediate: false)
                 }
             }
             // A finished reply swaps its streamed text for the final markdown
-            // (a different height) and gains its action bar. On a chat's first
-            // reply the conversation titler starts a hidden generation ~170 ms
-            // later, so `isGenerating` stays true; re-anchor on the reply
-            // itself, or the old offset sits past the shorter content and the
-            // screen shows blank until the title finishes (4 s on a 27B).
+            // (a dramatically shorter height for wrapped HTML/code blocks) and
+            // gains its action bar. Snap immediately on the swap so the scroll
+            // offset never sits stranded over empty white space, then settle
+            // once the composer row finishes returning.
             .onChange(of: messages.last?.isStreaming) { wasStreaming, streaming in
-                if wasStreaming == true, streaming == false, followedGenerationAtBottom {
-                    reanchorAfterReplyLayout()
+                if wasStreaming == true, streaming == false, scrollTracker.state.isFollowing {
+                    reanchorAfterReplyLayout(immediate: true)
                 }
             }
             .navigationTitle("")
@@ -899,6 +905,9 @@ struct CodingAssistantView: View {
                 }
             }
             .onDisappear {
+                scrollTracker.cancelPendingFlush()
+                immediateReanchorTask?.cancel()
+                immediateReanchorTask = nil
                 reanchorTask?.cancel()
                 reanchorTask = nil
                 imageGenReloadTask?.cancel()
@@ -1274,6 +1283,8 @@ struct CodingAssistantView: View {
         messages = []
         currentConversationID = nil
         conversationContextMemory = nil
+        scrollTracker.state.reset(snapImmediatelyOnNextLayout: false)
+        syncJumpToLatestVisibility()
         restoreDefaultModelForNewConversation()
     }
 
@@ -1290,6 +1301,8 @@ struct CodingAssistantView: View {
         messages = conv.messages.map { $0.chatMessage }
         currentConversationID = conv.id
         conversationContextMemory = conv.contextMemory
+        scrollTracker.state.reset(snapImmediatelyOnNextLayout: !messages.isEmpty)
+        syncJumpToLatestVisibility()
         if conv.assistantModelID == ApplePrivateCloud.modelID,
            ApplePrivateCloud.isSupportedOnCurrentOS {
             guard assistant.activeSelectionID != ApplePrivateCloud.modelID else {
@@ -1820,39 +1833,44 @@ struct CodingAssistantView: View {
         return first.uppercased() + trimmed.dropFirst()
     }
 
+    private var activeModelVendor: ModelVendor {
+        if assistant.activeExecutionLocation == .applePrivateCloud {
+            return .apple
+        }
+        return ModelVendor.infer(
+            from: assistant.activeModel.repoID,
+            displayName: assistant.activeDisplayName
+        )
+    }
+
     private var assistantPickerPill: some View {
         Button {
             showModelPicker = true
             HapticManager.impact(.light)
         } label: {
             ViewThatFits(in: .horizontal) {
-                VStack(spacing: 1) {
-                    HStack(spacing: Space.xxs) {
-                        Text(loc.t("assistant").sentenceCased)
-                            .font(.headline)
-                            .foregroundStyle(T.ink)
-                        Image(systemName: "chevron.down")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(T.ink3)
-                    }
-                    Text(assistant.activeDisplayName)
-                        .font(.caption)
-                        .foregroundStyle(T.ink3)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 210)
-                }
+                ModelPickerGlassPill(
+                    vendor: activeModelVendor,
+                    title: assistant.activeDisplayName
+                )
                 .fixedSize(horizontal: true, vertical: false)
 
-                Label(loc.t("assistant"), systemImage: "brain")
-                    .labelStyle(.iconOnly)
-                    .frame(minWidth: 44, minHeight: 44)
+                ModelPickerGlassPill(
+                    vendor: activeModelVendor,
+                    title: assistant.activeDisplayName
+                )
+                .frame(minWidth: 120, idealWidth: 160, maxWidth: 230)
+
+                ModelBrandIcon(vendor: activeModelVendor, size: Size.glyph)
+                    .frame(width: Size.control, height: Size.control)
+                    .modifier(ModelPickerGlassCapsuleModifier())
+                    .contentShape(Circle())
             }
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Assistant, \(assistant.activeDisplayName)")
         .accessibilityHint("Shows available assistant models")
+        .accessibilityIdentifier("assistant.header.modelPicker")
     }
 
     // MARK: - Bridge status pill
@@ -2467,6 +2485,8 @@ struct CodingAssistantView: View {
         if let prefill {
             inputText = prefill
         }
+        scrollTracker.state.reset(snapImmediatelyOnNextLayout: !messages.isEmpty)
+        syncJumpToLatestVisibility()
         withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
             route = .chat
         }
@@ -2743,6 +2763,7 @@ struct CodingAssistantView: View {
                 isGenerating: isGenerating,
                 hasCustomSampling: samplerOverrideActive,
                 modelName: assistant.activeDisplayName,
+                modelVendor: activeModelVendor,
                 repoID: assistant.activeModel.repoID,
                 supportsThinkingSwitch: assistant.activeThinkingSwitch,
                 hasAttachments: !pendingAttachments.isEmpty || !pendingImageThumbnails.isEmpty || pendingImageThumbnail != nil,
@@ -2885,18 +2906,118 @@ struct CodingAssistantView: View {
         }
     }
 
-    /// Scrolls to the end once the finished reply and the composer row have
-    /// laid out, so the footer and quick actions sit above the composer.
+    private func syncJumpToLatestVisibility() {
+        let next = scrollTracker.state.showsJumpToLatest && !messages.isEmpty
+        if showsJumpToLatest != next {
+            showsJumpToLatest = next
+        }
+    }
+
+    private func scheduleConversationScroll(
+        _ action: ConversationScrollAction,
+        largeJump: Bool = false
+    ) {
+        let nextShowsJump = scrollTracker.state.showsJumpToLatest && !messages.isEmpty
+        guard action != .none || showsJumpToLatest != nextShowsJump else { return }
+        scrollTracker.enqueue(action, largeJump: largeJump) { queuedAction, latestMetrics, isLargeJump in
+            syncJumpToLatestVisibility()
+            applyConversationScrollAction(
+                queuedAction,
+                metrics: latestMetrics,
+                largeJump: isLargeJump
+            )
+        }
+    }
+
+    private func beginFollowingConversationTurn() {
+        let action = scrollTracker.state.beginFollowingTurn(hasMessages: !messages.isEmpty)
+        scheduleConversationScroll(action, largeJump: true)
+    }
+
+    private func applyConversationScrollAction(
+        _ action: ConversationScrollAction,
+        metrics: ConversationScrollMetrics?,
+        largeJump: Bool = false
+    ) {
+        guard !messages.isEmpty else { return }
+        switch action {
+        case .none:
+            return
+        case .snapToBottom:
+            snapToConversationBottomImmediately(metrics: metrics)
+        case .followBottom(_, let animated):
+            let performScroll = {
+                if let metrics {
+                    scrollPosition.scrollTo(y: metrics.bottomScrollPositionY)
+                } else {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
+            }
+            if !animated || reduceMotion {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    performScroll()
+                }
+            } else {
+                let curve: Animation = largeJump ? AppAnimation.state : .smooth(duration: 0.2)
+                withAnimation(curve) {
+                    performScroll()
+                }
+            }
+        }
+    }
+
+    /// Snaps the transcript to the bottom without animation so a large
+    /// streaming-to-CodeBlock height collapse never leaves the viewport
+    /// stranded over an empty background.
+    private func snapToConversationBottomImmediately(metrics: ConversationScrollMetrics? = nil) {
+        guard !messages.isEmpty else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if let metrics = metrics ?? scrollTracker.state.lastMetrics {
+                scrollPosition.scrollTo(y: metrics.bottomScrollPositionY)
+            } else {
+                scrollPosition.scrollTo(edge: .bottom)
+            }
+        }
+    }
+
+    /// Re-anchors immediately when a reply swaps from streaming text to final
+    /// markdown, then settles once the composer row finishes laying out so the
+    /// footer and quick actions sit cleanly above the composer.
     /// Deliberately not gated on `isGenerating`: a hidden title generation
     /// (or a tool follow-up) may already be running, and following the
     /// conversation is still right then.
-    private func reanchorAfterReplyLayout() {
+    private func reanchorAfterReplyLayout(immediate: Bool = false) {
+        if immediate {
+            immediateReanchorTask?.cancel()
+            immediateReanchorTask = Task { @MainActor in
+                await Task.yield()
+                guard !Task.isCancelled, !messages.isEmpty,
+                      scrollTracker.state.isFollowing,
+                      !scrollTracker.state.phase.isUserDriven else { return }
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
+            }
+        }
         reanchorTask?.cancel()
         reanchorTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(220))
-            guard !Task.isCancelled, !messages.isEmpty, isNearConversationBottom else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                scrollProxy?.scrollTo(conversationBottomAnchorID, anchor: .bottom)
+            guard !Task.isCancelled, !messages.isEmpty,
+                  scrollTracker.state.isFollowing,
+                  !scrollTracker.state.phase.isUserDriven else { return }
+            let metrics = scrollTracker.state.lastMetrics
+            if let metrics, metrics.distanceFromBottom > ConversationAutoFollowState.followEpsilon {
+                scrollTracker.state.lastRequestedTargetOffsetY = metrics.maxOffsetY
+                applyConversationScrollAction(
+                    .followBottom(targetOffsetY: metrics.maxOffsetY, animated: true),
+                    metrics: metrics
+                )
             }
         }
     }
@@ -3061,6 +3182,7 @@ struct CodingAssistantView: View {
         let assistantMsg = assistantStreamingMessage()
         messages.append(assistantMsg)
         let msgID = assistantMsg.id
+        beginFollowingConversationTurn()
         checkpointConversation()
 
         // The visible turn keeps `displayText`; its persisted model-facing
@@ -3088,6 +3210,7 @@ struct CodingAssistantView: View {
         let reply = ChatMessage(role: .assistant, content: "", isStreaming: true)
         messages.append(reply)
         let messageID = reply.id
+        beginFollowingConversationTurn()
 
         SafeOnDeviceAnalysisCoordinator.shared.analyze(
             prompt: Diagnostics.shared.analysisContext(),
@@ -3408,15 +3531,30 @@ struct CodingAssistantView: View {
         KeyboardDismiss.now()
         HapticManager.messageSent()
 
-        if !assistant.isVisionChatCapable,
-           !pendingImageThumbnails.isEmpty || pendingImageThumbnail != nil {
-            isPreparingImageContext = true
-            ToastCenter.shared.info(
-                "Analyzing image on device",
-                detail: "The visual model will hand its description to \(assistant.activeDisplayName)."
+        let hasPendingImages = !pendingImageThumbnails.isEmpty || pendingImageThumbnail != nil
+        if hasPendingImages {
+            let route = VisionRoutingPolicy.chatImageRoute(
+                isVisionChatCapable: assistant.isVisionChatCapable,
+                isLocalDownloaded: assistant.activeExecutionLocation == .localDownloaded,
+                isResident: assistant.isSelectedLocalModelResident,
+                activeModelSupportsVision: assistant.activeModelSupportsVision
             )
-            Task { await sendWithVisualGrounding(displayText: text) }
-            return
+            switch route {
+            case .nativeActiveModel:
+                break
+            case .loadActiveModelFirst:
+                isPreparingImageContext = true
+                Task { await loadVisionAssistantOrGround(displayText: text) }
+                return
+            case .externalGrounding:
+                isPreparingImageContext = true
+                ToastCenter.shared.info(
+                    "Analyzing image on device",
+                    detail: "The visual model will hand its description to \(assistant.activeDisplayName)."
+                )
+                Task { await sendWithVisualGrounding(displayText: text) }
+                return
+            }
         }
 
         // Web Tool decision happens BEFORE we start generation. If the user's
@@ -3505,6 +3643,7 @@ struct CodingAssistantView: View {
         let assistantMsg = assistantStreamingMessage()
         messages.append(assistantMsg)
         let msgID = assistantMsg.id
+        beginFollowingConversationTurn()
 
         // Keep grounding on the user turn itself. `content` remains the small
         // bubble text while `modelContent` survives follow-ups and persistence.
@@ -3794,6 +3933,11 @@ struct CodingAssistantView: View {
         runningToolName = call.name
         let result = await ToolRunner.run(call)
         runningToolName = nil
+        if call.name == "describe_image",
+           assistant.activeExecutionLocation == .localDownloaded,
+           !assistant.isSelectedLocalModelResident {
+            await assistant.load(reselectFromSettings: false)
+        }
         guard result != ToolRunner.cancelledWebResult else { return }
         if call.name == "web_search" {
             lastWebCitations = []
@@ -4185,6 +4329,7 @@ struct CodingAssistantView: View {
         messages[idx].hitTokenLimit = false
         messages[idx].wasInterrupted = false
         let msgID = messages[idx].id
+        beginFollowingConversationTurn()
         let context = preparedRuntimeContext(messages)
         HapticManager.impact(.light)
         assistant.generate(
@@ -4254,6 +4399,7 @@ struct CodingAssistantView: View {
         let assistantMsg = assistantStreamingMessage()
         messages.append(assistantMsg)
         let msgID = assistantMsg.id
+        beginFollowingConversationTurn()
         let regenerateContext = preparedRuntimeContext(
             messages.filter { $0.id != msgID }
         )
@@ -4291,15 +4437,50 @@ struct CodingAssistantView: View {
 
     // MARK: - Chat image grounding
 
-    /// Gives text-only assistant models real image understanding without
-    /// keeping two large runtimes resident at once. The visual model runs
-    /// first, is released by `assistant.load()`, and its factual output is
-    /// injected only into the model-facing copy of the user turn.
+    /// Loads an unloaded local vision-capable assistant before deciding whether
+    /// external visual grounding is needed. If the model loads with a live
+    /// vision runtime, the turn is sent natively without touching SmolVLM2.
+    @MainActor
+    private func loadVisionAssistantOrGround(displayText: String) async {
+        await assistant.load(reselectFromSettings: false)
+        if assistant.isVisionChatCapable, assistant.canGenerateSelectedTarget {
+            isPreparingImageContext = false
+            sendOffline(text: displayText, cardCommand: Self.cardSlashCommand(in: displayText))
+            return
+        }
+        ToastCenter.shared.info(
+            "Analyzing image on device",
+            detail: "The visual model will hand its description to \(assistant.activeDisplayName)."
+        )
+        await sendWithVisualGrounding(displayText: displayText)
+    }
+
+    /// Gives text-only assistant models (or vision models loaded in bounded
+    /// text-only mode due to device memory limits) real image understanding
+    /// without keeping two large runtimes resident at once. The local assistant
+    /// is drained first so memory admission sees the real headroom for the
+    /// visual model, then reloaded after grounding completes.
     @MainActor
     private func sendWithVisualGrounding(displayText: String) async {
         var attachments = pendingImageThumbnails
         if attachments.isEmpty, let data = pendingImageThumbnail {
             attachments = [ChatMessage.ImageAttachment(data: data, caption: nil)]
+        }
+
+        // If the active local model itself supports vision yet still reached
+        // external grounding, its vision envelope didn't fit on this device —
+        // exclude it so grounding doesn't waste time retrying the same repo.
+        let excludedRepoID = assistant.activeExecutionLocation == .localDownloaded
+            && assistant.activeModelSupportsVision
+            ? assistant.activeModel.repoID
+            : nil
+
+        // Drain the local chat runtime up front so `availableMemoryForModel`
+        // reflects the true headroom available to the grounding VLM instead of
+        // rejecting capable 2B–4B VLMs and falling through to SmolVLM2.
+        if assistant.activeExecutionLocation == .localDownloaded,
+           assistant.isSelectedLocalModelResident {
+            await assistant.unloadAndWaitForCleanup()
         }
 
         let visualPrompt = """
@@ -4313,7 +4494,8 @@ struct CodingAssistantView: View {
             guard let image = UIImage(data: attachment.data) else { continue }
             let rawDescription = await describeForChatGrounding(
                 image: image,
-                prompt: visualPrompt
+                prompt: visualPrompt,
+                excludedRepoID: excludedRepoID
             )
             let description = ImageGroundingSanitizer.clean(rawDescription)
             if !description.isEmpty {
@@ -4369,108 +4551,83 @@ struct CodingAssistantView: View {
     }
 
     @MainActor
-    private func describeForChatGrounding(image: UIImage, prompt: String) async -> String {
-        // Compatibility fallbacks: FastVLM when it is the configured default,
-        // then the user's installed Lens model. Every backend still runs
-        // sequentially and is drained before the chat model reloads.
-        let storedSelection = AppSettings.shared.cameraVisualModelID
-        let selectionID = LocalModelRegistry.storedVisionSelectionID(storedSelection)
-        let selectedOutput = await describeWithVisualSelection(
-            image: image, prompt: prompt, storedSelection: storedSelection
+    private func describeForChatGrounding(
+        image: UIImage,
+        prompt: String,
+        excludedRepoID: String? = nil
+    ) async -> String {
+        let availableBytes = UInt64(max(0, MemoryAdvisor.availableMemoryForModel))
+        let ordered = VisionRoutingPolicy.orderedGroundingCandidates(
+            candidates: VisionRoutingPolicy.installedCandidates(includeFastVLMDefault: true),
+            availableBytes: availableBytes,
+            excludedRepoID: excludedRepoID
         )
-        if !selectedOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return selectedOutput
-        }
 
-        // A selected visual model can be installed yet refuse admission. Try
-        // the other installed VLMs, smallest first, so a lighter companion
-        // (for example LFM3 VL 2B) can still read the image.
-        let alternatives = ModelDownloadCenter.shared.models
-            .filter { model in
-                VisualModelInstallStatus.runStatus(for: model).isReady
-                    && model.supportsCategory(.vlm)
-                    && model.id != selectionID
-                    && model.sourceRepoID != selectionID
-                    && model.id != BundledVLMInstaller.bundledRepoID
-            }
-            .sorted { ($0.approxRAMBytes ?? .max) < ($1.approxRAMBytes ?? .max) }
-        for model in alternatives {
+        for candidate in ordered {
             guard !Task.isCancelled else { return "" }
-            let output = await describeWithVisualSelection(
-                image: image,
-                prompt: prompt,
-                storedSelection: model.sourceRepoID
-            )
+            let output: String
+            if candidate.isFastVLMDefault {
+                output = await describeWithVisualSelection(
+                    image: image,
+                    prompt: prompt,
+                    storedSelection: LocalModelRegistry.defaultVisionSelectionID
+                )
+            } else if candidate.runtime == .llamaCpp {
+                output = await describeWithGGUF(
+                    repoID: candidate.repoID,
+                    image: image,
+                    prompt: prompt
+                )
+            } else {
+                output = await describeWithMLX(
+                    repoID: candidate.repoID,
+                    image: image,
+                    prompt: prompt
+                )
+            }
             guard !Task.isCancelled else { return "" }
             if !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Diagnostics.shared.breadcrumb(
-                    "chat image grounded with \(model.sourceRepoID)",
+                    "chat image grounded with \(candidate.repoID) (\(candidate.runtime.label))",
                     category: "assistant"
                 )
                 return output
-            }
-        }
-
-        // Imported/copied GGUF pairs can exist without a correct catalog
-        // category. Probe them directly so an imported LFM3 VL works without
-        // a second download.
-        for candidate in LlamaCppVLMService.discoveredGGUFVLMDirectories() {
-            guard !Task.isCancelled else { return "" }
-            guard candidate.repoID != selectionID,
-                  candidate.repoID != BundledVLMInstaller.bundledRepoID else { continue }
-            let output = await describeWithGGUF(
-                repoID: candidate.repoID,
-                image: image,
-                prompt: prompt
-            )
-            guard !Task.isCancelled else { return "" }
-            if !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Diagnostics.shared.breadcrumb(
-                    "chat image grounded with imported \(candidate.repoID)",
-                    category: "assistant"
-                )
-                return output
-            }
-        }
-
-        // Last resort: the bundled SmolVLM2 for text-model handoffs. LFM3
-        // vision models above take priority when installed.
-        // SmolVLM2-500M Q8 is the smallest compatible visual runtime shipped
-        // by the app (~520 MB on disk / ~850 MB working set). Only use it when
-        // no LFM3 VL/Omni or other installed VLM could read the image.
-        if BundledVLMInstaller.isInstalled {
-            let smol = LlamaCppVLMService.shared
-            if smol.activeRepoID != BundledVLMInstaller.bundledRepoID {
-                await smol.switchTo(repoID: BundledVLMInstaller.bundledRepoID)
-            }
-            if case .ready = smol.state {
-                let accumulator = OSAllocatedUnfairLock(initialState: "")
-                let output: String = await withCheckedContinuation { continuation in
-                    smol.describe(
-                        image: image,
-                        prompt: prompt,
-                        maxTokens: 320,
-                        onToken: { token in
-                            accumulator.withLock { text in
-                                if text.count < 1_800 { text += token }
-                            }
-                        },
-                        onComplete: { _ in
-                            continuation.resume(returning: accumulator.withLock { $0 })
-                        }
-                    )
-                }
-                if !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Diagnostics.shared.breadcrumb(
-                        "chat image grounded with bundled SmolVLM2-500M",
-                        category: "assistant"
-                    )
-                    return output
-                }
             }
         }
 
         return ""
+    }
+
+    /// Runs an MLX vision model by canonical repo ID and returns its output.
+    @MainActor
+    private func describeWithMLX(
+        repoID: String,
+        image: UIImage,
+        prompt: String
+    ) async -> String {
+        let service = MLXVisionService.shared
+        let isReady: Bool
+        if case .ready = service.state { isReady = true } else { isReady = false }
+        if service.activeRepoID != repoID || !isReady {
+            await service.switchTo(repoID: repoID)
+        }
+        guard service.activeRepoID == repoID, case .ready = service.state else { return "" }
+        let accumulator = OSAllocatedUnfairLock(initialState: "")
+        return await withCheckedContinuation { continuation in
+            service.describe(
+                image: image,
+                prompt: prompt,
+                maxTokens: 320,
+                onToken: { token in
+                    accumulator.withLock { text in
+                        if text.count < 1_800 { text += token }
+                    }
+                },
+                onComplete: { _ in
+                    continuation.resume(returning: accumulator.withLock { $0 })
+                }
+            )
+        }
     }
 
     /// Runs an explicitly discovered GGUF vision pair without relying on the
@@ -4482,10 +4639,12 @@ struct CodingAssistantView: View {
         prompt: String
     ) async -> String {
         let service = LlamaCppVLMService.shared
-        if service.activeRepoID != repoID {
+        let isReady: Bool
+        if case .ready = service.state { isReady = true } else { isReady = false }
+        if service.activeRepoID != repoID || !isReady {
             await service.switchTo(repoID: repoID)
         }
-        guard case .ready = service.state else { return "" }
+        guard service.activeRepoID == repoID, case .ready = service.state else { return "" }
         let accumulator = OSAllocatedUnfairLock(initialState: "")
         return await withCheckedContinuation { continuation in
             service.describe(
@@ -4612,22 +4771,11 @@ struct CodingAssistantView: View {
     private func analyzeImageWithVLM(imageData: Data) {
         guard let uiImage = UIImage(data: imageData) else { return }
 
-        let desiredRepoID: String = {
-            let visionDescriptor = LocalModelRegistry.visualDescriptor(
-                forStoredSelectionID: AppSettings.shared.cameraVisualModelID,
-                catalog: ModelDownloadCenter.shared.models
-            )
-            return visionDescriptor.repoID
-        }()
-
-        guard !desiredRepoID.isEmpty else {
-            ToastCenter.shared.error("No VLM model selected", detail: "Please select a visual model first.")
-            return
-        }
-
-        let runtime = LocalModelRegistry.visionRuntime(
-            forStoredSelectionID: AppSettings.shared.cameraVisualModelID,
-            catalog: ModelDownloadCenter.shared.models
+        let route = VisionRoutingPolicy.chatImageRoute(
+            isVisionChatCapable: assistant.isVisionChatCapable,
+            isLocalDownloaded: assistant.activeExecutionLocation == .localDownloaded,
+            isResident: assistant.isSelectedLocalModelResident,
+            activeModelSupportsVision: assistant.activeModelSupportsVision
         )
 
         // Add user turn
@@ -4639,31 +4787,19 @@ struct CodingAssistantView: View {
         )
         messages.append(userMsg)
 
-        let assistantMsg = ChatMessage(role: .assistant, content: "", isStreaming: true)
+        let assistantMsg = assistantStreamingMessage()
         messages.append(assistantMsg)
         let assistantMsgID = assistantMsg.id
+        beginFollowingConversationTurn()
 
-        Task {
-            if runtime == .llamaCpp {
-                let llama = LlamaCppVLMService.shared
-                if llama.activeRepoID != desiredRepoID {
-                    ToastCenter.shared.info("Loading VLM...", detail: "Preparing \(desiredRepoID.components(separatedBy: "/").last ?? desiredRepoID)")
-                    await llama.switchTo(repoID: desiredRepoID)
-                }
-                guard case .ready = llama.state else {
-                    await MainActor.run {
-                        if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
-                            self.messages[idx].content = "Failed to load VLM model \(desiredRepoID)."
-                            self.messages[idx].isStreaming = false
-                        }
-                    }
-                    return
-                }
-
-                llama.describe(
-                    image: uiImage,
-                    prompt: "Describe what's in this image. Be concise.",
-                    maxTokens: 256,
+        Task { @MainActor in
+            if route == .loadActiveModelFirst {
+                await assistant.load(reselectFromSettings: false)
+            }
+            if assistant.isVisionChatCapable, assistant.canGenerateSelectedTarget {
+                let context = preparedRuntimeContext(messages.filter { $0.id != assistantMsgID })
+                assistant.generate(
+                    messages: context,
                     onToken: { token in
                         Task { @MainActor in
                             if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
@@ -4671,61 +4807,142 @@ struct CodingAssistantView: View {
                             }
                         }
                     },
-                    onComplete: { _ in
+                    onComplete: { rate in
                         Task { @MainActor in
                             if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
                                 self.messages[idx].isStreaming = false
                                 self.recordGenerationMetrics(
                                     messageID: assistantMsgID,
-                                    tokensPerSecond: 0
+                                    tokensPerSecond: rate
                                 )
                                 self.persistCurrentConversation()
                                 HapticManager.analysisComplete()
-                            }
-                        }
-                    }
-                )
-            } else {
-                let vision = MLXVisionService.shared
-                if vision.activeRepoID != desiredRepoID {
-                    ToastCenter.shared.info("Loading VLM...", detail: "Preparing \(desiredRepoID.components(separatedBy: "/").last ?? desiredRepoID)")
-                    await vision.switchTo(repoID: desiredRepoID)
-                }
-                guard case .ready = vision.state else {
-                    await MainActor.run {
-                        if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
-                            self.messages[idx].content = "Failed to load VLM model \(desiredRepoID)."
-                            self.messages[idx].isStreaming = false
-                        }
-                    }
-                    return
-                }
-
-                vision.describe(
-                    image: uiImage,
-                    prompt: "Describe what's in this image. Be concise.",
-                    maxTokens: 256,
-                    onToken: { token in
-                        Task { @MainActor in
-                            if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
-                                self.messages[idx].content += token
                             }
                         }
                     },
-                    onComplete: { _ in
+                    onError: { errMsg in
                         Task { @MainActor in
                             if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
+                                if self.messages[idx].content.isEmpty {
+                                    self.messages[idx].content = errMsg
+                                }
                                 self.messages[idx].isStreaming = false
-                                self.recordGenerationMetrics(
-                                    messageID: assistantMsgID,
-                                    tokensPerSecond: 0
-                                )
-                                self.persistCurrentConversation()
-                                HapticManager.analysisComplete()
                             }
                         }
                     }
                 )
+                return
+            }
+
+            // Active assistant cannot consume images directly — drain it first
+            // so `VisionRoutingPolicy` sees real headroom and picks the best
+            // fitting non-SmolVLM VLM before falling back to bundled SmolVLM2.
+            let excludedRepoID = assistant.activeExecutionLocation == .localDownloaded
+                && assistant.activeModelSupportsVision
+                ? assistant.activeModel.repoID
+                : nil
+            if assistant.activeExecutionLocation == .localDownloaded,
+               assistant.isSelectedLocalModelResident {
+                await assistant.unloadAndWaitForCleanup()
+            }
+
+            let availableBytes = UInt64(max(0, MemoryAdvisor.availableMemoryForModel))
+            let candidates = VisionRoutingPolicy.orderedGroundingCandidates(
+                candidates: VisionRoutingPolicy.installedCandidates(includeFastVLMDefault: false),
+                availableBytes: availableBytes,
+                excludedRepoID: excludedRepoID
+            )
+            guard !candidates.isEmpty else {
+                if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
+                    self.messages[idx].content = "No compatible vision model is installed. Download a vision model in Models first."
+                    self.messages[idx].isStreaming = false
+                }
+                ToastCenter.shared.error("No VLM model selected", detail: "Please select a visual model first.")
+                return
+            }
+
+            for candidate in candidates {
+                let shortName = candidate.repoID.components(separatedBy: "/").last ?? candidate.repoID
+                if candidate.runtime == .llamaCpp {
+                    let llama = LlamaCppVLMService.shared
+                    let isReady: Bool
+                    if case .ready = llama.state { isReady = true } else { isReady = false }
+                    if llama.activeRepoID != candidate.repoID || !isReady {
+                        ToastCenter.shared.info("Loading VLM...", detail: "Preparing \(shortName)")
+                        await llama.switchTo(repoID: candidate.repoID)
+                    }
+                    guard llama.activeRepoID == candidate.repoID, case .ready = llama.state else {
+                        continue
+                    }
+                    llama.describe(
+                        image: uiImage,
+                        prompt: "Describe what's in this image. Be concise.",
+                        maxTokens: 256,
+                        onToken: { token in
+                            Task { @MainActor in
+                                if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
+                                    self.messages[idx].content += token
+                                }
+                            }
+                        },
+                        onComplete: { rate in
+                            Task { @MainActor in
+                                if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
+                                    self.messages[idx].isStreaming = false
+                                    self.recordGenerationMetrics(
+                                        messageID: assistantMsgID,
+                                        tokensPerSecond: rate
+                                    )
+                                    self.persistCurrentConversation()
+                                    HapticManager.analysisComplete()
+                                }
+                            }
+                        }
+                    )
+                    return
+                } else {
+                    let vision = MLXVisionService.shared
+                    let isReady: Bool
+                    if case .ready = vision.state { isReady = true } else { isReady = false }
+                    if vision.activeRepoID != candidate.repoID || !isReady {
+                        ToastCenter.shared.info("Loading VLM...", detail: "Preparing \(shortName)")
+                        await vision.switchTo(repoID: candidate.repoID)
+                    }
+                    guard vision.activeRepoID == candidate.repoID, case .ready = vision.state else {
+                        continue
+                    }
+                    vision.describe(
+                        image: uiImage,
+                        prompt: "Describe what's in this image. Be concise.",
+                        maxTokens: 256,
+                        onToken: { token in
+                            Task { @MainActor in
+                                if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
+                                    self.messages[idx].content += token
+                                }
+                            }
+                        },
+                        onComplete: { rate in
+                            Task { @MainActor in
+                                if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
+                                    self.messages[idx].isStreaming = false
+                                    self.recordGenerationMetrics(
+                                        messageID: assistantMsgID,
+                                        tokensPerSecond: rate
+                                    )
+                                    self.persistCurrentConversation()
+                                    HapticManager.analysisComplete()
+                                }
+                            }
+                        }
+                    )
+                    return
+                }
+            }
+
+            if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
+                self.messages[idx].content = "Failed to load a compatible vision model."
+                self.messages[idx].isStreaming = false
             }
         }
     }
@@ -6256,87 +6473,643 @@ struct AssistantMarkdownView: View, Equatable {
             .textSelection(.enabled)
     }
 
-    private enum Block {
+    private func parseBlocks(_ text: String) -> [AssistantMarkdownBlockParser.Block] {
+        AssistantMarkdownBlockParser.parse(text)
+    }
+}
+
+/// Evaluates chat scroll geometry to detect bottom-tracking, overflow,
+/// distance from bottom, and stranded-past-bottom states (when a tall
+/// streaming message collapses into a shorter rendered CodeBlock and leaves
+/// the viewport over an empty canvas).
+struct ConversationScrollMetrics: Equatable, Sendable {
+    let contentOffsetY: CGFloat
+    let containerHeight: CGFloat
+    let contentHeight: CGFloat
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+    let maxOffsetY: CGFloat
+    let distanceFromBottom: CGFloat
+    let hasOverflow: Bool
+    let isNearBottom: Bool
+    let isStrandedPastBottom: Bool
+
+    static let nearBottomThreshold: CGFloat = 96
+    static let strandedTolerance: CGFloat = 64
+
+    static func evaluate(
+        contentOffsetY: CGFloat,
+        containerHeight: CGFloat,
+        contentHeight: CGFloat,
+        topInset: CGFloat = 0,
+        bottomInset: CGFloat = 0
+    ) -> ConversationScrollMetrics {
+        guard containerHeight > 0 else {
+            return ConversationScrollMetrics(
+                contentOffsetY: contentOffsetY,
+                containerHeight: containerHeight,
+                contentHeight: contentHeight,
+                topInset: topInset,
+                bottomInset: bottomInset,
+                maxOffsetY: -topInset,
+                distanceFromBottom: 0,
+                hasOverflow: false,
+                isNearBottom: true,
+                isStrandedPastBottom: false
+            )
+        }
+        // In SwiftUI `ScrollGeometry`, `containerSize.height` is already the
+        // inset-adjusted viewport height (`bounds.height - topInset - bottomInset`),
+        // while `contentOffset.y` starts at `-topInset` at the top of the content.
+        // Therefore the visible bottom in content coordinates is
+        // `contentOffsetY + topInset + containerHeight`, and the exact bottom
+        // scroll offset is `max(-topInset, contentHeight - containerHeight - topInset)`.
+        let maxOffsetY = max(-topInset, contentHeight - containerHeight - topInset)
+        let distanceFromBottom = max(0, maxOffsetY - contentOffsetY)
+        let hasOverflow = maxOffsetY > -topInset + 1
+        let visibleBottom = contentOffsetY + topInset + containerHeight
+        let nearBottom = visibleBottom >= contentHeight - nearBottomThreshold
+        let stranded = contentHeight > 0 && contentOffsetY > maxOffsetY + strandedTolerance
+        return ConversationScrollMetrics(
+            contentOffsetY: contentOffsetY,
+            containerHeight: containerHeight,
+            contentHeight: contentHeight,
+            topInset: topInset,
+            bottomInset: bottomInset,
+            maxOffsetY: maxOffsetY,
+            distanceFromBottom: distanceFromBottom,
+            hasOverflow: hasOverflow,
+            isNearBottom: nearBottom,
+            isStrandedPastBottom: stranded
+        )
+    }
+
+    /// Scroll target in SwiftUI `ScrollPosition.scrollTo(y:)` coordinates
+    /// (content-origin relative, where 0 is the top of content under `topInset`).
+    var bottomScrollPositionY: CGFloat {
+        max(0, contentHeight - containerHeight)
+    }
+}
+
+/// Platform-independent scroll phase mirror so auto-follow state transitions
+/// can be driven and unit-tested deterministically.
+enum ConversationScrollPhase: Equatable, Sendable {
+    case idle
+    case tracking
+    case interacting
+    case decelerating
+    case animating
+
+    init(_ phase: ScrollPhase) {
+        switch phase {
+        case .idle: self = .idle
+        case .tracking: self = .tracking
+        case .interacting: self = .interacting
+        case .decelerating: self = .decelerating
+        case .animating: self = .animating
+        }
+    }
+
+    var isUserTouching: Bool {
+        self == .tracking || self == .interacting
+    }
+
+    var isUserDriven: Bool {
+        self == .tracking || self == .interacting || self == .decelerating
+    }
+}
+
+/// Scroll command produced by `ConversationAutoFollowState`.
+enum ConversationScrollAction: Equatable, Sendable {
+    case none
+    case followBottom(targetOffsetY: CGFloat, animated: Bool)
+    case snapToBottom(targetOffsetY: CGFloat)
+}
+
+/// Pure, deterministic state machine for live streaming transcript auto-follow.
+///
+/// Key invariants:
+/// 1. Content growth (new messages, streamed lines, code blocks, composer/keyboard
+///    layout changes) NEVER disables `isFollowing`. Only user-initiated upward
+///    scrolling disables it.
+/// 2. Programmatic scroll commands NEVER fire while the user is touching,
+///    dragging, or decelerating the scroll view.
+/// 3. Mid-animation `contentOffsetY` ticks do not re-trigger `followBottom`
+///    unless `maxOffsetY` itself advances (preventing animation feedback loops).
+/// 4. Scrolling back down to the bottom, tapping Jump to Latest, or starting
+///    a new turn cleanly re-engages `isFollowing`.
+struct ConversationAutoFollowState: Equatable, Sendable {
+    var isFollowing: Bool = true
+    var phase: ConversationScrollPhase = .idle
+    var userDraggedUpInCurrentGesture: Bool = false
+    var userDraggedDownInCurrentGesture: Bool = false
+    var isNearBottom: Bool = true
+    var lastMetrics: ConversationScrollMetrics? = nil
+    var lastRequestedTargetOffsetY: CGFloat? = nil
+    var idleCatchupsForCurrentTarget: Int = 0
+    /// When true, the next layout pass with content should snap immediately
+    /// without animation (used when loading a saved conversation).
+    var pendingImmediateSnap: Bool = false
+
+    static let followEpsilon: CGFloat = 1.5
+    static let targetChangeEpsilon: CGFloat = 1.0
+    static let upwardDragDistanceThreshold: CGFloat = 12
+    static let upwardDragDeltaThreshold: CGFloat = 2
+    static let strictReengageThreshold: CGFloat = 16
+    static let downwardReengageThreshold: CGFloat = 48
+    static let maxIdleCatchupsPerTarget: Int = 2
+
+    /// Whether the floating Jump-to-Latest button should be shown.
+    /// Hidden while actively following so fast streaming never makes it flicker.
+    var showsJumpToLatest: Bool {
+        !isFollowing && !isNearBottom && (lastMetrics?.hasOverflow ?? false)
+    }
+
+    /// Re-engages auto-follow for a user-initiated action (sending a prompt,
+    /// regenerating, quick action, focusing the composer, or tool approval).
+    mutating func beginFollowingTurn(hasMessages: Bool) -> ConversationScrollAction {
+        isFollowing = true
+        userDraggedUpInCurrentGesture = false
+        userDraggedDownInCurrentGesture = false
+        pendingImmediateSnap = false
+        lastRequestedTargetOffsetY = nil
+        idleCatchupsForCurrentTarget = 0
+        guard hasMessages, !phase.isUserDriven, let metrics = lastMetrics else {
+            return .none
+        }
+        if metrics.distanceFromBottom > Self.followEpsilon {
+            lastRequestedTargetOffsetY = metrics.maxOffsetY
+            return .followBottom(targetOffsetY: metrics.maxOffsetY, animated: true)
+        }
+        return .none
+    }
+
+    /// Re-engages auto-follow when the user taps the Jump-to-Latest button.
+    mutating func jumpToLatest(hasMessages: Bool) -> ConversationScrollAction {
+        isFollowing = true
+        isNearBottom = true
+        userDraggedUpInCurrentGesture = false
+        userDraggedDownInCurrentGesture = false
+        pendingImmediateSnap = false
+        idleCatchupsForCurrentTarget = 0
+        guard hasMessages else { return .none }
+        let target = lastMetrics?.maxOffsetY ?? 0
+        lastRequestedTargetOffsetY = target
+        return .followBottom(targetOffsetY: target, animated: true)
+    }
+
+    /// Resets state for a cleared or freshly loaded conversation.
+    mutating func reset(snapImmediatelyOnNextLayout: Bool) {
+        isFollowing = true
+        userDraggedUpInCurrentGesture = false
+        userDraggedDownInCurrentGesture = false
+        isNearBottom = true
+        lastRequestedTargetOffsetY = nil
+        idleCatchupsForCurrentTarget = 0
+        pendingImmediateSnap = snapImmediatelyOnNextLayout
+    }
+
+    /// Handles a SwiftUI `ScrollPhase` transition.
+    mutating func scrollPhaseChanged(
+        from oldPhase: ConversationScrollPhase,
+        to newPhase: ConversationScrollPhase,
+        metrics: ConversationScrollMetrics?,
+        hasMessages: Bool
+    ) -> ConversationScrollAction {
+        phase = newPhase
+        if let metrics {
+            lastMetrics = metrics
+            isNearBottom = metrics.isNearBottom
+        }
+
+        switch newPhase {
+        case .tracking:
+            // Finger touched down — pause programmatic scrolls immediately
+            // without prematurely discarding `isFollowing` for a simple tap.
+            if !oldPhase.isUserTouching {
+                userDraggedUpInCurrentGesture = false
+                userDraggedDownInCurrentGesture = false
+            }
+            return .none
+
+        case .interacting:
+            if !oldPhase.isUserTouching {
+                userDraggedUpInCurrentGesture = false
+                userDraggedDownInCurrentGesture = false
+            }
+            if let metrics, !metrics.isNearBottom {
+                isFollowing = false
+            }
+            return .none
+
+        case .decelerating:
+            if userDraggedUpInCurrentGesture {
+                isFollowing = false
+            } else if let metrics, !metrics.isNearBottom, !userDraggedDownInCurrentGesture {
+                isFollowing = false
+            }
+            return .none
+
+        case .animating:
+            return .none
+
+        case .idle:
+            let draggedUp = userDraggedUpInCurrentGesture
+            let draggedDown = userDraggedDownInCurrentGesture
+            userDraggedUpInCurrentGesture = false
+            userDraggedDownInCurrentGesture = false
+
+            guard let metrics else { return .none }
+
+            if oldPhase == .interacting || oldPhase == .decelerating {
+                // User finished dragging or coasting: re-engage only if they
+                // returned to the bottom; otherwise respect their reading spot.
+                if metrics.distanceFromBottom <= Self.strictReengageThreshold {
+                    isFollowing = true
+                } else if !draggedUp,
+                          (draggedDown || oldPhase == .decelerating),
+                          metrics.distanceFromBottom <= Self.downwardReengageThreshold {
+                    isFollowing = true
+                } else {
+                    isFollowing = false
+                }
+            }
+
+            if metrics.isStrandedPastBottom, hasMessages {
+                lastRequestedTargetOffsetY = metrics.maxOffsetY
+                idleCatchupsForCurrentTarget = 0
+                return .snapToBottom(targetOffsetY: metrics.maxOffsetY)
+            }
+
+            // Catch up if content grew while the user rested a finger
+            // (.tracking -> .idle), or if a scroll animation settled short of
+            // the latest bottom target (e.g., LazyVStack refined height).
+            if isFollowing, hasMessages, metrics.distanceFromBottom > Self.followEpsilon {
+                let targetChanged = lastRequestedTargetOffsetY.map {
+                    abs(metrics.maxOffsetY - $0) > Self.targetChangeEpsilon
+                } ?? true
+                if targetChanged {
+                    lastRequestedTargetOffsetY = metrics.maxOffsetY
+                    idleCatchupsForCurrentTarget = 0
+                    return .followBottom(targetOffsetY: metrics.maxOffsetY, animated: true)
+                } else if metrics.distanceFromBottom > 4,
+                          idleCatchupsForCurrentTarget < Self.maxIdleCatchupsPerTarget {
+                    idleCatchupsForCurrentTarget += 1
+                    return .followBottom(targetOffsetY: metrics.maxOffsetY, animated: true)
+                }
+            }
+            return .none
+        }
+    }
+
+    /// Handles a post-layout `ScrollGeometry` update.
+    mutating func scrollGeometryChanged(
+        to metrics: ConversationScrollMetrics,
+        hasMessages: Bool
+    ) -> ConversationScrollAction {
+        let previous = lastMetrics
+        lastMetrics = metrics
+        isNearBottom = metrics.isNearBottom
+
+        // Never fight user gestures. Detect upward/downward intent directly
+        // from offset movement while the user is dragging or coasting.
+        if phase.isUserDriven {
+            if let previous {
+                let wasOverscrolledPastBottom = previous.contentOffsetY > previous.maxOffsetY + 2
+                let offsetDelta = metrics.contentOffsetY - previous.contentOffsetY
+                if phase == .interacting {
+                    if offsetDelta < -Self.upwardDragDeltaThreshold,
+                       !wasOverscrolledPastBottom,
+                       metrics.distanceFromBottom > Self.upwardDragDistanceThreshold {
+                        userDraggedUpInCurrentGesture = true
+                        userDraggedDownInCurrentGesture = false
+                        isFollowing = false
+                    } else if offsetDelta > Self.upwardDragDeltaThreshold {
+                        userDraggedDownInCurrentGesture = true
+                        if metrics.distanceFromBottom <= Self.strictReengageThreshold {
+                            userDraggedUpInCurrentGesture = false
+                        }
+                    }
+                }
+            }
+            if !metrics.isNearBottom && !userDraggedDownInCurrentGesture {
+                isFollowing = false
+            }
+            return .none
+        }
+
+        // Guard against a stranded scroll offset when a tall streamed reply
+        // collapses into a shorter rendered CodeBlock or collapsed ThinkBlock.
+        if metrics.isStrandedPastBottom, hasMessages {
+            pendingImmediateSnap = false
+            lastRequestedTargetOffsetY = metrics.maxOffsetY
+            idleCatchupsForCurrentTarget = 0
+            return .snapToBottom(targetOffsetY: metrics.maxOffsetY)
+        }
+
+        guard isFollowing, hasMessages else { return .none }
+
+        if pendingImmediateSnap {
+            pendingImmediateSnap = false
+            lastRequestedTargetOffsetY = metrics.maxOffsetY
+            idleCatchupsForCurrentTarget = 0
+            if metrics.distanceFromBottom > Self.followEpsilon {
+                return .snapToBottom(targetOffsetY: metrics.maxOffsetY)
+            }
+            return .none
+        }
+
+        guard metrics.distanceFromBottom > Self.followEpsilon else {
+            lastRequestedTargetOffsetY = metrics.maxOffsetY
+            idleCatchupsForCurrentTarget = 0
+            return .none
+        }
+
+        let targetChanged = lastRequestedTargetOffsetY.map {
+            abs(metrics.maxOffsetY - $0) > Self.targetChangeEpsilon
+        } ?? true
+
+        if targetChanged {
+            lastRequestedTargetOffsetY = metrics.maxOffsetY
+            idleCatchupsForCurrentTarget = 0
+            return .followBottom(targetOffsetY: metrics.maxOffsetY, animated: true)
+        }
+
+        return .none
+    }
+}
+
+/// Reference-type holder so high-frequency scroll geometry updates mutate
+/// tracking state without invalidating `CodingAssistantView.body` on every frame,
+/// and coalesce `ScrollPosition` writes outside `onScrollGeometryChange`.
+@MainActor
+final class ConversationScrollTracker {
+    var state = ConversationAutoFollowState()
+    private var scheduledFlush: Task<Void, Never>?
+    private var pendingAction: ConversationScrollAction = .none
+    private var pendingLargeJump = false
+
+    func cancelPendingFlush() {
+        scheduledFlush?.cancel()
+        scheduledFlush = nil
+        pendingAction = .none
+        pendingLargeJump = false
+    }
+
+    /// Coalesces scroll mutations to run right after the current SwiftUI layout
+    /// pass, preventing same-frame `OnScrollGeometryChange` re-entrancy warnings
+    /// and ensuring every follow step targets the newest post-layout metrics.
+    func enqueue(
+        _ action: ConversationScrollAction,
+        largeJump: Bool = false,
+        perform: @escaping @MainActor (ConversationScrollAction, ConversationScrollMetrics?, Bool) -> Void
+    ) {
+        if action != .none {
+            switch (pendingAction, action) {
+            case (_, .snapToBottom):
+                pendingAction = action
+                pendingLargeJump = false
+            case (.snapToBottom, _):
+                break
+            default:
+                pendingAction = action
+                pendingLargeJump = pendingLargeJump || largeJump
+            }
+        }
+        guard scheduledFlush == nil else { return }
+        scheduledFlush = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self, !Task.isCancelled else { return }
+            self.scheduledFlush = nil
+            let actionToRun = self.pendingAction
+            let isLargeJump = self.pendingLargeJump
+            self.pendingAction = .none
+            self.pendingLargeJump = false
+            guard !self.state.phase.isUserDriven else {
+                perform(.none, self.state.lastMetrics, false)
+                return
+            }
+            perform(actionToRun, self.state.lastMetrics, isLargeJump)
+        }
+    }
+}
+
+/// Attaches smooth, interruptible streaming auto-follow to a `ScrollView`
+/// that normally begins at the top and follows incoming streamed output.
+struct StreamingAutoFollowModifier<Trigger: Equatable>: ViewModifier {
+    let isActive: Bool
+    let followTrigger: Trigger
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var scrollPosition = ScrollPosition()
+    @State private var tracker = ConversationScrollTracker()
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($scrollPosition)
+            .onAppear {
+                tracker.state.isFollowing = isActive
+            }
+            .onDisappear {
+                tracker.cancelPendingFlush()
+            }
+            .onChange(of: followTrigger) { _, _ in
+                guard isActive else { return }
+                let action = tracker.state.beginFollowingTurn(hasMessages: true)
+                schedule(action, largeJump: true)
+            }
+            .onScrollPhaseChange { oldPhase, newPhase, context in
+                let metrics = ConversationScrollMetrics.evaluate(
+                    contentOffsetY: context.geometry.contentOffset.y,
+                    containerHeight: context.geometry.containerSize.height,
+                    contentHeight: context.geometry.contentSize.height,
+                    topInset: context.geometry.contentInsets.top,
+                    bottomInset: context.geometry.contentInsets.bottom
+                )
+                let action = tracker.state.scrollPhaseChanged(
+                    from: ConversationScrollPhase(oldPhase),
+                    to: ConversationScrollPhase(newPhase),
+                    metrics: metrics,
+                    hasMessages: isActive
+                )
+                if tracker.state.phase.isUserDriven {
+                    tracker.cancelPendingFlush()
+                }
+                schedule(action, largeJump: false)
+            }
+            .onScrollGeometryChange(for: ConversationScrollMetrics.self) { geometry in
+                ConversationScrollMetrics.evaluate(
+                    contentOffsetY: geometry.contentOffset.y,
+                    containerHeight: geometry.containerSize.height,
+                    contentHeight: geometry.contentSize.height,
+                    topInset: geometry.contentInsets.top,
+                    bottomInset: geometry.contentInsets.bottom
+                )
+            } action: { _, metrics in
+                let action = tracker.state.scrollGeometryChanged(
+                    to: metrics,
+                    hasMessages: isActive
+                )
+                schedule(action, largeJump: false)
+            }
+    }
+
+    private func schedule(_ action: ConversationScrollAction, largeJump: Bool) {
+        guard action != .none else { return }
+        tracker.enqueue(action, largeJump: largeJump) { queuedAction, latestMetrics, isLargeJump in
+            apply(queuedAction, metrics: latestMetrics, largeJump: isLargeJump)
+        }
+    }
+
+    private func apply(
+        _ action: ConversationScrollAction,
+        metrics: ConversationScrollMetrics?,
+        largeJump: Bool
+    ) {
+        switch action {
+        case .none:
+            return
+        case .snapToBottom:
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                if let metrics {
+                    scrollPosition.scrollTo(y: metrics.bottomScrollPositionY)
+                } else {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
+            }
+        case .followBottom(_, let animated):
+            let performScroll = {
+                if let metrics {
+                    scrollPosition.scrollTo(y: metrics.bottomScrollPositionY)
+                } else {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
+            }
+            if !animated || reduceMotion {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) { performScroll() }
+            } else {
+                withAnimation(largeJump ? AppAnimation.state : .smooth(duration: 0.2)) {
+                    performScroll()
+                }
+            }
+        }
+    }
+}
+
+extension View {
+    func streamingAutoFollow<Trigger: Equatable>(
+        isActive: Bool,
+        followTrigger: Trigger
+    ) -> some View {
+        modifier(StreamingAutoFollowModifier(isActive: isActive, followTrigger: followTrigger))
+    }
+}
+
+/// Splits a completed assistant reply into ordered prose, fenced code,
+/// `<think>` reasoning, and `$$` display-math blocks by always taking whichever
+/// delimiter appears earliest in the remaining text.
+///
+/// Checking delimiters in source order (rather than fixed priority) prevents a
+/// `$$` or `<think>` substring inside a fenced HTML/JS block from splitting the
+/// fence and dumping raw source code into the Markdown prose parser.
+enum AssistantMarkdownBlockParser {
+    enum Block: Equatable, Sendable {
         case text(String)
         case code(String, String)
         case thinking(String, Bool)
         case math(String)
     }
 
-    private func parseBlocks(_ text: String) -> [Block] {
+    private enum DelimiterKind {
+        case think, math, fence
+    }
+
+    static func parse(_ text: String) -> [Block] {
         var blocks: [Block] = []
-        var remaining = normalizedThink(text)
+        let normalized = (!text.contains("<think>") && text.contains("</think>"))
+            ? "<think>" + text
+            : text
+        var remaining = normalized[...]
+
         while !remaining.isEmpty {
-            // 1. Think blocks take priority over code fences.
-            if let thinkStart = remaining.range(of: "<think>") {
-                let before = String(remaining[..<thinkStart.lowerBound])
+            let candidates: [(DelimiterKind, Range<Substring.Index>)] = [
+                remaining.range(of: "<think>").map { (.think, $0) },
+                remaining.range(of: "$$").map { (.math, $0) },
+                remaining.range(of: "```").map { (.fence, $0) },
+            ].compactMap { $0 }
+
+            guard let (kind, range) = candidates.min(by: { $0.1.lowerBound < $1.1.lowerBound }) else {
+                blocks.append(.text(String(remaining)))
+                break
+            }
+
+            switch kind {
+            case .think:
+                let before = String(remaining[..<range.lowerBound])
                 if !before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     blocks.append(.text(before))
                 }
-                remaining = String(remaining[thinkStart.upperBound...])
+                remaining = remaining[range.upperBound...]
                 if let thinkEnd = remaining.range(of: "</think>") {
                     let tc = String(remaining[..<thinkEnd.lowerBound])
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     blocks.append(.thinking(tc, false))
-                    remaining = String(remaining[thinkEnd.upperBound...])
-                    if remaining.hasPrefix("\n") { remaining = String(remaining.dropFirst()) }
+                    remaining = remaining[thinkEnd.upperBound...]
+                    if remaining.hasPrefix("\n") { remaining = remaining.dropFirst() }
                 } else {
                     // Still open — model is mid-reasoning.
-                    blocks.append(.thinking(remaining.trimmingCharacters(in: .whitespacesAndNewlines), true))
+                    blocks.append(.thinking(
+                        String(remaining).trimmingCharacters(in: .whitespacesAndNewlines),
+                        true
+                    ))
                     remaining = ""
                 }
-            } else if let mathStart = remaining.range(of: "$$") {
-                // Display math: $$ ... $$. Inline math ($x$) is left as
-                // text because $ collides with shell prompts in code and
-                // gets mis-detected too often. $$ is unambiguous in
-                // practice — models never emit it for non-math.
-                //
-                // We render the LaTeX SOURCE in a math-styled block. Real
-                // KaTeX/MathJax rendering would need a WKWebView per
-                // block, which is too expensive in a LazyVStack (each
-                // WebView is ~MB of resident memory). That's deferred to
-                // a follow-up that shares a single WKWebView via a
-                // request queue; for now the user at least gets the
-                // expression in a clearly-marked, copy-able surface
-                // instead of inline as broken prose.
-                let before = String(remaining[..<mathStart.lowerBound])
-                if !before.isEmpty { blocks.append(.text(before)) }
-                let afterOpen = String(remaining[mathStart.upperBound...])
+
+            case .math:
+                // Display math: $$ ... $$. Inline math ($x$) is left as text
+                // because $ collides with shell prompts and JS template strings.
+                let before = String(remaining[..<range.lowerBound])
+                let afterOpen = remaining[range.upperBound...]
                 if let mathEnd = afterOpen.range(of: "$$") {
+                    if !before.isEmpty { blocks.append(.text(before)) }
                     let latex = String(afterOpen[..<mathEnd.lowerBound])
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     blocks.append(.math(latex))
-                    remaining = String(afterOpen[mathEnd.upperBound...])
-                    if remaining.hasPrefix("\n") { remaining = String(remaining.dropFirst()) }
+                    remaining = afterOpen[mathEnd.upperBound...]
+                    if remaining.hasPrefix("\n") { remaining = remaining.dropFirst() }
                 } else {
-                    // Unterminated — treat as text so we don't eat the
-                    // rest of the message into a math block.
-                    blocks.append(.text("$$" + afterOpen))
-                    remaining = ""
+                    // Unterminated $$ — keep as literal prose and continue
+                    // scanning so any fenced code block after it still parses.
+                    blocks.append(.text(before + "$$"))
+                    remaining = afterOpen
                 }
-            } else if let fenceStart = remaining.range(of: "```") {
-                let before = String(remaining[remaining.startIndex..<fenceStart.lowerBound])
+
+            case .fence:
+                let before = String(remaining[..<range.lowerBound])
                 if !before.isEmpty { blocks.append(.text(before)) }
-                remaining = String(remaining[fenceStart.upperBound...])
+                remaining = remaining[range.upperBound...]
 
                 let langEnd = remaining.firstIndex(of: "\n") ?? remaining.endIndex
-                let lang = String(remaining[remaining.startIndex..<langEnd]).trimmingCharacters(in: .whitespaces)
+                let lang = String(remaining[..<langEnd]).trimmingCharacters(in: .whitespaces)
                 if langEnd < remaining.endIndex {
-                    remaining = String(remaining[remaining.index(after: langEnd)...])
+                    remaining = remaining[remaining.index(after: langEnd)...]
+                } else {
+                    remaining = ""
                 }
 
                 if let fenceEnd = remaining.range(of: "```") {
-                    let code = String(remaining[remaining.startIndex..<fenceEnd.lowerBound])
+                    let code = String(remaining[..<fenceEnd.lowerBound])
                     blocks.append(.code(lang, code))
-                    remaining = String(remaining[fenceEnd.upperBound...])
-                    if remaining.hasPrefix("\n") { remaining = String(remaining.dropFirst()) }
+                    remaining = remaining[fenceEnd.upperBound...]
+                    if remaining.hasPrefix("\n") { remaining = remaining.dropFirst() }
                 } else {
-                    blocks.append(.code(lang, remaining))
+                    blocks.append(.code(lang, String(remaining)))
                     remaining = ""
                 }
-            } else {
-                blocks.append(.text(remaining))
-                break
             }
         }
         return blocks
@@ -6444,6 +7217,7 @@ struct CodeBlock: View {
                 Text(code)
                     .font(T.mono(11))
                     .foregroundColor(T.ink)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(Space.s)
                     .textSelection(.enabled)
             }

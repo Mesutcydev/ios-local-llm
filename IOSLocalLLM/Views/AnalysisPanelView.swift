@@ -266,73 +266,67 @@ struct AnalysisPanelView: View {
     // MARK: - Visual description tab
 
     private var visualDescriptionTab: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: Space.m) {
-                        // Tappable area to dismiss keyboard
-                        Color.clear.frame(height: 0)
-                        if result.extractedCode.isEmpty && result.isStreaming {
-                            HStack(spacing: Space.xs) {
-                                StreamingCaret()
-                                KMono(text: "describing scene…", size: 11, color: T.ink3)
+        let isStreamingAny = result.isStreaming || (result.questionAnswers.last?.isStreaming == true)
+        let followTrigger = "\(result.isStreaming)-\(result.questionAnswers.count)"
+        return VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: Space.m) {
+                    // Tappable area to dismiss keyboard
+                    Color.clear.frame(height: 0)
+                    if result.extractedCode.isEmpty && result.isStreaming {
+                        HStack(spacing: Space.xs) {
+                            StreamingCaret()
+                            KMono(text: "describing scene…", size: 11, color: T.ink3)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                    } else if result.extractedCode.isEmpty {
+                        VStack(spacing: Space.s) {
+                            Image(systemName: "eye.slash")
+                                .font(.system(.title))
+                                .foregroundColor(T.ink3)
+                            Text(result.fallbackReason ?? "FastVLM pipeline required for Visual mode.")
+                                .font(T.sans(12))
+                                .foregroundColor(T.ink3)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, Space.xl)
+                    } else {
+                        // Scene description (with caret while streaming)
+                        VStack(alignment: .leading, spacing: 0) {
+                            // Selection toggled by streaming state to keep
+                            // CoreText's Futhark line-break allocator from
+                            // overflowing on long, rapidly-updating output.
+                            // See StreamSafeTextSelection in ContentView.swift.
+                            Text(result.extractedCode)
+                                .font(T.sans(15))
+                                .foregroundColor(T.ink)
+                                .lineSpacing(4)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .modifier(StreamSafeTextSelection(streaming: result.isStreaming))
+                            if result.isStreaming {
+                                StreamingCaret().padding(.top, Space.xxs)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
-                        } else if result.extractedCode.isEmpty {
-                            VStack(spacing: Space.s) {
-                                Image(systemName: "eye.slash")
-                                    .font(.system(.title))
-                                    .foregroundColor(T.ink3)
-                                Text(result.fallbackReason ?? "FastVLM pipeline required for Visual mode.")
-                                    .font(T.sans(12))
-                                    .foregroundColor(T.ink3)
-                                    .multilineTextAlignment(.center)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, Space.xl)
-                        } else {
-                            // Scene description (with caret while streaming)
-                            VStack(alignment: .leading, spacing: 0) {
-                                // Selection toggled by streaming state to keep
-                                // CoreText's Futhark line-break allocator from
-                                // overflowing on long, rapidly-updating output.
-                                // See StreamSafeTextSelection in ContentView.swift.
-                                Text(result.extractedCode)
-                                    .font(T.sans(15))
-                                    .foregroundColor(T.ink)
-                                    .lineSpacing(4)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .modifier(StreamSafeTextSelection(streaming: result.isStreaming))
-                                if result.isStreaming {
-                                    StreamingCaret().padding(.top, Space.xxs)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
-                            .kGlass(cornerRadius: Radius.inner, fallbackFill: T.surface)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                        .kGlass(cornerRadius: Radius.inner, fallbackFill: T.surface)
 
-                            // Q&A exchanges
-                            ForEach(result.questionAnswers) { qa in
-                                qaBubble(qa).id(qa.id)
-                            }
-                        }
-                    }
-                    .padding()
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .simultaneousGesture(
-                    TapGesture().onEnded { questionFocused = false }
-                )
-                .onChange(of: result.questionAnswers.last?.answer) { _, _ in
-                    if let last = result.questionAnswers.last {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo(last.id, anchor: .bottom)
+                        // Q&A exchanges
+                        ForEach(result.questionAnswers) { qa in
+                            qaBubble(qa).id(qa.id)
                         }
                     }
                 }
+                .padding()
             }
+            .streamingAutoFollow(isActive: isStreamingAny, followTrigger: followTrigger)
+            .scrollDismissesKeyboard(.interactively)
+            .simultaneousGesture(
+                TapGesture().onEnded { questionFocused = false }
+            )
 
             askQuestionBar
         }
@@ -506,6 +500,7 @@ struct AnalysisPanelView: View {
             }
             .padding()
         }
+        .streamingAutoFollow(isActive: result.isStreaming, followTrigger: result.isStreaming)
     }
 
     private var reviewTab: some View {
