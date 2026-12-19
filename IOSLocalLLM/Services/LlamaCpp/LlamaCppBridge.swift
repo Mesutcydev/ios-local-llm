@@ -220,6 +220,11 @@ final class LlamaCppVLM: @unchecked Sendable {
     /// the generation cancel flag.
     func cancelPrewarm() { prewarmCancelFlag.withLock { $0 = true } }
 
+    /// Clears an earlier pre-warm cancel before scheduling a new pre-warm.
+    /// The pre-warm itself must not clear it: one that starts late would
+    /// undo the cancel a generation has just sent.
+    func armPrewarm() { prewarmCancelFlag.withLock { $0 = false } }
+
     /// Blocks until no other decode owns this context. A cancelled describe
     /// can still be inside mtmd prefill, which is not interruptible; a retry
     /// decoding the same context meanwhile crashed in ggml_metal_synchronize
@@ -240,9 +245,16 @@ final class LlamaCppVLM: @unchecked Sendable {
     private static var backendInitDone = false
     private static let backendInitLock = NSLock()
 
-    private static func ensureBackendInit() {
+    /// Starts llama.cpp's backends before the first GGUF load needs them.
+    /// Registering the Metal backend compiles the shader libraries embedded
+    /// in the framework, which otherwise lands inside "Preparing". Safe to
+    /// call more than once; a load that arrives mid-way waits on the lock.
+    static func warmUpBackend() { ensureBackendInit(reason: "warmup") }
+
+    private static func ensureBackendInit(reason: String = "load") {
         backendInitLock.lock(); defer { backendInitLock.unlock() }
         if !backendInitDone {
+            let start = DispatchTime.now().uptimeNanoseconds
             // Upstream debug logs can contain rendered prompts. Keep content
             // out of logs; the app records only its own bounded diagnostics.
             llama_log_set({ _, _, _ in }, nil)
@@ -250,6 +262,10 @@ final class LlamaCppVLM: @unchecked Sendable {
             mtmd_helper_log_set({ _, _, _ in }, nil)
             llama_backend_init()
             backendInitDone = true
+            Diagnostics.shared.breadcrumb(
+                "GGUF backend init · ms=\((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000) · reason=\(reason)",
+                category: "assistant"
+            )
         }
     }
 
@@ -1124,7 +1140,6 @@ final class LlamaCppVLM: @unchecked Sendable {
         }
         guard acquired else { return Self.prewarmSkipped("context busy") }
         defer { textGenerationActive.withLock { $0 = false } }
-        prewarmCancelFlag.withLock { $0 = false }
         if Task.isCancelled || prewarmCancelFlag.withLock({ $0 }) || cancelFlag.withLock({ $0 }) {
             return Self.prewarmSkipped("cancelled before start")
         }

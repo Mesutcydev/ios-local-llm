@@ -3,6 +3,22 @@
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and intends to use semantic version tags for source releases.
 
+## [3.9.5] - Build 214 (GGUF shaders warmed at launch, prompt prewarm fixed)
+
+- **Shorter "Preparing" for GGUF models.** llama.cpp's iPhone framework
+  carries its Metal shaders as source and compiled all 39 libraries inside
+  the first model load after each launch: about 10 of Pack of Pups' 13.3 s
+  on build 213. When the selected assistant is an installed GGUF model and
+  the device is not hot, the app now starts llama.cpp's backends in the
+  background at launch, and the log records how long it took
+  (`GGUF backend init · ms · reason`).
+- **System prompt prepared before you send.** The background prewarm of the
+  system prompt was queued at low priority and on build 213 did not run in
+  the seconds before the first message, so the first reply processed all
+  ~750 prompt tokens itself (5.1 s). It now runs at user-initiated priority.
+  A prewarm that starts late can no longer clear the cancel a new reply has
+  just sent. New log lines show when it is scheduled and when it starts.
+
 ## [3.9.5] - Build 213 (one-tap agreements, animated onboarding, open source banner)
 
 - **Agreements in one tap.** The first-launch gate no longer makes you open

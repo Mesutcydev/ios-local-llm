@@ -77,6 +77,17 @@ struct IOSLocalLLMApp: App {
             }
             // Subscribe to MetricKit (crash + perf reports stay on-device).
             MetricKitHandler.shared.subscribe()
+            #if !targetEnvironment(simulator)
+            // Compile llama.cpp's Metal shaders now rather than inside the
+            // first GGUF "Preparing" (about 10 s on iPhone in build 213).
+            let selected = AssistantModelCatalog.currentSelection()
+            let thermal = ProcessInfo.processInfo.thermalState
+            if selected.runtime == .llamaCpp,
+               CodingAssistantService.isInstalled(selected),
+               thermal == .nominal || thermal == .fair {
+                Task.detached(priority: .utility) { LlamaCppVLM.warmUpBackend() }
+            }
+            #endif
             // NOTE: do NOT set MLX.GPU.cacheLimit here. An earlier
             // version of this code capped it at 256 MiB hoping to
             // bound OOM-driven Metal command-buffer SIGABRTs. The

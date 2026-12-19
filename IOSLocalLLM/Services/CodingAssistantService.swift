@@ -3297,8 +3297,17 @@ final class CodingAssistantService: ObservableObject {
             ChatMessage(role: .system, content: prompt)
         ])
         let prefix = template.formatSystemPrefix(messages: systemMessages, enableThinking: thinkingEnabled()) ?? ""
-        if prefix.isEmpty { skipped("template has no system prefix") }
-        ggufPrewarmTask = Task.detached(priority: .utility) {
+        if prefix.isEmpty { return skipped("template has no system prefix") }
+        model.armPrewarm()
+        let scheduledAt = DispatchTime.now().uptimeNanoseconds
+        Diagnostics.shared.breadcrumb("GGUF prewarm scheduled · characters=\(prefix.count)", category: "assistant")
+        // userInitiated: at utility the task sat idle for seconds on iPhone
+        // (build 213) and only ran once the user had already sent.
+        ggufPrewarmTask = Task.detached(priority: .userInitiated) {
+            Diagnostics.shared.breadcrumb(
+                "GGUF prewarm task began · waitedMs=\((DispatchTime.now().uptimeNanoseconds - scheduledAt) / 1_000_000) · cancelled=\(Task.isCancelled)",
+                category: "assistant"
+            )
             model.prewarmPrefix(prefix)
         }
     }
