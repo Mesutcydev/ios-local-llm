@@ -343,6 +343,7 @@
 		D64B5370DD99AC6554C42FDF /* LocalModelFileValidator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90C3DD968FB17EB45D474BEE /* LocalModelFileValidator.swift */; };
 		D67CA053B26DB9763624CBCD /* ImageGenerationParentalControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96B05E944A167A5A39B16C97 /* ImageGenerationParentalControls.swift */; };
 		D6BF8C29E65AFB70DB63BDB2 /* ChatTemplate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CA888929F48ED186E41533D /* ChatTemplate.swift */; };
+		D7B100151EDA29ED9ABD34AF /* GGUFPrewarmReuseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE673A9A63A25EFCBA60665B /* GGUFPrewarmReuseTests.swift */; };
 		D84E0CDD792456DB269247C3 /* LocalizationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 26A27B2B7EB8DE856B884E04 /* LocalizationService.swift */; };
 		D84EBCA016BC0716F36DE920 /* AssistantActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B6503C08AE87603569C2001 /* AssistantActivity.swift */; };
 		D89DD62F91ACBE68DA43DE47 /* ReasoningStripperTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCE9D5D15D5523CE1E00B79D /* ReasoningStripperTests.swift */; };
@@ -823,6 +824,7 @@
 		CACBFB617F065DD9B944B848 /* VoiceAudioMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceAudioMeter.swift; sourceTree = "<group>"; };
 		CB136C7EAF6E17A0BD07C8F6 /* LocalAPIWorkspaceUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalAPIWorkspaceUITests.swift; sourceTree = "<group>"; };
 		CDCDAAA3D76AD894671A8EE9 /* VAE.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VAE.swift; sourceTree = "<group>"; };
+		CE673A9A63A25EFCBA60665B /* GGUFPrewarmReuseTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GGUFPrewarmReuseTests.swift; sourceTree = "<group>"; };
 		CEEFB80B9E4E264A82F6C2B6 /* CrashReporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrashReporter.swift; sourceTree = "<group>"; };
 		CEFDF6A08AF71103783F3694 /* OnDeviceCompatibility.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnDeviceCompatibility.swift; sourceTree = "<group>"; };
 		CF149D6587134761BB82635E /* VLMCapabilities.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VLMCapabilities.swift; sourceTree = "<group>"; };
@@ -1652,6 +1654,7 @@
 				A790A8A3E9550B8920258DDA /* WebPrivacyConsentTests.swift */,
 				6DD5AAFF151F31E69B86A760 /* WebSearchServiceTests.swift */,
 				62B22335108B7DDD0ADFFACA /* WipeKeychainTests.swift */,
+				CE673A9A63A25EFCBA60665B /* GGUFPrewarmReuseTests.swift */,
 			);
 			path = IOSLocalLLMTests;
 			sourceTree = "<group>";
@@ -2122,6 +2125,7 @@
 				E3BA721B6BD07F72E03913D0 /* WebPrivacyConsentTests.swift in Sources */,
 				7F18C9FE4C0EF92DE704E86A /* WebSearchServiceTests.swift in Sources */,
 				AAC092E057679502B8FA3564 /* WipeKeychainTests.swift in Sources */,
+				D7B100151EDA29ED9ABD34AF /* GGUFPrewarmReuseTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -2641,7 +2645,7 @@
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = "IOSLocalLLM/IOSLocalLLM-Catalyst.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 214;
+				CURRENT_PROJECT_VERSION = 215;
 				DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 				ENABLE_TESTABILITY = YES;
 				FRAMEWORK_SEARCH_PATHS = (
@@ -2793,7 +2797,7 @@
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = "IOSLocalLLM/IOSLocalLLM-Catalyst.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 214;
+				CURRENT_PROJECT_VERSION = 215;
 				DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 				ENABLE_TESTABILITY = NO;
 				FRAMEWORK_SEARCH_PATHS = (
@@ -2853,7 +2857,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = IOSLocalLLMShareExtension/IOSLocalLLMShareExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 214;
+				CURRENT_PROJECT_VERSION = 215;
 				INFOPLIST_FILE = IOSLocalLLMShareExtension/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2875,7 +2879,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = IOSLocalLLMShareExtension/IOSLocalLLMShareExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 214;
+				CURRENT_PROJECT_VERSION = 215;
 				INFOPLIST_FILE = IOSLocalLLMShareExtension/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LD_RUNPATH_SEARCH_PATHS = (

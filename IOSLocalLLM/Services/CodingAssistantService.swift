@@ -3271,6 +3271,16 @@ final class CodingAssistantService: ObservableObject {
     /// Pre-warms the static Turn-1 system prompt in the background once a
     /// standard text GGUF reaches `.ready`. Any completed chunks stay resident
     /// in KV/recurrent memory even if the user sends before pre-warm finishes.
+    /// The warmed prompt opens with the thinking setting ("Reasoning effort is
+    /// set to …" on Qwen 4), so a toggle after load wasted every warmed token
+    /// (build 214). Warm the new variant while the user is still typing.
+    func rewarmGGUFSystemPrompt() {
+        guard state == .ready, let model = ggufModel, activeModel.runtime == .llamaCpp,
+              !activeModel.supportsNativeAudio, !model.supportsVision, ggufProfile == .standard
+        else { return }
+        scheduleGGUFSystemPromptPrewarm(for: model, template: activeModel.chatTemplate)
+    }
+
     private func scheduleGGUFSystemPromptPrewarm(for model: LlamaCppVLM, template: ChatTemplate) {
         ggufPrewarmTask?.cancel()
         ggufPrewarmTask = nil

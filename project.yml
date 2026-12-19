@@ -220,7 +220,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: IOSLocalLLM/IOSLocalLLM.entitlements
         CODE_SIGN_STYLE: Automatic
         VERSIONING_SYSTEM: apple-generic
-        CURRENT_PROJECT_VERSION: "214"
+        CURRENT_PROJECT_VERSION: "215"
         # Private Cloud Compute requires a managed capability granted to the
         # developer account. Standard builds use the local-only entitlement
         # file. Enable FM_PCC and IOSLocalLLM-PCC.entitlements explicitly only
@@ -451,7 +451,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: IOSLocalLLMShareExtension/IOSLocalLLMShareExtension.entitlements
         CODE_SIGN_STYLE: Automatic
         VERSIONING_SYSTEM: apple-generic
-        CURRENT_PROJECT_VERSION: "214"
+        CURRENT_PROJECT_VERSION: "215"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_EMIT_LOC_STRINGS: YES
 

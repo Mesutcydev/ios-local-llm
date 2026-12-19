@@ -524,6 +524,34 @@ final class GGUFGenerationProfileTests: XCTestCase {
         XCTAssertNil(ChatTemplate.gemma.formatSystemPrefix(messages: [messages[0]]))
     }
 
+    /// The post-load pre-warm only pays off when its prefix is byte-for-byte
+    /// the start of the first real prompt, thinking on or off. Hybrid models
+    /// (Qwen 4, Pack of Pups) cannot trim a mismatched prefix and re-prefill
+    /// from token 0.
+    func test_systemPrefixMatchesFirstTurnPromptWithThinkingOnAndOff() {
+        let system = ConsumerContentPolicy.messagesWithSafetyInstructions([
+            ChatMessage(role: .system, content: "You are helpful.")
+        ])
+        let turn = system + [ChatMessage(role: .user, content: "Hello")]
+        let templates: [ChatTemplate] = [
+            ChatTemplate.detect(for: "Hugme06/Pack-of-Pups-GGUF"), .qwen4,
+        ]
+        for template in templates {
+            for thinking in [false, true] {
+                let prefix = template.formatSystemPrefix(messages: system, enableThinking: thinking)
+                let full = GGUFGenerationProfile.standard.prompt(
+                    from: turn, template: template,
+                    enableThinking: thinking, leaveLastAssistantOpen: false
+                )
+                XCTAssertNotNil(prefix, "\(template.format) thinking=\(thinking)")
+                XCTAssertTrue(
+                    full.hasPrefix(prefix ?? "\u{0}"),
+                    "\(template.format) thinking=\(thinking)\nprefix: \((prefix ?? "").prefix(160).debugDescription)\nfull:   \(full.prefix(160).debugDescription)"
+                )
+            }
+        }
+    }
+
     func test_continuationStartsAfterCachedSequence() {
         XCTAssertEqual(
             GGUFPrefixCache.continuationDecodePosition(

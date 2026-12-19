@@ -76,6 +76,7 @@ private struct AssistantComposerHost: View {
         } else {
             appSettings.assistantThinking = newValue
         }
+        CodingAssistantService.shared.rewarmGGUFSystemPrompt()
     }
 
     var body: some View {

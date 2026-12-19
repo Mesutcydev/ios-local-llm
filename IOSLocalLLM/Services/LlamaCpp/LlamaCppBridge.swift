@@ -1750,6 +1750,12 @@ final class LlamaCppVLM: @unchecked Sendable {
                 reuseContext: true
             )
             let mem = llama_get_memory(existing)
+            func logMiss(_ reason: String) {
+                Diagnostics.shared.breadcrumb(
+                    "GGUF prefix miss · \(reason) · cached=\(cachedSnapshot.count) · shared=\(shared) · next=\(tokens.count) · checkpoints=\(cacheState.checkpoints.count)",
+                    category: "assistant"
+                )
+            }
             if shared > 0, llama_memory_seq_rm(mem, 0, llama_pos(shared), -1) {
                 c = existing
                 decodeFrom = shared
@@ -1809,6 +1815,7 @@ final class LlamaCppVLM: @unchecked Sendable {
                         category: "assistant"
                     )
                 } else {
+                    logMiss("checkpoint restore failed")
                     llama_memory_clear(mem, false)
                     invalidateTokenCache()
                     flushPendingMTPResetIfNeeded()
@@ -1816,6 +1823,7 @@ final class LlamaCppVLM: @unchecked Sendable {
                     decodeFrom = 0
                 }
             } else {
+                logMiss(shared > 0 ? "trim refused" : "no shared prefix")
                 llama_memory_clear(mem, false)
                 invalidateTokenCache()
                 flushPendingMTPResetIfNeeded()

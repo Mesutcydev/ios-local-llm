@@ -3,6 +3,22 @@
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and intends to use semantic version tags for source releases.
 
+## [3.9.5] - Build 215 (prompt prewarm follows the thinking toggle)
+
+- **First reply reuses the prepared prompt after a thinking toggle.** Qwen 4
+  style prompts open with "Reasoning effort is set to off/high", so turning
+  thinking on or off after a model loaded changed the very first line of the
+  prepared system prompt. On build 214 the first Pack of Pups reply then
+  processed all 758 prompt tokens again (4.3 s) instead of only the ~10 new
+  ones. The thinking toggle now prepares the prompt again for the new setting
+  while you type.
+- **Diagnostics say why a prompt was not reused.** When a reply cannot reuse
+  the cached prompt, the log records `GGUF prefix miss` with the reason and
+  token counts only (never the text).
+- **Tests.** `GGUFPrewarmReuseTests` runs the real llama.cpp bridge on a small
+  hybrid GGUF (set `GGUF_PREWARM_TEST_MODEL`; skipped otherwise) and checks
+  both the miss and the reuse after a re-warm.
+
 ## [3.9.5] - Build 214 (GGUF shaders warmed at launch, prompt prewarm fixed)
 
 - **Shorter "Preparing" for GGUF models.** llama.cpp's iPhone framework
