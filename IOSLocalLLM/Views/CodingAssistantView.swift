@@ -50,6 +50,7 @@ private struct AssistantComposerHost: View {
     let onAdd: () -> Void
     let onPhoto: () -> Void
     let onFile: () -> Void
+    let onMCP: () -> Void
     let onSampling: () -> Void
     let onSend: () -> Void
     let onStop: () -> Void
@@ -96,6 +97,7 @@ private struct AssistantComposerHost: View {
             onAdd: onAdd,
             onPhoto: onPhoto,
             onFile: onFile,
+            onMCP: onMCP,
             onSampling: onSampling,
             onSend: onSend,
             onStop: onStop
@@ -113,6 +115,7 @@ struct CodingAssistantView: View {
     var onClose: () -> Void = {}
 
     @ObservedObject private var assistant = CodingAssistantService.shared
+    @ObservedObject private var mcpManager = MCPManager.shared
     @ObservedObject private var store = ConversationStore.shared
     @ObservedObject private var bridge = AppBridge.shared
     @ObservedObject private var personaStore = PersonaStore.shared
@@ -156,6 +159,8 @@ struct CodingAssistantView: View {
     @State private var showCompare = false
     @State private var showMacros = false
     @State private var showWebSettings = false
+    @State private var showMCPSettings = false
+    @State private var showMCPResourcePromptPicker = false
     @State private var showQuickHelp = false
     @State private var showTightModelLoadConfirmation = false
     @State private var sharePayload: AssistantSharePayload?
@@ -168,6 +173,11 @@ struct CodingAssistantView: View {
     @State private var pendingToolFile: ToolFileRequest? = nil
     /// Approval gate for model-initiated calendar and reminder tool calls.
     @State private var pendingToolPersonal: ToolPersonalApproval? = nil
+    @State private var pendingToolMCP: ToolMCPApproval? = nil
+    @State private var mcpToolProgress: String? = nil
+    @State private var activeMCPToolTask: Task<Void, Never>? = nil
+    @State private var activeMCPToolRunID: UUID? = nil
+    @State private var openMCPSettingsAfterPickerDismiss = false
     /// Presents the document picker only after the inline file-approval
     /// card is accepted. The generate loop itself does not change.
     @State private var showToolFilePicker = false
@@ -257,6 +267,15 @@ struct CodingAssistantView: View {
         let id = UUID()
         let name: String
         let action: PersonalDataTool.Action
+        let depth: Int
+    }
+
+    struct ToolMCPApproval: Identifiable {
+        let id = UUID()
+        let call: ToolCall
+        let info: RegisteredMCPTool
+        let argumentsSummary: String
+        let isTainted: Bool
         let depth: Int
     }
     /// Filter text for in-conversation search. Non-empty value swaps the
@@ -508,6 +527,9 @@ struct CodingAssistantView: View {
                         .onChange(of: pendingToolPersonal?.id) { _, id in
                             if id != nil { beginFollowingConversationTurn() }
                         }
+                        .onChange(of: pendingToolMCP?.id) { _, id in
+                            if id != nil { beginFollowingConversationTurn() }
+                        }
                         .onChange(of: runningToolName) { _, name in
                             if name != nil, scrollTracker.state.isFollowing {
                                 scrollTracker.state.lastRequestedTargetOffsetY = nil
@@ -730,11 +752,52 @@ struct CodingAssistantView: View {
                 Button("Clear", role: .destructive) { clearConversation() }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                // Cancel in-flight or pending MCP tool work so background disconnect
+                // errors never trigger local LLM generation while entering background.
+                if activeMCPToolTask != nil || pendingToolMCP != nil {
+                    userAbortedToolTurn = true
+                    activeMCPToolTask?.cancel()
+                    activeMCPToolTask = nil
+                    activeMCPToolRunID = nil
+                    mcpToolProgress = nil
+                    pendingToolMCP = nil
+                    runningToolName = nil
+                }
                 // A reply in flight is only in memory; write it before the
                 // app can be suspended or killed.
                 guard messages.last?.isStreaming == true else { return }
                 checkpointConversation()
                 store.flush()
+            }
+            .onChange(of: assistant.activeSelectionID) { _, _ in
+                if activeMCPToolTask != nil || pendingToolMCP != nil {
+                    userAbortedToolTurn = true
+                    activeMCPToolTask?.cancel()
+                    activeMCPToolTask = nil
+                    activeMCPToolRunID = nil
+                    mcpToolProgress = nil
+                    pendingToolMCP = nil
+                    runningToolName = nil
+                }
+            }
+            .onChange(of: mcpManager.servers) { _, updated in
+                if let pending = pendingToolMCP,
+                   updated.first(where: { $0.id == pending.info.serverID && $0.enabled }) == nil {
+                    pendingToolMCP = nil
+                }
+            }
+            .onChange(of: mcpManager.connectionStates) { _, states in
+                if let pending = pendingToolMCP,
+                   states[pending.info.serverID]?.isConnected != true {
+                    pendingToolMCP = nil
+                }
+            }
+            .onDisappear {
+                activeMCPToolTask?.cancel()
+                activeMCPToolTask = nil
+                activeMCPToolRunID = nil
+                mcpToolProgress = nil
+                pendingToolMCP = nil
             }
             .alert(
                 loc.t("vision model"),
@@ -803,6 +866,61 @@ struct CodingAssistantView: View {
             }
             .sheet(isPresented: $showWebSettings) {
                 WebSettingsView()
+            }
+            .sheet(isPresented: $showMCPSettings) {
+                MCPSettingsView()
+                    .preferredColorScheme(AppSettings.shared.resolvedColorScheme)
+            }
+            .sheet(isPresented: $showMCPResourcePromptPicker, onDismiss: {
+                if openMCPSettingsAfterPickerDismiss {
+                    openMCPSettingsAfterPickerDismiss = false
+                    showMCPSettings = true
+                }
+            }) {
+                MCPResourcePromptPickerView(
+                    onAttachResource: { name, text in
+                        let safeName = ToolPromptBuilder.sanitizePromptLabel(name)
+                        let escapedBody = text.replacingOccurrences(of: "```", with: "'''")
+                        let (capped, truncated) = FileAttachmentService.capToBytes(
+                            escapedBody,
+                            cap: FileAttachmentService.perFileByteCap
+                        )
+                        let payload = "[MCP RESOURCE (untrusted external data): \(safeName)]\n\(capped)"
+                        let pseudoURL = URL(string: "mcp://resource") ?? FileManager.default.temporaryDirectory
+                        let attachment = FileAttachmentService.Attachment(
+                            id: UUID(),
+                            url: pseudoURL,
+                            displayName: safeName,
+                            byteSize: capped.utf8.count,
+                            extractedText: payload,
+                            kind: .text,
+                            warning: truncated ? loc.t("Truncated to 64 KB") : nil
+                        )
+                        let totalBytes = pendingAttachments.reduce(0) { $0 + $1.byteSize }
+                        guard pendingAttachments.count < FileAttachmentService.maxAttachmentsPerSend,
+                              totalBytes + attachment.byteSize <= FileAttachmentService.totalByteCap else {
+                            ToastCenter.shared.error(
+                                loc.t("Attachment limit reached"),
+                                detail: loc.t("Remove an attachment before adding another MCP resource.")
+                            )
+                            return
+                        }
+                        pendingAttachments.append(attachment)
+                        HapticManager.impact(.medium)
+                    },
+                    onInsertPrompt: { promptText in
+                        if inputText.isEmpty {
+                            inputText = promptText
+                        } else {
+                            inputText += (inputText.hasSuffix("\n") ? "" : "\n") + promptText
+                        }
+                        inputFocused = true
+                    },
+                    onOpenSettings: {
+                        openMCPSettingsAfterPickerDismiss = true
+                    }
+                )
+                .preferredColorScheme(AppSettings.shared.resolvedColorScheme)
             }
             .sheet(isPresented: $showQuickHelp) {
                 QuickHelpSheet(screen: .assistant)
@@ -1112,6 +1230,17 @@ struct CodingAssistantView: View {
                     ? "globe.slash" : "globe"
             )
         }
+        Button {
+            showMCPSettings = true
+            HapticManager.impact(.light)
+        } label: {
+            Label(
+                mcpManager.connectedServerCount > 0
+                    ? loc.t("MCP Servers ({{0}})").replacingOccurrences(of: "{{0}}", with: "\(mcpManager.connectedServerCount)")
+                    : loc.t("MCP Servers"),
+                systemImage: "server.rack"
+            )
+        }
         Divider()
         // Power-user / diagnostic actions grouped under one
         // "Advanced" submenu so the top-level menu stays short
@@ -1272,7 +1401,7 @@ struct CodingAssistantView: View {
     private func clearConversation() {
         // A reply still streaming belongs to the chat being left: stop it so
         // it is saved as stopped and the model is free for the next chat.
-        if messages.contains(where: { $0.isStreaming }) { stopGeneration() }
+        if isGenerating || activeMCPToolTask != nil || messages.contains(where: { $0.isStreaming }) { stopGeneration() }
         if let id = currentConversationID {
             store.saveConversation(
                 id: id,
@@ -1290,7 +1419,7 @@ struct CodingAssistantView: View {
     }
 
     private func loadConversation(_ conv: StoredConversation) {
-        if messages.contains(where: { $0.isStreaming }) { stopGeneration() }
+        if isGenerating || activeMCPToolTask != nil || messages.contains(where: { $0.isStreaming }) { stopGeneration() }
         if !messages.isEmpty, let id = currentConversationID {
             store.saveConversation(
                 id: id,
@@ -2773,6 +2902,7 @@ struct CodingAssistantView: View {
                 onAdd: { showSnippetPicker = true },
                 onPhoto: { showPhotoPicker = true },
                 onFile: { showFilePicker = true },
+                onMCP: { inputFocused = false; showMCPResourcePromptPicker = true },
                 onSampling: { showSamplerControls = true },
                 onSend: sendMessage,
                 onStop: stopGeneration
@@ -2812,6 +2942,7 @@ struct CodingAssistantView: View {
            pendingToolWeb == nil,
            pendingToolFile == nil,
            pendingToolPersonal == nil,
+           pendingToolMCP == nil,
            runningToolName == nil,
            let name = detectedStreamingToolCalls[last.id]?.name {
             AssistantLiveStatusRow(
@@ -2875,8 +3006,73 @@ struct CodingAssistantView: View {
                 }
             )
         }
-        if let name = runningToolName, pendingToolWeb == nil, pendingToolFile == nil, pendingToolPersonal == nil {
-            AssistantRunningToolCard(name: name)
+        if let req = pendingToolMCP {
+            let serverCfg = mcpManager.server(for: req.info.serverID)
+            let canAllowReadOnly = !req.isTainted
+                && !req.info.rugPulled
+                && req.info.annotations?.readOnlyHint == true
+                && req.info.annotations?.destructiveHint != true
+                && req.info.annotations?.openWorldHint == false
+            let allowReadOnly: (() -> Void)? = canAllowReadOnly
+                ? {
+                    mcpManager.acceptPrivacyDisclosure()
+                    mcpManager.setApprovalPolicy(serverID: req.info.serverID, policy: .allowReadOnly)
+                    pendingToolMCP = nil
+                    runMCPToolAndFollowUp(call: req.call, info: req.info, depth: req.depth)
+                }
+                : nil
+            let reasonText: String = {
+                if req.isTainted {
+                    return loc.t("This conversation includes private local context. Confirm before calling {{0}} on {{1}} ({{2}}).")
+                        .replacingOccurrences(of: "{{0}}", with: req.info.originalName)
+                        .replacingOccurrences(of: "{{1}}", with: req.info.serverName)
+                        .replacingOccurrences(of: "{{2}}", with: req.info.serverHost)
+                }
+                return loc.t("Send these arguments to external MCP server {{0}} ({{1}}) to run {{2}}?")
+                    .replacingOccurrences(of: "{{0}}", with: req.info.serverName)
+                    .replacingOccurrences(of: "{{1}}", with: req.info.serverHost)
+                    .replacingOccurrences(of: "{{2}}", with: req.info.originalName)
+            }()
+            let warnings: [String] = {
+                var items: [String] = []
+                if req.info.annotations?.destructiveHint == true {
+                    items.append(loc.t("Destructive hint: this tool may modify or delete external data."))
+                }
+                if req.info.annotations?.openWorldHint != false {
+                    items.append(loc.t("Open-world tool: may interact with external services."))
+                }
+                if serverCfg?.allowInsecureLANHTTP == true,
+                   serverCfg?.endpointURL?.scheme?.lowercased() == "http" {
+                    items.append(loc.t("Unencrypted LAN HTTP connection."))
+                }
+                return items
+            }()
+            AssistantApprovalCard(
+                toolName: req.call.name,
+                reason: reasonText,
+                detail: req.argumentsSummary,
+                warningBanner: warnings.isEmpty ? nil : warnings.joined(separator: " "),
+                alwaysAllowLabel: canAllowReadOnly
+                    ? loc.t("Allow read-only on {{0}}").replacingOccurrences(of: "{{0}}", with: req.info.serverName)
+                    : nil,
+                onAllowOnce: {
+                    mcpManager.acceptPrivacyDisclosure()
+                    pendingToolMCP = nil
+                    runMCPToolAndFollowUp(call: req.call, info: req.info, depth: req.depth)
+                },
+                onAlwaysAllow: allowReadOnly,
+                onDecline: {
+                    pendingToolMCP = nil
+                    feedToolResultAndFollowUp(
+                        name: req.call.name,
+                        result: "The user declined calling MCP tool '\(req.info.originalName)'. Do not retry it.",
+                        depth: req.depth
+                    )
+                }
+            )
+        }
+        if let name = runningToolName, pendingToolWeb == nil, pendingToolFile == nil, pendingToolPersonal == nil, pendingToolMCP == nil {
+            AssistantRunningToolCard(name: name, progressText: mcpToolProgress)
         }
         if let status = imageActivityStatus {
             AssistantImageGenerationCard(status: status)
@@ -3025,7 +3221,7 @@ struct CodingAssistantView: View {
 
     private var isGenerating: Bool {
         if isPreparingImageContext { return true }
-        if pendingToolWeb != nil || pendingToolFile != nil || pendingToolPersonal != nil || runningToolName != nil {
+        if pendingToolWeb != nil || pendingToolFile != nil || pendingToolPersonal != nil || pendingToolMCP != nil || runningToolName != nil {
             return true
         }
         return assistant.isGeneratingSelectedTarget
@@ -3041,9 +3237,13 @@ struct CodingAssistantView: View {
 
     private func stopGeneration() {
         userAbortedToolTurn = true
+        activeMCPToolTask?.cancel()
+        activeMCPToolTask = nil
+        mcpToolProgress = nil
         pendingToolWeb = nil
         pendingToolFile = nil
         pendingToolPersonal = nil
+        pendingToolMCP = nil
         showToolFilePicker = false
         runningToolName = nil
         if let idx = messages.lastIndex(where: { $0.isStreaming }) {
@@ -3128,7 +3328,10 @@ struct CodingAssistantView: View {
                 let memory = MemoryStore.shared.contextBlock(forPersonaID: persona.id)
                 if !memory.isEmpty { prompt += "\n\n" + memory }
                 if AppSettings.shared.toolsEnabled {
-                    prompt += ToolRunner.systemPromptAddendum
+                    prompt += ToolPromptBuilder.systemPromptAddendum(
+                        includeMCP: true,
+                        inputBudgetTokens: assistant.currentInputBudget
+                    )
                 }
                 prompt += WebToolPromptBuilder.systemAddition()
                 messages.append(ChatMessage(role: .system, content: prompt))
@@ -3140,9 +3343,13 @@ struct CodingAssistantView: View {
                     content: WebToolPromptBuilder.systemAddition()
                 ))
             }
-            let userPayload = WebToolPromptBuilder.userMessageWithContext(
+            let attachedBlock = FileAttachmentService.renderForPrompt(pendingAttachments)
+            let hadAttachments = !pendingAttachments.isEmpty
+            pendingAttachments.removeAll()
+            let webPayload = WebToolPromptBuilder.userMessageWithContext(
                 originalMessage: originalText, pkg: pkg
             )
+            let userPayload = hadAttachments ? (attachedBlock + "\n\n" + webPayload) : webPayload
             sendAfterPromptBuild(text: userPayload, displayText: originalText,
                                   validCitations: Set(pkg.citations.map(\.index)))
         case .failure(.cancelled):
@@ -3262,9 +3469,26 @@ struct CodingAssistantView: View {
     /// user-visible transcript.
     @MainActor
     private func preparedRuntimeContext(_ source: [ChatMessage]) -> [ChatMessage] {
+        // Refresh the runtime tool catalog non-destructively so existing/reopened
+        // chats pick up newly connected MCP servers and drop disconnected or
+        // rug-pulled schemas without baking ephemeral tool listings into stored history.
+        let refreshedSource: [ChatMessage] = source.enumerated().map { idx, msg in
+            guard idx == 0, msg.role == .system else { return msg }
+            var copy = msg
+            if AppSettings.shared.toolsEnabled {
+                let stripped = ToolPromptBuilder.strippingToolAddendum(from: copy.content)
+                copy.content = stripped + ToolPromptBuilder.systemPromptAddendum(
+                    includeMCP: true,
+                    inputBudgetTokens: assistant.currentInputBudget
+                )
+            } else {
+                copy.content = ToolPromptBuilder.strippingToolAddendum(from: copy.content)
+            }
+            return copy
+        }
         let previous = conversationContextMemory
         let prepared = ConversationContextCompactor.prepare(
-            messages: source,
+            messages: refreshedSource,
             existingMemory: previous,
             maxTokens: assistant.currentInputBudget
         )
@@ -3603,7 +3827,10 @@ struct CodingAssistantView: View {
             let memory = MemoryStore.shared.contextBlock(forPersonaID: persona.id)
             if !memory.isEmpty { prompt += "\n\n" + memory }
             if AppSettings.shared.toolsEnabled {
-                prompt += ToolRunner.systemPromptAddendum
+                prompt += ToolPromptBuilder.systemPromptAddendum(
+                    includeMCP: true,
+                    inputBudgetTokens: assistant.currentInputBudget
+                )
             }
             if !attachments.isEmpty {
                 prompt += FileAttachmentService.systemPromptAddendum
@@ -3873,22 +4100,10 @@ struct CodingAssistantView: View {
                 // images, or /mac context) must not be exfiltrated via an
                 // automatic outbound search after indirect prompt injection;
                 // require explicit per-request approval when tainted.
-                let privateTools: Set<String> = [
-                    "calendar_events", "knowledge_base", "file_read", "describe_image"
-                ]
-                let hasPrivateContext = messages.contains { msg in
-                    if let toolName = AssistantActivity.parseToolResult(msg.content)?.name,
-                       privateTools.contains(toolName) {
-                        return true
-                    }
-                    if msg.imageThumbnailData != nil || !msg.imageThumbnails.isEmpty {
-                        return true
-                    }
-                    if msg.content.contains("[Mac context:") {
-                        return true
-                    }
-                    return false
-                }
+                let hasPrivateContext = AssistantActivity.hasTaintedOrPrivateContext(
+                    messages,
+                    hasPendingAttachments: !pendingAttachments.isEmpty
+                )
                 if hasPrivateContext {
                     pendingToolWeb = ToolWebApproval(query: q, payload: payload, depth: depth)
                     return
@@ -3904,6 +4119,33 @@ struct CodingAssistantView: View {
                 )
                 return
             }
+        }
+        if let mcpInfo = ToolRegistry.shared.mcpInfo(forAlias: call.name) {
+            let isTainted = AssistantActivity.hasTaintedOrPrivateContext(
+                messages,
+                hasPendingAttachments: !pendingAttachments.isEmpty
+            )
+            let serverConfig = mcpManager.server(for: mcpInfo.serverID)
+            let autoAllowed = mcpManager.settings.hasAcceptedPrivacyDisclosure
+                && serverConfig?.approvalPolicy == .allowReadOnly
+                && !mcpInfo.rugPulled
+                && mcpInfo.annotations?.readOnlyHint == true
+                && mcpInfo.annotations?.destructiveHint != true
+                && mcpInfo.annotations?.openWorldHint == false
+                && !isTainted
+            if autoAllowed {
+                runMCPToolAndFollowUp(call: call, info: mcpInfo, depth: depth)
+                return
+            }
+            let argsSummary = Self.formatMCPArgumentsSummary(call.args)
+            pendingToolMCP = ToolMCPApproval(
+                call: call,
+                info: mcpInfo,
+                argumentsSummary: argsSummary,
+                isTainted: isTainted,
+                depth: depth
+            )
+            return
         }
         if PersonalDataTool.names.contains(call.name) {
             do {
@@ -3963,6 +4205,50 @@ struct CodingAssistantView: View {
         let result = await PersonalDataTool.run(req.action)
         runningToolName = nil
         feedToolResultAndFollowUp(name: req.name, result: result, depth: req.depth)
+    }
+
+    private static func formatMCPArgumentsSummary(_ args: [String: Any]) -> String {
+        guard !args.isEmpty,
+              JSONSerialization.isValidJSONObject(args),
+              let data = try? JSONSerialization.data(withJSONObject: args, options: [.prettyPrinted, .sortedKeys]) else {
+            return "{}"
+        }
+        let raw = String(decoding: data, as: UTF8.self)
+        let limit = 1_500
+        guard raw.count > limit else { return raw }
+        return String(raw.prefix(limit)) + "\n… (+\(raw.count - limit) chars)"
+    }
+
+    private func runMCPToolAndFollowUp(call: ToolCall, info: RegisteredMCPTool, depth: Int) {
+        activeMCPToolTask?.cancel()
+        let runID = UUID()
+        let conversationID = currentConversationID
+        activeMCPToolRunID = runID
+        runningToolName = call.name
+        mcpToolProgress = nil
+        activeMCPToolTask = Task { @MainActor in
+            let outcome = await mcpManager.callTool(
+                serverID: info.serverID,
+                originalToolName: info.originalName,
+                expectedPinnedHash: info.pinnedHash.isEmpty ? nil : info.pinnedHash,
+                arguments: call.args
+            ) { progress in
+                guard self.activeMCPToolRunID == runID else { return }
+                self.mcpToolProgress = progress
+            }
+            guard self.activeMCPToolRunID == runID else { return }
+            self.activeMCPToolTask = nil
+            self.activeMCPToolRunID = nil
+            self.mcpToolProgress = nil
+            self.runningToolName = nil
+            guard !Task.isCancelled,
+                  self.currentConversationID == conversationID,
+                  UIApplication.shared.applicationState != .background,
+                  AssistantActivity.shouldFollowUpAfterTool(aborted: self.userAbortedToolTurn) else {
+                return
+            }
+            self.feedToolResultAndFollowUp(name: call.name, result: outcome.text, depth: depth)
+        }
     }
 
     /// Polls `ImageGenerationService` (bounded) for the image produced by a
@@ -4120,7 +4406,9 @@ struct CodingAssistantView: View {
         }
         pendingToolCall = nil
         messages.append(resultMessage)
-        guard followUp, AssistantActivity.shouldFollowUpAfterTool(aborted: userAbortedToolTurn) else {
+        guard followUp,
+              UIApplication.shared.applicationState != .background,
+              AssistantActivity.shouldFollowUpAfterTool(aborted: userAbortedToolTurn) else {
             persistCurrentConversation()
             return
         }
@@ -4321,9 +4609,13 @@ struct CodingAssistantView: View {
               let idx = AssistantActivity.continuationMessageIndex(in: messages)
         else { return }
         userAbortedToolTurn = false
+        activeMCPToolTask?.cancel()
+        activeMCPToolTask = nil
+        mcpToolProgress = nil
         pendingToolWeb = nil
         pendingToolFile = nil
         pendingToolPersonal = nil
+        pendingToolMCP = nil
         showToolFilePicker = false
         runningToolName = nil
         messages[idx].isStreaming = true
@@ -4385,9 +4677,13 @@ struct CodingAssistantView: View {
 
     private func regenerateLastResponse() {
         userAbortedToolTurn = false
+        activeMCPToolTask?.cancel()
+        activeMCPToolTask = nil
+        mcpToolProgress = nil
         pendingToolWeb = nil
         pendingToolFile = nil
         pendingToolPersonal = nil
+        pendingToolMCP = nil
         showToolFilePicker = false
         runningToolName = nil
         assistant.stopGeneration()
@@ -4411,6 +4707,7 @@ struct CodingAssistantView: View {
                 Task { @MainActor in
                     if let idx = self.messages.firstIndex(where: { $0.id == msgID }) {
                         self.messages[idx].content += token
+                        self.stopAfterCompleteToolCallIfNeeded(messageID: msgID)
                     }
                 }
             },
@@ -4422,6 +4719,21 @@ struct CodingAssistantView: View {
                             messageID: msgID,
                             tokensPerSecond: rate
                         )
+                    }
+                    let streamedCall = self.detectedStreamingToolCalls.removeValue(forKey: msgID)
+                    let toolCall = AppSettings.shared.toolsEnabled
+                        ? streamedCall ?? self.messages
+                            .first(where: { $0.id == msgID })
+                            .flatMap({ ToolRunner.extractCall(
+                                from: $0.content,
+                                reasoningPrefilled: self.assistant.promptOpensReasoning()
+                            ) })
+                        : nil
+                    if let call = toolCall {
+                        self.messages.removeAll { $0.id == msgID }
+                        self.persistCurrentConversation()
+                        await self.executeToolCallAndFollowUp(call)
+                        return
                     }
                     if self.recoverUnfinishedReasoningIfNeeded(
                         messageID: msgID,
@@ -5988,16 +6300,11 @@ private struct AssistantToolResultCard: View {
     }
 
     private var title: String {
-        name.replacingOccurrences(of: "_", with: " ").capitalized
+        AssistantActivity.displayName(forTool: name)
     }
 
     private var symbol: String {
-        let lower = name.lowercased()
-        if lower.contains("web") || lower.contains("search") { return "globe" }
-        if lower.contains("file") { return "doc.text" }
-        if lower.contains("vision") || lower.contains("image") { return "eye" }
-        if lower.contains("memory") { return "brain.head.profile" }
-        return "wrench.and.screwdriver"
+        AssistantActivity.symbol(forTool: name)
     }
 }
 

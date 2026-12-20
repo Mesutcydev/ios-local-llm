@@ -3,6 +3,27 @@
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and intends to use semantic version tags for source releases.
 
+## [3.10.0] - Build 216 (opt-in MCP client)
+
+- **Opt-in MCP client (`Packages/MCPCore`).** Connect explicitly configured
+  external Model Context Protocol servers over Streamable HTTP (with legacy
+  HTTP+SSE fallback), zero third-party dependencies, and full support for
+  tools, resources, resource templates, prompts, subscriptions, roots, logging
+  levels, sampling, and form/URL elicitation.
+- **Security and authentication hardening.** Supports Bearer tokens, validated
+  custom headers (blocking reserved/hop-by-hop and `Authorization` overrides),
+  OAuth 2.1 + PKCE (`S256`, RFC 9728/8414 validation, RFC 9207 `iss`), optional
+  leaf-certificate SHA-256 TLS pinning, SSRF/redirect guards with DNS
+  resolution and IPv6 zone handling, per-call approval policies with private/
+  tainted-context gates, rug-pull schema hashing, delimiter/sentinel
+  sanitization across tool metadata and schemas, and background disconnect.
+- **UI, privacy, and localization.** Adds MCP Settings, server editor/detail,
+  resource/prompt picker, activity log, and unified root sampling/elicitation
+  sheets, all localized across 15 languages (2,738 validated keys). External
+  credentials are stored in a dedicated Keychain namespace and cleared by
+  Wipe All Data; metadata-only activity logs never record tokens, headers,
+  arguments, or payloads.
+
 ## [3.9.5] - Build 215 (prompt prewarm follows the thinking toggle)
 
 - **First reply reuses the prepared prompt after a thinking toggle.** Qwen 4

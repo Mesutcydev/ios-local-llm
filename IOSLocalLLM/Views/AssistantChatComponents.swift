@@ -21,6 +21,7 @@ struct AssistantComposer: View {
     let onAdd: () -> Void
     let onPhoto: () -> Void
     let onFile: () -> Void
+    var onMCP: (() -> Void)? = nil
     let onSampling: () -> Void
     let onSend: () -> Void
     let onStop: () -> Void
@@ -201,6 +202,9 @@ struct AssistantComposer: View {
                     Button(action: onAdd) { Label("Prompt or snippet", systemImage: "text.badge.plus") }
                     Button(action: onPhoto) { Label("Photo", systemImage: "photo") }
                     Button(action: onFile) { Label("File", systemImage: "doc") }
+                    if let onMCP {
+                        Button(action: onMCP) { Label("MCP resource or prompt", systemImage: "server.rack") }
+                    }
                     Divider()
                     Button(action: onSampling) { Label("Sampling settings", systemImage: "slider.horizontal.3") }
                     if isFocused {

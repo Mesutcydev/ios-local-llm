@@ -9,6 +9,10 @@ updates:
     schedule:
       interval: monthly
   - package-ecosystem: swift
+    directory: /Packages/MCPCore
+    schedule:
+      interval: monthly
+  - package-ecosystem: swift
     directory: /Packages/CoreAITextRuntime
     schedule:
       interval: monthly

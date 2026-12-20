@@ -2,9 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <!-- Optional web search transmits queries, API account credentials and
-         connection metadata. Provider retention/reuse is disclosed in the
-         permission sheet and policy. Local-only inference is not collection. -->
+    <!-- Optional web search and user-configured MCP servers transmit only the
+         approved queries, tool arguments, resource URIs, or prompt requests,
+         configured credentials, and connection metadata. Local-only inference
+         is not collection. -->
     <key>NSPrivacyTracking</key>
     <false/>
     <key>NSPrivacyTrackingDomains</key>

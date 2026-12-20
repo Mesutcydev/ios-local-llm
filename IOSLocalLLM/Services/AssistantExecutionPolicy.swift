@@ -784,14 +784,16 @@ enum GGUFGenerationProfile: Equatable, Sendable {
         from messages: [ChatMessage],
         template: ChatTemplate,
         enableThinking: Bool,
-        leaveLastAssistantOpen: Bool = false
+        leaveLastAssistantOpen: Bool = false,
+        inputBudgetTokens: Int? = nil
     ) -> String {
         switch self {
         case .standard:
             return messages.formattedWithTemplate(
                 template,
                 enableThinking: enableThinking,
-                leaveLastAssistantOpen: leaveLastAssistantOpen
+                leaveLastAssistantOpen: leaveLastAssistantOpen,
+                inputBudgetTokens: inputBudgetTokens
             )
         case .compact:
             let body = messages

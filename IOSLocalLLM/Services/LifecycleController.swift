@@ -205,8 +205,16 @@ final class LifecycleController: Sendable {
 
         backgroundTransitionTask = Task {
             defer { endBackgroundTaskIfNeeded() }
-
-            await performBackgroundCleanup(epoch: epoch)
+            // Disconnect MCP sessions concurrently with local GPU teardown (bounded)
+            // so unreachable servers never delay stopGeneration(), flush(), or Metal unload.
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { @MainActor in
+                    await MCPManager.shared.disconnectAllForBackground()
+                }
+                group.addTask { @MainActor in
+                    await self.performBackgroundCleanup(epoch: epoch)
+                }
+            }
         }
     }
 

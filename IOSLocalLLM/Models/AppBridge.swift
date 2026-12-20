@@ -139,6 +139,10 @@ final class AppBridge: ObservableObject {
     /// The text/URL paths land in `pendingSharedText` and switch to the
     /// assistant tab so CodingAssistantView can prefill the composer.
     func handleIncomingURL(_ url: URL) {
+        // OAuth 2.1 callbacks are handled directly by ASWebAuthenticationSession.
+        if url.scheme?.lowercased() == "ios-local-llm", url.host?.lowercased() == "mcp-oauth" {
+            return
+        }
         guard SharedContentInbox.isShareURL(url) else { return }
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let items = comps.queryItems

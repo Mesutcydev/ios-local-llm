@@ -9,7 +9,7 @@ authors:
 repository-code: "https://github.com/Mesutcydev/ios-local-llm"
 url: "https://mesutcydev.github.io/ios-local-llm/"
 license: MIT
-version: 3.9.5
+version: 3.10.0
 keywords:
   - OnDevice
   - OnDevice LLM

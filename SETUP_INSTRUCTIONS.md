@@ -155,10 +155,11 @@ frameworks.
 
 ## Tests
 
-Run the standalone voice-orb package tests:
+Run the standalone package tests:
 
 ```bash
 swift test --package-path Packages/VoiceAgentOrb
+swift test --package-path Packages/MCPCore
 ```
 
 Run app unit tests from Xcode or with a Simulator destination:

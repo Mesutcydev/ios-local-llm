@@ -21,7 +21,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.9.5</string>
+	<string>3.10.0</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -40,6 +40,11 @@
 	<false/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_localllm._tcp</string>
@@ -51,7 +56,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>OnDevice LLM uses the camera to recognize text and analyze images locally in Lens.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>OnDevice LLM connects to your paired Mac and lets trusted computers use your local models when you enable the Mac Bridge or Local API Server.</string>
+	<string>OnDevice LLM uses your local network to connect to your paired Mac, user-configured local MCP servers, and trusted computers when you enable the Mac Bridge or Local API Server.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>OnDevice LLM uses the microphone for dictation and voice conversations. Speech is transcribed on your device.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

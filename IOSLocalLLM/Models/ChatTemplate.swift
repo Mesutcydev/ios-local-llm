@@ -586,7 +586,8 @@ struct ChatTemplate: Codable, Hashable {
     func format(
         messages: [ChatMessage],
         enableThinking: Bool = false,
-        leaveLastAssistantOpen: Bool = false
+        leaveLastAssistantOpen: Bool = false,
+        inputBudgetTokens: Int? = nil
     ) -> String {
         let isLFM3 = format.hasPrefix("lfm3")
         let isQwen4 = format == "qwen4"
@@ -633,9 +634,9 @@ struct ChatTemplate: Codable, Hashable {
             switch msg.role {
             case .system:
                 if !systemPrefix.isEmpty {
-                    let content = isLFM3 ? msg.contentForModel.replacingOccurrences(
-                        of: ToolRunner.systemPromptAddendum,
-                        with: LFM3ToolCodec.instructions(tools: LFM3ToolCodec.localTools)
+                    let content = isLFM3 ? ToolPromptBuilder.replacingToolAddendum(
+                        in: msg.contentForModel,
+                        with: LFM3ToolCodec.instructions(tools: ToolRegistry.shared.lfm3Tools(includeMCP: true, inputBudgetTokens: inputBudgetTokens))
                     ) : msg.contentForModel
                     parts.append("\(systemPrefix)\(content)\(systemSuffix)")
                 } else {
@@ -719,7 +720,7 @@ struct ChatTemplate: Codable, Hashable {
     /// a GGUF runtime can pre-warm the static system prompt right after load
     /// and match the exact leading token prefix of Turn 1. Returns nil for
     /// templates without a dedicated system role (e.g. Gemma).
-    func formatSystemPrefix(messages: [ChatMessage], enableThinking: Bool = false) -> String? {
+    func formatSystemPrefix(messages: [ChatMessage], enableThinking: Bool = false, inputBudgetTokens: Int? = nil) -> String? {
         guard !systemPrefix.isEmpty else { return nil }
         let isLFM3 = format.hasPrefix("lfm3")
         let lfm3Start = ["<|", "startoftext", "|>"].joined()
@@ -728,9 +729,9 @@ struct ChatTemplate: Codable, Hashable {
         var emittedSystem = false
         for msg in messages {
             guard msg.role == .system else { break }
-            let content = isLFM3 ? msg.contentForModel.replacingOccurrences(
-                of: ToolRunner.systemPromptAddendum,
-                with: LFM3ToolCodec.instructions(tools: LFM3ToolCodec.localTools)
+            let content = isLFM3 ? ToolPromptBuilder.replacingToolAddendum(
+                in: msg.contentForModel,
+                with: LFM3ToolCodec.instructions(tools: ToolRegistry.shared.lfm3Tools(includeMCP: true, inputBudgetTokens: inputBudgetTokens))
             ) : msg.contentForModel
             parts.append("\(systemPrefix)\(content)\(systemSuffix)")
             emittedSystem = true
@@ -784,12 +785,14 @@ extension [ChatMessage] {
     func formattedWithTemplate(
         _ template: ChatTemplate,
         enableThinking: Bool = false,
-        leaveLastAssistantOpen: Bool = false
+        leaveLastAssistantOpen: Bool = false,
+        inputBudgetTokens: Int? = nil
     ) -> String {
         template.format(
             messages: self,
             enableThinking: enableThinking,
-            leaveLastAssistantOpen: leaveLastAssistantOpen
+            leaveLastAssistantOpen: leaveLastAssistantOpen,
+            inputBudgetTokens: inputBudgetTokens
         )
     }
 }
@@ -874,12 +877,13 @@ enum LFM3ToolCodec {
             guard let data = tool.parametersJSON.data(using: .utf8),
                   let parameters = try? JSONSerialization.jsonObject(with: data),
                   let parametersJSON = try? JSONSerialization.data(withJSONObject: parameters, options: [.sortedKeys, .withoutEscapingSlashes]),
-                  let name = try? JSONSerialization.data(withJSONObject: tool.name, options: [.fragmentsAllowed, .withoutEscapingSlashes]),
-                  let description = try? JSONSerialization.data(withJSONObject: tool.description ?? "", options: [.fragmentsAllowed, .withoutEscapingSlashes])
+                  let name = try? JSONSerialization.data(withJSONObject: ToolPromptBuilder.sanitizePromptLabel(tool.name), options: [.fragmentsAllowed, .withoutEscapingSlashes]),
+                  let description = try? JSONSerialization.data(withJSONObject: ToolPromptBuilder.sanitizePromptLabel(tool.description ?? ""), options: [.fragmentsAllowed, .withoutEscapingSlashes])
             else { return nil }
+            let safeParameters = ToolPromptBuilder.sanitizeParametersJSON(String(decoding: parametersJSON, as: UTF8.self))
             return "{\"name\": \(String(decoding: name, as: UTF8.self)), "
                 + "\"description\": \(String(decoding: description, as: UTF8.self)), "
-                + "\"parameters\": \(String(decoding: parametersJSON, as: UTF8.self))}"
+                + "\"parameters\": \(safeParameters)}"
         }.joined(separator: "\n")
         return """
         You have access to the following functions. Use them only when needed. Use the exact function and parameter names in their schemas. Never invent results; wait for a tool response. Ordinary answers need no tool call. Never claim you searched the web, read a file, looked at an image, or generated an image without its tool response.
@@ -929,8 +933,23 @@ enum LFM3ToolCodec {
             if raw.hasSuffix("\n") { raw.removeLast() }
             guard !raw.contains("<parameter="), !raw.contains("<function="), !raw.contains("<tool_call>") else { return nil }
             let type = field["type"] as? String
+            let typeList = field["type"] as? [String]
+            let acceptsString = type == "string" || typeList?.contains("string") == true
+            let acceptsNull = type == "null" || typeList?.contains("null") == true
             let decoded = raw.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed]) }
-            let value: Any = type == "string" ? raw : decoded ?? raw
+            let value: Any
+            if acceptsNull && raw == "null" {
+                value = NSNull()
+            } else if acceptsString && (type == "string" || !(decoded is NSNumber || decoded is [Any] || decoded is [String: Any])) {
+                value = raw
+            } else {
+                let candidate = decoded ?? raw
+                if !valid(candidate, schema: field), valid(raw, schema: field) {
+                    value = raw
+                } else {
+                    value = candidate
+                }
+            }
             guard valid(value, schema: field) else { return nil }
             result[name] = value
             remaining = String(remaining[valueEnd.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -941,6 +960,19 @@ enum LFM3ToolCodec {
 
     private static func valid(_ value: Any, schema: [String: Any]) -> Bool {
         if let allowed = schema["enum"] as? [Any], !allowed.contains(where: { String(describing: $0) == String(describing: value) }) { return false }
+        if let anyOf = schema["anyOf"] as? [[String: Any]], !anyOf.isEmpty {
+            return anyOf.contains { valid(value, schema: $0) }
+        }
+        if let oneOf = schema["oneOf"] as? [[String: Any]], !oneOf.isEmpty {
+            return oneOf.contains { valid(value, schema: $0) }
+        }
+        if let typeList = schema["type"] as? [String], !typeList.isEmpty {
+            return typeList.contains { typeName in
+                var single = schema
+                single["type"] = typeName
+                return valid(value, schema: single)
+            }
+        }
         guard let type = schema["type"] as? String else { return true }
         switch type {
         case "string": return value is String

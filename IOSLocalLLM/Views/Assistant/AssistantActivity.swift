@@ -38,10 +38,14 @@ enum AssistantActivity {
     }
 
     static func displayName(forTool name: String) -> String {
-        name.replacingOccurrences(of: "_", with: " ").capitalized
+        if let mcp = ToolRegistry.shared.mcpInfo(forAlias: name) {
+            return "\(mcp.serverName) · \(mcp.originalName)"
+        }
+        return name.replacingOccurrences(of: "_", with: " ").capitalized
     }
 
     static func symbol(forTool name: String) -> String {
+        if ToolRegistry.shared.isMCPAlias(name) || name.hasPrefix("mcp_") { return "server.rack" }
         let lower = name.lowercased()
         if lower.contains("web") || lower.contains("search") { return "globe" }
         if lower.contains("file") { return "doc.text" }
@@ -112,10 +116,11 @@ enum AssistantActivity {
     }
 
     enum ToolResultKind: Equatable {
-        case web, file, calculator, image, datetime, knowledge, other
+        case web, file, calculator, image, datetime, knowledge, mcp, other
     }
 
     static func toolResultKind(name: String) -> ToolResultKind {
+        if ToolRegistry.shared.isMCPAlias(name) || name.hasPrefix("mcp_") { return .mcp }
         let lower = name.lowercased()
         if lower.contains("web") || lower.contains("search") { return .web }
         if lower.contains("file") { return .file }
@@ -157,8 +162,59 @@ enum AssistantActivity {
             return firstLine.isEmpty ? "Current time" : firstLine
         case .knowledge:
             return firstLine.isEmpty ? "Knowledge Base result" : String(firstLine.prefix(80))
+        case .mcp:
+            if let mcp = ToolRegistry.shared.mcpInfo(forAlias: name) {
+                return firstLine.isEmpty
+                    ? LocalizationService.shared.t("Completed via {{0}}").replacingOccurrences(of: "{{0}}", with: mcp.serverName)
+                    : "\(mcp.serverName) · \(String(firstLine.prefix(64)))"
+            }
+            return firstLine.isEmpty
+                ? LocalizationService.shared.t("Completed via MCP server")
+                : "MCP · \(String(firstLine.prefix(64)))"
         case .other:
             return firstLine.isEmpty ? "Completed on device" : String(firstLine.prefix(80))
+        }
+    }
+
+    /// True when the conversation contains private local context or untrusted
+    /// external data that could be exfiltrated by an automatic outbound request.
+    @MainActor
+    static func hasTaintedOrPrivateContext(
+        _ messages: [ChatMessage],
+        hasPendingAttachments: Bool = false
+    ) -> Bool {
+        if hasPendingAttachments { return true }
+        let privateTools: Set<String> = [
+            "calendar_events", "add_event", "add_reminder", "knowledge_base", "file_read", "describe_image", "web_search"
+        ]
+        return messages.contains { msg in
+            if let toolName = parseToolResult(msg.content)?.name {
+                if privateTools.contains(toolName) || ToolRegistry.shared.isMCPAlias(toolName) || toolName.hasPrefix("mcp_") {
+                    return true
+                }
+            }
+            if msg.imageThumbnailData != nil || !msg.imageThumbnails.isEmpty {
+                return true
+            }
+            let body = msg.content
+            let modelBody = msg.modelContent ?? ""
+            let markers = [
+                "[Mac context]",
+                "[Mac context:",
+                "ATTACHED FILES",
+                "[ATTACHED FILE",
+                "[MCP RESOURCE",
+                "KNOWLEDGE BASE CONTEXT",
+                "WEB CONTEXT START",
+                "[ON-DEVICE IMAGE ANALYSIS]"
+            ]
+            for marker in markers where body.contains(marker) || modelBody.contains(marker) {
+                return true
+            }
+            if BridgeAgentMode.shared.isMacCommand(body) {
+                return true
+            }
+            return false
         }
     }
 

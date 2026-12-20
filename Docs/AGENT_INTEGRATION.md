@@ -183,3 +183,43 @@ and tool-depth policies. OpenAI, Anthropic, and Ollama response formats remain
 the same. Audio/Omni checkpoints are non-reasoning; their voice output is
 native 24 kHz PCM. The compatibility HTTP routes remain text-based; realtime
 WebSocket audio and video input are outside this change.
+
+## MCP client
+
+OnDevice LLM includes an opt-in **Model Context Protocol (MCP) client** under
+**Settings → Models & Assistant → MCP Servers** (and the chat overflow menu).
+It connects the on-device assistant to external, user-configured MCP servers
+without bundling a runtime or spawning child processes.
+
+- **Protocol & transports (`Packages/MCPCore`):** Supports MCP revisions
+  `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`. Uses **Streamable
+  HTTP** (`POST`, SSE streaming responses, `Mcp-Session-Id`,
+  `MCP-Protocol-Version`, optional `GET` SSE with `Last-Event-ID`, `DELETE`
+  teardown) with automatic fallback to **legacy HTTP+SSE** in `Auto` mode.
+- **Capabilities:** Tools (`tools/list` + `tools/call` with progress and
+  cooperative cancellation), Resources & templates (`resources/list`,
+  `resources/templates/list`, `resources/read`, subscribe/unsubscribe), Prompts
+  (`prompts/list`, `prompts/get`), Completions (`completion/complete`), Logging
+  (`logging/setLevel`), and user-gated server-to-client requests (`roots/list`,
+  `sampling/createMessage`, `elicitation/create`).
+- **Authentication:** None, Bearer token, custom headers, and **OAuth 2.1 +
+  PKCE (S256)** with RFC 9728 Protected Resource Metadata discovery, RFC 8414 /
+  OIDC Authorization Server discovery, RFC 7591 Dynamic Client Registration (or
+  manual Client ID), RFC 8707 `resource` indicator, `ASWebAuthenticationSession`
+  via `ios-local-llm://mcp-oauth/callback`, and token refresh. All credentials
+  live in a dedicated Keychain namespace (`com.mesutcydev.ioslocalllm.mcp.credentials`)
+  that is cleared completely by **Wipe All Data**.
+- **LAN HTTP & TLS pinning:** HTTPS is required by default. Plaintext `http://`
+  is a per-server opt-in restricted strictly to loopback, `.local`, and private
+  LAN IP ranges. Public plaintext HTTP and cloud metadata addresses are always
+  blocked. Optional SHA-256 leaf certificate pinning matches the Mac Bridge
+  format (`sha256:<hex>`).
+- **Safety & context policy:** Tool names are namespaced (`mcp_<server>_<tool>`),
+  schemas are compacted within a context-window budget (disabled automatically
+  on compact <1,536-token prompt budgets), tool definitions are SHA-256 hashed
+  for rug-pull detection, outputs are sanitized for prompt-injection markers,
+  and calls default to **Ask every time** (with mandatory re-approval whenever
+  a conversation contains private local context or a schema changed).
+  `sampling/createMessage` requires explicit approval, uses only a local
+  downloaded model via `RemoteInferenceGate`, and never uses Apple Private
+  Cloud. Active MCP sessions close when the app backgrounds.

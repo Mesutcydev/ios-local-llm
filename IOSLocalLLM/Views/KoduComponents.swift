@@ -353,6 +353,7 @@ struct KSection<Content: View>: View {
     @ObservedObject private var localization = LocalizationService.shared
     let title: String
     var tinted: Bool = false
+    var verbatim: Bool = false
     @ViewBuilder var content: () -> Content
 
     @Environment(\.koduTheme) private var T
@@ -360,7 +361,16 @@ struct KSection<Content: View>: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: Space.s) {
-                KCaption(text: title.replacingOccurrences(of: "_", with: " "))
+                if verbatim {
+                    Text(verbatim: title)
+                        .font(T.mono(10.5, .semibold))
+                        .tracking(TextScale.capsTracking)
+                        .foregroundColor(T.ink3)
+                        .textCase(.uppercase)
+                        .lineLimit(1)
+                } else {
+                    KCaption(text: title.replacingOccurrences(of: "_", with: " "))
+                }
                 Rectangle().fill(T.rule).frame(height: 1)
             }
             .padding(.bottom, Space.s)
@@ -854,13 +864,14 @@ struct KPageTitle: View {
     @ObservedObject private var localization = LocalizationService.shared
     let title: String
     var size: CGFloat = 28   // one page-title size app-wide
+    var verbatim: Bool = false
     @Environment(\.koduTheme) private var T
 
     var body: some View {
-        Text(localization.t(title))
+        Text(verbatim ? title : localization.t(title))
             .font(T.display(size, .semibold))
             .foregroundColor(T.ink)
-            .lineLimit(1)
+            .lineLimit(verbatim ? 2 : 1)
     }
 }
 

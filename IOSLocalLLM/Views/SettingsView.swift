@@ -25,7 +25,9 @@ struct SettingsView: View {
     /// the new picker without uninstalling.
     @State private var showingModelPickerSheet: Bool = false
     @State private var showingKnowledgeBase: Bool = false
+    @State private var showingMCPSettings: Bool = false
     @ObservedObject private var knowledgeBase = KnowledgeBaseService.shared
+    @ObservedObject private var mcpManager = MCPManager.shared
 
     private var fastVLMStatus: FastVLMComponentStatus { fastVLM.componentStatus }
     private var fastVLMDebugInfo: FastVLMDebugInfo?   { fastVLM.debugInfo }
@@ -119,6 +121,10 @@ struct SettingsView: View {
             KnowledgeBaseView()
                 .preferredColorScheme(settings.resolvedColorScheme)
         }
+        .sheet(isPresented: $showingMCPSettings) {
+            MCPSettingsView()
+                .preferredColorScheme(settings.resolvedColorScheme)
+        }
         .sheet(isPresented: $showingModelPickerSheet) {
             NavigationStack {
                 OnboardingModelPickerView {
@@ -204,7 +210,7 @@ struct SettingsView: View {
             let keywords: String
             switch category {
             case .appearance: keywords = "theme dark light OLED haptics icon language"
-            case .modelsAI: keywords = "download Hugging Face token Wi-Fi sampling temperature knowledge documents API"
+            case .modelsAI: keywords = "download Hugging Face token Wi-Fi sampling temperature knowledge documents API MCP servers tools"
             case .voice: keywords = "speech microphone audio TTS STT transcription"
             case .capture: keywords = "camera vision OCR detection"
             case .system: keywords = "memory RAM thermal safety timeout FPS diagnostics"
@@ -1103,6 +1109,33 @@ struct SettingsView: View {
                 .padding(.vertical, Space.s)
             }
             .buttonStyle(.plain)
+
+            Rectangle().fill(T.rule).frame(height: 1)
+            Button { showingMCPSettings = true } label: {
+                HStack {
+                    Image(systemName: "server.rack")
+                        .font(.system(.footnote))
+                        .foregroundColor(T.ink)
+                    KMono(text: "MCP servers", size: 11.5, color: T.ink, mono: false)
+                    Spacer()
+                    KMono(text: mcpManager.servers.isEmpty
+                            ? loc.t("none")
+                            : loc.t("{{0}}/{{1}} connected · {{2}} tools")
+                                .replacingOccurrences(of: "{{0}}", with: "\(mcpManager.connectedServerCount)")
+                                .replacingOccurrences(of: "{{1}}", with: "\(mcpManager.servers.count)")
+                                .replacingOccurrences(of: "{{2}}", with: "\(mcpManager.activeMCPToolCount)"),
+                           size: 10, color: T.ink3)
+                    Image(systemName: "chevron.forward")
+                        .font(.system(.caption2))
+                        .foregroundColor(T.ink3)
+                }
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
+                .frame(minHeight: Size.control)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("settings.mcp.servers")
         }
     }
 

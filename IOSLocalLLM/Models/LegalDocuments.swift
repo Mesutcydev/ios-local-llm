@@ -27,7 +27,7 @@ enum LegalDocuments {
     static let privacyPolicy = """
     # OnDevice LLM Privacy Policy
 
-    _Last updated: 2026-11-13_
+    _Last updated: 2026-12-20_
 
     OnDevice LLM (the iOS Local LLM project) runs downloaded AI models locally by
     default. We do not operate an account system, advertising service, analytics
@@ -82,6 +82,9 @@ enum LegalDocuments {
       approved capability. Choosing this model requires a separate disclosure and
       explicit consent before prompts are sent to Apple's cloud service. Standard
       builds do not enable this capability.
+    - **External MCP servers:** Off unless you add and connect a server. Sends
+      only approved tool arguments, resource URIs, or prompt requests to the
+      configured endpoint. See **External MCP servers** below.
     - **External links and exports:** Links open after your action. When you export
       or share content, the chosen app or destination controls its handling.
 
@@ -113,11 +116,22 @@ enum LegalDocuments {
     query before it is sent. Voice conversations cannot use these tools. Turning
     off Calendar or Reminders access in system Settings stops access.
 
+    ## External MCP servers
+
+    If you explicitly add and connect a Model Context Protocol (MCP) server under
+    **Settings → Models & AI → MCP servers**, the app sends only the approved
+    tool arguments, resource URIs, or prompt requests to that server over HTTPS
+    (or opt-in plain HTTP on your local network only). Credentials and OAuth
+    tokens are kept in a dedicated device-only Keychain namespace and are removed
+    by "Wipe all on-device data". Connection metadata is logged locally without
+    secrets or payloads, and active sessions close when the app backgrounds.
+
     ## Deletion and retention
 
     Local content remains until you delete it, wipe it, or a documented cache or
     history limit rotates it. "Wipe all on-device data" clears local conversations,
-    snippets, memories, custom prompts, web activity, downloaded models, cached
+    snippets, memories, custom prompts, web activity, MCP server configurations,
+    MCP activity logs, MCP credentials and OAuth tokens, downloaded models, cached
     resources, app preferences and saved API credentials. It also disables iCloud
     sync and stops local servers. Existing cloud copies and third-party records
     are not deleted. A parental PIN is retained so resetting content cannot bypass
@@ -193,7 +207,7 @@ enum LegalDocuments {
     Some features capture camera frames, microphone audio, or photo-library images. **You are solely responsible for ensuring you have the legal right to capture and analyse any image, video, or audio you process with the app**, including obtaining any necessary consent from persons captured. Local models process captured data on-device. Saving, iCloud sync, network integrations and exports can retain or transmit content as described in the Privacy Policy.
 
     ## 6. Network usage and privacy
-    The app makes outbound network requests only for user-initiated or explicitly enabled features: searching or downloading from Hugging Face, web search, Mac Bridge and Local API communication on your local network, optional iCloud sync, and external documentation or links you choose to open. Each provider, including Hugging Face, Apple iCloud, and any configured search provider, applies its own terms and privacy policy. Use of any downloaded model is subject to that model's own license, which you must read and comply with.
+    The app makes outbound network requests only for user-initiated or explicitly enabled features: searching or downloading from Hugging Face, web search, external MCP servers you configure and connect, Mac Bridge and Local API communication on your local network, optional iCloud sync, and external documentation or links you choose to open. Each provider, including Hugging Face, Apple iCloud, any configured MCP server, and any configured search provider, applies its own terms and privacy policy. Use of any downloaded model is subject to that model's own license, which you must read and comply with.
 
     ## 7. No warranty
     IOS_LOCAL_LLM, THIRD-PARTY COMPONENTS, MODELS, AND AI OUTPUTS ARE PROVIDED **"AS IS"**, WITHOUT WARRANTY OF ANY KIND, TO THE MAXIMUM EXTENT PERMITTED BY THEIR APPLICABLE LICENSES AND BY LAW. The complete MIT warranty disclaimer is included with the source distribution.
@@ -281,7 +295,7 @@ enum LegalDocuments {
     - **Heat** — your device will become warm, sometimes hot, during model loading and long replies. This is normal for sustained GPU/Neural-Engine work and is the same effect you'd see from a long gaming session or a long video-call.
     - **Battery drain** — battery percentage will drop faster than during normal use. Heavy daily use will also accelerate long-term battery wear, the same as other intensive apps.
     - **Background termination** — iOS may suspend or terminate the app to recover memory or thermal headroom, especially on older devices or when many apps are running.
-    - **Network usage** — model discovery and downloads, optional web search and iCloud sync, and enabled local-network integrations use a connection. Downloads can be several gigabytes; use Wi-Fi.
+    - **Network usage** — model discovery and downloads, optional web search, user-configured MCP servers, iCloud sync, and enabled local-network integrations use a connection. Downloads can be several gigabytes; use Wi-Fi.
 
     ## What we do to protect your device
     - **Thermal-aware token caps** — when iOS reports the device is "warm," we shorten replies. When "hot," we pause generation and tell you.

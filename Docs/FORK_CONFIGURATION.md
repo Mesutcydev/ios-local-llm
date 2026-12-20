@@ -17,6 +17,8 @@ Choose a reverse-DNS prefix such as `com.example.localllm`, then replace:
 | `group.com.codelens.shared` | all app/share/PCC/Catalyst entitlements, `AppBridge.swift`, and `ShareViewController.swift` |
 | `iCloud.com.codelens` | app/PCC/Catalyst entitlements and `CloudSyncService.swift` |
 | `com.mesutcydev.ioslocalllm.scheme` | URL type name in `project.yml` |
+| `ios-local-llm://mcp-oauth/callback` | MCP OAuth redirect URI in `MCPOAuthWebSession.swift` and `AppBridge.swift` |
+| `com.mesutcydev.ioslocalllm.mcp.credentials` | MCP Keychain service in `MCPCredentialStore.swift` |
 
 Make target-level changes in `project.yml`, then update the tracked entitlement
 and Swift files. Regenerate with:

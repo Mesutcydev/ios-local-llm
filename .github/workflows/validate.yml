@@ -29,6 +29,8 @@ jobs:
           persist-credentials: false
       - name: Test VoiceAgentOrb
         run: swift test --package-path Packages/VoiceAgentOrb
+      - name: Test MCPCore
+        run: swift test --package-path Packages/MCPCore
 
   app-release:
     runs-on: macos-26

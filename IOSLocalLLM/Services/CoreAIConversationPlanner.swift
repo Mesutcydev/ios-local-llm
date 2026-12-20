@@ -255,9 +255,12 @@ enum CoreAIConversationPlanner {
 
         if text.hasPrefix("TOOL RESULT:") {
             let line = text.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? text
-            let parsed = line
+            let afterPrefix = line
                 .replacingOccurrences(of: "TOOL RESULT:", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            let parsed = afterPrefix
+                .split(separator: "(", maxSplits: 1).first
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? afterPrefix
             if !parsed.isEmpty { name = parsed }
         }
 

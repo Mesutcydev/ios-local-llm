@@ -93,7 +93,7 @@ def legacy_tables() -> dict[str, dict[str, str]]:
     return result
 
 
-UI_CALL = re.compile(r'(?:\b(?:Text|Button|Label|Section|LabeledContent|TextField|SecureField|Toggle|Picker|KCaption|KMono|KPageTitle|L)\s*\(|ToastCenter\.shared\.(?:success|error|info|warning)\s*\(|\.(?:t|navigationTitle|accessibilityLabel|accessibilityHint|accessibilityValue|alert|confirmationDialog)\s*\()\s*$')
+UI_CALL = re.compile(r'(?:\b(?:Text|Button|Label|Section|LabeledContent|TextField|SecureField|Toggle|Picker|DisclosureGroup|KCaption|KMono|KPageTitle|L)\s*\(|ToastCenter\.shared\.(?:success|error|info|warning)\s*\(|\.(?:t|navigationTitle|accessibilityLabel|accessibilityHint|accessibilityValue|alert|confirmationDialog)\s*\()\s*$')
 UI_ARGUMENT = re.compile(r'\b(?:title|subtitle|summary|label|text|detail|message|placeholder|eyebrow|caption|hint|description)\s*:\s*$')
 PROPERTY = re.compile(r'\b(var|func)\s+(\w+)')
 DISPLAY_PROPERTY = re.compile(r'title|label|displayName|subtitle|detail|status|message|description|reason|explanation|summary|shortName', re.I)
@@ -110,7 +110,7 @@ def interface_keys() -> dict[str, list[str]]:
         is_view = 'Views' in path.parts or path.name in ['ContentView.swift', 'ShareViewController.swift']
         for pos, value, _ in strings(source):
             prefix = source[max(0, pos - 140):pos]
-            direct = UI_CALL.search(prefix) is not None or (is_view and re.search(r'(?:\b(?:Text|Button|Label|Toggle|L)|\.t)\([^\n]*[?:]\s*$', prefix) is not None)
+            direct = UI_CALL.search(prefix) is not None or (is_view and re.search(r'(?:\b(?:Text|Button|Label|Toggle|SecureField|KMono|L)|\.(?:t|navigationTitle))\([^\n]*\s[?:]\s*$', prefix) is not None)
             # UI status descriptors commonly return (SF Symbol, title, ...).
             # Capture the title, without cataloguing the icon or protocol data.
             if is_view and re.search(r'\breturn\s*\(\s*"[^"\n]+"\s*,\s*$', prefix): direct = True
@@ -130,7 +130,7 @@ def interface_keys() -> dict[str, list[str]]:
                     kind, name = properties[-1].group(1, 2)
                     display_return = bool(DISPLAY_PROPERTY.search(name) and not EXCLUDED_PROPERTY.search(name))
                     if kind == 'func': display_return = bool(re.search(r'label|title|caption|hint|displayName', name, re.I))
-            if re.search(r'\b(?:systemImage|systemName|image)\s*:\s*$', prefix): continue  # SF Symbol names are not interface text
+            if re.search(r'\b(?:systemImage|systemName|image|verbatim|format)\s*:\s*$', prefix): continue  # SF Symbol names, verbatim, and format strings are not interface text
             if not (direct or argument or display_return): continue
             if not re.search(r'[A-Za-z]', value) or not value.strip(): continue
             if value.startswith(('https://', 'http://', 'file://', 'data:')): continue
@@ -250,12 +250,20 @@ def validate() -> bool:
             f'InterfaceStringManifest.json: "templates" has {len(manifest.get("templates", []))} entries, '
             f'expected {len(expected_templates)} matching {{{{n}}}} keys'
         )
+    printf_token = re.compile(r'%(?!%)(?:\d+\$)?(?:ll|l)?[@dDuUfFgGsS]')
+    en_table = read_strings(folder / 'en.lproj/Localizable.strings')
     for language in LANGUAGES:
         table = read_strings(folder / f'{language}.lproj/Localizable.strings')
         for key in declared:
             if not table.get(key): failures.append(f'{language}: missing {key}')
             elif sorted(TOKEN.findall(key)) != sorted(TOKEN.findall(table[key])):
                 failures.append(f'{language}: invalid interpolation for {key}')
+        for key, en_val in en_table.items():
+            if key in table:
+                en_specs = sorted(re.sub(r'^%\d*\$?', '%', s) for s in printf_token.findall(en_val))
+                tr_specs = sorted(re.sub(r'^%\d*\$?', '%', s) for s in printf_token.findall(table[key]))
+                if en_specs != tr_specs:
+                    failures.append(f'{language}: printf specifier mismatch for {key}')
     if failures:
         print('\n'.join(failures[:50]), file=sys.stderr)
         print(f'{len(failures)} localization errors.', file=sys.stderr)

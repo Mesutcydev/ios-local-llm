@@ -58,6 +58,7 @@ performance evidence; see [validation policy](Docs/VALIDATION.md).
 - Local voice activity detection, transcription, and speech synthesis
 - LFM3 Audio/Omni voice input and native speech, with native function calls
 - Local OpenAI-compatible API server and Mac bridge
+- Opt-in Model Context Protocol (MCP) client (`Packages/MCPCore`) with Streamable HTTP, legacy HTTP+SSE fallback, OAuth 2.1 + PKCE, and user-gated tools/resources/prompts/sampling/elicitation
 - Model discovery and downloads from Hugging Face
 - iPhone and Apple-silicon Mac Catalyst targets
 - Adaptive iPhone Duo navigation, responsive cards, and fold-aware controls;
@@ -73,6 +74,9 @@ External development tools and agents can use the opt-in local server through:
 - Ollama-compatible model, chat, and generation routes
 - A versioned, pairing-authenticated iPhone-to-Mac tool protocol with explicit
   risk levels
+- An opt-in MCP client connecting to user-configured external servers over HTTPS
+  (or opt-in plain HTTP on local/LAN addresses only) with dedicated Keychain
+  credentials, tool schema pinning (rug-pull detection), and per-call approval
 
 The local API is bearer-authenticated HTTPS (with an opt-in plain HTTP mode
 for clients that cannot pin the certificate) intended for a trusted LAN and
@@ -111,6 +115,9 @@ You do not need to adopt the whole application. The repository now includes:
   a ready-to-share prompt, workflow, and definition of done
 - [LocalAIRuntimeFoundation notes](IOSLocalLLM/LocalAIRuntimeFoundation/README.md)
   — the closest existing boundary to a future standalone Swift package
+- [MCPCore package](Packages/MCPCore/README.md) — zero-dependency Swift 6 MCP
+  client package (JSON-RPC 2.0, Streamable HTTP, legacy HTTP+SSE, OAuth 2.1 +
+  PKCE, SSRF/LAN URL policy, and schema compaction/sanitization)
 
 Components are labeled **Extractable**, **Adaptable**, or **Integrated** so
 developers and coding agents can distinguish small portable utilities from
@@ -203,7 +210,8 @@ of this open-source distribution.
 
 Inference and user data are local by default. Network access is used for
 explicit actions such as searching for or downloading models, optional web
-search, and communication with a paired local bridge. Review
+search, user-configured MCP servers, and communication with a paired local
+bridge. Review
 [PRIVACY_POLICY.md](PRIVACY_POLICY.md) and the app's privacy manifest before
 shipping a modified build.
 

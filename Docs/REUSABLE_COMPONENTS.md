@@ -32,6 +32,7 @@ with a small component and preserve its tests and safety behavior.
 | MLX text/vision generation | MLX services | Integrated |
 | llama.cpp GGUF text/vision generation | llama.cpp services | Integrated |
 | OpenAI/Anthropic/Ollama-compatible local routes | `LocalAPIServer.swift` | Integrated |
+| MCP client (JSON-RPC, Streamable HTTP, SSE, OAuth 2.1) | `Packages/MCPCore/`, `IOSLocalLLM/Services/MCP/` | Extractable / Adaptable |
 | Retrieval and local embeddings | RAG services | Adaptable |
 | Voice turn-taking and text cleanup | voice pipeline utilities | Extractable/Adaptable |
 | Local diagnostics and crash recovery | diagnostics services | Adaptable |

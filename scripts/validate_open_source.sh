@@ -44,6 +44,8 @@ required_files=(
   Packages/VoiceAgentOrb/LICENSE
   Packages/VoiceAgentOrb/NOTICE
   Packages/VoiceAgentOrb/README.md
+  Packages/MCPCore/LICENSE
+  Packages/MCPCore/README.md
   IOSLocalLLM/Vendor/StableDiffusion/LICENSE
   IOSLocalLLM/Resources/Voice/LICENSE
   LICENSES/Apple-Sample-Code-License.txt

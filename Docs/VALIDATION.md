@@ -17,6 +17,7 @@ Automated, repeatable checks currently include:
 | --- | --- | --- |
 | Repository hygiene | `./scripts/validate_open_source.sh` | Linux or macOS |
 | VoiceAgentOrb package | `swift test --package-path Packages/VoiceAgentOrb` | macOS CI |
+| MCPCore package | `swift test --package-path Packages/MCPCore` | macOS CI |
 | XcodeGen consistency | `xcodegen generate` followed by a clean diff | macOS |
 | App workspace build | `xcodebuild build -workspace IOSLocalLLM.xcworkspace -scheme IOSLocalLLM -destination 'platform=iOS Simulator,name=iPhone 17'` | iPhone 17 simulator, iOS 27 |
 | App tests and Release compile gate | `./scripts/validate_app_release.sh` | macOS CI or local Xcode; installed iPhone Simulator |

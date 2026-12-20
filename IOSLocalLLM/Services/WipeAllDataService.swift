@@ -75,6 +75,11 @@ enum WipeAllDataService {
         ImageGenerationService.shared.cancel()
         LensInferenceLoop.shared.suspendNewRequests()
         await CodingAssistantService.shared.cancelAndDrainInference()
+        // Measure MCP disk usage BEFORE clearAllForWipe() removes servers.json/activity.json,
+        // and drain local inference first so an active sampling reply cannot log after wipe.
+        let appSupportBeforeWipe = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        r.bytesFreed += dirSize(at: appSupportBeforeWipe.appendingPathComponent("MCP", isDirectory: true))
+        let mcpCredentialsCleared = await MCPManager.shared.clearAllForWipe()
         await CodingAssistantService.shared.unloadAndWaitForCleanup()
         await LensInferenceLoop.shared.unloadAndWaitForCleanup()
         await FastVLMService.shared.unloadAndWaitForCleanup()
@@ -193,7 +198,7 @@ enum WipeAllDataService {
         //    the in-memory singletons would rewrite them, and the registry
         //    used to re-list wiped models on the refresh below.
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        for sub in ["Registry", "Recovery", "LocalAI", "KnowledgeBase", "WebActivity"] {
+        for sub in ["Registry", "Recovery", "LocalAI", "KnowledgeBase", "WebActivity", "MCP"] {
             r.bytesFreed += dirSize(at: appSupport.appendingPathComponent(sub, isDirectory: true))
             remove(appSupport.appendingPathComponent(sub, isDirectory: true))
         }
@@ -227,7 +232,7 @@ enum WipeAllDataService {
         let bridgeClients = BridgePairingStore.shared.clients().count
         BridgePairingStore.shared.deleteAll()
         BridgeIdentity.shared.resetIdentity()
-        r.keychainItemsCleared += bridgeClients + 1
+        r.keychainItemsCleared += bridgeClients + 1 + mcpCredentialsCleared
 
         // Refresh in-memory caches that mirror disk state
         ModelDownloadCenter.shared.removeAllNonCuratedModels()

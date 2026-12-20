@@ -1701,6 +1701,7 @@ final class CodingAssistantService: ObservableObject {
         collectLogprobs: Bool = false,
         forceNoThinking: Bool = false,
         resumeTruncatedReply: Bool = false,
+        allowAnswerCards: Bool = true,
         audioInput: [Float]? = nil,
         generateSpeech: Bool = false,
         letModelChooseAudio: Bool = false,
@@ -1727,7 +1728,8 @@ final class CodingAssistantService: ObservableObject {
         // Hosted (Apple Private Cloud) turns include it only when the user
         // turned cards on for them in Settings. Core AI's compact 1K window
         // never gets it. JSON Mode owns the reply — no mixing.
-        if AppSettings.shared.answerCardsEnabled,
+        if allowAnswerCards,
+           AppSettings.shared.answerCardsEnabled,
            !jsonMode,
            activeModel.runtime != .coreAI,
            let userText = messages.last(where: { $0.role == .user })?.contentForModel,
@@ -2066,11 +2068,13 @@ final class CodingAssistantService: ObservableObject {
             ? trimmedMessages.formattedWithTemplate(
                 template,
                 enableThinking: enableThinking,
-                leaveLastAssistantOpen: resumeTruncatedReply
+                leaveLastAssistantOpen: resumeTruncatedReply,
+                inputBudgetTokens: currentInputBudget
             )
             : trimmedMessages.formattedWithTemplate(
                 template,
-                leaveLastAssistantOpen: resumeTruncatedReply
+                leaveLastAssistantOpen: resumeTruncatedReply,
+                inputBudgetTokens: currentInputBudget
             )
 
         // NOTE: the MLXLMCommon `[Chat.Message]` for the fallback path is built
@@ -2119,7 +2123,8 @@ final class CodingAssistantService: ObservableObject {
                 from: trimmedMessages,
                 template: template,
                 enableThinking: enableThinking,
-                leaveLastAssistantOpen: resumeTruncatedReply
+                leaveLastAssistantOpen: resumeTruncatedReply,
+                inputBudgetTokens: currentInputBudget
             )
             let ggufSampler = LlamaCppVLM.GGUFSamplerSpec(
                 temperature: Float(temp),
@@ -2155,7 +2160,8 @@ final class CodingAssistantService: ObservableObject {
                     from: markedMessages,
                     template: template,
                     enableThinking: enableThinking,
-                    leaveLastAssistantOpen: resumeTruncatedReply
+                    leaveLastAssistantOpen: resumeTruncatedReply,
+                    inputBudgetTokens: currentInputBudget
                 )
                 return (formatted, images)
             }()
@@ -3301,12 +3307,19 @@ final class CodingAssistantService: ObservableObject {
         let memory = MemoryStore.shared.contextBlock(forPersonaID: persona.id)
         if !memory.isEmpty { prompt += "\n\n" + memory }
         if AppSettings.shared.toolsEnabled {
-            prompt += ToolRunner.systemPromptAddendum
+            prompt += ToolPromptBuilder.systemPromptAddendum(
+                includeMCP: true,
+                inputBudgetTokens: currentInputBudget
+            )
         }
         let systemMessages = ConsumerContentPolicy.messagesWithSafetyInstructions([
             ChatMessage(role: .system, content: prompt)
         ])
-        let prefix = template.formatSystemPrefix(messages: systemMessages, enableThinking: thinkingEnabled()) ?? ""
+        let prefix = template.formatSystemPrefix(
+            messages: systemMessages,
+            enableThinking: thinkingEnabled(),
+            inputBudgetTokens: currentInputBudget
+        ) ?? ""
         if prefix.isEmpty { return skipped("template has no system prefix") }
         model.armPrewarm()
         let scheduledAt = DispatchTime.now().uptimeNanoseconds

@@ -75,6 +75,7 @@ struct AssistantLiveStatusRow: View {
             }
             Text(title)
                 .font(T.sans(11.5, .medium))
+                .lineLimit(2)
             Spacer(minLength: 0)
         }
         .foregroundStyle(T.ink3)
@@ -113,13 +114,22 @@ struct AssistantStreamingStatusCard: View {
 
 struct AssistantRunningToolCard: View {
     let name: String
+    var progressText: String? = nil
+
+    private var labelTitle: String {
+        let base = AssistantActivity.statusTitle(.runningTool(name))
+        if let progressText, !progressText.isEmpty {
+            return "\(base) · \(progressText)"
+        }
+        return base
+    }
 
     var body: some View {
         AssistantLiveStatusRow(
-            title: AssistantActivity.statusTitle(.runningTool(name)),
+            title: labelTitle,
             symbol: AssistantActivity.symbol(forTool: name)
         )
-        .accessibilityLabel(AssistantActivity.statusTitle(.runningTool(name)))
+        .accessibilityLabel(labelTitle)
     }
 }
 
@@ -129,10 +139,13 @@ struct AssistantApprovalCard: View {
     let toolName: String
     let reason: String
     let detail: String
+    var warningBanner: String? = nil
+    var alwaysAllowLabel: String? = nil
     let onAllowOnce: () -> Void
     let onAlwaysAllow: (() -> Void)?
     let onDecline: () -> Void
 
+    @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.koduTheme) private var T
 
     var body: some View {
@@ -141,23 +154,32 @@ struct AssistantApprovalCard: View {
                 ActivityCardHeader(
                     symbol: AssistantActivity.symbol(forTool: toolName),
                     title: AssistantActivity.statusTitle(.awaitingApproval(toolName)),
-                    subtitle: "Nothing is sent until you choose"
+                    subtitle: loc.t("Nothing is sent until you choose")
                 )
+                if let warningBanner, !warningBanner.isEmpty {
+                    Text(warningBanner)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(T.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Text(reason)
                     .font(.footnote)
                     .foregroundStyle(T.ink2)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(detail)
-                    .font(.system(.footnote, design: .monospaced))
-                    .foregroundStyle(T.ink)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(Space.s)
-                    .background(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous).fill(T.surface))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Radius.inner, style: .continuous)
-                            .stroke(T.rule, lineWidth: 0.5)
-                    )
+                ScrollView(.vertical) {
+                    Text(detail)
+                        .font(.system(.footnote, design: .monospaced))
+                        .foregroundStyle(T.ink)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(Space.s)
+                }
+                .frame(maxHeight: 180)
+                .background(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous).fill(T.surface))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Radius.inner, style: .continuous)
+                        .stroke(T.rule, lineWidth: 0.5)
+                )
                 VStack(spacing: Space.s) {
                     Button(action: {
                         HapticManager.impact(.medium)
@@ -172,11 +194,12 @@ struct AssistantApprovalCard: View {
                     .accessibilityLabel("Allow this \(AssistantActivity.displayName(forTool: toolName)) once")
 
                     if let onAlwaysAllow {
+                        let secondaryTitle = alwaysAllowLabel ?? loc.t("Always allow")
                         Button(action: {
                             HapticManager.impact(.light)
                             onAlwaysAllow()
                         }) {
-                            Text("Always allow")
+                            Text(secondaryTitle)
                                 .scaledFont(size: 13, weight: .semibold, design: .monospaced)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, Space.s)
@@ -184,7 +207,7 @@ struct AssistantApprovalCard: View {
                                 .kGlass(cornerRadius: Radius.inner, fallbackFill: T.surface)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Always allow \(AssistantActivity.displayName(forTool: toolName))")
+                        .accessibilityLabel(secondaryTitle)
                     }
 
                     Button(action: {

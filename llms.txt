@@ -26,6 +26,7 @@ Swift module and Xcode scheme: IOSLocalLLM
 - [Reusable component catalog](https://github.com/Mesutcydev/ios-local-llm/blob/main/Docs/REUSABLE_COMPONENTS.md)
 - [Coding-agent implementation handoff](https://github.com/Mesutcydev/ios-local-llm/blob/main/Docs/CODING_AGENT_IMPLEMENTATION.md)
 - [Local runtime foundation notes](https://github.com/Mesutcydev/ios-local-llm/blob/main/IOSLocalLLM/LocalAIRuntimeFoundation/README.md)
+- [MCPCore package](https://github.com/Mesutcydev/ios-local-llm/blob/main/Packages/MCPCore/README.md)
 - [Development setup](https://github.com/Mesutcydev/ios-local-llm/blob/main/SETUP_INSTRUCTIONS.md)
 - [Agent and local API integration](https://github.com/Mesutcydev/ios-local-llm/blob/main/Docs/AGENT_INTEGRATION.md)
 - [Contributing](https://github.com/Mesutcydev/ios-local-llm/blob/main/CONTRIBUTING.md)
@@ -43,6 +44,7 @@ Swift module and Xcode scheme: IOSLocalLLM
 - Thermal-aware generation and coordinated model residency
 - OpenAI-, Anthropic-, and Ollama-compatible local HTTPS routes (TLS with SPKI pinning)
 - Structured tool calling and a pairing-authenticated iPhone-to-Mac agent link
+- Opt-in external MCP client (`Packages/MCPCore`) with Streamable HTTP, legacy HTTP+SSE fallback, OAuth 2.1 + PKCE, schema pinning, and user-gated tools/resources/prompts/sampling/elicitation
 
 ## Important boundaries
 

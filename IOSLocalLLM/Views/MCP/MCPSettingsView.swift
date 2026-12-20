@@ -1,0 +1,306 @@
+import SwiftUI
+
+struct MCPSettingsView: View {
+    @ObservedObject private var manager = MCPManager.shared
+    @ObservedObject private var assistant = CodingAssistantService.shared
+    @ObservedObject private var activityLog = MCPActivityLogger.shared
+    @ObservedObject private var appSettings = AppSettings.shared
+    @ObservedObject private var loc = LocalizationService.shared
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.koduTheme) private var T
+
+    @State private var showingAddServer = false
+    @State private var showingActivity = false
+    @State private var serverPendingDelete: MCPServerConfig?
+
+    private var budgetWarning: String? {
+        guard manager.activeMCPToolCount > 0 else { return nil }
+        let budget = assistant.currentInputBudget
+        if budget < ToolPromptBuilder.minimumMCPInputBudgetTokens {
+            return loc.t("Active model context ({{0}} tokens) is too small for MCP tool schemas. Switch to a larger model to expose MCP tools.")
+                .replacingOccurrences(of: "{{0}}", with: "\(budget)")
+        }
+        let budgetedCount = ToolPromptBuilder.budgetedMCPTools(
+            from: ToolRegistry.shared.activeMCPTools,
+            inputBudgetTokens: budget
+        ).count
+        if budgetedCount < manager.activeMCPToolCount {
+            return loc.t("Showing {{0}} of {{1}} active MCP tools to stay within the active model's prompt budget.")
+                .replacingOccurrences(of: "{{0}}", with: "\(budgetedCount)")
+                .replacingOccurrences(of: "{{1}}", with: "\(manager.activeMCPToolCount)")
+        }
+        return nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 0) {
+                    header
+                    privacySection
+                    statusSection
+                    serversSection
+                    activitySection
+                }
+                .frame(maxWidth: AppLayout.readingWidth)
+                .frame(maxWidth: .infinity)
+                .padding(.bottom, Space.l)
+            }
+            .background(LiquidPinkBackdrop())
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showingAddServer = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel(loc.t("Add MCP server"))
+                    .accessibilityIdentifier("mcp.add")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(loc.t("Done"), systemImage: "checkmark") { dismiss() }
+                        .foregroundColor(T.ink)
+                }
+            }
+            .sheet(isPresented: $showingAddServer) {
+                MCPServerEditorView(existing: nil) {}
+                    .preferredColorScheme(appSettings.resolvedColorScheme)
+            }
+            .sheet(isPresented: $showingActivity) {
+                MCPActivityLogView()
+                    .preferredColorScheme(appSettings.resolvedColorScheme)
+            }
+            .confirmationDialog(
+                loc.t("Delete MCP server?"),
+                isPresented: Binding(
+                    get: { serverPendingDelete != nil },
+                    set: { if !$0 { serverPendingDelete = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let server = serverPendingDelete {
+                    Button(loc.t("Delete Server"), role: .destructive) {
+                        serverPendingDelete = nil
+                        Task { await manager.deleteServer(id: server.id) }
+                    }
+                }
+                Button(loc.t("Cancel"), role: .cancel) { serverPendingDelete = nil }
+            } message: {
+                Text(loc.t("This removes the server configuration and deletes its stored credentials from the Keychain."))
+            }
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: Space.xxs) {
+            KCaption(text: "MODEL CONTEXT PROTOCOL")
+            KPageTitle(title: "MCP Servers", size: 28)
+            Text(loc.t("Connect external Streamable HTTP or legacy SSE servers to extend your assistant with tools, resources, and prompts."))
+                .font(T.sans(13))
+                .foregroundColor(T.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, Space.m)
+        .padding(.top, Space.xxs)
+    }
+
+    private var privacySection: some View {
+        KSection(title: "privacy & security") {
+            VStack(alignment: .leading, spacing: Space.xs) {
+                Text(loc.t("MCP servers are external endpoints you configure explicitly. Tool calls and resource reads send data to that server and require your approval by default. Server sessions close when the app moves to the background."))
+                    .font(T.sans(12))
+                    .foregroundColor(T.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !manager.settings.hasAcceptedPrivacyDisclosure {
+                    Button(loc.t("Acknowledge")) {
+                        manager.acceptPrivacyDisclosure()
+                    }
+                    .font(T.sans(12, .semibold))
+                    .glassButton(prominent: true)
+                    .padding(.top, Space.xxs)
+                }
+            }
+            .padding(Space.m)
+        }
+    }
+
+    private var statusSection: some View {
+        KSection(title: "status") {
+            VStack(alignment: .leading, spacing: Space.s) {
+                Toggle(loc.t("Enable MCP tools in chat"), isOn: Binding(
+                    get: { manager.settings.globalEnabled },
+                    set: { manager.setGlobalEnabled($0) }
+                ))
+                .font(T.sans(14))
+                .tint(T.accent)
+
+                Text(
+                    loc.t("{{0}} connected · {{1}} active tools · ~{{2}} prompt tokens")
+                        .replacingOccurrences(of: "{{0}}", with: "\(manager.connectedServerCount)")
+                        .replacingOccurrences(of: "{{1}}", with: "\(manager.activeMCPToolCount)")
+                        .replacingOccurrences(of: "{{2}}", with: "\(manager.estimatedToolPromptTokens)")
+                )
+                .font(T.mono(11))
+                .foregroundColor(T.ink3)
+
+                if let budgetWarning {
+                    Text(budgetWarning)
+                        .font(T.sans(12))
+                        .foregroundColor(T.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(Space.m)
+        }
+    }
+
+    private var serversSection: some View {
+        KSection(title: "configured servers") {
+            if manager.servers.isEmpty {
+                VStack(spacing: Space.s) {
+                    Text(loc.t("No MCP servers added yet."))
+                        .font(T.sans(13))
+                        .foregroundColor(T.ink3)
+                    Button(loc.t("Add MCP server")) {
+                        showingAddServer = true
+                    }
+                    .glassButton(prominent: true)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(Space.m)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(manager.servers.enumerated()), id: \.element.id) { index, server in
+                        if index > 0 { Rectangle().fill(T.rule).frame(height: 1) }
+                        serverRow(server)
+                    }
+                }
+            }
+        }
+    }
+
+    private func serverRow(_ server: MCPServerConfig) -> some View {
+        let state = manager.state(for: server.id)
+        let dotColor: Color = {
+            switch state {
+            case .connected: return T.good
+            case .connecting, .authRequired: return T.warn
+            case .error: return T.bad
+            case .disconnected: return T.ink3
+            }
+        }()
+        let stateDescription: String = {
+            switch state {
+            case .connected: return loc.t("Connected")
+            case .connecting: return loc.t("Connecting…")
+            case .authRequired: return loc.t("Sign in required")
+            case .error: return loc.t("Connection error")
+            case .disconnected: return loc.t("Disconnected")
+            }
+        }()
+        let rowSubtitle: String? = {
+            switch state {
+            case .authRequired(let msg): return msg
+            case .error(let msg): return msg
+            default: return nil
+            }
+        }()
+        let rugPullCount = manager.rugPulledTools[server.id]?.count ?? 0
+
+        return HStack(spacing: Space.s) {
+            NavigationLink {
+                MCPServerDetailView(serverID: server.id)
+            } label: {
+                HStack(spacing: Space.s) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: Space.xs, height: Space.xs)
+                        .accessibilityLabel(stateDescription)
+                    VStack(alignment: .leading, spacing: Space.hair) {
+                        Text(verbatim: server.name)
+                            .font(T.sans(14, .semibold))
+                            .foregroundColor(T.ink)
+                        Text(verbatim: server.hostDisplay)
+                            .font(T.mono(11))
+                            .foregroundColor(T.ink3)
+                        if rugPullCount > 0 {
+                            Text(
+                                loc.t("{{0}} tool schema change(s) paused")
+                                    .replacingOccurrences(of: "{{0}}", with: "\(rugPullCount)")
+                            )
+                            .font(T.sans(11))
+                            .foregroundColor(T.warn)
+                        } else if let rowSubtitle {
+                            Text(rowSubtitle)
+                                .font(T.sans(11))
+                                .foregroundColor(state == .error(rowSubtitle) ? T.bad : T.warn)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: Space.xs)
+                }
+                .frame(minHeight: Size.control)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                Task {
+                    if state.isConnected {
+                        await manager.disconnect(serverID: server.id)
+                    } else {
+                        await manager.connect(serverID: server.id)
+                    }
+                }
+            } label: {
+                if state == .connecting {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Text(loc.t(state.isConnected ? "Disconnect" : "Connect"))
+                        .font(T.sans(12, .semibold))
+                }
+            }
+            .glassButton()
+            .disabled(state == .connecting || !server.enabled)
+            .accessibilityLabel(loc.t(state.isConnected ? "Disconnect" : "Connect"))
+        }
+        .padding(Space.m)
+        .contextMenu {
+            Button(loc.t("Delete Server"), role: .destructive) {
+                serverPendingDelete = server
+            }
+        }
+    }
+
+    private var activitySection: some View {
+        KSection(title: "audit log") {
+            Button {
+                showingActivity = true
+            } label: {
+                HStack {
+                    Image(systemName: "list.bullet.rectangle")
+                        .foregroundColor(T.accent)
+                    Text(loc.t("MCP Activity Log"))
+                        .font(T.sans(14))
+                        .foregroundColor(T.ink)
+                    Spacer()
+                    Text("\(activityLog.entries.count)")
+                        .font(T.mono(11))
+                        .foregroundColor(T.ink3)
+                    Image(systemName: "chevron.forward")
+                        .font(.caption2)
+                        .foregroundColor(T.ink3)
+                }
+                .padding(Space.m)
+                .frame(minHeight: Size.control)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}

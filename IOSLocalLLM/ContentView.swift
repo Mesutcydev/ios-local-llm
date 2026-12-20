@@ -11,6 +11,7 @@ struct ContentView: View {
     @ObservedObject private var legal = LegalAcceptanceManager.shared
     @ObservedObject private var loc = LocalizationService.shared
     @ObservedObject private var cellularPrompt = CellularDownloadPrompt.shared
+    @ObservedObject private var mcpManager = MCPManager.shared
     @Environment(\.scenePhase) private var scenePhase
 
     // StateObject creates this pair once for the view's lifetime. Constructing
@@ -308,6 +309,40 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showImageGeneration) {
             ImageGenerationView()
+        }
+        // Unified root presenter for MCP server->client interactive prompts so
+        // sampling and elicitation work from any tab and never collide or leak continuations.
+        .sheet(item: Binding<MCPInteractiveRequest?>(
+            get: { mcpManager.activeInteractiveRequest },
+            set: { newValue in
+                if newValue == nil {
+                    mcpManager.dismissActiveInteractiveRequest()
+                }
+            }
+        ), onDismiss: {
+            if mcpManager.activeInteractiveRequest != nil {
+                mcpManager.dismissActiveInteractiveRequest()
+            }
+        }) { request in
+            switch request {
+            case .sampling(let req):
+                MCPSamplingApprovalCard(
+                    request: req,
+                    onAllow: { Task { await mcpManager.approveSamplingRequest() } },
+                    onDecline: { mcpManager.declineSamplingRequest() }
+                )
+                .interactiveDismissDisabled(true)
+                .preferredColorScheme(settings.resolvedColorScheme)
+            case .elicitation(let req):
+                MCPElicitationSheet(
+                    request: req,
+                    onSubmit: { action, content in
+                        mcpManager.resolveElicitation(action: action, content: content)
+                    }
+                )
+                .interactiveDismissDisabled(true)
+                .preferredColorScheme(settings.resolvedColorScheme)
+            }
         }
         // Single full-screen cover driven by priority (Legal → Onboarding) so
         // accepting legal terms never races a second `.fullScreenCover`

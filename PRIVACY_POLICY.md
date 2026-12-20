@@ -1,6 +1,6 @@
 # OnDevice LLM Privacy Policy
 
-_Last updated: 2026-11-13_
+_Last updated: 2026-12-20_
 
 OnDevice LLM (the iOS Local LLM project) runs downloaded AI models locally by
 default. We do not operate an account system, advertising service, analytics
@@ -55,6 +55,9 @@ URLs and is rotated at 500 entries or approximately 1 MB.
   approved capability. Choosing this model requires a separate disclosure and
   explicit consent before prompts are sent to Apple's cloud service. Standard
   builds do not enable this capability.
+- **External MCP servers:** Off unless you add and connect a server. Sends
+  only approved tool arguments, resource URIs, or prompt requests to the
+  configured endpoint. See **External MCP servers** below.
 - **External links and exports:** Links open after your action. When you export
   or share content, the chosen app or destination controls its handling.
 
@@ -86,11 +89,22 @@ chat, any later web search asks for your approval again and shows the exact
 query before it is sent. Voice conversations cannot use these tools. Turning
 off Calendar or Reminders access in system Settings stops access.
 
+## External MCP servers
+
+If you explicitly add and connect a Model Context Protocol (MCP) server under
+**Settings → Models & Assistant → MCP Servers**, the app sends only the
+approved tool arguments, resource URIs, or prompt requests to that server over
+HTTPS (or opt-in plain HTTP on your local network only). Credentials and OAuth
+tokens are kept in a dedicated device-only Keychain namespace and are removed by
+"Wipe all on-device data". Connection metadata is logged locally without secrets
+or payloads, and active sessions close when the app backgrounds.
+
 ## Deletion and retention
 
 Local content remains until you delete it, wipe it, or a documented cache or
 history limit rotates it. "Wipe all on-device data" clears local conversations,
-snippets, memories, custom prompts, web activity, downloaded models, cached
+snippets, memories, custom prompts, web activity, MCP server configurations,
+MCP activity logs, MCP credentials and OAuth tokens, downloaded models, cached
 resources, app preferences and saved API credentials. It also disables iCloud
 sync and stops local servers. Existing cloud copies and third-party records
 are not deleted. A parental PIN is retained so resetting content cannot bypass
