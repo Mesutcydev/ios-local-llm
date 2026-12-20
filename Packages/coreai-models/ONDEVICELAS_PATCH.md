@@ -24,3 +24,10 @@ The upstream root `pyproject.toml` is not vendored. It only configured the
 `python/` is not part of this pin (the app uses the Swift package only). The
 file could not be installed from, but GitHub still flagged its `pytest==8.4.0`
 pin (Dependabot alert: vulnerable tmpdir handling, fixed in 9.0.3).
+
+## Transitive `swift-nio` lockfile updated
+
+`Package.resolved` was updated with `swift package update swift-nio` from
+`2.96.0` to `2.106.1` to address Dependabot alerts for `CVE-2026-28980`,
+`CVE-2026-43671`, and `CVE-2026-28970` (all patched in `2.100.0`).
+The app workspace lockfiles on `main` were already at `2.101.3`.
