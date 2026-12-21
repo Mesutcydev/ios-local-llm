@@ -31,3 +31,10 @@ pin (Dependabot alert: vulnerable tmpdir handling, fixed in 9.0.3).
 `2.96.0` to `2.106.1` to address Dependabot alerts for `CVE-2026-28980`,
 `CVE-2026-43671`, and `CVE-2026-28970` (all patched in `2.100.0`).
 The app workspace lockfiles on `main` were already at `2.101.3`.
+
+## Transitive `swift-crypto` lockfile updated
+
+`Package.resolved` was updated with `swift package update swift-crypto` from
+`4.3.0` to `4.5.2` to address Dependabot alert #5 for `CVE-2026-28815`
+(patched in `4.3.1`). The app workspace lockfiles on `main` were already at
+`4.5.1`.
