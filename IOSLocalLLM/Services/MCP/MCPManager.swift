@@ -131,8 +131,10 @@ final class MCPManager: ObservableObject {
     @Published private(set) var updatedResourceURIs: [UUID: Set<String>] = [:]
     @Published private(set) var activeInteractiveRequest: MCPInteractiveRequest?
     @Published private(set) var credentialsRevision: Int = 0
+    @Published private(set) var registryRevision: Int = 0
     @Published private(set) var loggingLevels: [UUID: MCPLogLevel] = [:]
     @Published private(set) var subscribedResourceURIs: [UUID: Set<String>] = [:]
+    @Published private(set) var serverInstructions: [UUID: String] = [:]
 
     private let store = MCPServerStore()
     private var clients: [UUID: MCPClient] = [:]
@@ -167,8 +169,15 @@ final class MCPManager: ObservableObject {
         ToolRegistry.shared.activeMCPTools.count
     }
 
+    func estimatedToolPromptTokens(forInputBudget budget: Int) -> Int {
+        ToolPromptBuilder.planMCPTools(
+            from: ToolRegistry.shared.activeMCPTools,
+            inputBudgetTokens: budget
+        ).estimatedTokens
+    }
+
     var estimatedToolPromptTokens: Int {
-        ToolPromptBuilder.estimatedTokens(for: ToolRegistry.shared.activeMCPTools)
+        estimatedToolPromptTokens(forInputBudget: ToolPromptBuilder.defaultBudgetTokens)
     }
 
     func server(for id: UUID) -> MCPServerConfig? {
@@ -207,28 +216,122 @@ final class MCPManager: ObservableObject {
         persist()
     }
 
+    @discardableResult
     func addServer(
         _ config: MCPServerConfig,
         bearerToken: String? = nil,
         customHeaders: [String: String]? = nil
-    ) {
+    ) -> Bool {
         var normalized = config
         if normalized.slug.isEmpty {
             normalized.slug = MCPNamespace.slugify(normalized.name, maxLength: 18)
         }
+        let saved = saveSecrets(
+            for: normalized.id,
+            authMode: normalized.authMode,
+            bearerToken: bearerToken,
+            customHeaders: customHeaders
+        )
+        guard saved else { return false }
         servers.append(normalized)
-        saveSecrets(for: normalized.id, authMode: normalized.authMode, bearerToken: bearerToken, customHeaders: customHeaders)
         persist()
         syncToolRegistry()
+        return true
     }
 
+    enum PairingQRError: LocalizedError {
+        case invalidURL(String)
+        case credentialSaveFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidURL(let reason): return reason
+            case .credentialSaveFailed: return "Keychain write failed. Try again or restart the app."
+            }
+        }
+    }
+
+    /// Validates a scanned `vzrmcp` QR payload against `MCPURLPolicy`, creates
+    /// or updates the matching server entry (deduped by canonical endpoint URL),
+    /// stores its bearer token in Keychain, and preserves `askEveryTime` approvals.
+    func upsertFromPairingQR(
+        _ payload: MCPPairingQRPayload,
+        willReconnectImmediately: Bool = false
+    ) -> Result<UUID, Error> {
+        guard let url = payload.endpointURL else {
+            return .failure(PairingQRError.invalidURL("Invalid MCP endpoint URL in QR code."))
+        }
+        let allowHTTP = payload.isPlainHTTP
+        let verdict = MCPURLPolicy.validateSync(url, allowInsecureLANHTTP: allowHTTP)
+        guard verdict.isAllowed else {
+            return .failure(PairingQRError.invalidURL(verdict.reason))
+        }
+
+        let normalizedToken = MCPCredentialStore.normalizedBearerToken(payload.token)
+        let canonicalTarget = MCPPairingQRPayload.canonicalEndpointKey(for: payload.urlString)
+        if let existing = servers.first(where: {
+            $0.urlString == payload.urlString
+                || MCPPairingQRPayload.canonicalEndpointKey(for: $0.urlString) == canonicalTarget
+        }) {
+            let preserveExistingBearer = normalizedToken.isEmpty
+                && existing.authMode == .bearer
+                && MCPCredentialStore.hasBearerToken(for: existing.id)
+            let authMode: MCPAuthMode = (!normalizedToken.isEmpty || preserveExistingBearer) ? .bearer : .none
+            let tokenToSave: String? = normalizedToken.isEmpty ? nil : normalizedToken
+            var updated = existing
+            updated.name = payload.name
+            updated.urlString = payload.urlString
+            updated.transportMode = payload.transportMode
+            updated.authMode = authMode
+            updated.allowInsecureLANHTTP = allowHTTP
+            updated.enabled = true
+            let saved = updateServer(
+                updated,
+                bearerToken: tokenToSave,
+                clearBearerToken: !preserveExistingBearer && tokenToSave == nil,
+                disconnectIfChanged: !willReconnectImmediately
+            )
+            Diagnostics.shared.breadcrumb(
+                "MCP QR upsert · isUpdate=true · hasToken=\(!normalizedToken.isEmpty) · preservedBearer=\(preserveExistingBearer) · authMode=\(authMode.rawValue) · saved=\(saved)",
+                category: "mcp"
+            )
+            guard saved else {
+                return .failure(PairingQRError.credentialSaveFailed)
+            }
+            return .success(updated.id)
+        }
+
+        let authMode: MCPAuthMode = normalizedToken.isEmpty ? .none : .bearer
+        let tokenToSave: String? = normalizedToken.isEmpty ? nil : normalizedToken
+        let created = MCPServerConfig(
+            name: payload.name,
+            urlString: payload.urlString,
+            transportMode: payload.transportMode,
+            authMode: authMode,
+            allowInsecureLANHTTP: allowHTTP,
+            approvalPolicy: .askEveryTime,
+            enabled: true
+        )
+        let saved = addServer(created, bearerToken: tokenToSave)
+        Diagnostics.shared.breadcrumb(
+            "MCP QR upsert · isUpdate=false · hasToken=\(!normalizedToken.isEmpty) · authMode=\(authMode.rawValue) · saved=\(saved)",
+            category: "mcp"
+        )
+        guard saved else {
+            return .failure(PairingQRError.credentialSaveFailed)
+        }
+        return .success(created.id)
+    }
+
+    @discardableResult
     func updateServer(
         _ config: MCPServerConfig,
         bearerToken: String? = nil,
         clearBearerToken: Bool = false,
-        customHeaders: [String: String]? = nil
-    ) {
-        guard let index = servers.firstIndex(where: { $0.id == config.id }) else { return }
+        customHeaders: [String: String]? = nil,
+        disconnectIfChanged: Bool = true
+    ) -> Bool {
+        guard let index = servers.firstIndex(where: { $0.id == config.id }) else { return false }
         let previous = servers[index]
         var next = config
         if next.slug.isEmpty {
@@ -274,15 +377,33 @@ final class MCPManager: ObservableObject {
             credentialsRevision += 1
         }
 
+        let saved = saveSecrets(
+            for: next.id,
+            authMode: next.authMode,
+            bearerToken: bearerToken,
+            customHeaders: customHeaders
+        )
+        guard saved else { return false }
+
         servers[index] = next
-        saveSecrets(for: next.id, authMode: next.authMode, bearerToken: bearerToken, customHeaders: customHeaders)
         persist()
 
-        if connectionCriticalChanged && (clients[next.id] != nil || state(for: next.id) == .connecting) {
+        let credentialsUpdated = bearerToken != nil || customHeaders != nil || clearBearerToken
+        if (connectionCriticalChanged || credentialsUpdated),
+           case .authRequired = state(for: next.id) {
+            connectionStates[next.id] = .disconnected
+            lastWWWAuthenticateChallenge[next.id] = nil
+        } else if (connectionCriticalChanged || credentialsUpdated),
+                  case .error = state(for: next.id) {
+            connectionStates[next.id] = .disconnected
+        }
+
+        if disconnectIfChanged && connectionCriticalChanged && (clients[next.id] != nil || state(for: next.id) == .connecting) {
             Task { await self.disconnect(serverID: next.id) }
         } else {
             syncToolRegistry()
         }
+        return true
     }
 
     func deleteServer(id: UUID) async {
@@ -305,6 +426,7 @@ final class MCPManager: ObservableObject {
         updatedResourceURIs[id] = nil
         loggingLevels[id] = nil
         subscribedResourceURIs[id] = nil
+        serverInstructions[id] = nil
         lastWWWAuthenticateChallenge[id] = nil
         MCPCredentialStore.deleteCredentials(for: id)
         credentialsRevision += 1
@@ -337,6 +459,12 @@ final class MCPManager: ObservableObject {
     func setApprovalPolicy(serverID: UUID, policy: MCPApprovalPolicy) {
         guard let index = servers.firstIndex(where: { $0.id == serverID }) else { return }
         servers[index].approvalPolicy = policy
+        persist()
+    }
+
+    func updateRoots(serverID: UUID, roots: [MCPRoot]) {
+        guard let index = servers.firstIndex(where: { $0.id == serverID }) else { return }
+        servers[index].roots = roots
         persist()
     }
 
@@ -436,6 +564,12 @@ final class MCPManager: ObservableObject {
             }
             lastWWWAuthenticateChallenge[serverID] = nil
             serverCapabilities[serverID] = initResult.capabilities
+            if let rawInstructions = initResult.instructions?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawInstructions.isEmpty {
+                serverInstructions[serverID] = rawInstructions
+            } else {
+                serverInstructions[serverID] = nil
+            }
             connectionStates[serverID] = .connected(
                 protocolVersion: initResult.protocolVersion,
                 serverInfo: initResult.serverInfo,
@@ -455,6 +589,12 @@ final class MCPManager: ObservableObject {
             if let challenge {
                 lastWWWAuthenticateChallenge[serverID] = challenge
             }
+            let sentHeaders = Self.buildAuthHeaders(for: serverID, authMode: config.authMode)
+            let hadAuthHeader = !sentHeaders.isEmpty
+            Diagnostics.shared.breadcrumb(
+                "MCP connect 401 · authMode=\(config.authMode.rawValue) · hadAuthHeader=\(hadAuthHeader)",
+                category: "mcp"
+            )
             await disconnect(serverID: serverID)
             connectionStates[serverID] = .authRequired(
                 challenge?.errorDescription ?? "Sign in or update credentials for this server."
@@ -465,7 +605,9 @@ final class MCPManager: ObservableObject {
                 host: config.hostDisplay,
                 kind: .error,
                 statusCode: 401,
-                note: "Authorization required"
+                note: hadAuthHeader
+                    ? "Authorization rejected (\(config.authMode.rawValue) sent)"
+                    : "Authorization required (no credential stored)"
             ))
         } catch {
             guard epoch == wipeEpoch, clients[serverID] === client else { return }
@@ -495,7 +637,36 @@ final class MCPManager: ObservableObject {
         if connectionStates[serverID] != nil {
             connectionStates[serverID] = .disconnected
         }
+        serverInstructions[serverID] = nil
         syncToolRegistry(shouldRewarm: shouldRewarm)
+    }
+
+    func connectAllEnabledDisconnected() async {
+        let targets = servers.compactMap { config -> UUID? in
+            guard config.enabled,
+                  !state(for: config.id).isConnected,
+                  state(for: config.id) != .connecting else {
+                return nil
+            }
+            return config.id
+        }
+        guard !targets.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for id in targets {
+                group.addTask { @MainActor [weak self] in
+                    await self?.connect(serverID: id)
+                }
+            }
+        }
+    }
+
+    func ping(serverID: UUID) async throws -> Int {
+        guard let client = clients[serverID] else {
+            throw MCPClientError.notConnected
+        }
+        let started = Date()
+        try await client.ping()
+        return max(1, Int(Date().timeIntervalSince(started) * 1000))
     }
 
     func disconnectAllForBackground(shouldRewarm: Bool = false) async {
@@ -513,6 +684,7 @@ final class MCPManager: ObservableObject {
             if connectionStates[id] != nil {
                 connectionStates[id] = .disconnected
             }
+            serverInstructions[id] = nil
         }
         syncToolRegistry(shouldRewarm: shouldRewarm)
         MCPActivityLogger.shared.flush()
@@ -871,6 +1043,63 @@ final class MCPManager: ObservableObject {
             )
         }
 
+        // Proactively refresh expiring OAuth token before calling.
+        return await performToolCall(
+            config: config,
+            client: client,
+            originalToolName: originalToolName,
+            arguments: arguments,
+            onProgress: onProgress
+        )
+    }
+
+    /// Runs a manual user-initiated tool test from the server inspector without
+    /// requiring global chat tools to be enabled. Still enforces connection,
+    /// rug-pull blocking, OAuth refresh, sanitization, and activity logging.
+    func testTool(
+        serverID: UUID,
+        toolName: String,
+        arguments: [String: Any]
+    ) async -> MCPToolExecutionOutcome {
+        guard let config = server(for: serverID),
+              let client = clients[serverID] else {
+            return MCPToolExecutionOutcome(
+                text: "Error: MCP server is not connected.",
+                isError: true,
+                serverName: server(for: serverID)?.name ?? "MCP",
+                serverHost: server(for: serverID)?.hostDisplay ?? "",
+                originalToolName: toolName,
+                didRedact: false
+            )
+        }
+        guard !isRugPulled(serverID: serverID, toolName: toolName) else {
+            return MCPToolExecutionOutcome(
+                text: "Error: Tool '\(toolName)' changed its schema and is paused until you trust the updated schema.",
+                isError: true,
+                serverName: config.name,
+                serverHost: config.hostDisplay,
+                originalToolName: toolName,
+                didRedact: false
+            )
+        }
+        return await performToolCall(
+            config: config,
+            client: client,
+            originalToolName: toolName,
+            arguments: arguments,
+            onProgress: nil
+        )
+    }
+
+    private func performToolCall(
+        config: MCPServerConfig,
+        client: MCPClient,
+        originalToolName: String,
+        arguments: [String: Any],
+        onProgress: (@MainActor (String) -> Void)?
+    ) async -> MCPToolExecutionOutcome {
+        let epoch = wipeEpoch
+        let serverID = config.id
         // Proactively refresh expiring OAuth token before calling.
         if config.authMode == .oauth2,
            let tokens = MCPCredentialStore.oauthTokens(for: config.id),
@@ -1414,6 +1643,7 @@ final class MCPManager: ObservableObject {
         updatedResourceURIs = [:]
         loggingLevels = [:]
         subscribedResourceURIs = [:]
+        serverInstructions = [:]
         lastWWWAuthenticateChallenge = [:]
         credentialsRevision += 1
         store.deleteFromDisk()
@@ -1469,6 +1699,7 @@ final class MCPManager: ObservableObject {
     private func syncToolRegistry(shouldRewarm: Bool = true) {
         guard settings.globalEnabled else {
             ToolRegistry.shared.replaceMCPTools([])
+            registryRevision &+= 1
             if !lastSyncedDigest.isEmpty {
                 lastSyncedDigest = ""
                 if shouldRewarm {
@@ -1518,6 +1749,7 @@ final class MCPManager: ObservableObject {
         }
 
         ToolRegistry.shared.replaceMCPTools(registered)
+        registryRevision &+= 1
         let digest = registered.map {
             "\($0.alias)|\($0.serverID)|\($0.serverName)|\($0.description)|\($0.parametersJSON)|\($0.pinnedHash)"
         }.joined(separator: "\n")
@@ -1529,24 +1761,33 @@ final class MCPManager: ObservableObject {
         }
     }
 
+    @discardableResult
     private func saveSecrets(
         for serverID: UUID,
         authMode: MCPAuthMode,
         bearerToken: String?,
         customHeaders: [String: String]?
-    ) {
+    ) -> Bool {
         var didChange = false
+        var allSucceeded = true
         if authMode == .bearer, let bearerToken {
-            MCPCredentialStore.setBearerToken(bearerToken, for: serverID)
-            didChange = true
+            if MCPCredentialStore.setBearerToken(bearerToken, for: serverID) {
+                didChange = true
+            } else {
+                allSucceeded = false
+            }
         }
         if authMode == .customHeaders, let customHeaders {
-            MCPCredentialStore.setCustomHeaders(customHeaders, for: serverID)
-            didChange = true
+            if MCPCredentialStore.setCustomHeaders(customHeaders, for: serverID) {
+                didChange = true
+            } else {
+                allSucceeded = false
+            }
         }
         if didChange {
             credentialsRevision += 1
         }
+        return allSucceeded
     }
 
     private func persist() {
@@ -1590,8 +1831,11 @@ final class MCPManager: ObservableObject {
         case .none:
             return [:]
         case .bearer:
-            if let bearerToken, !bearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return ["Authorization": "Bearer \(bearerToken.trimmingCharacters(in: .whitespacesAndNewlines))"]
+            if let bearerToken {
+                let normalized = MCPCredentialStore.normalizedBearerToken(bearerToken)
+                if !normalized.isEmpty {
+                    return ["Authorization": "Bearer \(normalized)"]
+                }
             }
             if sameOriginAsSaved, previousConfig?.authMode == .bearer {
                 return Self.buildAuthHeaders(for: config.id, authMode: .bearer)

@@ -1,5 +1,56 @@
 import Foundation
 
+// MARK: - CompanionDrafterSpec
+
+/// Pinned external speculative-decoding drafter paired with a base GGUF preset
+/// (for example Liquid AI's DFlash2 drafters stored under `DFlash2/` inside the
+/// shared target folder so the target weights are never duplicated on disk).
+struct CompanionDrafterSpec: Hashable, Codable, Sendable {
+    let repoID: String
+    let revision: String
+    let files: [String]
+    let subdirectory: String
+
+    var primaryGGUFRelativePath: String {
+        let gguf = files.first { $0.lowercased().hasSuffix(".gguf") } ?? ""
+        guard !gguf.isEmpty else { return "" }
+        return subdirectory.isEmpty ? gguf : "\(subdirectory)/\(gguf)"
+    }
+}
+
+/// Single source of truth for the official Liquid AI LFM3 DFlash2 GGUF drafters.
+enum LFM3DFlash2Catalog {
+    static let textSpec = CompanionDrafterSpec(
+        repoID: "LiquidAI/LFM3-1.7B-DFlash2-GGUF",
+        revision: "d061c25fbbc1c516a1e0ff077e0195bf860d2277",
+        files: ["LFM3-1.7B-DFlash2-Q4_0.gguf", "LICENSE"],
+        subdirectory: "DFlash2"
+    )
+
+    static let visionSpec = CompanionDrafterSpec(
+        repoID: "LiquidAI/LFM3-VL-2B-DFlash2-GGUF",
+        revision: "029d22bdaef815fd6ec44e9a6b01521b947a1729",
+        files: ["LFM3-VL-2B-DFlash2-Q4_0.gguf", "LICENSE"],
+        subdirectory: "DFlash2"
+    )
+
+    static let visionModelID = "LiquidAI/LFM3-VL-2B-DFlash2-GGUF"
+    static let visionBaseRepoID = "LiquidAI/LFM3-VL-2B-GGUF"
+    static let visionBaseRevision = "7c3b4a43c9023e80bf234fec5e826a3365c8dda8"
+    static let visionBaseFiles = [
+        "LFM3-VL-2B-QAD-Q4_0.gguf",
+        "mmproj-LFM3-VL-2B-Q8_0.gguf",
+        "LICENSE",
+    ]
+
+    static func visionSpec(for selectionOrRepoID: String) -> CompanionDrafterSpec? {
+        guard selectionOrRepoID.caseInsensitiveCompare(visionModelID) == .orderedSame else {
+            return nil
+        }
+        return visionSpec
+    }
+}
+
 // MARK: - AssistantModel
 // One picker entry for a swappable on-device LLM. Each model carries its
 // HuggingFace repo ID, a friendly display name, and rough RAM footprint.
@@ -27,6 +78,10 @@ struct AssistantModel: Identifiable, Hashable, Codable {
     /// Pin the reviewed revision and fetch only the selected artifacts.
     var downloadRevision: String? = nil
     var downloadFiles: [String]? = nil
+
+    /// Optional paired speculative drafter downloaded into a subdirectory of
+    /// the target model's folder (e.g. LFM3 DFlash2).
+    var companionDrafter: CompanionDrafterSpec? = nil
 
     /// Explicit platform support when the publisher documents a constraint
     /// that RAM-fit inference alone cannot represent. Nil means the normal
@@ -71,6 +126,10 @@ struct AssistantModel: Identifiable, Hashable, Codable {
 
     var supportsNativeAudio: Bool {
         runtime == .llamaCpp && (repoID.lowercased().contains("lfm3-audio") || repoID.lowercased().contains("lfm3-omni"))
+    }
+
+    var isDFlash2: Bool {
+        companionDrafter != nil || id.localizedCaseInsensitiveContains("dflash2")
     }
 
     /// Capabilities in canonical display order for the picker pill row.
@@ -411,6 +470,25 @@ enum AssistantModelCatalog {
             downloadRevision: "b3f2ae5d73cd3c91bf40e8ba752c648aa05dffdf",
             downloadFiles: ["LFM3-1.7B-QAD-Q4_0.gguf", "LICENSE"],
             capabilities: [.newRelease, .thinking, .multilingual, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
+        // LFM3 1.7B paired with its official DFlash2 speculative drafter
+        // (Q4_0 weights + Q8_0 selector codebooks, ~232 MB). Shares the base
+        // LFM3-1.7B-GGUF folder so the 1.05 GB target weights are never duplicated.
+        AssistantModel(
+            id: "lfm3-1.7b-dflash2-gguf",
+            repoID: "LiquidAI/LFM3-1.7B-GGUF",
+            displayName: "LFM3 1.7B · DFlash2",
+            subtitle: "QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0",
+            approxRAMBytes: 2_550_000_000,
+            tags: ["chat", "fast", "thinking", "multilingual"],
+            contextWindowTokens: 4_096,
+            downloadSizeBytes: 1_281_574_254,
+            downloadRevision: "b3f2ae5d73cd3c91bf40e8ba752c648aa05dffdf",
+            downloadFiles: ["LFM3-1.7B-QAD-Q4_0.gguf", "LICENSE"],
+            companionDrafter: LFM3DFlash2Catalog.textSpec,
+            capabilities: [.newRelease, .fast, .thinking, .multilingual, .tools],
             supportsTools: true,
             runtime: .llamaCpp
         ),
@@ -818,10 +896,17 @@ enum AssistantModelCatalog {
         return matching.filter { preset in
             switch preset.runtime {
             case .llamaCpp:
-                return LocalModelFileValidator.ggufLLM(
+                guard LocalModelFileValidator.ggufLLM(
                     in: directory,
                     allowedFiles: preset.downloadFiles
-                ) != nil
+                ) != nil else { return false }
+                if let drafter = preset.companionDrafter {
+                    return LocalModelFileValidator.ggufDFlashDrafter(
+                        in: directory,
+                        allowedFiles: [drafter.primaryGGUFRelativePath]
+                    ) != nil
+                }
+                return true
             case .mlx:
                 return LocalModelFileValidator.validateModelRoot(directory).isSupported
             case .coreAI:

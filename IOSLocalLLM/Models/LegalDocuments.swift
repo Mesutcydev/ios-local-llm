@@ -362,13 +362,13 @@ enum LegalDocuments {
             category: "Language Model"
         ),
         Attribution(
-            name: "LFM3 1.7B, VL 2B, Audio 2B, and Omni 2B (GGUF)",
+            name: "LFM3 1.7B, VL 2B, Audio 2B, Omni 2B, and DFlash2 drafters (GGUF)",
             author: "Liquid AI, Inc.",
             license: "LFM Open License v1.0",
             licenseURL: "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/blob/b3f2ae5d73cd3c91bf40e8ba752c648aa05dffdf/LICENSE",
             sourceURL: "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF",
             paperURL: nil,
-            note: "Optional user-initiated GGUF downloads for text, vision, native audio, and native speech. Weights remain outside this source distribution. Commercial use at or above the license revenue threshold requires a separate agreement. Full text is in the bundled license document.",
+            note: "Optional user-initiated GGUF downloads for text, vision, native audio, native speech, and LFM3-1.7B / LFM3-VL-2B DFlash2 speculative drafters. Weights remain outside this source distribution. Commercial use at or above the license revenue threshold requires a separate agreement. Full text is in the bundled license document.",
             category: "Language Model"
         ),
 

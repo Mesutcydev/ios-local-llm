@@ -597,6 +597,7 @@ struct LocalModelDescriptor: Identifiable, Hashable {
 
     var assistantModel: AssistantModel? {
         guard role == .assistant else { return nil }
+        let visionDrafter = LFM3DFlash2Catalog.visionSpec(for: repoID)
         return AssistantModel(
             id: id,
             repoID: repoID,
@@ -605,6 +606,8 @@ struct LocalModelDescriptor: Identifiable, Hashable {
             approxRAMBytes: approxRAMBytes,
             tags: assistantTags,
             contextWindowTokens: contextWindowTokens,
+            downloadFiles: visionDrafter != nil ? LFM3DFlash2Catalog.visionBaseFiles : nil,
+            companionDrafter: visionDrafter,
             capabilities: capabilities,
             supportsTools: supportsTools,
             runtime: runtime ?? .mlx
@@ -1222,7 +1225,7 @@ enum LocalModelRegistry {
         let lower = repoID.lowercased()
         return [
             "qwen", "minicpm", "llama", "gemma", "mistral", "ministral",
-            "smollm", "deepseek", "phi"
+            "smollm", "deepseek", "phi", "lfm3"
         ].contains(where: { lower.contains($0) })
     }
 
@@ -1283,6 +1286,8 @@ enum ModelFamily {
         // get absorbed into "qwen3".
         let patterns: [(needle: String, family: String)] = [
             ("bonsai",         "bonsai"),
+            ("lfm3-vl",         "lfm3-vl"),
+            ("lfm3",            "lfm3"),
             ("minicpm5",        "minicpm5"),
             ("minicpm-5",       "minicpm5"),
             ("qwen4",           "qwen4"),
@@ -1328,6 +1333,8 @@ enum ModelFamily {
     static func displayName(forID id: String) -> String {
         let map: [String: String] = [
             "bonsai":          "Bonsai",
+            "lfm3-vl":         "LFM3 VL",
+            "lfm3":            "LFM3",
             "minicpm5":        "MiniCPM 5",
             "qwen4":           "Qwen 4",
             "qwen3-vl":        "Qwen 3 VL",

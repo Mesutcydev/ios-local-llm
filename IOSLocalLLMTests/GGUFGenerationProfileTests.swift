@@ -100,6 +100,652 @@ final class GGUFGenerationProfileTests: XCTestCase {
         XCTAssertGreaterThan(result.outputTokens, 0)
     }
 
+    /// Opt-in: verifies DFlash2 speculative decoding produces token-for-token
+    /// identical greedy output to plain LFM3 decoding on real licensed weights,
+    /// and exercises the sampled rejection-sampling path cleanly. Uses a
+    /// wide-margin deterministic prompt so CPU GEMV-vs-GEMM FP32 rounding
+    /// near-ties do not mask genuine rollback or drafting bugs.
+    func test_nativeLFM3DFlash2SpeculativeDecodingWithExternalWeights() throws {
+        guard let dir = ProcessInfo.processInfo.environment["LFM3_DFLASH2_SMOKE_DIR"] else {
+            throw XCTSkip("Set LFM3_DFLASH2_SMOKE_DIR to a folder with LFM3-1.7B-QAD-Q4_0.gguf and LFM3-1.7B-DFlash2-Q4_0.gguf.")
+        }
+        let llmURL = URL(fileURLWithPath: dir).appendingPathComponent("LFM3-1.7B-QAD-Q4_0.gguf")
+        let draftURL = URL(fileURLWithPath: dir).appendingPathComponent("LFM3-1.7B-DFlash2-Q4_0.gguf")
+        let prompt = ChatTemplate.lfm3.format(messages: [
+            ChatMessage(role: .user, content: "Count from 1 to 25, separated by commas, with no other text."),
+        ])
+        let plain = try LlamaCppVLM(llmPath: llmURL.path, nThreads: 4, contextSize: 2_048, gpuLayers: 0)
+        var plainText = ""
+        _ = try plain.generateText(
+            prompt: prompt, maxTokens: 64, sampler: .init(temperature: 0),
+            reuseContext: true, onToken: { plainText += $0 })
+
+        let spec = try LlamaCppVLM(
+            llmPath: llmURL.path, draftModelPath: draftURL.path,
+            nThreads: 4, contextSize: 2_048, gpuLayers: 0)
+        XCTAssertTrue(spec.usesDFlash2)
+        var specText = ""
+        _ = try spec.generateText(
+            prompt: prompt, maxTokens: 64, sampler: .init(temperature: 0),
+            reuseContext: true, onToken: { specText += $0 })
+        XCTAssertEqual(specText, plainText)
+
+        var sampledText = ""
+        let sampledResult = try spec.generateText(
+            prompt: ChatTemplate.lfm3.format(messages: [
+                ChatMessage(role: .user, content: "Write a short Python function `def factorial(n):` using a loop."),
+            ]),
+            maxTokens: 32,
+            sampler: .init(temperature: 0.7, topP: 0.9, seed: 42),
+            reuseContext: false,
+            onToken: { sampledText += $0 })
+        XCTAssertGreaterThan(sampledResult.outputTokens, 0)
+        XCTAssertFalse(sampledText.isEmpty)
+    }
+
+    /// Opt-in Metal GPU benchmark diagnosing DFlash2 per-stage latency,
+    /// graph-split / CPU fallback logs, prefix/checkpoint reuse acceptance,
+    /// prompt/sampler effects, and `maxDraft` / `pMin` trade-offs.
+    func test_nativeLFM3DFlash2MetalPerformanceProfileWithExternalWeights() throws {
+        guard let dir = ProcessInfo.processInfo.environment["LFM3_DFLASH2_BENCH_DIR"] else {
+            throw XCTSkip("Set LFM3_DFLASH2_BENCH_DIR to a folder with LFM3-1.7B-QAD-Q4_0.gguf and LFM3-1.7B-DFlash2-Q4_0.gguf.")
+        }
+        let llmURL = URL(fileURLWithPath: dir).appendingPathComponent("LFM3-1.7B-QAD-Q4_0.gguf")
+        let draftURL = URL(fileURLWithPath: dir).appendingPathComponent("LFM3-1.7B-DFlash2-Q4_0.gguf")
+
+        let longSystemText = String(
+            repeating: "You are a concise, accurate local assistant running offline on Apple silicon. Prefer clear structure, short direct answers, and correct technical details. Never fabricate tool results or unavailable state. ",
+            count: 34
+        )
+        let turn2HardcodedPrompt = ChatTemplate.lfm3.format(messages: [
+            ChatMessage(role: .system, content: longSystemText),
+            ChatMessage(role: .user, content: "Hello!"),
+            ChatMessage(role: .assistant, content: "Hi! How can I help you today?"),
+            ChatMessage(role: .user, content: "Explain the difference between a process and a thread in clear paragraphs."),
+        ])
+        let shortChatPrompt = ChatTemplate.lfm3.format(messages: [
+            ChatMessage(role: .system, content: "You are a helpful assistant."),
+            ChatMessage(role: .user, content: "Explain the difference between a process and a thread in clear paragraphs."),
+        ])
+        let codePrompt = ChatTemplate.lfm3.format(messages: [
+            ChatMessage(role: .system, content: "You are a helpful assistant."),
+            ChatMessage(role: .user, content: "Write a complete, well-commented Python implementation of merge sort and binary search, with example usage."),
+        ])
+
+        let appDefaultSampler = LlamaCppVLM.GGUFSamplerSpec(
+            temperature: 0.6, topP: 0.95, topK: 50, repetitionPenalty: 1.05, seed: 42
+        )
+        let greedySampler = LlamaCppVLM.GGUFSamplerSpec(
+            temperature: 0, topP: 0.95, topK: 0, repetitionPenalty: 1.0, seed: nil
+        )
+
+        func latestAssistantLines(after count: Int) -> [String] {
+            let entries = Diagnostics.shared.recentEntries(category: "assistant")
+            guard entries.count > count else { return [] }
+            return entries.suffix(entries.count - count).map(\.message)
+        }
+
+        func formatBenchLine(
+            label: String,
+            result: LlamaCppVLM.GGUFTextResult,
+            diagLines: [String]
+        ) -> String {
+            let dflashLine = diagLines.last(where: { $0.hasPrefix("GGUF DFlash2 generation") }) ?? ""
+            var perRound = ""
+            if let rRange = dflashLine.range(of: "rounds="),
+               let rEnd = dflashLine[rRange.upperBound...].firstIndex(of: " "),
+               let rounds = Double(dflashLine[rRange.upperBound..<rEnd]), rounds > 0 {
+                func metric(_ key: String) -> String {
+                    guard let k = dflashLine.range(of: "\(key)=") else { return "?" }
+                    let tail = dflashLine[k.upperBound...]
+                    let end = tail.firstIndex(of: " ") ?? tail.endIndex
+                    guard let val = Double(tail[..<end]) else { return "?" }
+                    return String(format: "%.1f", val / rounds)
+                }
+                perRound = " | /rd: d=\(metric("draftMs")) v=\(metric("verifyMs")) s=\(metric("sampleMs")) i=\(metric("injectMs")) r=\(metric("rmMs"))"
+            }
+            let specTag = dflashLine.isEmpty ? "" : " | \(dflashLine)"
+            return "BENCH \(label) · \(String(format: "%.2f", result.tokensPerSecond)) tok/s (\(result.outputTokens) tok, p=\(result.promptTokens))\(perRound)\(specTag)"
+        }
+
+        func runOnModel(
+            _ model: LlamaCppVLM,
+            label: String,
+            prompt: String,
+            sampler: LlamaCppVLM.GGUFSamplerSpec
+        ) throws {
+            model.invalidateTokenCache()
+            let before = Diagnostics.shared.recentEntries(category: "assistant").count
+            let r = try model.generateText(
+                prompt: prompt,
+                maxTokens: 160,
+                sampler: sampler,
+                reuseContext: true,
+                onToken: { _ in }
+            )
+            let diag = latestAssistantLines(after: before)
+            print(formatBenchLine(label: label, result: r, diagLines: diag))
+        }
+
+        var plainGreedyChat = ""
+        var plainGreedyCode = ""
+        do {
+            let plainModel = try LlamaCppVLM(
+                llmPath: llmURL.path,
+                draftModelPath: nil,
+                nThreads: 4,
+                contextSize: 4_096,
+                gpuLayers: 999,
+                maxContextSize: 16_384,
+                kvBudgetBytes: 3_000_000_000
+            )
+            try runOnModel(plainModel, label: "plain_t2_s", prompt: turn2HardcodedPrompt, sampler: appDefaultSampler)
+            try runOnModel(plainModel, label: "plain_chat_s", prompt: shortChatPrompt, sampler: appDefaultSampler)
+            plainModel.invalidateTokenCache()
+            let pgChat = try plainModel.generateText(prompt: shortChatPrompt, maxTokens: 160, sampler: greedySampler, reuseContext: true) { plainGreedyChat += $0 }
+            print(formatBenchLine(label: "plain_chat_g", result: pgChat, diagLines: []))
+            try runOnModel(plainModel, label: "plain_code_s", prompt: codePrompt, sampler: appDefaultSampler)
+            plainModel.invalidateTokenCache()
+            let pgCode = try plainModel.generateText(prompt: codePrompt, maxTokens: 160, sampler: greedySampler, reuseContext: true) { plainGreedyCode += $0 }
+            print(formatBenchLine(label: "plain_code_g", result: pgCode, diagLines: []))
+        }
+
+        let specModel = try LlamaCppVLM(
+            llmPath: llmURL.path,
+            draftModelPath: draftURL.path,
+            nThreads: 4,
+            contextSize: 4_096,
+            gpuLayers: 999,
+            maxContextSize: 16_384,
+            kvBudgetBytes: 3_000_000_000
+        )
+        XCTAssertTrue(specModel.usesDFlash2, "expected DFlash2 active")
+        XCTAssertEqual(specModel.dflashMaxDraftTokens, GGUFLoadPolicy.dflashDefaultMaxDraftTokens)
+        try runOnModel(specModel, label: "dflash2_t2_s", prompt: turn2HardcodedPrompt, sampler: appDefaultSampler)
+        try runOnModel(specModel, label: "dflash2_chat_s", prompt: shortChatPrompt, sampler: appDefaultSampler)
+        do {
+            specModel.invalidateTokenCache()
+            let before = Diagnostics.shared.recentEntries(category: "assistant").count
+            var specGreedyChat = ""
+            let sgChat = try specModel.generateText(prompt: shortChatPrompt, maxTokens: 160, sampler: greedySampler, reuseContext: true) { specGreedyChat += $0 }
+            print(formatBenchLine(label: "dflash2_chat_g", result: sgChat, diagLines: latestAssistantLines(after: before)))
+            XCTAssertEqual(specGreedyChat, plainGreedyChat, "greedy chat parity mismatch between plain and DFlash2 adaptive tree")
+        }
+        try runOnModel(specModel, label: "dflash2_code_s", prompt: codePrompt, sampler: appDefaultSampler)
+        do {
+            specModel.invalidateTokenCache()
+            let before = Diagnostics.shared.recentEntries(category: "assistant").count
+            var specGreedyCode = ""
+            let sgCode = try specModel.generateText(prompt: codePrompt, maxTokens: 160, sampler: greedySampler, reuseContext: true) { specGreedyCode += $0 }
+            print(formatBenchLine(label: "dflash2_code_g", result: sgCode, diagLines: latestAssistantLines(after: before)))
+            XCTAssertEqual(specGreedyCode, plainGreedyCode, "greedy code parity mismatch between plain and DFlash2 adaptive tree")
+        }
+    }
+
+    // MARK: - DFlash2 policy & selector
+
+    func test_ggufPrewarmAndDFlashUbatchPolicies() {
+        XCTAssertTrue(GGUFLoadPolicy.shouldPrewarmGGUFSystemPrompt(isAudioModel: false, profile: .standard))
+        XCTAssertFalse(GGUFLoadPolicy.shouldPrewarmGGUFSystemPrompt(isAudioModel: true, profile: .standard))
+        XCTAssertFalse(GGUFLoadPolicy.shouldPrewarmGGUFSystemPrompt(isAudioModel: false, profile: .compact))
+
+        XCTAssertEqual(GGUFLoadPolicy.dflashDraftUbatchSize(configuredBatch: 512, blockSize: 16), 512)
+        XCTAssertEqual(GGUFLoadPolicy.dflashDraftUbatchSize(configuredBatch: 1_024, blockSize: 16), 512)
+        XCTAssertEqual(GGUFLoadPolicy.dflashDraftUbatchSize(configuredBatch: 256, blockSize: 16), 256)
+        XCTAssertEqual(GGUFLoadPolicy.dflashDraftUbatchSize(configuredBatch: 8, blockSize: 16), 16)
+    }
+
+    func test_dflash2TreePlannerChoosesChainVsForkByExpectedValue() {
+        let topK = 4
+        let nBlock = 8
+        let embedDim = 32
+        var lattice = [Float](repeating: 0, count: nBlock * embedDim)
+
+        func setRow(_ pos: Int, ids: [Int32], scores: [[Float]]) {
+            let base = pos * embedDim
+            for k in 0..<topK { lattice[base + k] = Float(ids[k]) }
+            for pred in 0..<topK {
+                for succ in 0..<topK {
+                    lattice[base + topK + pred * topK + succ] = scores[pred][succ]
+                }
+            }
+        }
+
+        func uniformScores() -> [[Float]] {
+            Array(repeating: Array(repeating: Float(0), count: topK), count: topK)
+        }
+
+        var noRNG: DFlash2RNG? = nil
+
+        // Case 1: High confidence everywhere -> selects 7-draft chain.
+        for pos in 1..<nBlock {
+            var s = uniformScores()
+            for pred in 0..<topK { s[pred][0] = 10 }
+            setRow(pos, ids: [Int32(pos * 10 + 1), Int32(pos * 10 + 2), Int32(pos * 10 + 3), Int32(pos * 10 + 4)], scores: s)
+        }
+        let chainPlan = lattice.withUnsafeBufferPointer { buf in
+            DFlash2Selector.planVerification(
+                lattice: buf.baseAddress!, nBlockTokens: nBlock, embedDim: embedDim,
+                topK: topK, temperature: 0, maxDraftTokens: 7, allowTwoBranch: true, rng: &noRNG
+            )
+        }
+        guard case .chain(let chain) = chainPlan else {
+            return XCTFail("expected .chain on high-confidence lattice, got \(chainPlan)")
+        }
+        XCTAssertEqual(chain.tokens.count, 7)
+
+        // Case 2: Uncertain pos 1 (50/50 split between id 11 & id 12), confident after both -> depth-1 fork (forkDepth == 0).
+        lattice = [Float](repeating: 0, count: nBlock * embedDim)
+        var s1 = uniformScores()
+        s1[0][0] = 5.0; s1[0][1] = 4.9
+        setRow(1, ids: [11, 12, 13, 14], scores: s1)
+        var s2 = uniformScores()
+        s2[0][0] = 10; s2[1][1] = 10
+        setRow(2, ids: [21, 22, 23, 24], scores: s2)
+        var s3 = uniformScores()
+        s3[0][0] = 10; s3[1][1] = 10
+        setRow(3, ids: [31, 32, 33, 34], scores: s3)
+        for pos in 4..<nBlock {
+            setRow(pos, ids: [Int32(pos * 10 + 1), Int32(pos * 10 + 2), Int32(pos * 10 + 3), Int32(pos * 10 + 4)], scores: uniformScores())
+        }
+        let fork0Plan = lattice.withUnsafeBufferPointer { buf in
+            DFlash2Selector.planVerification(
+                lattice: buf.baseAddress!, nBlockTokens: nBlock, embedDim: embedDim,
+                topK: topK, temperature: 0, maxDraftTokens: 7, allowTwoBranch: true, rng: &noRNG
+            )
+        }
+        guard case .twoBranch(let d0, let b0, let b1, let q2_0) = fork0Plan else {
+            return XCTFail("expected .twoBranch(forkDepth: 0), got \(fork0Plan)")
+        }
+        XCTAssertEqual(d0, 0)
+        XCTAssertEqual(b0.tokens, [11, 21, 31])
+        XCTAssertEqual(b1.tokens, [12, 22, 32])
+        XCTAssertNil(q2_0)
+
+        // Case 4: Same uncertain 50/50 lattice in sampled mode -> stays on full 7-token chain.
+        var sampledRNG: DFlash2RNG? = DFlash2RNG(seed: 42)
+        let sampledPlan = lattice.withUnsafeBufferPointer { buf in
+            DFlash2Selector.planVerification(
+                lattice: buf.baseAddress!, nBlockTokens: nBlock, embedDim: embedDim,
+                topK: topK, temperature: 0.6, maxDraftTokens: 7, allowTwoBranch: true, rng: &sampledRNG
+            )
+        }
+        guard case .chain(let sampledChain) = sampledPlan else {
+            return XCTFail("expected .chain in sampled mode even on uncertain lattice, got \(sampledPlan)")
+        }
+        XCTAssertEqual(sampledChain.tokens.count, 7)
+
+        // Case 3: Confident pos 1 (id 11), uncertain pos 2 (50/50 between 21 & 22), confident pos 3 -> depth-2 fork (forkDepth == 1).
+        lattice = [Float](repeating: 0, count: nBlock * embedDim)
+        var c1 = uniformScores(); c1[0][0] = 10
+        setRow(1, ids: [11, 12, 13, 14], scores: c1)
+        var c2 = uniformScores(); c2[0][0] = 5.0; c2[0][1] = 4.9
+        setRow(2, ids: [21, 22, 23, 24], scores: c2)
+        var c3 = uniformScores(); c3[0][0] = 10; c3[1][1] = 10
+        setRow(3, ids: [31, 32, 33, 34], scores: c3)
+        for pos in 4..<nBlock {
+            setRow(pos, ids: [Int32(pos * 10 + 1), Int32(pos * 10 + 2), Int32(pos * 10 + 3), Int32(pos * 10 + 4)], scores: uniformScores())
+        }
+        let fork1Plan = lattice.withUnsafeBufferPointer { buf in
+            DFlash2Selector.planVerification(
+                lattice: buf.baseAddress!, nBlockTokens: nBlock, embedDim: embedDim,
+                topK: topK, temperature: 0, maxDraftTokens: 7, allowTwoBranch: true, rng: &noRNG
+            )
+        }
+        guard case .twoBranch(let d1, let fb0, let fb1, _) = fork1Plan else {
+            return XCTFail("expected .twoBranch(forkDepth: 1), got \(fork1Plan)")
+        }
+        XCTAssertEqual(d1, 1)
+        XCTAssertEqual(fb0.tokens, [11, 21, 31])
+        XCTAssertEqual(fb1.tokens, [11, 22, 32])
+    }
+
+    func test_dflash2TwoBranchRejectionSamplingPreservesExactTargetDistribution() {
+        let q1: [DFlash2Candidate] = [
+            DFlash2Candidate(token: 1, probability: 0.45),
+            DFlash2Candidate(token: 2, probability: 0.35),
+            DFlash2Candidate(token: 3, probability: 0.15),
+            DFlash2Candidate(token: 4, probability: 0.05),
+        ]
+        let target: [(token: Int32, probability: Float)] = [
+            (1, 0.15),
+            (2, 0.40),
+            (3, 0.30),
+            (4, 0.10),
+            (5, 0.05),
+        ]
+        var rng = DFlash2RNG(seed: 12_345)
+        let trials = 60_000
+        var counts: [Int32: Int] = [:]
+
+        for _ in 0..<trials {
+            var u = rng.nextUnitFloat()
+            let first = q1.first(where: { c in u -= c.probability; return u < 0 }) ?? q1.last!
+            let remaining = q1.filter { $0.token != first.token }
+            let z = remaining.reduce(Float(0)) { $0 + $1.probability }
+            let q2 = remaining.map { DFlash2Candidate(token: $0.token, probability: $0.probability / z) }
+            var u2 = rng.nextUnitFloat()
+            let second = q2.first(where: { c in u2 -= c.probability; return u2 < 0 }) ?? q2.last!
+
+            let step = DFlash2Selector.verifyTwoBranchRejectionStep(
+                primaryToken: first.token,
+                primaryDistribution: q1,
+                secondaryToken: second.token,
+                secondaryDistribution: q2,
+                targetCandidates: target,
+                uniform1: rng.nextUnitFloat(),
+                uniform2: rng.nextUnitFloat(),
+                residualDraw: rng.nextUnitFloat()
+            )
+            counts[step.chosenToken, default: 0] += 1
+        }
+
+        for entry in target {
+            let empirical = Double(counts[entry.token, default: 0]) / Double(trials)
+            XCTAssertEqual(empirical, Double(entry.probability), accuracy: 0.015,
+                           "token \(entry.token) empirical=\(empirical) expected=\(entry.probability)")
+        }
+    }
+
+    func test_dflash2DraftDepthPolicyEnforcesHeadroomAndBounds() {
+        let q4Bytes: Int64 = 231_948_000
+        let defaultCap = GGUFLoadPolicy.dflashDefaultMaxDraftTokens
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 16, nRsSeq: 15, usesGPU: true,
+                spareMemoryBytes: q4Bytes + 300_000_000, draftFileBytes: q4Bytes),
+            defaultCap
+        )
+        // Clamped by nRsSeq when target allocates fewer recurrent snapshots.
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 16, nRsSeq: 2, usesGPU: true,
+                spareMemoryBytes: q4Bytes + 300_000_000, draftFileBytes: q4Bytes),
+            2
+        )
+        // Hard cap at dflashDefaultMaxDraftTokens even for larger block sizes.
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 32, nRsSeq: 31, usesGPU: true,
+                spareMemoryBytes: q4Bytes + 300_000_000, draftFileBytes: q4Bytes),
+            defaultCap
+        )
+        // Insufficient headroom disables drafter cleanly.
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 16, nRsSeq: 15, usesGPU: true,
+                spareMemoryBytes: q4Bytes + 200_000_000, draftFileBytes: q4Bytes),
+            0
+        )
+        // CPU allows smaller compute reserve than GPU.
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 16, nRsSeq: 15, usesGPU: false,
+                spareMemoryBytes: q4Bytes + 200_000_000, draftFileBytes: q4Bytes),
+            defaultCap
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 1, nRsSeq: 15, usesGPU: true,
+                spareMemoryBytes: 2_000_000_000, draftFileBytes: q4Bytes),
+            0
+        )
+    }
+
+    func test_dflash2AdaptiveRoundDraftCapScalesBetweenFiveAndSeven() {
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 7, frontier: 1311, isSampled: false, lastAcceptedDrafts: 0, ewmaAcceptedDrafts: 0.5
+            ),
+            7
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 7, frontier: 42, isSampled: true, lastAcceptedDrafts: 0, ewmaAcceptedDrafts: 1.0
+            ),
+            7
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 7, frontier: 1150, isSampled: true, lastAcceptedDrafts: 0, ewmaAcceptedDrafts: 1.0
+            ),
+            5
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 7, frontier: 1150, isSampled: true, lastAcceptedDrafts: 4, ewmaAcceptedDrafts: 1.0
+            ),
+            7
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 7, frontier: 1150, isSampled: true, lastAcceptedDrafts: 2, ewmaAcceptedDrafts: 1.6
+            ),
+            7
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 3, frontier: 1150, isSampled: false, lastAcceptedDrafts: 0, ewmaAcceptedDrafts: 0.0
+            ),
+            3
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 3, frontier: 42, isSampled: true, lastAcceptedDrafts: 5, ewmaAcceptedDrafts: 3.0
+            ),
+            3
+        )
+    }
+
+    func test_dflash2LatticeWalkGreedyAndSampled() {
+        let topK = 4
+        let nBlock = 4
+        let embedDim = 32 // >= 4 * 5 = 20
+        var lattice = [Float](repeating: 0, count: nBlock * embedDim)
+
+        func setRow(_ pos: Int, ids: [Int32], scores: [[Float]]) {
+            let base = pos * embedDim
+            for k in 0..<topK { lattice[base + k] = Float(ids[k]) }
+            for pred in 0..<topK {
+                for succ in 0..<topK {
+                    lattice[base + topK + pred * topK + succ] = scores[pred][succ]
+                }
+            }
+        }
+
+        // pos 1: pred 0 picks succ index 2 (token 102)
+        setRow(1, ids: [100, 101, 102, 103], scores: [
+            [0, 1, 5, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0],
+        ])
+        // pos 2: pred 2 picks succ index 1 (token 201)
+        setRow(2, ids: [200, 201, 202, 203], scores: [
+            [9, 0, 0, 0], [0, 0, 0, 0], [1, 6, 0, 0], [0, 0, 0, 0],
+        ])
+        // pos 3: pred 1 picks succ index 3 (token 303)
+        setRow(3, ids: [300, 301, 302, 303], scores: [
+            [0, 0, 0, 0], [0, 1, 2, 7], [0, 0, 0, 0], [0, 0, 0, 0],
+        ])
+
+        var noRNG: DFlash2RNG? = nil
+        let greedy = lattice.withUnsafeBufferPointer { buf in
+            DFlash2Selector.walkLattice(
+                lattice: buf.baseAddress!, nBlockTokens: nBlock, embedDim: embedDim,
+                topK: topK, temperature: 0, pMin: 0, rng: &noRNG)
+        }
+        XCTAssertEqual(greedy.tokens, [102, 201, 303])
+        XCTAssertNil(greedy.distributions)
+
+        // High pMin stops early when softmax top-1 probability falls below threshold.
+        setRow(2, ids: [200, 201, 202, 203], scores: [
+            [0, 0, 0, 0], [0, 0, 0, 0], [1, 1, 1, 1], [0, 0, 0, 0],
+        ])
+        let pruned = lattice.withUnsafeBufferPointer { buf in
+            DFlash2Selector.walkLattice(
+                lattice: buf.baseAddress!, nBlockTokens: nBlock, embedDim: embedDim,
+                topK: topK, temperature: 0, pMin: 0.5, rng: &noRNG)
+        }
+        XCTAssertEqual(pruned.tokens, [102])
+
+        // Fixed seed produces identical sampled chains & normalized distributions,
+        // invariant to candidate permutation (ggml_top_k is unordered).
+        var rng1: DFlash2RNG? = DFlash2RNG(seed: 42)
+        var rng2: DFlash2RNG? = DFlash2RNG(seed: 42)
+        let s1 = lattice.withUnsafeBufferPointer { buf in
+            DFlash2Selector.walkLattice(
+                lattice: buf.baseAddress!, nBlockTokens: nBlock, embedDim: embedDim,
+                topK: topK, temperature: 0.8, pMin: 0, rng: &rng1)
+        }
+        // Permute pos 1 candidates and matching score columns.
+        var permuted = lattice
+        let b1 = embedDim
+        let perm = [3, 1, 0, 2]
+        for (newK, oldK) in perm.enumerated() {
+            permuted[b1 + newK] = lattice[b1 + oldK]
+            permuted[b1 + topK + newK] = lattice[b1 + topK + oldK]
+        }
+        // Also permute pos 2 predecessor rows to match pos 1's new indices.
+        for (newPred, oldPred) in perm.enumerated() {
+            for succ in 0..<topK {
+                permuted[2 * embedDim + topK + newPred * topK + succ] =
+                    lattice[2 * embedDim + topK + oldPred * topK + succ]
+            }
+        }
+        let s2 = permuted.withUnsafeBufferPointer { buf in
+            DFlash2Selector.walkLattice(
+                lattice: buf.baseAddress!, nBlockTokens: nBlock, embedDim: embedDim,
+                topK: topK, temperature: 0.8, pMin: 0, rng: &rng2)
+        }
+        XCTAssertEqual(s1.tokens, s2.tokens)
+        XCTAssertEqual(s1.distributions?.count, 3)
+        for dist in s1.distributions ?? [] {
+            let sum = dist.reduce(Float(0)) { $0 + $1.probability }
+            XCTAssertEqual(sum, 1.0, accuracy: 1e-4)
+        }
+    }
+
+    func test_dflash2RejectionSamplingAcceptsAndResamplesResidual() {
+        let draftDist = [
+            DFlash2Candidate(token: 10, probability: 0.6),
+            DFlash2Candidate(token: 20, probability: 0.4),
+        ]
+        // p(10) >= q(10) always accepts.
+        let alwaysAccept = DFlash2Selector.verifyRejectionStep(
+            draftToken: 10,
+            draftDistribution: draftDist,
+            targetCandidates: [(10, 0.7), (20, 0.3)],
+            uniformDraw: 0.99,
+            residualDraw: 0.5
+        )
+        XCTAssertTrue(alwaysAccept.accepted)
+        XCTAssertEqual(alwaysAccept.chosenToken, 10)
+
+        // p(10) / q(10) = 0.2 / 0.6 = 0.333... -> uniformDraw 0.2 accepts, 0.5 rejects.
+        let targetSplit: [(token: Int32, probability: Float)] = [(10, 0.2), (20, 0.3), (30, 0.5)]
+        let acceptRatio = DFlash2Selector.verifyRejectionStep(
+            draftToken: 10,
+            draftDistribution: draftDist,
+            targetCandidates: targetSplit,
+            uniformDraw: 0.2,
+            residualDraw: 0.5
+        )
+        XCTAssertTrue(acceptRatio.accepted)
+        XCTAssertEqual(acceptRatio.chosenToken, 10)
+
+        // Residual mass is only on token 30 (0.5 - 0 = 0.5).
+        let rejected = DFlash2Selector.verifyRejectionStep(
+            draftToken: 10,
+            draftDistribution: draftDist,
+            targetCandidates: targetSplit,
+            uniformDraw: 0.5,
+            residualDraw: 0.1
+        )
+        XCTAssertFalse(rejected.accepted)
+        XCTAssertEqual(rejected.chosenToken, 30)
+    }
+
+    func test_dflash2FastTargetDistributionMatchesLlamaSamplerChain() {
+        let vocabSize = 256
+        var logits = [Float](repeating: -6.0, count: vocabSize)
+        // High positive penalized tokens, negative penalized tokens, and exact ties.
+        logits[3] = 5.0    // penalized down to 5.0 / 1.25 = 4.0
+        logits[7] = 4.2    // unpenalized -> rises above token 3
+        logits[11] = 3.5   // tie with 19
+        logits[19] = 3.5   // tie with 11 (lower ID 11 wins tie)
+        logits[25] = 2.8
+        logits[31] = 2.2
+        logits[42] = 1.9
+        logits[55] = 1.4
+        logits[88] = -0.5  // negative penalized token -> -0.5 * 1.25 = -0.625
+        logits[102] = 1.2
+        logits[140] = 0.8
+        logits[200] = 0.5
+        let accepted: [Int32] = [3, 88, 3]
+        let counts: [Int32: Int] = [3: 2, 88: 1]
+
+        let cases: [(topK: Int, topP: Float, temp: Float, rep: Float)] = [
+            (topK: 5, topP: 0.90, temp: 0.6, rep: 1.25),
+            (topK: 8, topP: 1.00, temp: 0.1, rep: 1.10),
+            (topK: 50, topP: 0.95, temp: 0.6, rep: 1.05),
+            (topK: 4, topP: 0.65, temp: 1.5, rep: 1.00),
+            (topK: 10, topP: 0.95, temp: 0.7, rep: 1.50),
+        ]
+
+        for cfg in cases {
+            let expected = LlamaCppVLM.samplerChainProbabilitiesForTesting(
+                logits: logits,
+                acceptedTokens: accepted,
+                repetitionPenalty: cfg.rep,
+                topK: Int32(cfg.topK),
+                topP: cfg.topP,
+                temperature: cfg.temp
+            )
+            let actual = logits.withUnsafeBufferPointer { buf in
+                DFlash2Selector.fastTargetDistribution(
+                    logits: buf.baseAddress!,
+                    vocabSize: vocabSize,
+                    recentTokenCounts: counts,
+                    repetitionPenalty: cfg.rep,
+                    topK: cfg.topK,
+                    topP: cfg.topP,
+                    temperature: cfg.temp
+                )
+            }
+            let expectedMap = Dictionary(uniqueKeysWithValues: expected.map { ($0.token, $0.probability) })
+            let actualMap = Dictionary(uniqueKeysWithValues: actual.map { ($0.token, $0.probability) })
+            XCTAssertEqual(actualMap.keys.sorted(), expectedMap.keys.sorted(), "Mismatch for \(cfg)")
+            for (token, prob) in expectedMap {
+                XCTAssertEqual(actualMap[token] ?? -1, prob, accuracy: 1e-5, "Token \(token) mismatch for \(cfg)")
+            }
+        }
+
+        // Also test negative-only logits with repetition penalty.
+        let negLogits: [Float] = [-1.0, -1.2, -1.5, -2.0, -3.0, -4.0]
+        let negExpected = LlamaCppVLM.samplerChainProbabilitiesForTesting(
+            logits: negLogits, acceptedTokens: [0], repetitionPenalty: 1.5,
+            topK: 3, topP: 0.9, temperature: 0.6
+        )
+        let negActual = negLogits.withUnsafeBufferPointer { buf in
+            DFlash2Selector.fastTargetDistribution(
+                logits: buf.baseAddress!, vocabSize: negLogits.count,
+                recentTokenCounts: [0: 1], repetitionPenalty: 1.5,
+                topK: 3, topP: 0.9, temperature: 0.6
+            )
+        }
+        let negExpMap = Dictionary(uniqueKeysWithValues: negExpected.map { ($0.token, $0.probability) })
+        let negActMap = Dictionary(uniqueKeysWithValues: negActual.map { ($0.token, $0.probability) })
+        XCTAssertEqual(negActMap.keys.sorted(), negExpMap.keys.sorted())
+        for (token, prob) in negExpMap {
+            XCTAssertEqual(negActMap[token] ?? -1, prob, accuracy: 1e-5)
+        }
+
+        // Verify vectorized greedy argmax handles negative values and exact ties.
+        let tieLogits: [Float] = [-5.0, -2.0, -2.0, -3.5]
+        let tieIdx = tieLogits.withUnsafeBufferPointer { buf in
+            DFlash2Selector.fastGreedyArgmax(logits: buf.baseAddress!, vocabSize: tieLogits.count)
+        }
+        XCTAssertEqual(tieIdx, 1)
+    }
+
     // MARK: - Profile resolution
 
     func test_lfm3VisionUsesSingleResidencyBoundedProfile() {
@@ -475,6 +1121,88 @@ final class GGUFGenerationProfileTests: XCTestCase {
         let macThreads = GGUFLoadPolicy.threadCounts(activeProcessors: 10, performanceCores: 8, isMacCatalyst: true)
         XCTAssertEqual(macThreads.decode, 8)
         XCTAssertEqual(macThreads.batch, 8)
+    }
+
+    func test_postAllocationSpareMemoryAndPrewarmPolicies() {
+        // Exact telemetry from iPhone19,3 (6.00 GiB Jetsam ceiling) loading Qwen4-35B-A3B NVFP4 Fast.
+        let postSpare = GGUFLoadPolicy.postAllocationSpareMemory(
+            availableBytes: 6_281_377_592,
+            moeCacheBytes: 3_536_055_474,
+            kvBudgetBytes: 589_342_579
+        )
+        XCTAssertEqual(postSpare, 2_155_979_539)
+        XCTAssertEqual(
+            GGUFLoadPolicy.preferredBatchSize(
+                contextSize: 16_384,
+                streamMoEExpertsFromStorage: true,
+                spareMemoryBytes: postSpare,
+                isMacCatalyst: false
+            ),
+            512
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.preferredBatchSize(
+                contextSize: 16_384,
+                streamMoEExpertsFromStorage: true,
+                spareMemoryBytes: 2_500_000_000,
+                isMacCatalyst: false
+            ),
+            1_024
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.postAllocationSpareMemory(
+                availableBytes: 1_000_000_000,
+                moeCacheBytes: 800_000_000,
+                kvBudgetBytes: 500_000_000
+            ),
+            0
+        )
+
+        XCTAssertEqual(
+            GGUFLoadPolicy.prewarmChunkSize(
+                configuredBatch: 512,
+                streamMoEExpertsFromStorage: true,
+                isMacCatalyst: false
+            ),
+            256
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.prewarmChunkSize(
+                configuredBatch: 1_024,
+                streamMoEExpertsFromStorage: true,
+                isMacCatalyst: false
+            ),
+            256
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.prewarmChunkSize(
+                configuredBatch: 1_024,
+                streamMoEExpertsFromStorage: false,
+                isMacCatalyst: false
+            ),
+            512
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.prewarmChunkSize(
+                configuredBatch: 1_024,
+                streamMoEExpertsFromStorage: true,
+                isMacCatalyst: true
+            ),
+            1_024
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.prewarmChunkSize(
+                configuredBatch: 128,
+                streamMoEExpertsFromStorage: true,
+                isMacCatalyst: false
+            ),
+            128
+        )
+
+        XCTAssertTrue(CodingAssistantService.shouldUnloadModelForCamera(processAvailableBytes: 500_000_000, isGenerating: false))
+        XCTAssertFalse(CodingAssistantService.shouldUnloadModelForCamera(processAvailableBytes: 600_000_000, isGenerating: false))
+        XCTAssertFalse(CodingAssistantService.shouldUnloadModelForCamera(processAvailableBytes: 0, isGenerating: false))
+        XCTAssertFalse(CodingAssistantService.shouldUnloadModelForCamera(processAvailableBytes: 300_000_000, isGenerating: true))
     }
 
     @MainActor

@@ -104,7 +104,7 @@ enum ToolRunner {
         let activeNames = allowedToolNames ?? ToolRegistry.shared.allowedToolNames
         let activeLFM3Tools: [LocalAPIToolDefinition] = {
             if let lfm3Tools { return lfm3Tools }
-            let base = ToolRegistry.shared.lfm3Tools
+            let base = ToolRegistry.shared.allLFM3Tools
             return allowedToolNames != nil ? base.filter { activeNames.contains($0.name) } : base
         }()
         let normalized = reasoningPrefilled && !text.contains("<think>") ? "<think>" + text : text

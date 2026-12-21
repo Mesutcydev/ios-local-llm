@@ -23,6 +23,8 @@ struct BridgePairingView: View {
 
     @State private var showScanner = false
     @State private var pendingPairing: BridgeManager.PendingPairing?
+    @State private var pendingVzrmcpQR: MCPPairingQRPayload?
+    @State private var vzrmcpErrorMessage: String?
     @State private var showForgetAllConfirm = false
     @State private var pendingRevoke: BridgePairingStore.Client?
     @State private var showQuickHelp = false
@@ -101,12 +103,56 @@ struct BridgePairingView: View {
             }
             .sheet(isPresented: $showScanner) {
                 ScannerSheet(showScanner: $showScanner) { payload in
-                    if let pending = manager.pendingPairing(from: payload) {
+                    if let mcpPayload = MCPPairingQRPayload.parse(payload) {
+                        manager.pairingPhase = .idle
+                        pendingVzrmcpQR = mcpPayload
+                    } else if let pending = manager.pendingPairing(from: payload) {
                         pendingPairing = pending
                     } else {
                         manager.pairingPhase = .failed(
-                            "Unrecognised QR — scan an iOS Local LLM Mac QR.")
+                            "Unrecognised QR — scan an iOS Local LLM Mac QR or vzrmcp QR.")
                     }
+                }
+            }
+            .alert(
+                "Add vzrmcp server?",
+                isPresented: Binding(
+                    get: { pendingVzrmcpQR != nil },
+                    set: { if !$0 { pendingVzrmcpQR = nil } }
+                )
+            ) {
+                Button("Cancel", role: .cancel) { pendingVzrmcpQR = nil }
+                Button("Connect") {
+                    guard let payload = pendingVzrmcpQR else { return }
+                    pendingVzrmcpQR = nil
+                    switch MCPManager.shared.upsertFromPairingQR(payload, willReconnectImmediately: true) {
+                    case .success(let serverID):
+                        Task { await MCPManager.shared.connect(serverID: serverID) }
+                        ToastCenter.shared.success("\(payload.name) added", detail: "Connecting in MCP Servers.")
+                    case .failure(let error):
+                        vzrmcpErrorMessage = error.localizedDescription
+                    }
+                }
+            } message: {
+                if let payload = pendingVzrmcpQR {
+                    Text(
+                        payload.isPlainHTTP
+                            ? "\(payload.name)\n\(payload.urlString)\n\nPlain HTTP on your local network is unencrypted. Only continue on a trusted network."
+                            : "\(payload.name)\n\(payload.urlString)"
+                    )
+                }
+            }
+            .alert(
+                "vzrmcp QR Pairing",
+                isPresented: Binding(
+                    get: { vzrmcpErrorMessage != nil },
+                    set: { if !$0 { vzrmcpErrorMessage = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) { vzrmcpErrorMessage = nil }
+            } message: {
+                if let vzrmcpErrorMessage {
+                    Text(vzrmcpErrorMessage)
                 }
             }
             .alert(
@@ -622,29 +668,52 @@ private struct ScannerSheet: View {
     @Binding var showScanner: Bool
     let onScanned: (String) -> Void
     @ObservedObject private var manager = BridgeManager.shared
+    @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.koduTheme) private var T
+    @State private var cameraReady = false
+    @State private var scannerStatusMessage: String?
 
     var body: some View {
         ZStack(alignment: .top) {
-            if BridgeQRScannerView.isAvailable {
-                BridgeQRScannerView { payload in
-                    showScanner = false
-                    onScanned(payload)
-                }
-                .ignoresSafeArea()
-                // Belt-and-suspenders: if dismantleUIViewController doesn't
-                // fire (e.g. SwiftUI keeps the VC alive across a sheet
-                // animation), the .id() forces a fresh instance every time
-                // the sheet opens so a leaked previous instance can't bleed
-                // its overlay into the next presentation.
-                .id(showScanner ? "scanner-on" : "scanner-off")
-            } else {
+            if !BridgeQRScannerView.isAvailable {
                 LiquidPinkBackdrop()
                 Text("Camera scanner not available on this device.")
                     .font(T.mono(14, .regular))
                     .foregroundColor(T.ink2)
                     .multilineTextAlignment(.center)
-                    .padding()
+                    .padding(Space.m)
+            } else if let status = scannerStatusMessage {
+                LiquidPinkBackdrop()
+                Text(verbatim: status)
+                    .font(T.mono(14, .regular))
+                    .foregroundColor(T.ink2)
+                    .multilineTextAlignment(.center)
+                    .padding(Space.m)
+            } else if showScanner && cameraReady {
+                BridgeQRScannerView(
+                    onScanned: { payload in
+                        Diagnostics.shared.breadcrumb("QR scanner matched · source=bridge", category: "assistant")
+                        showScanner = false
+                        onScanned(payload)
+                    },
+                    onStatusMessage: { message in
+                        scannerStatusMessage = message
+                    }
+                )
+                .ignoresSafeArea()
+            } else {
+                Color.black.ignoresSafeArea()
+                if showScanner {
+                    VStack(spacing: Space.s) {
+                        Spacer()
+                        ProgressView()
+                            .tint(.white)
+                        Text(loc.t("Preparing…"))
+                            .font(T.mono(13))
+                            .foregroundColor(.white.opacity(0.85))
+                        Spacer()
+                    }
+                }
             }
 
             // Dismiss button
@@ -674,6 +743,21 @@ private struct ScannerSheet: View {
                     .background(Color.black.opacity(0.55).clipShape(Capsule()))
                     .padding(.bottom, 60)
             }
+        }
+        .task {
+            Diagnostics.shared.breadcrumb(
+                "QR scanner open · source=bridge · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
+                category: "assistant"
+            )
+            await CodingAssistantService.shared.pauseBackgroundWorkForCamera(reason: "bridge-qr")
+            guard !Task.isCancelled else { return }
+            cameraReady = true
+        }
+        .onDisappear {
+            Diagnostics.shared.breadcrumb(
+                "QR scanner closed · source=bridge · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
+                category: "assistant"
+            )
         }
     }
 }

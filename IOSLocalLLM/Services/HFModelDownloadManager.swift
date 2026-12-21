@@ -56,6 +56,22 @@ final class CellularDownloadPrompt: ObservableObject {
 @MainActor
 final class HFModelDownloadManager: ObservableObject, Identifiable {
 
+    /// Optional secondary repository artifacts fetched into a subdirectory of
+    /// `destination` (for example a paired DFlash2 speculative drafter that
+    /// shares its target model's folder without duplicating target weights).
+    struct CompanionSource: Hashable, Sendable {
+        let repoID: String
+        let branch: String
+        let fileAllowlist: [String]
+        let subdirectory: String
+
+        var trackedAllowlistRules: [String] {
+            fileAllowlist.map { rule in
+                subdirectory.isEmpty ? rule : "\(subdirectory)/\(rule)"
+            }
+        }
+    }
+
     // MARK: - Identity / config
 
     let id: String              // unique key, typically the repoID
@@ -66,6 +82,14 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
     /// Each entry is matched as a prefix (e.g. `"kitten_tts_nano.mlpackage/"`)
     /// OR exact equality (e.g. `"voices.npz"`).
     var fileAllowlist: [String]?
+    let companionSources: [CompanionSource]
+
+    /// Combined primary + companion tracked paths when allowlisted. Returns nil
+    /// only for unallowlisted full-repo downloads with no companion sources.
+    var allTrackedAllowlistRules: [String]? {
+        if fileAllowlist == nil && companionSources.isEmpty { return nil }
+        return (fileAllowlist ?? []) + companionSources.flatMap(\.trackedAllowlistRules)
+    }
 
     // MARK: - Published state
 
@@ -146,17 +170,40 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
         destination: URL,
         branch: String = "main",
         fileAllowlist: [String]? = nil,
+        companionSources: [CompanionSource] = [],
         fetchData: @escaping (URLRequest) async throws -> (Data, URLResponse) = {
             try await URLSession.shared.data(for: $0)
         }
     ) {
-        self.id          = repoID
-        self.repoID      = repoID
-        self.branch      = branch
-        self.destination = destination
-        self.fileAllowlist = fileAllowlist
-        self.fetchData = fetchData
-        self.cellularConfirmed = Self.isCellularConfirmed(forKey: ([repoID, branch] + (fileAllowlist ?? [])).joined(separator: "|"))
+        self.id               = repoID
+        self.repoID           = repoID
+        self.branch           = branch
+        self.destination      = destination
+        self.fileAllowlist    = fileAllowlist
+        self.companionSources = companionSources
+        self.fetchData        = fetchData
+        self.cellularConfirmed = Self.isCellularConfirmed(
+            forKey: Self.makeResumeKey(
+                repoID: repoID,
+                branch: branch,
+                fileAllowlist: fileAllowlist,
+                companionSources: companionSources
+            )
+        )
+    }
+
+    private static func makeResumeKey(
+        repoID: String,
+        branch: String,
+        fileAllowlist: [String]?,
+        companionSources: [CompanionSource]
+    ) -> String {
+        var parts = [repoID, branch] + (fileAllowlist ?? [])
+        for source in companionSources {
+            parts.append("companion:\(source.repoID)@\(source.branch):\(source.subdirectory)")
+            parts.append(contentsOf: source.fileAllowlist)
+        }
+        return parts.joined(separator: "|")
     }
 
     // MARK: - Public API
@@ -204,7 +251,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
         isPaused = true
     }
 
-    private func stop(keepingFiles: Bool) {
+    private func stop(keepingFiles: Bool, preservingSharedPaths: Set<String> = []) {
         generation = UUID()
         let cancellationGeneration = generation
         let identifier = UUID()
@@ -226,7 +273,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
             if !keepingFiles {
                 Self.setCellularConfirmed(false, forKey: resumeKey)
                 do {
-                    try removeTrackedFiles()
+                    try removeTrackedFiles(preserving: preservingSharedPaths)
                     cleanupError = nil
                 } catch {
                     cleanupError = error
@@ -249,6 +296,10 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
     var isCleaningUp: Bool { cleanupID != nil }
 
     func delete() async throws {
+        try await delete(preservingSharedPaths: [])
+    }
+
+    func delete(preservingSharedPaths sharedPaths: Set<String>) async throws {
         guard !isDeleting else {
             throw CocoaError(.fileWriteUnknown, userInfo: [
                 NSLocalizedDescriptionKey: "A deletion is already in progress."
@@ -256,10 +307,10 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
         }
         isDeleting = true
         defer { isDeleting = false }
-        cancel()
+        stop(keepingFiles: false, preservingSharedPaths: sharedPaths)
         await waitForCleanup()
         if let cleanupError { throw cleanupError }
-        if fileAllowlist == nil, FileManager.default.fileExists(atPath: destination.path) {
+        if allTrackedAllowlistRules == nil, FileManager.default.fileExists(atPath: destination.path) {
             try FileManager.default.removeItem(at: destination)
         }
         reset()
@@ -273,7 +324,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
         if state.isActive || cleanupID != nil || isDeleting { return }
 
         let fm = FileManager.default
-        if let allowlist = fileAllowlist {
+        if let allowlist = allTrackedAllowlistRules {
             // Directory-rule downloads (e.g. Kokoro `.mlmodelc/` + `voices/`,
             // Supertonic `onnx/`) transfer smallest files first, so their root
             // directories become non-empty long before the big weight files
@@ -468,9 +519,15 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
     private static let cellularConfirmedDefaultsKey = "hfDownloadsCellularConfirmed"
 
     /// Identifies this download across launches. Catalog entries can share a
-    /// repo (the Whisper variants), so the allowlist is part of the key.
+    /// repo (the Whisper variants and companion-drafter presets), so the
+    /// allowlist and companion sources are part of the key.
     var resumeKey: String {
-        ([repoID, branch] + (fileAllowlist ?? [])).joined(separator: "|")
+        Self.makeResumeKey(
+            repoID: repoID,
+            branch: branch,
+            fileAllowlist: fileAllowlist,
+            companionSources: companionSources
+        )
     }
 
     static func inFlightKeys() -> Set<String> {
@@ -596,7 +653,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
             // A missing pin requires a catalog update, not different weights.
             let allFiles = try await withRetries { try await self.fetchFileList() }
             try Task.checkCancellation()
-            let files: [HFFileMeta]
+            var files: [HFFileMeta]
             if let allowlist = fileAllowlist {
                 let missing = allowlist.filter { rule in
                     !allFiles.contains { Self.matchesAllowlistRule($0, rule: rule) }
@@ -624,6 +681,41 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                     state = .failed("No standalone GGUF model found in \(repoID). Companion draft or projector files cannot run on their own.")
                     return
                 }
+            }
+
+            for source in companionSources {
+                guard ConsumerModelPolicy.allows(repoID: source.repoID) else {
+                    lastFailureKind = .generic
+                    state = .failed("Companion model \(source.repoID) is excluded by policy.")
+                    return
+                }
+                let sourceFiles = try await withRetries {
+                    try await self.fetchFileList(repoID: source.repoID, branch: source.branch)
+                }
+                try Task.checkCancellation()
+                let missing = source.fileAllowlist.filter { rule in
+                    !sourceFiles.contains { Self.matchesAllowlistRule($0, rule: rule) }
+                }
+                guard missing.isEmpty else {
+                    lastFailureKind = .generic
+                    state = .failed("Required companion files are missing from \(source.repoID) at revision \(source.branch): \(missing.joined(separator: ", ")).")
+                    return
+                }
+                let matched = sourceFiles.filter { f in
+                    source.fileAllowlist.contains { Self.matchesAllowlistRule(f, rule: $0) }
+                }
+                files.append(contentsOf: matched.map { f in
+                    let localPath = source.subdirectory.isEmpty ? f.path : "\(source.subdirectory)/\(f.path)"
+                    return HFFileMeta(
+                        path: localPath,
+                        name: f.name,
+                        size: f.size,
+                        sha256: f.sha256,
+                        sourceRepoID: source.repoID,
+                        sourceBranch: source.branch,
+                        remotePath: f.path
+                    )
+                })
             }
 
             guard !files.isEmpty else {
@@ -673,13 +765,13 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                     let partial = BackgroundDownloadCoordinator.partialBytesOnDisk(
                         for: dest,
                         expectedSize: meta.size,
-                        sourceURL: fileURL(for: meta.path)
+                        sourceURL: fileURL(for: meta)
                     )
                     if partial > 0 {
                         return sum + max(0, meta.size - partial)
                     }
                 }
-                if let url = fileURL(for: meta.path), BackgroundDownloadCoordinator.willResume(url) {
+                if let url = fileURL(for: meta), BackgroundDownloadCoordinator.willResume(url) {
                     return sum
                 }
                 return sum + max(0, meta.size)
@@ -780,7 +872,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                 let filePartial = BackgroundDownloadCoordinator.partialBytesOnDisk(
                     for: dest,
                     expectedSize: meta.size,
-                    sourceURL: fileURL(for: meta.path)
+                    sourceURL: fileURL(for: meta)
                 )
                 alreadyDownloadedBytesSnapshot = max(0, downloadedBytes - filePartial)
 
@@ -846,27 +938,46 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
     // MARK: - HF file-tree API
 
     struct HFFileMeta {
-        let path: String    // e.g. "model.safetensors" or "subfolder/file.bin"
+        let path: String    // local path relative to destination (e.g. "DFlash2/model.gguf")
         let name: String    // last path component
         let size: Int64
         /// LFS sha256 from the tree API (`lfs.oid`), when the file is an
         /// LFS blob. Nil for plain git blobs and fallback enumerations —
         /// integrity verification is skipped in that case.
         let sha256: String?
+        /// Override repository, revision, and remote path for companion files.
+        let sourceRepoID: String?
+        let sourceBranch: String?
+        let remotePath: String?
 
-        init(path: String, name: String, size: Int64, sha256: String? = nil) {
+        init(
+            path: String,
+            name: String,
+            size: Int64,
+            sha256: String? = nil,
+            sourceRepoID: String? = nil,
+            sourceBranch: String? = nil,
+            remotePath: String? = nil
+        ) {
             self.path = path
             self.name = name
             self.size = size
             self.sha256 = sha256
+            self.sourceRepoID = sourceRepoID
+            self.sourceBranch = sourceBranch
+            self.remotePath = remotePath
         }
     }
 
     func fetchFileList() async throws -> [HFFileMeta] {
+        try await fetchFileList(repoID: repoID, branch: branch)
+    }
+
+    private func fetchFileList(repoID targetRepoID: String, branch targetBranch: String) async throws -> [HFFileMeta] {
         // HF tree API with recursive=true to enumerate subdirectories
         // (mlpackage repos have files nested under <model>.mlpackage/...).
         // Also append &expand=true for richer metadata where supported.
-        let urlString = "https://huggingface.co/api/models/\(repoID)/tree/\(branch)?recursive=true&expand=true"
+        let urlString = "https://huggingface.co/api/models/\(targetRepoID)/tree/\(targetBranch)?recursive=true&expand=true"
         guard let url = URL(string: urlString) else { throw URLError(.badURL) }
 
         var json: [[String: Any]] = []
@@ -909,20 +1020,20 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                 if http.statusCode == 401 || http.statusCode == 403 {
                     let tokenPresent = HFTokenStore.authorizationHeaderValue() != nil
                     if tokenPresent {
-                        throw HFAuthError.tokenRejected(repoID: repoID)
+                        throw HFAuthError.tokenRejected(repoID: targetRepoID)
                     } else {
-                        throw HFAuthError.tokenRequired(repoID: repoID)
+                        throw HFAuthError.tokenRequired(repoID: targetRepoID)
                     }
                 }
                 let reason: String
                 switch http.statusCode {
                 case 404:
-                    reason = branch == "main"
-                        ? "Repo \(repoID) not found (404). Verify it exists at huggingface.co/\(repoID)"
-                        : "The selected revision \(branch) of \(repoID) is unavailable (404). Retry later or update the app's model catalog."
+                    reason = targetBranch == "main"
+                        ? "Repo \(targetRepoID) not found (404). Verify it exists at huggingface.co/\(targetRepoID)"
+                        : "The selected revision \(targetBranch) of \(targetRepoID) is unavailable (404). Retry later or update the app's model catalog."
                 case 429: reason = "Rate limited by huggingface.co (429). Wait a minute and retry."
                 case 500...599: reason = "huggingface.co server error (\(http.statusCode)). Retry shortly."
-                default:  reason = "huggingface.co returned HTTP \(http.statusCode) for \(repoID)"
+                default:  reason = "huggingface.co returned HTTP \(http.statusCode) for \(targetRepoID)"
                 }
                 throw NSError(domain: "HFDownload", code: http.statusCode,
                               userInfo: [NSLocalizedDescriptionKey: reason])
@@ -997,7 +1108,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
         }
 
         // Diagnostic — log what we found
-        print("[HFDownload] \(repoID): tree returned \(json.count) entries, \(blobs.count) files")
+        print("[HFDownload] \(targetRepoID): tree returned \(json.count) entries, \(blobs.count) files")
 
         // For any blob still reporting size 0, resolve real size via HEAD so
         // progress + isComplete checks work correctly. Probed concurrently
@@ -1009,7 +1120,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                 for i in zeroSizeIndices {
                     let path = blobs[i].path
                     group.addTask { [weak self] in
-                        (i, await self?.headSize(for: path))
+                        (i, await self?.headSize(for: path, repoID: targetRepoID, branch: targetBranch))
                     }
                 }
                 var sizes: [Int: Int64] = [:]
@@ -1027,7 +1138,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
         }
 
         // Fallback A: try /api/models/{repo} siblings endpoint
-        if blobs.isEmpty {
+        if blobs.isEmpty && targetRepoID == repoID && targetBranch == branch {
             print("[HFDownload] Tree returned 0 files, trying siblings endpoint")
             if let sib = try? await fetchFileListViaSiblings(), !sib.isEmpty {
                 return sib
@@ -1038,7 +1149,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
         // If the user is downloading e.g. `mlx-community/Qwen3-4B-Instruct-...`
         // we expect a known set of files. We HEAD each, keep the ones that
         // exist. This works even when both tree + siblings endpoints fail.
-        if blobs.isEmpty {
+        if blobs.isEmpty && targetRepoID == repoID && targetBranch == branch {
             print("[HFDownload] Siblings empty, probing standard MLX file list")
             let probed = await probeStandardMLXFiles()
             if !probed.isEmpty { return probed }
@@ -1131,10 +1242,12 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
 
     /// HEAD request to resolve a single file's content length when the tree
     /// API omitted it (LFS-pointer files in some repos).
-    private func headSize(for path: String) async -> Int64? {
+    private func headSize(for path: String, repoID targetRepoID: String? = nil, branch targetBranch: String? = nil) async -> Int64? {
+        let effectiveRepoID = targetRepoID ?? repoID
+        let effectiveBranch = targetBranch ?? branch
         let encoded = path
             .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
-        let urlString = "https://huggingface.co/\(repoID)/resolve/\(branch)/\(encoded)"
+        let urlString = "https://huggingface.co/\(effectiveRepoID)/resolve/\(effectiveBranch)/\(encoded)"
         guard let url = URL(string: urlString) else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"
@@ -1163,15 +1276,25 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
     // resume data internally across app launches.
 
     /// Download URL for one repo file. Also the key its resume data is stored under.
-    private func fileURL(for path: String) -> URL? {
+    private func fileURL(for path: String, repoID targetRepoID: String? = nil, branch targetBranch: String? = nil) -> URL? {
+        let effectiveRepoID = targetRepoID ?? repoID
+        let effectiveBranch = targetBranch ?? branch
         // Percent-encode each path component so files with spaces, '+', etc work
         let encoded = path
             .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
-        return URL(string: "https://huggingface.co/\(repoID)/resolve/\(branch)/\(encoded)")
+        return URL(string: "https://huggingface.co/\(effectiveRepoID)/resolve/\(effectiveBranch)/\(encoded)")
+    }
+
+    private func fileURL(for meta: HFFileMeta) -> URL? {
+        fileURL(
+            for: meta.remotePath ?? meta.path,
+            repoID: meta.sourceRepoID ?? repoID,
+            branch: meta.sourceBranch ?? branch
+        )
     }
 
     private func downloadFile(meta: HFFileMeta, to destination: URL) async throws -> Int64 {
-        guard let url = fileURL(for: meta.path) else { throw URLError(.badURL) }
+        guard let url = fileURL(for: meta) else { throw URLError(.badURL) }
 
         // Skip if file is already fully present (requires real known size).
         if meta.size > 0,
@@ -1450,23 +1573,41 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
         }
     }
 
-    private func removeTrackedFiles() throws {
+    private func sourceURLForTrackedRule(_ rule: String) -> URL? {
+        for source in companionSources {
+            if source.subdirectory.isEmpty {
+                if source.fileAllowlist.contains(where: { rule == $0 || ($0.hasSuffix("/") && rule.hasPrefix($0)) }) {
+                    return fileURL(for: rule, repoID: source.repoID, branch: source.branch)
+                }
+            } else {
+                let prefix = source.subdirectory + "/"
+                if rule.hasPrefix(prefix) {
+                    let remote = String(rule.dropFirst(prefix.count))
+                    return fileURL(for: remote, repoID: source.repoID, branch: source.branch)
+                }
+            }
+        }
+        return fileURL(for: rule)
+    }
+
+    private func removeTrackedFiles(preserving sharedPaths: Set<String> = []) throws {
         let fm = FileManager.default
-        if let allowlist = fileAllowlist {
-            for rule in allowlist {
+        if let allowlist = allTrackedAllowlistRules {
+            for rule in allowlist where !sharedPaths.contains(rule) {
                 let url = destination.appendingPathComponent(rule)
                 if !rule.hasSuffix("/") {
                     BackgroundDownloadCoordinator.cleanupPartialFiles(
                         for: url,
-                        sourceURL: fileURL(for: rule)
+                        sourceURL: sourceURLForTrackedRule(rule)
                     )
                 }
                 if fm.fileExists(atPath: url.path) {
                     try fm.removeItem(at: url)
                 }
                 // Prune now-empty intermediate dirs up from THIS file's parent
-                // (e.g. `nano/foo.mlmodelc/` → `nano/`) — but never the shared
-                // `destination` root, which a sibling variant still lives under.
+                // (e.g. `DFlash2/`, `nano/foo.mlmodelc/` → `nano/`) — but never
+                // the shared `destination` root, which a sibling variant still
+                // lives under.
                 pruneEmptyParents(below: url.deletingLastPathComponent())
             }
             return
@@ -1505,7 +1646,7 @@ final class HFModelDownloadManager: ObservableObject, Identifiable {
                 let partial = BackgroundDownloadCoordinator.partialBytesOnDisk(
                     for: dest,
                     expectedSize: meta.size,
-                    sourceURL: fileURL(for: meta.path)
+                    sourceURL: fileURL(for: meta)
                 )
                 return sum + partial
             }

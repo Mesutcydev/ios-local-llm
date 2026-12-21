@@ -1,3 +1,4 @@
+import MCPCore
 import SwiftUI
 
 #if targetEnvironment(macCatalyst)
@@ -30,6 +31,7 @@ struct AssistantComposer: View {
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ObservedObject private var localization = LocalizationService.shared
+    @ObservedObject private var mcpManager = MCPManager.shared
     @State private var focusRestoreTask: Task<Void, Never>?
 
     private var offersVoice: Bool {
@@ -39,12 +41,38 @@ struct AssistantComposer: View {
     // MARK: Slash actions (IDE-style command popup)
 
     struct SlashAction: Identifiable {
+        enum Source: Equatable {
+            case builtIn
+            case mcpServer(serverName: String, toolCount: Int)
+            case mcpTool(
+                alias: String,
+                serverName: String,
+                readOnlyHint: Bool,
+                destructiveHint: Bool
+            )
+            case mcpSetup
+        }
+
         let command: String
-        /// nil for commands that are not card triggers (/mac).
+        /// nil for commands that are not card triggers (/mac, MCP commands).
         let kind: String?
         let glyph: String
         let detail: String
-        var id: String { command }
+        var source: Source = .builtIn
+        var searchTerms: String = ""
+        var id: String {
+            switch source {
+            case .builtIn: return "builtin:\(command)"
+            case .mcpServer: return "server:\(command)"
+            case .mcpTool(let alias, _, _, _): return "tool:\(alias)"
+            case .mcpSetup: return "mcp:setup"
+            }
+        }
+
+        var isMCP: Bool {
+            if case .builtIn = source { return false }
+            return true
+        }
     }
 
     /// Mirrors `CodingAssistantView.cardSlashCommand` — keep the two lists in
@@ -64,67 +92,273 @@ struct AssistantComposer: View {
         .init(command: "/mac", kind: nil, glyph: "desktopcomputer", detail: "Run on a paired Mac"),
     ]
 
+    /// Pure builder for dynamic MCP slash commands, kept static for unit tests.
+    static func mcpSlashActions(
+        from tools: [RegisteredMCPTool],
+        serverSlugsByID: [UUID: String] = [:]
+    ) -> [SlashAction] {
+        let active = tools.filter { !$0.rugPulled }
+        guard !active.isEmpty else { return [] }
+
+        var serverOrder: [UUID] = []
+        var grouped: [UUID: [RegisteredMCPTool]] = [:]
+        for tool in active {
+            if grouped[tool.serverID] == nil {
+                serverOrder.append(tool.serverID)
+            }
+            grouped[tool.serverID, default: []].append(tool)
+        }
+
+        var actions: [SlashAction] = []
+        for serverID in serverOrder {
+            guard let serverTools = grouped[serverID], let first = serverTools.first else { continue }
+            let slug = serverSlugsByID[serverID]
+                ?? MCPNamespace.slugify(first.serverName, maxLength: 18)
+            let serverCmd = "/\(slug)"
+            actions.append(SlashAction(
+                command: serverCmd,
+                kind: nil,
+                glyph: "server.rack",
+                detail: first.serverName,
+                source: .mcpServer(serverName: first.serverName, toolCount: serverTools.count),
+                searchTerms: "\(serverCmd) \(first.serverName) mcp".lowercased()
+            ))
+
+            for tool in serverTools {
+                let toolCmd = "/\(slug):\(tool.originalName)"
+                let readOnly = tool.annotations?.readOnlyHint == true
+                let destructive = tool.annotations?.destructiveHint == true
+                let glyph: String = destructive
+                    ? "exclamationmark.triangle"
+                    : (readOnly ? "sparkle.magnifyingglass" : "wrench.and.screwdriver")
+                let desc = tool.description.trimmingCharacters(in: .whitespacesAndNewlines)
+                actions.append(SlashAction(
+                    command: toolCmd,
+                    kind: nil,
+                    glyph: glyph,
+                    detail: desc.isEmpty ? first.serverName : desc,
+                    source: .mcpTool(
+                        alias: tool.alias,
+                        serverName: tool.serverName,
+                        readOnlyHint: readOnly,
+                        destructiveHint: destructive
+                    ),
+                    searchTerms: "\(toolCmd) \(tool.alias) \(tool.originalName) \(first.serverName) mcp \(desc)".lowercased()
+                ))
+            }
+        }
+        return actions
+    }
+
+    static func resolveSlashSuggestions(
+        for text: String,
+        mcpTools: [RegisteredMCPTool],
+        serverSlugsByID: [UUID: String] = [:],
+        hasMCPAction: Bool = true,
+        mcpSetupDetail: String = "Connect an MCP server or scan a vzrmcp QR code"
+    ) -> [SlashAction]? {
+        guard text.hasPrefix("/"), !text.dropFirst().contains(" ") else { return nil }
+        let query = text.lowercased()
+        let needle = String(query.dropFirst())
+        let builtIn = Self.slashActionsCatalog
+        let mcp = Self.mcpSlashActions(from: mcpTools, serverSlugsByID: serverSlugsByID)
+
+        if query == "/" {
+            // Put connected MCP server/tool shortcuts first so they are
+            // immediately visible without scrolling past 11 built-in chips.
+            return mcp + builtIn
+        }
+
+        let mcpMatches = mcp.filter {
+            $0.command.lowercased().hasPrefix(query) || $0.searchTerms.contains(needle)
+        }
+        var matches = mcpMatches
+        matches.append(contentsOf: builtIn.filter { $0.command.hasPrefix(query) })
+
+        if matches.isEmpty, hasMCPAction, ("mcp".hasPrefix(needle) || "vzrmcp".hasPrefix(needle)) {
+            matches.append(SlashAction(
+                command: "/mcp",
+                kind: nil,
+                glyph: "server.rack",
+                detail: mcpSetupDetail,
+                source: .mcpSetup,
+                searchTerms: "mcp vzrmcp server"
+            ))
+        }
+        return matches.isEmpty ? nil : matches
+    }
+
     /// Suggested actions while the user is typing a slash command: shown from
     /// "/" until the command word is finished (a space means the prompt is
     /// being typed and the popup steps aside).
     private var slashSuggestions: [SlashAction]? {
-        guard text.hasPrefix("/"), !text.dropFirst().contains(" ") else { return nil }
-        let query = text.lowercased()
-        var actions = Self.slashActionsCatalog
-        if query != "/" {
-            actions = actions.filter { $0.command.hasPrefix(query) }
+        // Subscribe to registryRevision so SwiftUI re-reads ToolRegistry.shared
+        // AFTER syncToolRegistry() completes (not only when connectionStates flips).
+        _ = mcpManager.registryRevision
+        _ = mcpManager.connectionStates
+        _ = mcpManager.toolsByServer
+        let slugMap = Dictionary(uniqueKeysWithValues: mcpManager.servers.map { ($0.id, $0.slug) })
+        return Self.resolveSlashSuggestions(
+            for: text,
+            mcpTools: ToolRegistry.shared.activeMCPTools,
+            serverSlugsByID: slugMap,
+            hasMCPAction: onMCP != nil,
+            mcpSetupDetail: localization.t("Connect an MCP server or scan a vzrmcp QR code")
+        )
+    }
+
+    private func slashTint(for action: SlashAction) -> Color {
+        switch action.source {
+        case .builtIn:
+            return theme.accent
+        case .mcpServer, .mcpSetup:
+            return theme.accent
+        case .mcpTool(_, _, let readOnly, let destructive):
+            if destructive { return theme.bad }
+            return readOnly ? theme.good : theme.warn
         }
-        return actions.isEmpty ? nil : actions
+    }
+
+    private func slashBadgeText(for action: SlashAction) -> String? {
+        switch action.source {
+        case .builtIn, .mcpSetup:
+            return nil
+        case .mcpServer(_, let count):
+            return "\(count)"
+        case .mcpTool(_, _, let readOnly, let destructive):
+            if destructive { return localization.t("Destructive") }
+            return localization.t(readOnly ? "Read-only" : "Approval")
+        }
     }
 
     private func slashStrip(_ actions: [SlashAction]) -> some View {
-        VStack(alignment: .leading, spacing: Space.hair) {
-            Text("Commands")
-                .font(theme.sans(10.5, .semibold))
-                .tracking(TextScale.capsTracking)
-                .textCase(.uppercase)
-                .foregroundColor(theme.ink3)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: Space.xxs) {
-                    ForEach(actions) { action in
-                        Button {
-                            HapticManager.impact(.light)
-                            text = action.command + " "
-                        } label: {
-                            HStack(spacing: Space.xxs) {
-                                Image(systemName: action.glyph)
-                                    .scaledFont(size: 11, weight: .semibold)
-                                    .foregroundStyle(theme.accent)
-                                Text(verbatim: action.command)
-                                    .font(theme.mono(12, .medium))
-                                    .foregroundColor(theme.ink)
-                            }
-                            .padding(.horizontal, Space.xs)
-                            .padding(.vertical, Space.hair)
-                            .background(
-                                Capsule().fill(theme.accent.opacity(theme.isDark ? 0.18 : 0.10))
-                            )
-                            .overlay(
-                                Capsule().stroke(theme.accent.opacity(0.25), lineWidth: 0.5)
-                            )
-                            .frame(minHeight: Size.control)
+        let builtInActions = actions.filter { !$0.isMCP }
+        let mcpActions = actions.filter { $0.isMCP }
+        let mcpToolCount = mcpActions.filter {
+            if case .mcpTool = $0.source { return true }
+            return false
+        }.count
+
+        return VStack(alignment: .leading, spacing: Space.hair) {
+            HStack(spacing: Space.xs) {
+                Text("Commands")
+                    .font(theme.sans(10.5, .semibold))
+                    .tracking(TextScale.capsTracking)
+                    .textCase(.uppercase)
+                    .foregroundColor(theme.ink3)
+                if mcpToolCount > 0 {
+                    HStack(spacing: Space.xxs) {
+                        Circle()
+                            .fill(theme.good)
+                            .frame(width: Space.xs, height: Space.xs)
+                        Text("\(mcpToolCount) MCP")
+                            .font(theme.mono(11, .semibold))
+                            .foregroundColor(theme.good)
+                    }
+                    .padding(.horizontal, Space.xs)
+                    .padding(.vertical, Space.hair)
+                    .background(Capsule().fill(theme.good.opacity(theme.isDark ? 0.18 : 0.10)))
+                }
+                Spacer(minLength: Space.xs)
+                if let onMCP {
+                    Button {
+                        HapticManager.impact(.light)
+                        onMCP()
+                    } label: {
+                        Image(systemName: "server.rack")
+                            .scaledFont(size: 12, weight: .semibold)
+                            .foregroundColor(theme.ink3)
+                            .frame(minWidth: Size.tile, minHeight: Size.tile)
                             .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(localization.t("MCP Servers"))
+                    .accessibilityIdentifier("assistant.slash.mcp")
+                }
+            }
+
+            if !mcpActions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Space.xxs) {
+                        ForEach(mcpActions) { action in
+                            slashChip(action)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("\(action.command), \(action.detail)")
+                    }
+                    .padding(.vertical, Space.hair)
+                }
+            }
+
+            if !builtInActions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Space.xxs) {
+                        ForEach(builtInActions) { action in
+                            slashChip(action)
+                        }
+                    }
+                    .padding(.vertical, Space.hair)
+                }
+            }
+
+            if let first = mcpActions.first ?? builtInActions.first {
+                HStack(spacing: Space.xs) {
+                    Text(first.detail)
+                        .font(theme.sans(11))
+                        .foregroundColor(theme.ink3)
+                        .lineLimit(1)
+                    if let badge = slashBadgeText(for: first) {
+                        Text(badge)
+                            .font(theme.mono(11, .semibold))
+                            .foregroundColor(slashTint(for: first))
+                            .padding(.horizontal, Space.xs)
+                            .background(Capsule().fill(slashTint(for: first).opacity(theme.isDark ? 0.18 : 0.10)))
                     }
                 }
-                .padding(.vertical, Space.hair)
-            }
-            if let first = actions.first {
-                Text(first.detail)
-                    .font(theme.sans(10.5))
-                    .foregroundColor(theme.ink3)
-                    .lineLimit(1)
             }
         }
         .padding(.top, Space.xxs)
         .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("assistant.slash.strip")
+    }
+
+    private func slashChip(_ action: SlashAction) -> some View {
+        let tint = slashTint(for: action)
+        return Button {
+            HapticManager.impact(.light)
+            if case .mcpSetup = action.source {
+                text = ""
+                onMCP?()
+            } else {
+                text = action.command + " "
+            }
+        } label: {
+            HStack(spacing: Space.xxs) {
+                Image(systemName: action.glyph)
+                    .scaledFont(size: 11, weight: .semibold)
+                    .foregroundStyle(tint)
+                Text(verbatim: action.command)
+                    .font(theme.mono(12, .medium))
+                    .foregroundColor(theme.ink)
+                if case .mcpServer(_, let count) = action.source {
+                    Text("\(count)")
+                        .font(theme.mono(11, .semibold))
+                        .foregroundColor(tint)
+                        .padding(.horizontal, Space.xxs)
+                        .background(Capsule().fill(tint.opacity(theme.isDark ? 0.22 : 0.14)))
+                }
+            }
+            .padding(.horizontal, Space.xs)
+            .padding(.vertical, Space.hair)
+            .background(
+                Capsule().fill(tint.opacity(theme.isDark ? 0.18 : 0.10))
+            )
+            .overlay(
+                Capsule().stroke(tint.opacity(0.28), lineWidth: AppStroke.hairline)
+            )
+            .frame(minHeight: Size.control)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(action.command), \(action.detail)")
     }
 
     #if targetEnvironment(macCatalyst)

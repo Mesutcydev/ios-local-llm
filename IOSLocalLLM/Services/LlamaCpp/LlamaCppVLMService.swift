@@ -189,6 +189,16 @@ final class LlamaCppVLMService: ObservableObject {
     /// Returns the on-disk directory for `repoID` if both the LLM
     /// and mmproj files exist. nil if not staged yet.
     nonisolated static func stagedDirectory(for repoID: String) -> URL? {
+        if let spec = LFM3DFlash2Catalog.visionSpec(for: repoID) {
+            guard let baseDir = stagedDirectory(for: LFM3DFlash2Catalog.visionBaseRepoID),
+                  LocalModelFileValidator.ggufDFlashDrafter(
+                    in: baseDir,
+                    allowedFiles: [spec.primaryGGUFRelativePath]
+                  ) != nil else {
+                return nil
+            }
+            return baseDir
+        }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let flattened = repoID.replacingOccurrences(of: "/", with: "_")
         let tail = repoID.split(separator: "/").last.map(String.init) ?? repoID
@@ -227,6 +237,25 @@ final class LlamaCppVLMService: ObservableObject {
     /// case-insensitive source of truth as the probe — see `ggufProjector`.
     nonisolated static func resolveMmprojPath(in dir: URL) -> String? {
         LocalModelFileValidator.ggufProjector(in: dir)?.path
+    }
+
+    /// Resolves an optional paired DFlash2 speculative drafter inside `dir`.
+    /// Plain `LiquidAI/LFM3-VL-2B-GGUF` intentionally stays drafter-free so
+    /// users can choose plain vs. DFlash2 explicitly.
+    nonisolated static func resolveDraftPath(for repoID: String, in dir: URL) -> String? {
+        if let spec = LFM3DFlash2Catalog.visionSpec(for: repoID) {
+            return LocalModelFileValidator.ggufDFlashDrafter(
+                in: dir,
+                allowedFiles: [spec.primaryGGUFRelativePath]
+            )?.path
+        }
+        if repoID.caseInsensitiveCompare(LFM3DFlash2Catalog.visionBaseRepoID) == .orderedSame {
+            return nil
+        }
+        if repoID.hasPrefix("local/") {
+            return LocalModelFileValidator.ggufDFlashDrafter(in: dir)?.path
+        }
+        return nil
     }
 
     // MARK: - Memory estimate
@@ -356,9 +385,15 @@ final class LlamaCppVLMService: ObservableObject {
         // exceeds the live per-process headroom. Recovery first: unload
         // the chat LLM (the cross-tab model) and re-measure before
         // giving up.
-        let weightLayout = LlamaCppVLM.inspectWeightLayout(
+        let rawDraftPath = Self.resolveDraftPath(for: repoID, in: dir)
+        var extraFiles: [URL] = [URL(fileURLWithPath: mmprojPath)]
+        if let rawDraftPath {
+            extraFiles.append(URL(fileURLWithPath: rawDraftPath))
+        }
+        var activeDraftPath = rawDraftPath
+        var weightLayout = LlamaCppVLM.inspectWeightLayout(
             llmPath: llmPath,
-            extraFiles: [URL(fileURLWithPath: mmprojPath)]
+            extraFiles: extraFiles
         )
         let highMemoryDevice = ProcessInfo.processInfo.physicalMemory >= 11_000_000_000
         let streamMoE = weightLayout.hasMoEExperts
@@ -366,20 +401,41 @@ final class LlamaCppVLMService: ObservableObject {
             && weightLayout.denseNonExpertBytes > 0
             && weightLayout.denseNonExpertBytes <= GGUFLoadPolicy.metalBudget
             && (AppSettings.shared.largeModelLowMemoryEnabled || highMemoryDevice)
-        let estimated: UInt64
-        if streamMoE {
-            estimated = UInt64(max(0, weightLayout.denseNonExpertBytes))
-        } else if weightLayout.hasLazyTables {
-            estimated = UInt64(max(0, weightLayout.residentWeightBytes))
-        } else {
-            estimated = Self.estimatedWeightBytes(repoID: repoID)
+        func estimatedBytes(for layout: GGUFWeightLayout) -> UInt64 {
+            if streamMoE {
+                return UInt64(max(0, layout.denseNonExpertBytes))
+            } else if layout.hasLazyTables {
+                return UInt64(max(0, layout.residentWeightBytes))
+            } else {
+                return UInt64(max(0, layout.totalFileBytes))
+            }
         }
-        let peak = Int64(Double(estimated) * MemoryAdvisor.loadSpikeMultiplier)
-        let needed = peak + MemoryAdvisor.loadHeadroomReserve
+        var estimated = estimatedBytes(for: weightLayout)
+        var peak = Int64(Double(estimated) * MemoryAdvisor.loadSpikeMultiplier)
+        var needed = peak + MemoryAdvisor.loadHeadroomReserve
 
         var available = MemoryAdvisor.availableMemoryForModel
+        if activeDraftPath != nil, available < needed {
+            let withoutDraftLayout = LlamaCppVLM.inspectWeightLayout(
+                llmPath: llmPath,
+                extraFiles: [URL(fileURLWithPath: mmprojPath)]
+            )
+            let withoutDraftEst = estimatedBytes(for: withoutDraftLayout)
+            let withoutDraftNeeded = Int64(Double(withoutDraftEst) * MemoryAdvisor.loadSpikeMultiplier) + MemoryAdvisor.loadHeadroomReserve
+            if available >= withoutDraftNeeded {
+                Diagnostics.shared.notice(
+                    "GGUF VLM skipping DFlash2 drafter due to tight headroom · \(repoID) · required=\(needed.formattedBytes) · available=\(available.formattedBytes)",
+                    category: "lens"
+                )
+                activeDraftPath = nil
+                weightLayout = withoutDraftLayout
+                estimated = withoutDraftEst
+                peak = Int64(Double(estimated) * MemoryAdvisor.loadSpikeMultiplier)
+                needed = withoutDraftNeeded
+            }
+        }
         Diagnostics.shared.breadcrumb(
-            "GGUF VLM preflight · \(repoID) · context=\(profile.contextSize) · peak=\(peak.formattedBytes) · required=\(needed.formattedBytes) · available=\(available.formattedBytes) · moeStream=\(streamMoE)",
+            "GGUF VLM preflight · \(repoID) · context=\(profile.contextSize) · draft=\(activeDraftPath != nil) · peak=\(peak.formattedBytes) · required=\(needed.formattedBytes) · available=\(available.formattedBytes) · moeStream=\(streamMoE)",
             category: "lens"
         )
         if available < needed {
@@ -402,6 +458,7 @@ final class LlamaCppVLMService: ObservableObject {
         state = .loading("Preparing \(shortName)…")
 
         // Off the MainActor — model load is heavy I/O + Metal warmup.
+        let draftPathToLoad = activeDraftPath
         let loaded: LlamaCppVLM
         let taskID = transitionID
         do {
@@ -409,6 +466,7 @@ final class LlamaCppVLMService: ObservableObject {
                 try LlamaCppVLM(
                     llmPath: llmPath,
                     mmprojPath: mmprojPath,
+                    draftModelPath: draftPathToLoad,
                     contextSize: profile.contextSize,
                     enableAudio: repoID.lowercased().contains("lfm3-omni"),
                     streamMoEExpertsFromStorage: streamMoE,
@@ -446,7 +504,7 @@ final class LlamaCppVLMService: ObservableObject {
         self.modelDisplayName = shortName
         state = .ready
         Diagnostics.shared.notice(
-            "GGUF VLM ready · \(shortName) · context=\(profile.contextSize) · footprint=\(MemoryAdvisor.physFootprint.formattedBytes)",
+            "GGUF VLM ready · \(shortName) · context=\(profile.contextSize) · dflash2=\(loaded.usesDFlash2) · footprint=\(MemoryAdvisor.physFootprint.formattedBytes)",
             category: "lens"
         )
         ToastCenter.shared.success("Vision model ready", detail: shortName)

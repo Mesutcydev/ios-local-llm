@@ -3,19 +3,31 @@ import SwiftUI
 
 struct MCPServerDetailView: View {
     let serverID: UUID
+    var onAttachResource: ((String, String) -> Void)? = nil
+    var onInsertPrompt: ((String) -> Void)? = nil
 
     @ObservedObject private var manager = MCPManager.shared
+    @ObservedObject private var activityLog = MCPActivityLogger.shared
     @ObservedObject private var appSettings = AppSettings.shared
     @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
+
     @State private var selectedTab: DetailTab = .tools
     @State private var showingEditor = false
+    @State private var showingActivity = false
     @State private var confirmingDelete = false
     @State private var isRefreshing = false
+    @State private var isPinging = false
     @State private var isAuthenticatingOAuth = false
     @State private var actionStatus: String?
     @State private var actionFailed = false
+    @State private var testingTool: MCPTool?
+    @State private var viewingResource: MCPResource?
+    @State private var viewingTemplate: MCPResourceTemplate?
+    @State private var viewingPrompt: MCPPrompt?
+    @State private var newRootURI = ""
+    @State private var rootError: String?
 
     enum DetailTab: String, CaseIterable, Identifiable {
         case tools, resources, prompts, info
@@ -28,6 +40,14 @@ struct MCPServerDetailView: View {
     private var resources: [MCPResource] { manager.resourcesByServer[serverID] ?? [] }
     private var templates: [MCPResourceTemplate] { manager.templatesByServer[serverID] ?? [] }
     private var prompts: [MCPPrompt] { manager.promptsByServer[serverID] ?? [] }
+    private var instructions: String? { manager.serverInstructions[serverID] }
+    private var recentEntries: [MCPActivityEntry] {
+        Array(activityLog.entries.filter { $0.serverID == serverID }.prefix(10))
+    }
+
+    private func tabLabel(_ base: String, count: Int) -> String {
+        count > 0 ? "\(loc.t(base)) (\(count))" : loc.t(base)
+    }
 
     var body: some View {
         ScrollView {
@@ -35,9 +55,9 @@ struct MCPServerDetailView: View {
                 if let config {
                     statusHeader(config)
                     Picker(loc.t("Section"), selection: $selectedTab) {
-                        Text(loc.t("Tools")).tag(DetailTab.tools)
-                        Text(loc.t("Resources")).tag(DetailTab.resources)
-                        Text(loc.t("Prompts")).tag(DetailTab.prompts)
+                        Text(verbatim: tabLabel("Tools", count: tools.count)).tag(DetailTab.tools)
+                        Text(verbatim: tabLabel("Resources", count: resources.count + templates.count)).tag(DetailTab.resources)
+                        Text(verbatim: tabLabel("Prompts", count: prompts.count)).tag(DetailTab.prompts)
                         Text(loc.t("Info")).tag(DetailTab.info)
                     }
                     .pickerStyle(.segmented)
@@ -68,15 +88,73 @@ struct MCPServerDetailView: View {
         .toolbar {
             if config != nil {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(loc.t("Edit")) { showingEditor = true }
+                    Menu {
+                        Button {
+                            showingEditor = true
+                        } label: {
+                            Label(loc.t("Edit Server"), systemImage: "slider.horizontal.3")
+                        }
+                        Button(role: .destructive) {
+                            confirmingDelete = true
+                        } label: {
+                            Label(loc.t("Delete Server"), systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel(loc.t("More options"))
                 }
             }
         }
         .sheet(isPresented: $showingEditor) {
             if let config {
-                MCPServerEditorView(existing: config) {}
-                    .preferredColorScheme(appSettings.resolvedColorScheme)
+                let wasAuthRequired: Bool = {
+                    if case .authRequired = state { return true }
+                    return false
+                }()
+                MCPServerEditorView(
+                    existing: config,
+                    onSavedServer: { savedID in
+                        if wasAuthRequired, manager.server(for: savedID)?.enabled == true {
+                            Task { await manager.connect(serverID: savedID) }
+                        }
+                    }
+                ) {}
+                .preferredColorScheme(appSettings.resolvedColorScheme)
             }
+        }
+        .sheet(isPresented: $showingActivity) {
+            MCPActivityLogView()
+                .preferredColorScheme(appSettings.resolvedColorScheme)
+        }
+        .sheet(item: $testingTool) { tool in
+            MCPToolTesterSheet(serverID: serverID, tool: tool)
+                .preferredColorScheme(appSettings.resolvedColorScheme)
+        }
+        .sheet(item: $viewingResource) { resource in
+            MCPResourceReaderSheet(
+                serverID: serverID,
+                uri: resource.uri,
+                title: resource.displayTitle,
+                onAttach: onAttachResource
+            )
+            .preferredColorScheme(appSettings.resolvedColorScheme)
+        }
+        .sheet(item: $viewingTemplate) { template in
+            MCPTemplateBuilderSheet(
+                serverID: serverID,
+                template: template,
+                onAttach: onAttachResource
+            )
+            .preferredColorScheme(appSettings.resolvedColorScheme)
+        }
+        .sheet(item: $viewingPrompt) { prompt in
+            MCPPromptPreviewSheet(
+                serverID: serverID,
+                prompt: prompt,
+                onInsert: onInsertPrompt
+            )
+            .preferredColorScheme(appSettings.resolvedColorScheme)
         }
         .confirmationDialog(
             loc.t("Delete MCP server?"),
@@ -95,14 +173,30 @@ struct MCPServerDetailView: View {
         }
     }
 
+    // MARK: - Connection Section
+
     private func statusHeader(_ config: MCPServerConfig) -> some View {
         KSection(title: "connection") {
             VStack(alignment: .leading, spacing: Space.s) {
+                statusLabel
                 Text(verbatim: config.urlString)
                     .font(T.mono(11))
                     .foregroundColor(T.ink2)
                     .textSelection(.enabled)
-                statusLabel
+
+                if let instructions, !instructions.isEmpty {
+                    DisclosureGroup(loc.t("Server instructions (untrusted)")) {
+                        Text(verbatim: instructions)
+                            .font(T.sans(12))
+                            .foregroundColor(T.ink2)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, Space.xxs)
+                    }
+                    .font(T.sans(12, .medium))
+                    .tint(T.accent)
+                }
+
                 Toggle(loc.t("Server enabled"), isOn: Binding(
                     get: { config.enabled },
                     set: { enabled in
@@ -116,21 +210,46 @@ struct MCPServerDetailView: View {
                     if state.isConnected {
                         Button {
                             actionStatus = nil
+                            actionFailed = false
                             isRefreshing = true
                             Task {
                                 defer { isRefreshing = false }
                                 await manager.refreshCapabilities(serverID: serverID)
                             }
                         } label: {
-                            Text(loc.t(isRefreshing ? "Refreshing…" : "Refresh"))
+                            Label(loc.t(isRefreshing ? "Refreshing…" : "Refresh"), systemImage: "arrow.clockwise")
+                                .font(T.sans(12, .semibold))
                         }
                         .glassButton()
                         .disabled(isRefreshing)
+
+                        Button {
+                            actionStatus = nil
+                            actionFailed = false
+                            isPinging = true
+                            Task {
+                                defer { isPinging = false }
+                                do {
+                                    let ms = try await manager.ping(serverID: serverID)
+                                    actionStatus = loc.t("Pong · {{0}} ms")
+                                        .replacingOccurrences(of: "{{0}}", with: "\(ms)")
+                                } catch {
+                                    actionFailed = true
+                                    actionStatus = error.localizedDescription
+                                }
+                            }
+                        } label: {
+                            Label(loc.t("Ping"), systemImage: "dot.radiowaves.left.and.right")
+                                .font(T.sans(12, .semibold))
+                        }
+                        .glassButton()
+                        .disabled(isPinging)
 
                         Button(loc.t("Disconnect"), role: .destructive) {
                             actionStatus = nil
                             Task { await manager.disconnect(serverID: serverID) }
                         }
+                        .font(T.sans(12, .semibold))
                         .glassButton()
                     } else {
                         Button {
@@ -142,33 +261,45 @@ struct MCPServerDetailView: View {
                         .glassButton(prominent: true)
                         .disabled(state == .connecting || !config.enabled)
                     }
-                    if config.authMode == .oauth2 {
-                        Button {
-                            isAuthenticatingOAuth = true
-                            actionStatus = nil
-                            actionFailed = false
-                            Task {
-                                defer { isAuthenticatingOAuth = false }
-                                do {
-                                    try await manager.authenticateOAuth(serverID: serverID)
-                                    actionStatus = loc.t("OAuth sign-in succeeded.")
-                                } catch is CancellationError {
-                                    actionStatus = loc.t("Sign-in cancelled.")
-                                    actionFailed = false
-                                } catch {
-                                    actionFailed = true
-                                    actionStatus = error.localizedDescription
-                                }
-                            }
-                        } label: {
-                            Text(loc.t(isAuthenticatingOAuth ? "Signing in…" : "OAuth Sign In"))
-                        }
-                        .glassButton()
-                        .disabled(isAuthenticatingOAuth)
-                    }
                 }
+
+                if case .authRequired = state, config.authMode != .oauth2 {
+                    Button {
+                        showingEditor = true
+                    } label: {
+                        Label(loc.t("Update credentials"), systemImage: "key.fill")
+                            .font(T.sans(12, .semibold))
+                    }
+                    .glassButton(prominent: true)
+                }
+
+                if config.authMode == .oauth2 {
+                    Button {
+                        isAuthenticatingOAuth = true
+                        actionStatus = nil
+                        actionFailed = false
+                        Task {
+                            defer { isAuthenticatingOAuth = false }
+                            do {
+                                try await manager.authenticateOAuth(serverID: serverID)
+                                actionStatus = loc.t("OAuth sign-in succeeded.")
+                            } catch is CancellationError {
+                                actionStatus = loc.t("Sign-in cancelled.")
+                                actionFailed = false
+                            } catch {
+                                actionFailed = true
+                                actionStatus = error.localizedDescription
+                            }
+                        }
+                    } label: {
+                        Text(loc.t(isAuthenticatingOAuth ? "Signing in…" : "OAuth Sign In"))
+                    }
+                    .glassButton()
+                    .disabled(isAuthenticatingOAuth)
+                }
+
                 if let actionStatus {
-                    Text(actionStatus)
+                    Text(verbatim: actionStatus)
                         .font(T.sans(11))
                         .foregroundColor(actionFailed ? T.bad : T.good)
                         .fixedSize(horizontal: false, vertical: true)
@@ -186,20 +317,32 @@ struct MCPServerDetailView: View {
         case .connecting:
             Text(loc.t("Connecting…")).font(T.sans(12, .medium)).foregroundColor(T.warn)
         case .connected(let version, let info, let transport):
-            Text(
-                loc.t("Connected · {{0}} · {{1}} · {{2}}")
-                    .replacingOccurrences(of: "{{0}}", with: info?.name ?? "MCP")
-                    .replacingOccurrences(of: "{{1}}", with: version)
-                    .replacingOccurrences(of: "{{2}}", with: transport.rawValue)
-            )
-            .font(T.mono(11)).foregroundColor(T.good)
+            HStack(spacing: Space.xs) {
+                Text(
+                    loc.t("Connected · {{0}} · {{1}}")
+                        .replacingOccurrences(of: "{{0}}", with: info?.title ?? info?.name ?? "MCP")
+                        .replacingOccurrences(of: "{{1}}", with: transport.rawValue)
+                )
+                .font(T.sans(12, .semibold))
+                .foregroundColor(T.good)
+                .lineLimit(1)
+                Spacer(minLength: Space.xxs)
+                Text(verbatim: version)
+                    .font(.caption2.monospaced())
+                    .foregroundColor(T.ink3)
+                    .padding(.horizontal, Space.xs)
+                    .padding(.vertical, Space.hair)
+                    .background(T.ink.opacity(0.08), in: Capsule())
+            }
         case .authRequired(let msg):
             Text(loc.t("Auth required: {{0}}").replacingOccurrences(of: "{{0}}", with: msg))
                 .font(T.sans(12)).foregroundColor(T.warn)
         case .error(let msg):
-            Text(msg).font(T.sans(12)).foregroundColor(T.bad)
+            Text(verbatim: msg).font(T.sans(12)).foregroundColor(T.bad)
         }
     }
+
+    // MARK: - Tools Tab
 
     private func toolsSection(_ config: MCPServerConfig) -> some View {
         KSection(title: "discovered tools") {
@@ -266,6 +409,15 @@ struct MCPServerDetailView: View {
                 if rugPulled {
                     annotationBadge("Schema changed", color: T.warn)
                 }
+                Spacer(minLength: Space.xxs)
+                if state.isConnected && !rugPulled {
+                    Button(loc.t("Test")) {
+                        testingTool = tool
+                    }
+                    .font(T.sans(11, .semibold))
+                    .glassButton()
+                    .accessibilityIdentifier("mcp.tool.test.\(tool.name)")
+                }
             }
             if rugPulled {
                 VStack(alignment: .leading, spacing: Space.xs) {
@@ -306,6 +458,8 @@ struct MCPServerDetailView: View {
             .background(color.opacity(0.12), in: Capsule())
     }
 
+    // MARK: - Resources Tab
+
     private var resourcesSection: some View {
         let supportsSubscribe = manager.serverCapabilities[serverID]?.supportsResourceSubscribe == true
         let subscribed = manager.subscribedResourceURIs[serverID] ?? []
@@ -321,20 +475,36 @@ struct MCPServerDetailView: View {
                 VStack(alignment: .leading, spacing: Space.s) {
                     ForEach(resources) { res in
                         HStack(alignment: .top, spacing: Space.s) {
-                            VStack(alignment: .leading, spacing: Space.hair) {
-                                HStack(spacing: Space.xs) {
-                                    Text(verbatim: res.displayTitle).font(T.sans(13, .semibold)).foregroundColor(T.ink)
-                                    if updated.contains(res.uri) {
-                                        Circle().fill(T.accent).frame(width: Space.xs, height: Space.xs)
-                                            .accessibilityLabel(loc.t("Updated"))
+                            Button {
+                                viewingResource = res
+                            } label: {
+                                VStack(alignment: .leading, spacing: Space.hair) {
+                                    HStack(spacing: Space.xs) {
+                                        Text(verbatim: res.displayTitle)
+                                            .font(T.sans(13, .semibold))
+                                            .foregroundColor(T.ink)
+                                        if updated.contains(res.uri) {
+                                            Circle()
+                                                .fill(T.accent)
+                                                .frame(width: Space.xs, height: Space.xs)
+                                                .accessibilityLabel(loc.t("Updated"))
+                                        }
+                                    }
+                                    Text(verbatim: res.uri)
+                                        .font(T.mono(10))
+                                        .foregroundColor(T.ink3)
+                                    if let desc = res.description, !desc.isEmpty {
+                                        Text(verbatim: desc)
+                                            .font(T.sans(11))
+                                            .foregroundColor(T.ink2)
                                     }
                                 }
-                                Text(verbatim: res.uri).font(T.mono(10)).foregroundColor(T.ink3)
-                                if let desc = res.description, !desc.isEmpty {
-                                    Text(verbatim: desc).font(T.sans(11)).foregroundColor(T.ink2)
-                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
-                            Spacer()
+                            .buttonStyle(.plain)
+                            .disabled(!state.isConnected)
+
                             if supportsSubscribe && state.isConnected {
                                 let isSub = subscribed.contains(res.uri)
                                 Button(loc.t(isSub ? "Unsubscribe" : "Subscribe")) {
@@ -348,6 +518,11 @@ struct MCPServerDetailView: View {
                                 }
                                 .font(T.sans(11, .semibold))
                                 .glassButton()
+                            } else if state.isConnected {
+                                Image(systemName: "chevron.forward")
+                                    .font(.caption2)
+                                    .foregroundColor(T.ink3)
+                                    .padding(.top, Space.xxs)
                             }
                         }
                         if res.id != resources.last?.id || !templates.isEmpty {
@@ -355,13 +530,35 @@ struct MCPServerDetailView: View {
                         }
                     }
                     ForEach(templates) { tpl in
-                        VStack(alignment: .leading, spacing: Space.hair) {
-                            Text(verbatim: tpl.displayTitle).font(T.sans(13, .semibold)).foregroundColor(T.ink)
-                            Text(verbatim: tpl.uriTemplate).font(T.mono(10)).foregroundColor(T.accent)
-                            if let desc = tpl.description, !desc.isEmpty {
-                                Text(verbatim: desc).font(T.sans(11)).foregroundColor(T.ink2)
+                        Button {
+                            viewingTemplate = tpl
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: Space.hair) {
+                                    Text(verbatim: tpl.displayTitle)
+                                        .font(T.sans(13, .semibold))
+                                        .foregroundColor(T.ink)
+                                    Text(verbatim: tpl.uriTemplate)
+                                        .font(T.mono(10))
+                                        .foregroundColor(T.accent)
+                                    if let desc = tpl.description, !desc.isEmpty {
+                                        Text(verbatim: desc)
+                                            .font(T.sans(11))
+                                            .foregroundColor(T.ink2)
+                                    }
+                                }
+                                Spacer()
+                                if state.isConnected {
+                                    Image(systemName: "chevron.forward")
+                                        .font(.caption2)
+                                        .foregroundColor(T.ink3)
+                                }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .disabled(!state.isConnected)
                         if tpl.id != templates.last?.id {
                             Divider().overlay(T.rule)
                         }
@@ -371,6 +568,8 @@ struct MCPServerDetailView: View {
             }
         }
     }
+
+    // MARK: - Prompts Tab
 
     private var promptsSection: some View {
         KSection(title: "prompts") {
@@ -382,13 +581,35 @@ struct MCPServerDetailView: View {
             } else {
                 VStack(alignment: .leading, spacing: Space.s) {
                     ForEach(prompts) { prompt in
-                        VStack(alignment: .leading, spacing: Space.hair) {
-                            Text(verbatim: prompt.displayTitle).font(T.sans(13, .semibold)).foregroundColor(T.ink)
-                            Text(verbatim: prompt.name).font(T.mono(10)).foregroundColor(T.ink3)
-                            if let desc = prompt.description, !desc.isEmpty {
-                                Text(verbatim: desc).font(T.sans(11)).foregroundColor(T.ink2)
+                        Button {
+                            viewingPrompt = prompt
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: Space.hair) {
+                                    Text(verbatim: prompt.displayTitle)
+                                        .font(T.sans(13, .semibold))
+                                        .foregroundColor(T.ink)
+                                    Text(verbatim: prompt.name)
+                                        .font(T.mono(10))
+                                        .foregroundColor(T.ink3)
+                                    if let desc = prompt.description, !desc.isEmpty {
+                                        Text(verbatim: desc)
+                                            .font(T.sans(11))
+                                            .foregroundColor(T.ink2)
+                                    }
+                                }
+                                Spacer()
+                                if state.isConnected {
+                                    Image(systemName: "chevron.forward")
+                                        .font(.caption2)
+                                        .foregroundColor(T.ink3)
+                                }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .disabled(!state.isConnected)
                         if prompt.id != prompts.last?.id {
                             Divider().overlay(T.rule)
                         }
@@ -398,6 +619,8 @@ struct MCPServerDetailView: View {
             }
         }
     }
+
+    // MARK: - Info Tab (Capabilities, Roots & Recent Activity)
 
     private func infoSection(_ config: MCPServerConfig) -> some View {
         let yesLabel = loc.t("yes")
@@ -415,15 +638,6 @@ struct MCPServerDetailView: View {
                     if !config.tlsPinSHA256.isEmpty {
                         Text(loc.t("TLS pin: {{0}}").replacingOccurrences(of: "{{0}}", with: config.tlsPinSHA256))
                             .font(T.mono(10)).foregroundColor(T.ink2)
-                    }
-                    if !config.roots.isEmpty {
-                        Divider().overlay(T.rule)
-                        Text(loc.t("Configured roots"))
-                            .font(T.sans(12, .medium)).foregroundColor(T.ink)
-                        ForEach(config.roots) { root in
-                            Text(verbatim: root.uri)
-                                .font(T.mono(10)).foregroundColor(T.ink2)
-                        }
                     }
                     if let caps = manager.serverCapabilities[serverID] {
                         Divider().overlay(T.rule)
@@ -467,6 +681,110 @@ struct MCPServerDetailView: View {
                 .padding(Space.m)
             }
 
+            KSection(title: "roots") {
+                VStack(alignment: .leading, spacing: Space.s) {
+                    if config.roots.isEmpty {
+                        Text(loc.t("No roots configured."))
+                            .font(T.sans(12))
+                            .foregroundColor(T.ink3)
+                    } else {
+                        ForEach(config.roots) { root in
+                            HStack(spacing: Space.s) {
+                                Text(verbatim: root.uri)
+                                    .font(T.mono(11))
+                                    .foregroundColor(T.ink)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Button(role: .destructive) {
+                                    let updated = config.roots.filter { $0.uri != root.uri }
+                                    manager.updateRoots(serverID: serverID, roots: updated)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                        .frame(width: Size.tile, height: Size.tile)
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundColor(T.bad)
+                                .accessibilityLabel(loc.t("Remove"))
+                            }
+                        }
+                    }
+                    Divider().overlay(T.rule)
+                    HStack(spacing: Space.s) {
+                        TextField("file:///path/to/workspace", text: $newRootURI)
+                            .font(T.mono(11))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(Space.s)
+                            .frame(minHeight: Size.control)
+                            .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.surface))
+                            .overlay(RoundedRectangle(cornerRadius: Radius.inner).stroke(T.rule, lineWidth: 1))
+                        Button(loc.t("Add root")) {
+                            addRoot(to: config)
+                        }
+                        .font(T.sans(12, .semibold))
+                        .glassButton()
+                        .disabled(newRootURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    if let rootError {
+                        Text(verbatim: rootError)
+                            .font(T.sans(11))
+                            .foregroundColor(T.bad)
+                    }
+                }
+                .padding(Space.m)
+            }
+
+            KSection(title: "recent activity") {
+                VStack(alignment: .leading, spacing: Space.s) {
+                    if recentEntries.isEmpty {
+                        Text(loc.t("No MCP activity yet"))
+                            .font(T.sans(12))
+                            .foregroundColor(T.ink3)
+                    } else {
+                        ForEach(recentEntries) { entry in
+                            VStack(alignment: .leading, spacing: Space.hair) {
+                                HStack {
+                                    Text(verbatim: entry.kind.rawValue.uppercased())
+                                        .font(T.mono(10, .semibold))
+                                        .tracking(TextScale.capsTracking)
+                                        .foregroundColor(entry.kind == .error ? T.bad : (entry.kind == .rugPull || entry.kind == .redacted ? T.warn : T.accent))
+                                    Spacer()
+                                    Text(entry.timestamp.formatted(date: .omitted, time: .shortened))
+                                        .font(T.mono(10))
+                                        .foregroundColor(T.ink3)
+                                }
+                                if let target = entry.targetName, !target.isEmpty {
+                                    Text(verbatim: target)
+                                        .font(T.mono(11))
+                                        .foregroundColor(T.ink)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                if let note = entry.note, !note.isEmpty {
+                                    Text(verbatim: note)
+                                        .font(T.sans(11))
+                                        .foregroundColor(T.ink3)
+                                        .lineLimit(1)
+                                }
+                            }
+                            if entry.id != recentEntries.last?.id {
+                                Divider().overlay(T.rule)
+                            }
+                        }
+                    }
+                    Button {
+                        showingActivity = true
+                    } label: {
+                        Label(loc.t("MCP Activity Log"), systemImage: "list.bullet.rectangle")
+                            .font(T.sans(12, .semibold))
+                    }
+                    .glassButton()
+                }
+                .padding(Space.m)
+            }
+
             Button(role: .destructive) {
                 confirmingDelete = true
             } label: {
@@ -480,5 +798,22 @@ struct MCPServerDetailView: View {
             .padding(.horizontal, Space.m)
             .padding(.top, Space.m)
         }
+    }
+
+    private func addRoot(to config: MCPServerConfig) {
+        let trimmed = newRootURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), let scheme = url.scheme, !scheme.isEmpty else {
+            rootError = loc.t("Each root must be a valid URI (for example file:///workspace).")
+            return
+        }
+        guard !config.roots.contains(where: { $0.uri == trimmed }) else {
+            newRootURI = ""
+            rootError = nil
+            return
+        }
+        let updated = config.roots + [MCPRoot(uri: trimmed)]
+        manager.updateRoots(serverID: serverID, roots: updated)
+        newRootURI = ""
+        rootError = nil
     }
 }

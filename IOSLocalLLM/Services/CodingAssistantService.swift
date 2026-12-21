@@ -382,8 +382,17 @@ final class CodingAssistantService: ObservableObject {
     static func isInstalled(_ model: AssistantModel) -> Bool {
         if model.runtime == .coreAI { return CoreAIModelStore.shared.installedModel(id: model.id) != nil }
         guard let directory = preStagedDirectory(for: model) else { return false }
-        return model.runtime != .llamaCpp
-            || LocalModelFileValidator.ggufLLM(in: directory, allowedFiles: model.downloadFiles) != nil
+        guard model.runtime == .llamaCpp else { return true }
+        guard LocalModelFileValidator.ggufLLM(in: directory, allowedFiles: model.downloadFiles) != nil else {
+            return false
+        }
+        if let drafter = model.companionDrafter {
+            return LocalModelFileValidator.ggufDFlashDrafter(
+                in: directory,
+                allowedFiles: [drafter.primaryGGUFRelativePath]
+            ) != nil
+        }
+        return true
     }
 
     var isSelectedLocalModelResident: Bool {
@@ -478,6 +487,10 @@ final class CodingAssistantService: ObservableObject {
     /// weights both present) — a half-finished download would otherwise
     /// trick MLX into trying to load incomplete state.
     static nonisolated func preStagedDirectory(for model: AssistantModel) -> URL? {
+        if model.runtime == .llamaCpp,
+           LFM3DFlash2Catalog.visionSpec(for: model.repoID) != nil {
+            return LlamaCppVLMService.stagedDirectory(for: model.repoID)
+        }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dirName = model.repoID.split(separator: "/").last.map(String.init) ?? model.repoID
         // HF Search downloads land at `HFModels/<author>_<name>/` (slash
@@ -527,7 +540,16 @@ final class CodingAssistantService: ObservableObject {
         // LocalModelFileValidator.isUsableMLXTextModelDirectory.
         return candidates.first { directory in
             if model.runtime == .llamaCpp {
-                return LocalModelFileValidator.ggufLLM(in: directory, allowedFiles: model.downloadFiles) != nil
+                guard LocalModelFileValidator.ggufLLM(in: directory, allowedFiles: model.downloadFiles) != nil else {
+                    return false
+                }
+                if let drafter = model.companionDrafter {
+                    return LocalModelFileValidator.ggufDFlashDrafter(
+                        in: directory,
+                        allowedFiles: [drafter.primaryGGUFRelativePath]
+                    ) != nil
+                }
+                return true
             }
             return LocalModelFileValidator.isUsableMLXTextModelDirectory(directory)
         }
@@ -1048,11 +1070,30 @@ final class CodingAssistantService: ObservableObject {
 
                     let available = MemoryAdvisor.availableMemoryForModel
                     let highMemoryDevice = ProcessInfo.processInfo.physicalMemory >= 11_000_000_000
+                    let candidateDraftURL: URL? = {
+                        if audioModel { return nil }
+                        if let drafter = loadingModel.companionDrafter {
+                            return LocalModelFileValidator.ggufDFlashDrafter(
+                                in: directory,
+                                allowedFiles: [drafter.primaryGGUFRelativePath]
+                            )
+                        }
+                        if let visionDrafter = LFM3DFlash2Catalog.visionSpec(for: loadingModel.repoID) {
+                            return LocalModelFileValidator.ggufDFlashDrafter(
+                                in: directory,
+                                allowedFiles: [visionDrafter.primaryGGUFRelativePath]
+                            )
+                        }
+                        if loadingModel.downloadFiles == nil {
+                            return LocalModelFileValidator.ggufDFlashDrafter(in: directory)
+                        }
+                        return nil
+                    }()
 
-                    func resolvePlacement(projector: URL?) -> (layout: GGUFWeightLayout, policy: GGUFLoadPolicy, minimumNeeded: Int64) {
+                    func resolvePlacement(projector: URL?, draft: URL?) -> (layout: GGUFWeightLayout, policy: GGUFLoadPolicy, minimumNeeded: Int64) {
                         let layout = LlamaCppVLM.inspectWeightLayout(
                             llmPath: modelURL.path,
-                            extraFiles: [projector].compactMap { $0 }
+                            extraFiles: [projector, draft].compactMap { $0 }
                         )
                         let policy = GGUFLoadPolicy.resolve(
                             layout: layout,
@@ -1067,8 +1108,24 @@ final class CodingAssistantService: ObservableObject {
                     }
 
                     var activeProjectorURL = candidateProjectorURL
-                    var placement = resolvePlacement(projector: activeProjectorURL)
+                    var activeDraftURL = candidateDraftURL
+                    var placement = resolvePlacement(projector: activeProjectorURL, draft: activeDraftURL)
                     try Task.checkCancellation()
+
+                    // Optional DFlash2 drafters degrade gracefully when live
+                    // headroom only fits the target model.
+                    if activeDraftURL != nil,
+                       (!placement.policy.admits(availableBytes: available) || available < placement.minimumNeeded) {
+                        let withoutDraft = resolvePlacement(projector: activeProjectorURL, draft: nil)
+                        if withoutDraft.policy.admits(availableBytes: available) && available >= withoutDraft.minimumNeeded {
+                            Diagnostics.shared.notice(
+                                "GGUF assistant skipping DFlash2 drafter due to tight headroom · \(loadingModel.id) · required=\(placement.minimumNeeded.formattedBytes) · available=\(available.formattedBytes)",
+                                category: "assistant"
+                            )
+                            activeDraftURL = nil
+                            placement = withoutDraft
+                        }
+                    }
 
                     // Non-audio vision GGUFs degrade gracefully to text-only if
                     // LLM + projector together exceed live headroom, matching
@@ -1076,7 +1133,7 @@ final class CodingAssistantService: ObservableObject {
                     if !audioModel,
                        activeProjectorURL != nil,
                        (!placement.policy.admits(availableBytes: available) || available < placement.minimumNeeded) {
-                        let textOnly = resolvePlacement(projector: nil)
+                        let textOnly = resolvePlacement(projector: nil, draft: activeDraftURL)
                         if textOnly.policy.admits(availableBytes: available) && available >= textOnly.minimumNeeded {
                             Diagnostics.shared.notice(
                                 "GGUF assistant using text-only runtime · \(loadingModel.id) · vision projector required=\(placement.minimumNeeded.formattedBytes) · available=\(available.formattedBytes)",
@@ -1136,7 +1193,7 @@ final class CodingAssistantService: ObservableObject {
                             ? spareMetalBeforeCache - moeCacheBytes : nil)
                     let threads = GGUFLoadPolicy.threadCounts()
                     Diagnostics.shared.breadcrumb(
-                        "GGUF assistant load · \(modelURL.lastPathComponent) · mmproj=\(activeProjectorURL?.lastPathComponent ?? "none") · bytes=\(weightLayout.totalFileBytes) · lazy=\(weightLayout.lazyTensorBytes) · moe=\(weightLayout.moeExpertBytes) · dense=\(weightLayout.denseNonExpertBytes) · embdCPU=\(weightLayout.cpuInputEmbeddingBytes) · available=\(available) · gpuLayers=\(gpuLayers) · storageBacked=\(loadPolicy.storageBacked) · moeStream=\(loadPolicy.streamMoEExpertsFromStorage) · moeCache=\(moeCacheBytes) · cacheOverride=\(cacheOverrideGiB)GiB · kvBudget=\(kvBudget) · threads=\(threads.decode)/\(threads.batch)",
+                        "GGUF assistant load · \(modelURL.lastPathComponent) · mmproj=\(activeProjectorURL?.lastPathComponent ?? "none") · draft=\(activeDraftURL?.lastPathComponent ?? "none") · bytes=\(weightLayout.totalFileBytes) · lazy=\(weightLayout.lazyTensorBytes) · moe=\(weightLayout.moeExpertBytes) · dense=\(weightLayout.denseNonExpertBytes) · embdCPU=\(weightLayout.cpuInputEmbeddingBytes) · available=\(available) · gpuLayers=\(gpuLayers) · storageBacked=\(loadPolicy.storageBacked) · moeStream=\(loadPolicy.streamMoEExpertsFromStorage) · moeCache=\(moeCacheBytes) · cacheOverride=\(cacheOverrideGiB)GiB · kvBudget=\(kvBudget) · threads=\(threads.decode)/\(threads.batch)",
                         category: "assistant")
                     let weakSelf = self
                     let progressCallback: @Sendable (Double) -> Void = { fraction in
@@ -1153,6 +1210,7 @@ final class CodingAssistantService: ObservableObject {
                         return try LlamaCppVLM(
                             llmPath: modelURL.path,
                             mmprojPath: activeProjectorURL?.path,
+                            draftModelPath: activeDraftURL?.path,
                             nThreads: threads.decode,
                             nThreadsBatch: threads.batch,
                             contextSize: context,
@@ -1179,10 +1237,14 @@ final class CodingAssistantService: ObservableObject {
                             "GGUF vision projector failed (\(err.localizedDescription)) — retrying text-only",
                             category: "assistant"
                         )
-                        let textLayout = LlamaCppVLM.inspectWeightLayout(llmPath: modelURL.path)
+                        let textLayout = LlamaCppVLM.inspectWeightLayout(
+                            llmPath: modelURL.path,
+                            extraFiles: [activeDraftURL].compactMap { $0 }
+                        )
                         return try LlamaCppVLM(
                             llmPath: modelURL.path,
                             mmprojPath: nil,
+                            draftModelPath: activeDraftURL?.path,
                             nThreads: threads.decode,
                             nThreadsBatch: threads.batch,
                             contextSize: UInt32(profile.contextTokens),
@@ -1212,7 +1274,7 @@ final class CodingAssistantService: ObservableObject {
                 }
                 ggufModel = loadedGGUF
                 Diagnostics.shared.breadcrumb(
-                    "GGUF assistant loaded · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel) · usesGPU=\(ggufModel?.usesGPU ?? false) · context=\(ggufModel?.contextSize ?? 0) · mtp=\(ggufModel?.usesMTP ?? false) · q4kv=\(ggufModel?.usesQ4KV ?? false)",
+                    "GGUF assistant loaded · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel) · usesGPU=\(ggufModel?.usesGPU ?? false) · context=\(ggufModel?.contextSize ?? 0) · mtp=\(ggufModel?.usesMTP ?? false) · dflash2=\(ggufModel?.usesDFlash2 ?? false) · q4kv=\(ggufModel?.usesQ4KV ?? false)",
                     category: "assistant"
                 )
                 state = .ready
@@ -1230,7 +1292,10 @@ final class CodingAssistantService: ObservableObject {
                 refreshVisionChatCapability()
                 let elapsedMs = Date().timeIntervalSince(loadStart) * 1_000
                 ModelUsageTracker.shared.recordLoadTime(modelID: activeModel.id, ms: elapsedMs)
-                if !audioModel && !loadedGGUF.supportsVision && ggufProfile == .standard {
+                if GGUFLoadPolicy.shouldPrewarmGGUFSystemPrompt(
+                    isAudioModel: audioModel,
+                    profile: ggufProfile
+                ) {
                     scheduleGGUFSystemPromptPrewarm(
                         for: loadedGGUF,
                         template: activeModel.chatTemplate
@@ -3282,7 +3347,10 @@ final class CodingAssistantService: ObservableObject {
     /// (build 214). Warm the new variant while the user is still typing.
     func rewarmGGUFSystemPrompt() {
         guard state == .ready, let model = ggufModel, activeModel.runtime == .llamaCpp,
-              !activeModel.supportsNativeAudio, !model.supportsVision, ggufProfile == .standard
+              GGUFLoadPolicy.shouldPrewarmGGUFSystemPrompt(
+                  isAudioModel: activeModel.supportsNativeAudio,
+                  profile: ggufProfile
+              )
         else { return }
         scheduleGGUFSystemPromptPrewarm(for: model, template: activeModel.chatTemplate)
     }
@@ -3297,6 +3365,7 @@ final class CodingAssistantService: ObservableObject {
         guard UIApplication.shared.applicationState == .active else { return skipped("app not active") }
         #endif
         guard LensInferenceLoop.shared.activeRepoID == nil else { return skipped("Lens model resident") }
+        guard LlamaCppVLMService.shared.activeRepoID == nil else { return skipped("GGUF Lens model resident") }
         guard DeviceSafetyMonitor.shared.stopReason == nil else { return skipped("device safety stop") }
         let thermal = ProcessInfo.processInfo.thermalState
         guard thermal == .nominal || thermal == .fair else { return skipped("thermal \(thermal.rawValue)") }
@@ -3333,6 +3402,62 @@ final class CodingAssistantService: ObservableObject {
             )
             model.prewarmPrefix(prefix)
         }
+    }
+
+    /// Raw kernel headroom below which opening a camera sheet (e.g. QR pairing)
+    /// should proactively unload an idle model rather than risking Jetsam.
+    static let cameraMinimumHeadroomBytes: Int64 = 600_000_000
+
+    nonisolated static func shouldUnloadModelForCamera(
+        processAvailableBytes: Int64,
+        isGenerating: Bool
+    ) -> Bool {
+        !isGenerating && processAvailableBytes > 0 && processAvailableBytes < cameraMinimumHeadroomBytes
+    }
+
+    /// Cooperatively pauses background GGUF prewarm and trims discardable
+    /// caches before opening a camera sheet (such as MCP or Mac Bridge QR
+    /// pairing). Proactively unloads an idle model only when raw kernel
+    /// headroom is critically tight on a physical iPhone.
+    func pauseBackgroundWorkForCamera(reason: String) async {
+        let inflightPrewarm = ggufPrewarmTask
+        ggufPrewarmTask = nil
+        inflightPrewarm?.cancel()
+        ggufModel?.cancelPrewarm()
+        ggufModel?.clearCheckpoints()
+        Task { await MLXGenerationGate.shared.clearCacheWhenIdle() }
+
+        if let inflightPrewarm {
+            Diagnostics.shared.breadcrumb(
+                "GGUF prewarm paused for camera · reason=\(reason)",
+                category: "assistant"
+            )
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    await inflightPrewarm.value
+                }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(4))
+                }
+                _ = await group.next()
+                group.cancelAll()
+            }
+        }
+
+        #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst)
+        let kernelHeadroom = MemoryAdvisor.processAvailableMemory
+        if (ggufModel != nil || container != nil),
+           Self.shouldUnloadModelForCamera(
+               processAvailableBytes: kernelHeadroom,
+               isGenerating: generateTask != nil
+           ) {
+            Diagnostics.shared.breadcrumb(
+                "assistant unload for camera · reason=\(reason) · headroom=\(kernelHeadroom)",
+                category: "assistant"
+            )
+            await unloadAndWaitForCleanup()
+        }
+        #endif
     }
 
     // MARK: - Stop

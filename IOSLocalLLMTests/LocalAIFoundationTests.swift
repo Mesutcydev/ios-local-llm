@@ -146,6 +146,56 @@ final class LocalAIFoundationTests: XCTestCase {
         XCTAssertTrue(LocalModelFileValidator.hasValidGGUFTextModel(in: dir))
     }
 
+    func testGGUFValidatorResolvesDFlash2DrafterSeparatelyFromStandaloneLLM() throws {
+        func makeGGUFHeader(architecture: String) -> Data {
+            var data = Data([0x47, 0x47, 0x55, 0x46]) // "GGUF"
+            func appendU32(_ v: UInt32) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+            }
+            func appendU64(_ v: UInt64) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+            }
+            func appendString(_ s: String) {
+                let utf8 = Data(s.utf8)
+                appendU64(UInt64(utf8.count))
+                data.append(utf8)
+            }
+            appendU32(3)
+            appendU64(0)
+            appendU64(1)
+            appendString("general.architecture")
+            appendU32(8)
+            appendString(architecture)
+            return data
+        }
+
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let draftDir = dir.appendingPathComponent("DFlash2", isDirectory: true)
+        try FileManager.default.createDirectory(at: draftDir, withIntermediateDirectories: true)
+
+        let llmURL = dir.appendingPathComponent("LFM3-1.7B-QAD-Q4_0.gguf")
+        let draftURL = draftDir.appendingPathComponent("LFM3-1.7B-DFlash2-Q4_0.gguf")
+        try makeGGUFHeader(architecture: "lfm3").write(to: llmURL)
+        try makeGGUFHeader(architecture: "dflash").write(to: draftURL)
+
+        XCTAssertEqual(LocalModelFileValidator.ggufLLM(in: dir)?.lastPathComponent,
+                       "LFM3-1.7B-QAD-Q4_0.gguf")
+        XCTAssertEqual(LocalModelFileValidator.ggufDFlashDrafter(in: dir)?.lastPathComponent,
+                       "LFM3-1.7B-DFlash2-Q4_0.gguf")
+        XCTAssertEqual(
+            LocalModelFileValidator.ggufDFlashDrafter(
+                in: dir,
+                allowedFiles: ["DFlash2/LFM3-1.7B-DFlash2-Q4_0.gguf"]
+            )?.lastPathComponent,
+            "LFM3-1.7B-DFlash2-Q4_0.gguf"
+        )
+        XCTAssertNil(LocalModelFileValidator.ggufDFlashDrafter(in: dir, allowedFiles: ["../escape.gguf"]))
+        XCTAssertNil(LocalModelFileValidator.ggufDFlashDrafter(in: dir, allowedFiles: ["LFM3-1.7B-QAD-Q4_0.gguf"]))
+    }
+
     func testSplitGGUFRequiresAllShardsAndSkipsQwen4MTP() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

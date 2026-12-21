@@ -634,10 +634,26 @@ struct ChatTemplate: Codable, Hashable {
             switch msg.role {
             case .system:
                 if !systemPrefix.isEmpty {
-                    let content = isLFM3 ? ToolPromptBuilder.replacingToolAddendum(
-                        in: msg.contentForModel,
-                        with: LFM3ToolCodec.instructions(tools: ToolRegistry.shared.lfm3Tools(includeMCP: true, inputBudgetTokens: inputBudgetTokens))
-                    ) : msg.contentForModel
+                    let latestUserQuery = lastUserIndex.map { messages[$0].contentForModel }
+                    let content: String
+                    if isLFM3 {
+                        let tools = ToolRegistry.shared.lfm3Tools(
+                            includeMCP: true,
+                            inputBudgetTokens: inputBudgetTokens,
+                            query: latestUserQuery
+                        )
+                        let mcpSummary = ToolRegistry.shared.lfm3MCPSummary(
+                            includeMCP: true,
+                            inputBudgetTokens: inputBudgetTokens,
+                            includedDefinitions: tools
+                        )
+                        content = ToolPromptBuilder.replacingToolAddendum(
+                            in: msg.contentForModel,
+                            with: LFM3ToolCodec.instructions(tools: tools, mcpSummary: mcpSummary)
+                        )
+                    } else {
+                        content = msg.contentForModel
+                    }
                     parts.append("\(systemPrefix)\(content)\(systemSuffix)")
                 } else {
                     // Gemma (and other templates without a system role) fold
@@ -729,10 +745,24 @@ struct ChatTemplate: Codable, Hashable {
         var emittedSystem = false
         for msg in messages {
             guard msg.role == .system else { break }
-            let content = isLFM3 ? ToolPromptBuilder.replacingToolAddendum(
-                in: msg.contentForModel,
-                with: LFM3ToolCodec.instructions(tools: ToolRegistry.shared.lfm3Tools(includeMCP: true, inputBudgetTokens: inputBudgetTokens))
-            ) : msg.contentForModel
+            let content: String
+            if isLFM3 {
+                let tools = ToolRegistry.shared.lfm3Tools(
+                    includeMCP: true,
+                    inputBudgetTokens: inputBudgetTokens
+                )
+                let mcpSummary = ToolRegistry.shared.lfm3MCPSummary(
+                    includeMCP: true,
+                    inputBudgetTokens: inputBudgetTokens,
+                    includedDefinitions: tools
+                )
+                content = ToolPromptBuilder.replacingToolAddendum(
+                    in: msg.contentForModel,
+                    with: LFM3ToolCodec.instructions(tools: tools, mcpSummary: mcpSummary)
+                )
+            } else {
+                content = msg.contentForModel
+            }
             parts.append("\(systemPrefix)\(content)\(systemSuffix)")
             emittedSystem = true
         }
@@ -869,7 +899,7 @@ enum LFM3ToolCodec {
         return .init(name: name, description: description, parametersJSON: String(decoding: data, as: UTF8.self))
     }
 
-    static func instructions(tools: [LocalAPIToolDefinition]) -> String {
+    static func instructions(tools: [LocalAPIToolDefinition], mcpSummary: String? = nil) -> String {
         // The released template renders one unwrapped function per line as
         // `{"name": …, "description": …, "parameters": …}` (key order and
         // separators from its `tool_to_json`). Match that training format.
@@ -885,11 +915,15 @@ enum LFM3ToolCodec {
                 + "\"description\": \(String(decoding: description, as: UTF8.self)), "
                 + "\"parameters\": \(safeParameters)}"
         }.joined(separator: "\n")
+        let mcpNote: String = {
+            guard let mcpSummary, !mcpSummary.isEmpty else { return "" }
+            return "\n\(mcpSummary)"
+        }()
         return """
         You have access to the following functions. Use them only when needed. Use the exact function and parameter names in their schemas. Never invent results; wait for a tool response. Ordinary answers need no tool call. Never claim you searched the web, read a file, looked at an image, or generated an image without its tool response.
         <tools>
         \(lines)
-        </tools>
+        </tools>\(mcpNote)
         Emit function calls in the native tool_call format, then stop. Object and array parameter values must be valid JSON. Do not call unavailable functions.
         """
     }

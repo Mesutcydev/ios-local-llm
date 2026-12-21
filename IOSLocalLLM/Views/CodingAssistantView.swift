@@ -1,3 +1,4 @@
+import MCPCore
 import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
@@ -161,6 +162,7 @@ struct CodingAssistantView: View {
     @State private var showWebSettings = false
     @State private var showMCPSettings = false
     @State private var showMCPResourcePromptPicker = false
+    @State private var mcpPickerInitialTab: MCPResourcePromptPickerView.PickerTab? = nil
     @State private var showQuickHelp = false
     @State private var showTightModelLoadConfirmation = false
     @State private var sharePayload: AssistantSharePayload?
@@ -338,6 +340,15 @@ struct CodingAssistantView: View {
                     if !(verticalSizeClass == .compact && inputFocused),
                        !(needsModelDownload && messages.isEmpty && !inputFocused) {
                         modelStatusBar
+                    }
+
+                    if !(verticalSizeClass == .compact && inputFocused),
+                       !mcpManager.servers.isEmpty {
+                        MCPChatStatusBar {
+                            inputFocused = false
+                            mcpPickerInitialTab = .servers
+                            showMCPResourcePromptPicker = true
+                        }
                     }
 
                     if showConversationSearch {
@@ -878,6 +889,7 @@ struct CodingAssistantView: View {
                 }
             }) {
                 MCPResourcePromptPickerView(
+                    initialTab: mcpPickerInitialTab,
                     onAttachResource: { name, text in
                         let safeName = ToolPromptBuilder.sanitizePromptLabel(name)
                         let escapedBody = text.replacingOccurrences(of: "```", with: "'''")
@@ -2902,7 +2914,7 @@ struct CodingAssistantView: View {
                 onAdd: { showSnippetPicker = true },
                 onPhoto: { showPhotoPicker = true },
                 onFile: { showFilePicker = true },
-                onMCP: { inputFocused = false; showMCPResourcePromptPicker = true },
+                onMCP: { inputFocused = false; mcpPickerInitialTab = nil; showMCPResourcePromptPicker = true },
                 onSampling: { showSamplerControls = true },
                 onSend: sendMessage,
                 onStop: stopGeneration
@@ -3734,6 +3746,73 @@ struct CodingAssistantView: View {
         return (String(token), kind)
     }
 
+    struct MCPSlashMatch: Equatable {
+        let command: String
+        let serverName: String
+        let serverSlug: String
+        let tool: RegisteredMCPTool?
+        let prompt: String
+    }
+
+    /// Parses `/<slug>:<tool> …`, `/<alias> …`, or `/<slug> …` for currently
+    /// connected MCP tools. Returns `nil` for built-in card/Mac slash commands
+    /// and unknown tokens. All invocations still go through the normal MCP
+    /// approval and safety gates.
+    static func mcpSlashCommand(
+        in text: String,
+        tools: [RegisteredMCPTool] = ToolRegistry.shared.activeMCPTools,
+        serverSlugsByID: [UUID: String] = [:]
+    ) -> MCPSlashMatch? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/"), !tools.isEmpty else { return nil }
+        let afterSlash = trimmed.dropFirst()
+        let token = String(afterSlash.prefix(while: { !$0.isWhitespace }))
+        guard !token.isEmpty else { return nil }
+        let lowered = token.lowercased()
+        let rest = String(afterSlash.dropFirst(token.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Never hijack built-in card commands or /mac.
+        let builtIns: Set<String> = [
+            "diagram", "flowchart", "mindmap", "graph", "chart", "bar", "line",
+            "table", "timeline", "checklist", "compare", "steps", "mac"
+        ]
+        if builtIns.contains(lowered) { return nil }
+
+        let active = tools.filter { !$0.rugPulled }
+        func slug(for tool: RegisteredMCPTool) -> String {
+            serverSlugsByID[tool.serverID] ?? MCPNamespace.slugify(tool.serverName, maxLength: 18)
+        }
+
+        // 1. Exact tool match: /<slug>:<originalName> or /<alias>
+        for tool in active {
+            let s = slug(for: tool)
+            let qualified = "\(s):\(tool.originalName)".lowercased()
+            if lowered == qualified || lowered == tool.alias.lowercased() {
+                return MCPSlashMatch(
+                    command: "/\(token)",
+                    serverName: tool.serverName,
+                    serverSlug: s,
+                    tool: tool,
+                    prompt: rest
+                )
+            }
+        }
+
+        // 2. Server match: /<slug>
+        if let first = active.first(where: { slug(for: $0).lowercased() == lowered }) {
+            let s = slug(for: first)
+            return MCPSlashMatch(
+                command: "/\(token)",
+                serverName: first.serverName,
+                serverSlug: s,
+                tool: nil,
+                prompt: rest
+            )
+        }
+
+        return nil
+    }
+
     private func sendMessage() {
         userAbortedToolTurn = false
         let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3801,14 +3880,17 @@ struct CodingAssistantView: View {
             break   // fall through to offline path
         }
 
-        sendOffline(text: text, cardCommand: Self.cardSlashCommand(in: text))
+        let slugMap = Dictionary(uniqueKeysWithValues: mcpManager.servers.map { ($0.id, $0.slug) })
+        let mcpCommand = Self.mcpSlashCommand(in: text, serverSlugsByID: slugMap)
+        sendOffline(text: text, cardCommand: Self.cardSlashCommand(in: text), mcpCommand: mcpCommand)
     }
 
     /// Pure offline send (no web context). `cardCommand` is set when the
     /// user invoked a card slash command — it rides as a hard directive on
     /// the model-visible turn, while the displayed text stays untouched.
     private func sendOffline(text: String, visualContext: String? = nil,
-                             cardCommand: (command: String, kind: String)? = nil) {
+                             cardCommand: (command: String, kind: String)? = nil,
+                             mcpCommand: MCPSlashMatch? = nil) {
         userAbortedToolTurn = false
         let attachments = pendingAttachments
         let attachmentBlock = FileAttachmentService.renderForPrompt(attachments)
@@ -3909,6 +3991,26 @@ struct CodingAssistantView: View {
                 [CARDS DIRECTIVE] /\(cardCommand.command): the user explicitly requested a \(cardCommand.kind) card. Answer ONLY with a fenced code block tagged cards containing that component's JSON.\(exampleLine)At most one short sentence before the block. Never say you cannot draw and never describe the structure in words instead of writing the block.
 
                 """
+            }
+            if let mcpCommand {
+                if let tool = mcpCommand.tool {
+                    let safeParams = ToolPromptBuilder.sanitizeParametersJSON(tool.parametersJSON)
+                    prefix += """
+                    [MCP SLASH COMMAND] \(mcpCommand.command): the user explicitly asked to invoke the MCP tool `\(tool.alias)` (\(tool.originalName) on \(tool.serverName)). Parameters schema: \(safeParams). Emit the tool call now with appropriate arguments; the app will ask the user for approval when required.
+
+                    """
+                } else {
+                    prefix += """
+                    [MCP SLASH COMMAND] \(mcpCommand.command): the user explicitly asked to use the connected MCP server "\(mcpCommand.serverName)" (tools prefixed `mcp_\(mcpCommand.serverSlug)_`). Choose and emit the best matching tool call now; the app will ask the user for approval when required.
+
+                    """
+                }
+            } else if AppSettings.shared.toolsEnabled {
+                prefix += ToolPromptBuilder.turnSchemaHints(
+                    for: ToolRegistry.shared.activeMCPTools,
+                    query: text,
+                    inputBudgetTokens: assistant.currentInputBudget
+                )
             }
             if let kb { prefix += kb.block + "\n\n" }
             if !attachmentBlock.isEmpty { prefix += attachmentBlock + "\n" }

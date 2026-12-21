@@ -10,9 +10,19 @@ enum MCPCredentialStore {
 
     // MARK: - Bearer Token
 
+    /// Strips accidental surrounding whitespace and a redundant leading `Bearer `
+    /// prefix so callers never send `Authorization: Bearer Bearer <token>`.
+    static func normalizedBearerToken(_ raw: String) -> String {
+        var token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if token.lowercased().hasPrefix("bearer ") {
+            token = String(token.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return token
+    }
+
     @discardableResult
     static func setBearerToken(_ token: String, for serverID: UUID) -> Bool {
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = normalizedBearerToken(token)
         guard !trimmed.isEmpty else {
             delete(account: bearerAccount(serverID))
             return true
@@ -21,7 +31,11 @@ enum MCPCredentialStore {
     }
 
     static func bearerToken(for serverID: UUID) -> String? {
-        data(for: bearerAccount(serverID)).flatMap { String(data: $0, encoding: .utf8) }
+        guard let raw = data(for: bearerAccount(serverID)).flatMap({ String(data: $0, encoding: .utf8) }) else {
+            return nil
+        }
+        let normalized = normalizedBearerToken(raw)
+        return normalized.isEmpty ? nil : normalized
     }
 
     static func hasBearerToken(for serverID: UUID) -> Bool {
@@ -177,14 +191,26 @@ enum MCPCredentialStore {
             kSecAttrAccount as String: account
         ]
         let update: [String: Any] = [kSecValueData as String: data]
-        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-        if status == errSecItemNotFound {
-            var add = query
-            add[kSecValueData as String] = data
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        let updateStatus = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
         }
-        return status == errSecSuccess
+        if updateStatus != errSecItemNotFound {
+            // Remove any stale/mismatched entry before re-adding cleanly.
+            SecItemDelete(query as CFDictionary)
+        }
+        var add = query
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let addStatus = SecItemAdd(add as CFDictionary, nil)
+        if addStatus != errSecSuccess {
+            Diagnostics.shared.breadcrumb(
+                "MCP keychain save failed · updateStatus=\(updateStatus) · addStatus=\(addStatus)",
+                category: "mcp"
+            )
+            return false
+        }
+        return true
     }
 
     private static func data(for account: String) -> Data? {

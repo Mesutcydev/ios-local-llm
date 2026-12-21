@@ -6,10 +6,12 @@
 "%.0f%% win · %d games" = "%.0f%% gewinnen · %d Spiele";
 "%.1f%%" = "%.1f%%";
 "%@ Code" = "%1$@ Code";
+"%@ added" = "%@ hinzugefügt";
 "%@ app icon" = "%1$@ App-Symbol";
 "%@ from cancelled or failed downloads" = "%1$@ durch abgebrochene oder fehlgeschlagene Downloads";
 "%@ mode" = "%1$@-Modus";
 "%@ runs entirely on-device via %@. No servers. No keys. No telemetry." = "%1$@ läuft vollständig auf dem Gerät über %2$@. Keine Server. Keine Schlüssel. Keine Telemetrie.";
+"%lld MCP" = "%lld MCP";
 "%lld chunks" = "%1$lld Stücke";
 "%lld chunks · %@" = "%1$lld Stücke · %2$@";
 "%lld installed · %@" = "%1$lld installiert · %2$@";
@@ -87,6 +89,7 @@
 "APPLE PRIVATE CLOUD" = "APPLE PRIVATE CLOUD";
 "ASSISTANT" = "ASSISTENT";
 "About" = "Um";
+"Accepts vzrmcp://pair, mcp://pair, vzrmcp://connect, QR JSON, or a direct HTTP(S) URL. Selecting a hub only pre-fills this form." = "Akzeptiert vzrmcp://pair, mcp://pair, vzrmcp://connect, QR-JSON oder eine direkte HTTP(S)-URL. Das Auswählen eines Hubs füllt nur dieses Formular aus.";
 "Access Token" = "Zugriffstoken";
 "Access required" = "Zugang erforderlich";
 "Acknowledge" = "Bestätigen";
@@ -100,9 +103,12 @@
 "Add MCP Server" = "MCP-Server hinzufügen";
 "Add MCP server" = "MCP-Server hinzufügen";
 "Add a prompt or attachment" = "Fügen Sie eine Eingabeaufforderung oder einen Anhang hinzu";
+"Add an HTTPS or local-network MCP endpoint to inspect its tools, resources, and prompts." = "Füge einen HTTPS- oder lokalen MCP-Endpunkt hinzu, um Werkzeuge, Ressourcen und Prompts zu prüfen.";
 "Add an MLX folder with `config.json` and weights, then surface it in Installed immediately." = "Fügen Sie einen MLX-Ordner mit „config.json“ und Gewichtungen hinzu und zeigen Sie ihn dann sofort unter „Installiert“ an.";
 "Add files" = "Dateien hinzufügen";
 "Add files or paste text to chat with your own content." = "Fügen Sie Dateien hinzu oder fügen Sie Text ein, um mit Ihren eigenen Inhalten zu chatten.";
+"Add root" = "Root hinzufügen";
+"Add vzrmcp server?" = "vzrmcp-Server hinzufügen?";
 "Added to Knowledge Base" = "Zur Wissensdatenbank hinzugefügt";
 "Advanced" = "Fortschrittlich";
 "Advanced & Diagnostics" = "Erweitert und Diagnose";
@@ -170,6 +176,7 @@
 "Apple's on-device model requires iOS 26 or later." = "Das On-Device-Modell von Apple erfordert iOS 26 oder höher.";
 "Apple's system model is still downloading — try again shortly." = "Das Systemmodell von Apple wird noch heruntergeladen. Versuchen Sie es in Kürze noch einmal.";
 "Apply" = "Anwenden";
+"Approval" = "Freigabe";
 "Approval policy: {{0}}" = "Genehmigungsrichtlinie: {{0}}";
 "Approved on Mac → focused %@" = "Genehmigt auf Mac → fokussiert auf %1$@";
 "Approved on Mac → focused {{0}}" = "Genehmigt auf Mac → fokussiert auf {{0}}";
@@ -204,6 +211,7 @@
 "Assistant, %@" = "Assistent, %1$@";
 "Assistant, API keys, models" = "Assistent, API-Schlüssel, Modelle";
 "Assistant, {{0}}" = "Assistent, {{0}}";
+"Attach" = "Anhängen";
 "Attach Resource" = "Ressource anhängen";
 "Attach photos or documents directly in the composer, or index local folders in Knowledge Base for grounded answers." = "Fügen Sie Fotos oder Dokumente direkt im Eingabefeld hinzu oder indizieren Sie lokale Ordner in der Wissensdatenbank für fundierte Antworten.";
 "Attach photos, files, or docs" = "Fotos, Dateien oder Dokumente anhängen";
@@ -368,8 +376,10 @@
 "Clears Elo ratings and win/loss records for {{0}} models on this device." = "Löscht Elo-Wertungen und Sieg-/Verlustaufzeichnungen für {{0}} Modelle auf diesem Gerät.";
 "Client ID (optional with dynamic registration)" = "Client-ID (optional bei dynamischer Registrierung)";
 "Client format" = "Client-Format";
+"Clipboard is empty." = "Die Zwischenablage ist leer.";
 "Close" = "Schließen";
 "Close Lens" = "Linse schließen";
+"Close QR scanner" = "QR-Scanner schließen";
 "Closing connections and stopping API work." = "Verbindungen schließen und API-Arbeit stoppen.";
 "Cloud models cannot be served by the local API." = "Cloud-Modelle können nicht von der lokalen API bereitgestellt werden.";
 "Cloud sync, parental controls, reset and legal notices" = "Cloud-Synchronisierung, Kindersicherung, Zurücksetzen und rechtliche Hinweise";
@@ -401,6 +411,7 @@
 "Confirm parental PIN" = "Bestätigen Sie die Kindersicherungs-PIN";
 "Connect" = "Verbinden";
 "Connect a server in MCP Settings to attach resources or insert server prompts." = "Verbinde einen Server in den MCP-Einstellungen, um Ressourcen anzuhängen oder Prompts einzufügen.";
+"Connect an MCP server or scan a vzrmcp QR code" = "MCP-Server verbinden oder vzrmcp-QR-Code scannen";
 "Connect both devices to the same network. Replace IPHONE_IP with this device’s address." = "Verbinden Sie beide Geräte mit demselben Netzwerk. Ersetzen Sie IPHONE_IP durch die Adresse dieses Geräts.";
 "Connect desktop editors, scripts, or agent frameworks to your device over your local Wi-Fi." = "Verbinden Sie Desktop-Editoren, Skripte oder Agent-Frameworks über Ihr lokales Wi-Fi mit Ihrem Gerät.";
 "Connect external Streamable HTTP or legacy SSE servers to extend your assistant with tools, resources, and prompts." = "Verbinde externe Streamable-HTTP- oder ältere SSE-Server, um den Assistenten um Werkzeuge, Ressourcen und Prompts zu erweitern.";
@@ -409,7 +420,12 @@
 "Connect your tools to a model running on this device." = "Verbinden Sie Ihre Werkzeuge mit einem Modell, das auf diesem Gerät läuft.";
 "Connected" = "Verbunden";
 "Connected to {{0}} ({{1}} · {{2}}): {{3}} tools, {{4}} resources, {{5}} prompts." = "Verbunden mit {{0}} ({{1}} · {{2}}): {{3}} Tools, {{4}} Ressourcen, {{5}} Prompts.";
+"Connected · {{0}} tools" = "Verbunden · {{0}} Werkzeuge";
+"Connected · {{0}} tools · {{1}} resources · {{2}} prompts" = "Verbunden · {{0}} Werkzeuge · {{1}} Ressourcen · {{2}} Prompts";
+"Connected · {{0}} · {{1}}" = "Verbunden · {{0}} · {{1}}";
 "Connected · {{0}} · {{1}} · {{2}}" = "Verbunden · {{0}} · {{1}} · {{2}}";
+"Connecting MCP…" = "MCP wird verbunden…";
+"Connecting in MCP Servers." = "Verbindung wird unter MCP-Server hergestellt.";
 "Connecting…" = "Verbinde…";
 "Connection error" = "Verbindungsfehler";
 "Connection, tool, resource, prompt, and security events appear here. Secrets and payloads are never logged." = "Verbindungs-, Werkzeug-, Ressourcen-, Prompt- und Sicherheitsereignisse erscheinen hier. Geheimnisse und Inhalte werden nie protokolliert.";
@@ -538,6 +554,7 @@
 "Describes what the camera sees — useful for diagrams, whiteboards, UI screenshots, or any non-code scene." = "Beschreibt, was die Kamera sieht – nützlich für Diagramme, Whiteboards, UI-Screenshots oder andere Nicht-Code-Szenen.";
 "Description-guided expressive speech." = "Beschreibungsgesteuerte ausdrucksstarke Rede.";
 "Desktop Coupling" = "Desktop-Kopplung";
+"Destructive" = "Destruktiv";
 "Destructive hint: this tool may modify or delete external data." = "Destruktiver Hinweis: Dieses Tool kann externe Daten ändern oder löschen.";
 "Detailed" = "Detailliert";
 "Details" = "Details";
@@ -625,6 +642,7 @@
 "Edit" = "Bearbeiten";
 "Edit & resend" = "Bearbeiten & erneut senden";
 "Edit MCP Server" = "MCP-Server bearbeiten";
+"Edit Server" = "Server bearbeiten";
 "Edit your Lens question" = "Bearbeiten Sie Ihre Lens-Frage";
 "Effective settings" = "Effektive Einstellungen";
 "Efficient on-device speech recognition." = "Effiziente Spracherkennung auf dem Gerät.";
@@ -652,9 +670,11 @@
 "English Whisper Small." = "Englisches Flüstern Klein.";
 "English Whisper Tiny." = "Englisches Flüstern Tiny.";
 "Enhanced" = "Erweitert";
+"Enter a Bearer token or scan a pairing QR code before saving." = "Gib vor dem Speichern ein Bearer-Token ein oder scanne einen Kopplungs-QR-Code.";
 "Enter a prompt first" = "Geben Sie zunächst eine Eingabeaufforderung ein";
 "Enter a question about the camera view" = "Geben Sie eine Frage zur Kameraansicht ein";
 "Enter a server name." = "Geben Sie einen Servernamen ein.";
+"Enter a valid JSON arguments object." = "Gib ein gültiges JSON-Argumentobjekt ein.";
 "Enter a valid server URL." = "Geben Sie eine gültige Server-URL ein.";
 "Enter both a header name and value." = "Geben Sie sowohl einen Header-Namen als auch einen Wert ein.";
 "Enter input text first" = "Geben Sie zuerst den Eingabetext ein";
@@ -762,6 +782,8 @@
 "Format" = "Format";
 "Format: author/repo-name" = "Format: Autor/Repo-Name";
 "Format: sha256: followed by 64 lowercase hex characters of the server's leaf DER certificate." = "Format: sha256: gefolgt von 64 kleingeschriebenen Hex-Zeichen des Leaf-DER-Zertifikats des Servers.";
+"Found {{0}} tools ({{1}}). Bearer token required — scan the pairing QR code or paste the token before saving." = "{{0}} Werkzeuge gefunden ({{1}}). Bearer-Token erforderlich — scanne den Kopplungs-QR-Code oder füge das Token vor dem Speichern ein.";
+"Found {{0}} tools ({{1}}). No token required." = "{{0}} Werkzeuge gefunden ({{1}}). Kein Token erforderlich.";
 "Four short points. Tap one to read it in full." = "Vier kurze Punkte. Tippen Sie auf einen, um ihn vollständig zu lesen.";
 "Frame avg/max: %.1f / %.1f ms · drops: %d" = "Frame-Durchschnitt/Max: %.1f / %.1f ms · Drops: %d";
 "Frame captured" = "Bild aufgenommen";
@@ -895,6 +917,7 @@
 "Info" = "Info";
 "Input request" = "Eingabeanfrage";
 "Input schema" = "Eingabeschema";
+"Insert" = "Einfügen";
 "Insert Prompt" = "Prompt einfügen";
 "Inserts this prompt so you can edit it" = "Fügt diese Eingabeaufforderung ein, damit Sie sie bearbeiten können";
 "Install LocalCoderBridge on your Mac to share Xcode context, run builds, and use Argent to drive the iOS simulator from this device." = "Installieren Sie LocalCoderBridge auf Ihrem Mac, um Xcode-Kontext zu teilen, Builds auszuführen und Argent zu verwenden, um den iOS-Simulator von diesem Gerät aus zu steuern.";
@@ -1005,7 +1028,9 @@
 "Load your model to start" = "Laden Sie Ihr Modell, um zu beginnen";
 "Loaded" = "Geladen";
 "Loaded model does not support vision (mmproj mismatch?)" = "Das geladene Modell unterstützt Vision nicht (mmproj-Konflikt?)";
+"Loaded pairing payload with Bearer token for {{0}}. Tap Save." = "Kopplungsdaten mit Bearer-Token für {{0}} geladen. Tippe auf Speichern.";
 "Loaded {{0}} instead" = "Stattdessen wurde {{0}} geladen";
+"Loaded {{0}} without a token. Enter a Bearer token if your hub requires authentication." = "{{0}} ohne Token geladen. Gib ein Bearer-Token ein, falls dein Hub eine Authentifizierung erfordert.";
 "Loading" = "Lädt";
 "Loading FastVLM…" = "Lade FastVLM…";
 "Loading VLM..." = "VLM wird geladen...";
@@ -1048,6 +1073,8 @@
 "MCP Server" = "MCP-Server";
 "MCP Servers" = "MCP-Server";
 "MCP Servers ({{0}})" = "MCP-Server ({{0}})";
+"MCP off · {{0}} configured" = "MCP aus · {{0}} konfiguriert";
+"MCP ready · {{0}} disconnected" = "MCP bereit · {{0}} getrennt";
 "MCP resource or prompt" = "MCP-Ressource oder -Prompt";
 "MCP servers" = "MCP-Server";
 "MCP servers are external endpoints you configure explicitly. Tool calls and resource reads send data to that server and require your approval by default. Server sessions close when the app moves to the background." = "MCP-Server sind externe Endpunkte, die du ausdrücklich konfigurierst. Werkzeugaufrufe und Ressourcenzugriffe senden Daten dorthin und erfordern standardmäßig deine Zustimmung. Sitzungen enden im Hintergrund.";
@@ -1080,6 +1107,7 @@
 "Macro stopped" = "Makro gestoppt";
 "Magenta" = "Magenta";
 "Manage" = "Verwalten";
+"Manage MCP Servers" = "MCP-Server verwalten";
 "Manage on-device AI models" = "Geräteinterne KI-Modelle verwalten";
 "Max tokens" = "Max Tokens";
 "Max tokens: {{0}} · Local model only" = "Max. Tokens: {{0}} · Nur lokales Modell";
@@ -1209,6 +1237,7 @@
 "No model loaded" = "Kein Modell geladen";
 "No models downloaded yet" = "Noch keine Modelle heruntergeladen";
 "No models installed yet" = "Noch keine Modelle installiert";
+"No nearby MCP hubs found." = "Keine MCP-Hubs in der Nähe gefunden.";
 "No network activity" = "Keine Netzwerkaktivität";
 "No paired Mac with agent support. Pair (or re-pair) from the Mac tab first." = "Kein gekoppelter Mac mit Agentenunterstützung. Koppeln (oder erneut koppeln) Sie zuerst über die Registerkarte „Mac“.";
 "No paired Mac. Open the Mac tab to pair." = "Kein gekoppelter Mac. Öffnen Sie zum Koppeln die Registerkarte „Mac“.";
@@ -1221,6 +1250,7 @@
 "No results in this category. Choose All to see more models." = "Keine Ergebnisse in dieser Kategorie. Wählen Sie „Alle“, um weitere Modelle anzuzeigen.";
 "No review available." = "Keine Rezension verfügbar.";
 "No review available. Ask a question below to analyse this capture further." = "Keine Rezension verfügbar. Stellen Sie unten eine Frage, um diese Aufnahme weiter zu analysieren.";
+"No roots configured." = "Keine Roots konfiguriert.";
 "No successful sync in this session" = "Keine erfolgreiche Synchronisierung in dieser Sitzung";
 "No tools advertised by this server." = "Dieser Server stellt keine Tools bereit.";
 "No voice selected." = "Keine Stimme ausgewählt.";
@@ -1363,9 +1393,11 @@
 "Paradee (neural)" = "Paradee (neuronal)";
 "Paradee — Tiny Neural" = "Paradee — Tiny Neural";
 "Parental PIN" = "Kindersicherungs-PIN";
+"Parse" = "Auswerten";
 "Partial downloads" = "Teilweise Downloads";
 "Past conversations" = "Frühere Konversationen";
 "Paste" = "Paste";
+"Paste QR" = "QR einfügen";
 "Paste a personal access token to download gated models like Gemma source weights, Llama 3, and Ministral. Generate one at huggingface.co/settings/tokens (read access is enough)." = "Fügen Sie ein persönliches Zugriffstoken ein, um geschlossene Modelle wie Gemma-Quellgewichte, Llama 3 und Ministral herunterzuladen. Generieren Sie eines unter Huggingface.co/settings/tokens (Lesezugriff ist ausreichend).";
 "Paste bearer token" = "Bearer-Token einfügen";
 "Paste text" = "Text einfügen";
@@ -1389,6 +1421,7 @@
 "Pick models again" = "Modelle erneut auswählen";
 "Pick two different models to compare." = "Wählen Sie zwei verschiedene Modelle zum Vergleichen.";
 "Pick your client format" = "Wählen Sie Ihr Client-Format";
+"Ping" = "Ping";
 "Plain HTTP is unencrypted on your local network. Anyone on it can read your API key, prompts, and replies. The server stops when the app backgrounds." = "Unverschlüsseltes HTTP überträgt Daten in Ihrem lokalen Netzwerk im Klartext. Jeder im Netzwerk kann Ihren API-Schlüssel, Prompts und Antworten lesen. Der Server stoppt, wenn die App im Hintergrund läuft.";
 "Plain LAN HTTP: {{0}}" = "Unverschlüsseltes LAN-HTTP: {{0}}";
 "Plan a feature" = "Planen Sie eine Funktion";
@@ -1397,12 +1430,15 @@
 "Playing" = "Spielen";
 "Please select a visual model first." = "Bitte wählen Sie zunächst ein visuelles Modell aus.";
 "Point at something and tap the shutter." = "Zeigen Sie auf etwas und tippen Sie auf den Auslöser.";
+"Point at the QR code in vzrmcp → Connect" = "Auf den QR-Code in vzrmcp → Verbinden richten";
 "Point at the QR code on your Mac" = "Zeigen Sie auf den QR-Code auf Ihrem Mac";
 "Point the camera at a terminal or code editor." = "Richten Sie die Kamera auf ein Terminal oder einen Code-Editor.";
 "Point the camera at code, screens, whiteboards, or everyday objects using built-in OCR or a local vision model." = "Richten Sie die Kamera auf Code, Bildschirme, Whiteboards oder Alltagsgegenstände und nutzen Sie dabei integrierte OCR oder ein lokales Vision-Modell.";
+"Pong · {{0}} ms" = "Pong · {{0}} ms";
 "Port" = "Hafen";
 "Ports 1024–65535. Applying a change restarts an enabled server." = "Ports 1024–65535. Durch das Anwenden einer Änderung wird ein aktivierter Server neu gestartet.";
 "Português" = "Portugiesisch";
+"Potential prompt-injection markers were neutralized." = "Mögliche Prompt-Injection-Markierungen wurden neutralisiert.";
 "Pre-fetching FastVLM in the background" = "FastVLM wird im Hintergrund vorgeladen";
 "Precise" = "Präzise";
 "Prefix a message with /mac when paired with a Mac to run approved desktop agent tools." = "Beginnen Sie eine Nachricht mit /mac, wenn ein Mac gekoppelt ist, um genehmigte Desktop-Agent-Werkzeuge auszuführen.";
@@ -1447,7 +1483,9 @@
 "Q4_K_M · 32.9 GB · hybrid MoE · Mac only" = "Q4_K_M · 32,9 GB · Hybrid-MoE · Nur Mac";
 "Q4_K_M · 8.5 GB · SSD MoE · 12 GB RAM" = "Q4_K_M · 8,5 GB · SSD-MoE · 12 GB RAM";
 "Q8_0 · 49 GB · hybrid MoE · Mac only" = "Q8_0 · 49 GB · hybrid MoE · Mac only";
+"QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0" = "QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0";
 "QAD 4-bit · 1.05 GB · LFM Open License v1.0" = "QAD 4-bit · 1.05 GB · LFM Open License v1.0";
+"QR Pairing" = "QR-Kopplung";
 "QUALITY" = "QUALITÄT";
 "QUANT" = "QUANT";
 "QUICK GUIDE" = "KURZANLEITUNG";
@@ -1471,7 +1509,10 @@
 "Read" = "Lesen";
 "Read provider privacy policy" = "Lesen Sie die Datenschutzbestimmungen des Anbieters";
 "Read-aloud needs a vision model to describe the scene." = "Das Vorlesen benötigt ein Visionsmodell, um die Szene zu beschreiben.";
+"Read-only" = "Nur lesen";
+"Reading resource…" = "Ressource wird gelesen…";
 "Reading the frame…" = "Den Rahmen lesen…";
+"Reading…" = "Wird gelesen…";
 "Ready" = "Bereit";
 "Ready for requests" = "Bereit für Anfragen";
 "Ready to use · %@" = "Sofort einsatzbereit · %1$@";
@@ -1529,6 +1570,7 @@
 "Required for gated repos (google/gemma-*, meta-llama/*, mistralai/Ministral-*). Stored in Keychain." = "Erforderlich für Gated Repos (google/gemma-*, meta-llama/*, mistralai/Ministral-*). Im Schlüsselbund gespeichert.";
 "Requires a high-memory iPhone or iPad; Apple silicon Macs are also supported. Exact fit depends on live memory." = "Erfordert ein iPhone oder iPad mit großem Speicher; Auch Apple Silicon Macs werden unterstützt. Die genaue Passform hängt vom Live-Speicher ab.";
 "Requires iOS 27" = "Erfordert iOS 27";
+"Rescan" = "Neu suchen";
 "Reset" = "Zurücksetzen";
 "Reset %@ standings?" = "%1$@ Rangliste zurücksetzen?";
 "Reset %@ to default" = "Setzen Sie %1$@ auf die Standardeinstellung zurück";
@@ -1539,6 +1581,7 @@
 "Reset {{0}} standings?" = "{{0}} Rangliste zurücksetzen?";
 "Reset {{0}} to default" = "Setzen Sie {{0}} auf die Standardeinstellung zurück";
 "Resource read" = "Ressource gelesen";
+"Resource template" = "Ressourcenvorlage";
 "Resources" = "Ressourcen";
 "Response length" = "Antwortlänge";
 "Response style" = "Antwortstil";
@@ -1572,6 +1615,7 @@
 "Route: %@" = "Route: %1$@";
 "Route: {{0}}" = "Route: {{0}}";
 "Routes through argent.run on the Mac (approval required). Covers the ~49 long-tail tools." = "Leitet über argent.run auf dem Mac weiter (Genehmigung erforderlich). Deckt die ca. 49 Long-Tail-Werkzeuge ab.";
+"Run" = "Ausführen";
 "Run a lens capture first." = "Führen Sie zunächst eine Objektiverfassung durch.";
 "Run local model?" = "Lokales Modell ausführen?";
 "Run macro" = "Makro ausführen";
@@ -1580,7 +1624,9 @@
 "Run open language models on your phone." = "Führen Sie offene Sprachmodelle auf Ihrem Telefon aus.";
 "Running on CPU" = "Läuft auf der CPU";
 "Running on {{0}}:{{1}}" = "Läuft auf {{0}}:{{1}}";
+"Running tool…" = "Werkzeug läuft…";
 "Running {{0}}" = "Ausführen von {{0}}";
+"Running…" = "Läuft…";
 "Runs all steps of the selected macro" = "Führt alle Schritte des ausgewählten Makros aus";
 "Runs on" = "Läuft auf";
 "Runs on supported iPhone, iPad, and Apple silicon Mac devices." = "Läuft auf unterstützten iPhone-, iPad- und Apple-Silicon-Mac-Geräten.";
@@ -1613,7 +1659,11 @@
 "Say something — I'm listening." = "Sagen Sie etwas — ich höre zu.";
 "Scan" = "Scannen";
 "Scan Mac QR" = "Mac QR scannen";
+"Scan QR" = "QR scannen";
+"Scan QR / Pair local hub" = "QR scannen / Lokalen Hub koppeln";
+"Scan QR code" = "QR-Code scannen";
 "Scan code with the camera or talk hands-free." = "Scannen Sie Code mit der Kamera oder sprechen Sie freihändig.";
+"Scan vzrmcp QR" = "vzrmcp-QR scannen";
 "Scan your Mac's QR code" = "Scannen Sie den QR-Code Ihres Mac";
 "Scan your Mac's QR code, confirm the fingerprint, and keep a model loaded here for desktop inference." = "Scannen Sie den QR-Code Ihres Mac, bestätigen Sie den Fingerabdruck und halten Sie hier ein Modell geladen, um Desktop-Inferenz zu nutzen.";
 "Scanner failed" = "Der Scanner ist fehlgeschlagen";
@@ -1638,6 +1688,7 @@
 "Search voice models" = "Suchen Sie nach Sprachmodellen";
 "Search voices" = "Stimmen suchen";
 "Searching" = "Suchen";
+"Searching for local MCP hubs…" = "Suche nach lokalen MCP-Hubs…";
 "Section" = "Bereich";
 "See all" = "Alle anzeigen";
 "See the preview and follow launch updates." = "Sehen Sie sich die Vorschau an und verfolgen Sie die Einführungsaktualisierungen.";
@@ -1651,6 +1702,7 @@
 "Select an installed model to serve requests on this device." = "Wählen Sie ein installiertes Modell aus, um Anfragen auf diesem Gerät zu bedienen.";
 "Select the models you want to keep. Required and currently active models start selected; everything else can be removed in one step." = "Wählen Sie die Modelle aus, die Sie behalten möchten. Erforderliche und aktuell aktive Modelle werden ausgewählt; alles andere kann in einem Schritt entfernt werden.";
 "Selected" = "Ausgewählt";
+"Selected {{0}}. Probing capabilities…" = "{{0}} ausgewählt. Fähigkeiten werden geprüft…";
 "Send" = "Schicken";
 "Send commands to a paired Mac" = "Befehle an einen gekoppelten Mac senden";
 "Send message" = "Nachricht senden";
@@ -1666,6 +1718,7 @@
 "Server couldn't start" = "Server konnte nicht starten";
 "Server couldn’t start" = "Der Server konnte nicht gestartet werden";
 "Server enabled" = "Server aktiviert";
+"Server instructions (untrusted)" = "Serveranweisungen (nicht vertrauenswürdig)";
 "Server log" = "Serverprotokoll";
 "Server log level" = "Server-Protokollstufe";
 "Server name" = "Servername";
@@ -1854,6 +1907,7 @@
 "Test" = "Prüfen";
 "Test actions" = "Testaktionen";
 "Test connection" = "Verbindung testen";
+"Test tool" = "Werkzeug testen";
 "Test voice restore toast" = "Testen Sie den Sprachwiederherstellungs-Toast";
 "Testing…" = "Teste…";
 "Text & code" = "Text & Code";
@@ -1926,6 +1980,7 @@
 "This model needs {{0}} and you're on a cellular or hotspot connection, which may use your data plan. You can also wait for Wi-Fi." = "Dieses Modell benötigt {{0}}, und Sie sind über Mobilfunk oder einen Hotspot verbunden, was Ihr Datenvolumen belasten kann. Sie können auch auf WLAN warten.";
 "This one-time attempt gives %@ a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress." = "Durch diesen einmaligen Versuch erhält %1$@ einen kleineren Speicherspielraum. Die App verweigert das Laden weiterhin, wenn das Modell den verfügbaren Speicher überschreitet, das Gerät zu heiß ist oder eine Speicherwiederherstellung im Gange ist.";
 "This one-time attempt gives {{0}} a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress." = "Durch diesen einmaligen Versuch erhält {{0}} einen kleineren Speicherspielraum. Die App verweigert das Laden weiterhin, wenn das Modell den verfügbaren Speicher überschreitet, das Gerät zu heiß ist oder eine Speicherwiederherstellung im Gange ist.";
+"This prompt takes no arguments." = "Dieser Prompt benötigt keine Argumente.";
 "This removes leftover files from downloads that were cancelled or failed partway. Installed and in-progress models are not affected." = "Dadurch werden übrig gebliebene Dateien von Downloads entfernt, die abgebrochen wurden oder teilweise fehlgeschlagen sind. Installierte und in Entwicklung befindliche Modelle sind nicht betroffen.";
 "This removes the server configuration and deletes its stored credentials from the Keychain." = "Dadurch werden die Serverkonfiguration entfernt und die gespeicherten Zugangsdaten aus dem Keychain gelöscht.";
 "This repo is stored locally, but iOS Local LLM can only switch between Apple System Voice, KittenTTS, and Kokoro right now." = "Dieses Repo wird lokal gespeichert, aber iOS Local LLM kann derzeit nur zwischen Apple System Voice, KittenTTS und Kokoro wechseln.";
@@ -1949,6 +2004,7 @@
 "Token saved · {{0}}" = "Token gespeichert · {{0}}";
 "Tokenizer not loaded: {{0}}" = "Tokenizer nicht geladen: {{0}}";
 "Tokenizer produced invalid token id {{0}}" = "Tokenizer hat eine ungültige Token-ID {{0}} erzeugt";
+"Tokens, custom headers, and OAuth sessions stay in device-only Keychain. Sessions close when the app backgrounds." = "Tokens, benutzerdefinierte Header und OAuth-Sitzungen bleiben im geräteeigenen Schlüsselbund. Sitzungen schließen im Hintergrund.";
 "Too many attempts. Try again after five minutes." = "Zu viele Versuche. Versuchen Sie es nach fünf Minuten erneut.";
 "Tool approval" = "Werkzeuggenehmigung";
 "Tool call" = "Tool-Aufruf";
@@ -2000,6 +2056,8 @@
 "Unload model (free RAM)" = "Modell entladen (freier RAM)";
 "Unlock image generation" = "Schalten Sie die Bildgenerierung frei";
 "Unlock image generation with the parental PIN to download models." = "Schalten Sie die Bilderzeugung mit der Kindersicherungs-PIN frei, um Modelle herunterzuladen.";
+"Unrecognised QR code. Scan the QR code shown in vzrmcp → Connect." = "Unbekannter QR-Code. Scanne den QR-Code aus vzrmcp → Verbinden.";
+"Unrecognised pairing link or QR code. Scan the QR code shown in vzrmcp → Connect." = "Unbekannter Kopplungslink oder QR-Code. Scanne den QR-Code in vzrmcp → Verbinden.";
 "Unsubscribe" = "Abbestellen";
 "Unsupported architecture: {{0}}" = "Nicht unterstützte Architektur: {{0}}";
 "Unsupported content type" = "Nicht unterstützter Inhaltstyp";
@@ -2007,6 +2065,7 @@
 "Unsupported voice catalog schema {{0}}." = "Nicht unterstütztes Sprachkatalogschema {{0}}.";
 "Untitled chat" = "Chat ohne Titel";
 "Update" = "Aktualisieren";
+"Update credentials" = "Anmeldedaten aktualisieren";
 "Update your clients with the new key." = "Aktualisieren Sie Ihre Clients mit dem neuen Schlüssel.";
 "Updated" = "Aktualisiert";
 "Usage history cleared" = "Nutzungsverlauf gelöscht";
@@ -2160,6 +2219,7 @@
 "accepted v{{0}} on {{1}}" = "akzeptiert v{{0}} am {{1}}";
 "active" = "aktiv";
 "activity" = "Aktivität";
+"add & pair" = "hinzufügen & koppeln";
 "agree and continue" = "stimme zu und fahre fort";
 "ai can be wrong — always verify" = "ai kann falsch sein – überprüfen Sie es immer";
 "ai output disclaimer" = "Haftungsausschluss für die AI-Ausgabe";
@@ -2191,6 +2251,7 @@
 "argent not installed" = "argent nicht installiert";
 "argent · not responding" = "argent · antwortet nicht";
 "argent · ready" = "Silber · fertig";
+"arguments (json)" = "argumente (json)";
 "arrow.down.circle" = "arrow.down.circle";
 "ask" = "fragen";
 "ask about this image…" = "Fragen Sie nach diesem Bild…";
@@ -2251,6 +2312,7 @@
 "compute" = "berechnen";
 "configured servers" = "Konfigurierte Server";
 "connection" = "Verbindung";
+"content (untrusted)" = "inhalt (nicht vertrauenswürdig)";
 "contestants" = "Teilnehmer";
 "copied" = "Kopiert";
 "copy" = "Kopieren";
@@ -2450,6 +2512,7 @@
 "multi-step prompts · output of step N feeds step N+1" = "Mehrschritt-Eingabeaufforderungen · Die Ausgabe von Schritt N speist Schritt N+1 ein";
 "name" = "Name";
 "native tree" = "einheimischer Baum";
+"nearby on wi-fi" = "im wlan in der nähe";
 "network" = "Netzwerk";
 "neural TTS" = "neuronales TTS";
 "new persona" = "neue Person";
@@ -2495,6 +2558,7 @@
 "output" = "Ausgabe";
 "override (default %@)" = "überschreiben (Standard %1$@)";
 "override (default {{0}})" = "überschreiben (Standard {{0}})";
+"pair via link or qr" = "per link oder qr koppeln";
 "paper" = "Papier";
 "paste" = "Paste";
 "paste API key" = "API-Schlüssel einfügen";
@@ -2550,6 +2614,7 @@
 "reasoning" = "Argumentation";
 "reasoning…" = "Argumentation…";
 "recent" = "jüngste";
+"recent activity" = "letzte aktivität";
 "recommended" = "empfohlen";
 "recorded" = "aufgezeichnet";
 "red" = "Rot";
@@ -2576,6 +2641,7 @@
 "right →" = "richtig →";
 "rightM" = "rechtsM";
 "robots.txt disallows fetching {{0}}." = "robots.txt verbietet das Abrufen von {{0}}.";
+"roots" = "roots";
 "run" = "laufen";
 "run benchmark" = "Benchmark ausführen";
 "run both" = "beide ausführen";
@@ -2721,6 +2787,7 @@
 "upM" = "upM";
 "updated · {{0}}" = "aktualisiert · {{0}}";
 "upside down" = "verkehrt herum";
+"uri" = "uri";
 "url / scheme" = "URL / Schema";
 "usage_history" = "nutzungshistorie";
 "verdict" = "Urteil";
@@ -2736,6 +2803,8 @@
 "voice on" = "Sprache ein";
 "voice settings" = "Spracheinstellungen";
 "volume" = "Volumen";
+"vzrmcp QR Pairing" = "vzrmcp QR-Kopplung";
+"vzrmcp://pair?… or QR JSON" = "vzrmcp://pair?… oder QR-JSON";
 "v{{0}}" = "v{{0}}";
 "waiting for first token…" = "Warten auf das erste Token…";
 "want more models?" = "mehr Modelle?";
@@ -2757,13 +2826,18 @@
 "{{0}} / {{1}} completed" = "{{0}} / {{1}} abgeschlossen";
 "{{0}} Code" = "{{0}} Code";
 "{{0}} GiB" = "{{0}} GiB";
+"{{0}} MCP" = "{{0}} MCP";
+"{{0}} MCP · {{1}} tools" = "{{0}} MCP · {{1}} Werkzeuge";
+"{{0}} added" = "{{0}} hinzugefügt";
 "{{0}} app icon" = "{{0}} App-Symbol";
 "{{0}} chunks" = "{{0}} Stücke";
 "{{0}} chunks · {{1}}" = "{{0}} Stücke · {{1}}";
+"{{0}} connected · {{1}} active tools" = "{{0}} verbunden · {{1}} aktive Werkzeuge";
 "{{0}} connected · {{1}} active tools · ~{{2}} prompt tokens" = "{{0}} verbunden · {{1}} aktive Werkzeuge · ~{{2}} Prompt-Tokens";
 "{{0}} copied" = "{{0}} kopiert";
 "{{0}} failed to load" = "{{0}} konnte nicht geladen werden";
 "{{0}} from cancelled or failed downloads" = "{{0}} durch abgebrochene oder fehlgeschlagene Downloads";
+"{{0}} hub(s) found" = "{{0}} Hub(s) gefunden";
 "{{0}} image{{1}} attached" = "{{0}} Bild{{1}} beigefügt";
 "{{0}} installed · {{1}}" = "{{0}} installiert · {{1}}";
 "{{0}} is available in Files." = "{{0}} ist in Dateien verfügbar.";
@@ -2779,6 +2853,7 @@
 "{{0}} needs more storage" = "{{0}} benötigt mehr Speicherplatz";
 "{{0}} pages scanned" = "{{0}} Seiten gescannt";
 "{{0}} paired" = "{{0}} gepaart";
+"{{0}} paused" = "{{0}} pausiert";
 "{{0}} produced audio" = "{{0}} hat Audio produziert";
 "{{0}} requires a Hugging Face token. Add one in Settings → API Settings, then retry." = "{{0}} erfordert einen Hugging Face-Token. Fügen Sie unter Einstellungen → API-Einstellungen eine hinzu und versuchen Sie es erneut.";
 "{{0}} runs entirely on-device via {{1}}. No servers. No keys. No telemetry." = "{{0}} läuft vollständig auf dem Gerät über {{1}}. Keine Server. Keine Schlüssel. Keine Telemetrie.";

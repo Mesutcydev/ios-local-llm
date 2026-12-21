@@ -713,6 +713,25 @@ struct KActivePill: View {
     }
 }
 
+/// High-contrast monochrome badge marking DFlash2 speculative-drafter bundles.
+struct KDFlash2Pill: View {
+    @Environment(\.koduTheme) private var T
+    var body: some View {
+        HStack(spacing: Space.hair) {
+            Image(systemName: "bolt.fill")
+                .font(T.mono(9, .semibold))
+            Text(verbatim: "DFLASH2")
+                .font(T.mono(9, .semibold))
+                .tracking(TextScale.capsTracking)
+        }
+        .foregroundColor(T.bg)
+        .padding(.horizontal, Space.xs)
+        .padding(.vertical, Space.hair)
+        .background(T.ink, in: Capsule())
+        .fixedSize()
+    }
+}
+
 // MARK: - Compatibility / memory chip
 //
 // One-line capsule (glyph + short word) for a fit/compat verdict — replaces

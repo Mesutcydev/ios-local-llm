@@ -581,6 +581,13 @@ struct WSSpec: Identifiable {
     var id: String { label }
 }
 
+/// Compact high-contrast technical badge shown next to a card's title
+/// (e.g. `DFLASH2` for speculative-drafter bundles).
+struct WSSpecBadge: Equatable {
+    let code: String
+    let systemImage: String?
+}
+
 /// Bordered card: header (name + subtitle + trailing control) above a
 /// hairline and a divided spec grid. Labels are uppercase 10pt; values are
 /// 13pt monospaced tabular and never wrap mid-value.
@@ -588,6 +595,7 @@ struct WSSpecCard<Trailing: View>: View {
     let name: String
     let subtitle: String
     var vendor: ModelVendor? = nil
+    var badge: WSSpecBadge? = nil
     var specs: [WSSpec]
     /// Tapping the header opens the model's detail sheet; the trailing
     /// control stays its own hit target.
@@ -624,7 +632,7 @@ struct WSSpecCard<Trailing: View>: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(WSPressStyle())
-                .accessibilityLabel(Text("\(name), \(subtitle)"))
+                .accessibilityLabel(Text(verbatim: badge.map { "\(name), \($0.code), \(subtitle)" } ?? "\(name), \(subtitle)"))
             } else {
                 headerText
                 Spacer(minLength: WS.rowGap)
@@ -642,16 +650,51 @@ struct WSSpecCard<Trailing: View>: View {
                 KVendorThumb(vendor: vendor, size: .tile)
             }
             VStack(alignment: .leading, spacing: WS.hairGap) {
-                Text(name)
-                    .wsFont(WS.rowTextSize, .semibold)
-                    .foregroundStyle(WS.ink)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let badge {
+                    if typeSize.isAccessibilitySize {
+                        Text(name)
+                            .wsFont(WS.rowTextSize, .semibold)
+                            .foregroundStyle(WS.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                        badgeView(badge)
+                    } else {
+                        HStack(alignment: .center, spacing: Space.xs) {
+                            Text(name)
+                                .wsFont(WS.rowTextSize, .semibold)
+                                .foregroundStyle(WS.ink)
+                                .fixedSize(horizontal: false, vertical: true)
+                            badgeView(badge)
+                                .layoutPriority(1)
+                        }
+                    }
+                } else {
+                    Text(name)
+                        .wsFont(WS.rowTextSize, .semibold)
+                        .foregroundStyle(WS.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Text(subtitle)
                     .wsFont(WS.captionTextSize, .regular)
                     .foregroundStyle(WS.secondary)
                     .lineLimit(1)
             }
         }
+    }
+
+    private func badgeView(_ badge: WSSpecBadge) -> some View {
+        HStack(spacing: Space.hair) {
+            if let systemImage = badge.systemImage {
+                Image(systemName: systemImage)
+                    .wsFont(WS.specLabelSize, .semibold)
+            }
+            Text(verbatim: badge.code)
+                .wsFont(WS.specLabelSize, .semibold, tracking: WS.capsKerning)
+        }
+        .foregroundStyle(WS.onInk)
+        .padding(.horizontal, Space.xs)
+        .padding(.vertical, Space.hair)
+        .background(WS.ink, in: Capsule())
+        .fixedSize()
     }
 
     /// Four equal columns with hairline dividers; two columns × two rows at
@@ -824,6 +867,7 @@ enum WorkspaceModelSpec {
     }
 
     /// "PARAMS / QUANT / SIZE / CONTEXT" cells for a downloadable model.
+    @MainActor
     static func cells(model: DownloadableModel) -> [WSSpec] {
         [
             WSSpec(label: "PARAMS",
@@ -832,7 +876,11 @@ enum WorkspaceModelSpec {
             WSSpec(label: "QUANT",
                    value: quantLabel(forID: model.sourceRepoID.isEmpty
                        ? model.id : model.sourceRepoID,
-                                     subtitle: model.subtitle) ?? "—"),
+                                     subtitle: [
+                                         model.displayName,
+                                         model.subtitle,
+                                         (model.downloader?.fileAllowlist ?? []).joined(separator: " "),
+                                     ].joined(separator: " ")) ?? "—"),
             WSSpec(label: "SIZE", value: model.sizeLabel),
             WSSpec(label: "CONTEXT", value: contextLabel(model.contextWindowTokens)),
         ]

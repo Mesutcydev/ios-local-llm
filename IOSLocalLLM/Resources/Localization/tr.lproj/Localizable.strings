@@ -6,10 +6,12 @@
 "%.0f%% win · %d games" = "%.0f%% galibiyet · %d oyun";
 "%.1f%%" = "%.1f%%";
 "%@ Code" = "%1$@ Kodu";
+"%@ added" = "%@ eklendi";
 "%@ app icon" = "%1$@ uygulama simgesi";
 "%@ from cancelled or failed downloads" = "İptal edilen veya başarısız olan indirmelerden %1$@";
 "%@ mode" = "%1$@ modu";
 "%@ runs entirely on-device via %@. No servers. No keys. No telemetry." = "%1$@, %2$@ aracılığıyla tamamen cihaz üzerinde çalışır. Sunucu yok. Anahtar yok. Telemetri yok.";
+"%lld MCP" = "%lld MCP";
 "%lld chunks" = "%1$lld parça";
 "%lld chunks · %@" = "%1$lld parça · %2$@";
 "%lld installed · %@" = "%1$lld yüklü · %2$@";
@@ -87,6 +89,7 @@
 "APPLE PRIVATE CLOUD" = "APPLE ÖZEL BULUT";
 "ASSISTANT" = "ASİSTAN";
 "About" = "Hakkında";
+"Accepts vzrmcp://pair, mcp://pair, vzrmcp://connect, QR JSON, or a direct HTTP(S) URL. Selecting a hub only pre-fills this form." = "vzrmcp://pair, mcp://pair, vzrmcp://connect, QR JSON veya doğrudan HTTP(S) URL kabul eder. Bir hub seçmek yalnızca bu formu doldurur.";
 "Access Token" = "Erişim Jetonu";
 "Access required" = "Erişim gerekli";
 "Acknowledge" = "Onayla";
@@ -100,9 +103,12 @@
 "Add MCP Server" = "MCP Sunucusu Ekle";
 "Add MCP server" = "MCP sunucusu ekle";
 "Add a prompt or attachment" = "İstem veya ek ekleme";
+"Add an HTTPS or local-network MCP endpoint to inspect its tools, resources, and prompts." = "Araçlarını, kaynaklarını ve istemlerini incelemek için bir HTTPS veya yerel ağ MCP uç noktası ekleyin.";
 "Add an MLX folder with `config.json` and weights, then surface it in Installed immediately." = "'config.json' ve ağırlıkları içeren bir MLX klasörü ekleyin ve ardından onu hemen Yüklendi'de gösterin.";
 "Add files" = "Dosya ekle";
 "Add files or paste text to chat with your own content." = "Kendi içeriğinizle sohbet etmek için dosya ekleyin veya metin yapıştırın.";
+"Add root" = "Kök ekle";
+"Add vzrmcp server?" = "vzrmcp sunucusu eklensin mi?";
 "Added to Knowledge Base" = "Bilgi Bankasına eklendi";
 "Advanced" = "Gelişmiş";
 "Advanced & Diagnostics" = "Gelişmiş Ayarlar ve Tanılama";
@@ -170,6 +176,7 @@
 "Apple's on-device model requires iOS 26 or later." = "Apple'ın cihaz üstü modeli iOS 26 veya üzerini gerektirir.";
 "Apple's system model is still downloading — try again shortly." = "Apple'ın sistem modeli hâlâ indiriliyor; kısa süre sonra tekrar deneyin.";
 "Apply" = "Uygula";
+"Approval" = "Onay";
 "Approval policy: {{0}}" = "Onay ilkesi: {{0}}";
 "Approved on Mac → focused %@" = "Mac'te onaylandı → odaklanmış %1$@";
 "Approved on Mac → focused {{0}}" = "Mac'te onaylandı → odaklanmış {{0}}";
@@ -204,6 +211,7 @@
 "Assistant, %@" = "Asistan, %1$@";
 "Assistant, API keys, models" = "asistan, API anahtarları, modeller";
 "Assistant, {{0}}" = "Asistan, {{0}}";
+"Attach" = "Ekle";
 "Attach Resource" = "Kaynağı ekle";
 "Attach photos or documents directly in the composer, or index local folders in Knowledge Base for grounded answers." = "Fotoğraf veya belgeleri doğrudan yazma alanına ekleyin ya da yerel klasörleri Bilgi Bankası'nda dizinleyerek yanıtları kaynaklara dayandırın.";
 "Attach photos, files, or docs" = "Fotoğraf, dosya veya belge ekleyin";
@@ -368,8 +376,10 @@
 "Clears Elo ratings and win/loss records for {{0}} models on this device." = "Bu cihazdaki {{0}} model için Elo derecelendirmelerini ve kazanç/mağlubiyet kayıtlarını temizler.";
 "Client ID (optional with dynamic registration)" = "İstemci kimliği (dinamik kayıtta isteğe bağlı)";
 "Client format" = "İstemci formatı";
+"Clipboard is empty." = "Pano boş.";
 "Close" = "Kapat";
 "Close Lens" = "Lensi Kapat";
+"Close QR scanner" = "QR tarayıcıyı kapat";
 "Closing connections and stopping API work." = "Bağlantıları kapatma ve API çalışmasını durdurma.";
 "Cloud models cannot be served by the local API." = "Bulut modelleri yerel API tarafından sunulamaz.";
 "Cloud sync, parental controls, reset and legal notices" = "Bulut senkronizasyonu, ebeveyn denetimleri, sıfırlama ve yasal bildirimler";
@@ -401,6 +411,7 @@
 "Confirm parental PIN" = "Ebeveyn PIN’ini doğrulayın";
 "Connect" = "Bağlan";
 "Connect a server in MCP Settings to attach resources or insert server prompts." = "Kaynak eklemek veya istem yerleştirmek için MCP Ayarları'nda bir sunucuya bağlanın.";
+"Connect an MCP server or scan a vzrmcp QR code" = "Bir MCP sunucusu bağlayın veya vzrmcp QR kodunu tarayın";
 "Connect both devices to the same network. Replace IPHONE_IP with this device’s address." = "Her iki cihazı da aynı ağa bağlayın. IPHONE_IP'yi bu cihazın adresiyle değiştirin.";
 "Connect desktop editors, scripts, or agent frameworks to your device over your local Wi-Fi." = "Masaüstü editörlerinizi, betiklerinizi veya ajan çerçevelerinizi yerel Wi-Fi'nız üzerinden cihazınıza bağlayın.";
 "Connect external Streamable HTTP or legacy SSE servers to extend your assistant with tools, resources, and prompts." = "Asistanınızı araçlar, kaynaklar ve istemlerle genişletmek için harici Streamable HTTP veya eski SSE sunucularına bağlanın.";
@@ -409,7 +420,12 @@
 "Connect your tools to a model running on this device." = "Araçlarınızı bu cihazda çalışan bir modele bağlayın.";
 "Connected" = "Bağlı";
 "Connected to {{0}} ({{1}} · {{2}}): {{3}} tools, {{4}} resources, {{5}} prompts." = "{{0}} ({{1}} · {{2}}) bağlantısı kuruldu: {{3}} araç, {{4}} kaynak, {{5}} istem.";
+"Connected · {{0}} tools" = "Bağlı · {{0}} araç";
+"Connected · {{0}} tools · {{1}} resources · {{2}} prompts" = "Bağlı · {{0}} araç · {{1}} kaynak · {{2}} istem";
+"Connected · {{0}} · {{1}}" = "Bağlı · {{0}} · {{1}}";
 "Connected · {{0}} · {{1}} · {{2}}" = "Bağlandı · {{0}} · {{1}} · {{2}}";
+"Connecting MCP…" = "MCP bağlanıyor…";
+"Connecting in MCP Servers." = "MCP Sunucuları içinde bağlanılıyor.";
 "Connecting…" = "Bağlanıyor…";
 "Connection error" = "Bağlantı hatası";
 "Connection, tool, resource, prompt, and security events appear here. Secrets and payloads are never logged." = "Bağlantı, araç, kaynak, istem ve güvenlik olayları burada görünür. Gizli bilgiler ve içerikler asla kaydedilmez.";
@@ -538,6 +554,7 @@
 "Describes what the camera sees — useful for diagrams, whiteboards, UI screenshots, or any non-code scene." = "Kameranın ne gördüğünü açıklar; diyagramlar, beyaz tahtalar, kullanıcı arayüzü ekran görüntüleri veya kod olmayan herhangi bir sahne için kullanışlıdır.";
 "Description-guided expressive speech." = "Açıklama destekli anlamlı konuşma.";
 "Desktop Coupling" = "Masaüstü Bağlantısı";
+"Destructive" = "Kalıcı işlem";
 "Destructive hint: this tool may modify or delete external data." = "Yıkıcı işlem uyarısı: bu araç harici verileri değiştirebilir veya silebilir.";
 "Detailed" = "Detaylı";
 "Details" = "Detaylar";
@@ -625,6 +642,7 @@
 "Edit" = "Düzenle";
 "Edit & resend" = "Düzenle ve gönder";
 "Edit MCP Server" = "MCP Sunucusunu Düzenle";
+"Edit Server" = "Sunucuyu düzenle";
 "Edit your Lens question" = "Lens sorunuzu düzenleyin";
 "Effective settings" = "Etkili ayarlar";
 "Efficient on-device speech recognition." = "Cihaz üzerinde etkili konuşma tanıma.";
@@ -652,9 +670,11 @@
 "English Whisper Small." = "İngilizce Fısıltı Küçük.";
 "English Whisper Tiny." = "İngilizce Fısıltı Minik.";
 "Enhanced" = "Geliştirilmiş";
+"Enter a Bearer token or scan a pairing QR code before saving." = "Kaydetmeden önce bir Bearer jetonu girin veya eşleştirme QR kodunu tarayın.";
 "Enter a prompt first" = "Önce bir bilgi istemi girin";
 "Enter a question about the camera view" = "Kamera görünümü hakkında bir soru girin";
 "Enter a server name." = "Bir sunucu adı girin.";
+"Enter a valid JSON arguments object." = "Geçerli bir JSON argüman nesnesi girin.";
 "Enter a valid server URL." = "Geçerli bir sunucu URL’si girin.";
 "Enter both a header name and value." = "Hem başlık adını hem de değerini girin.";
 "Enter input text first" = "Önce giriş metnini girin";
@@ -762,6 +782,8 @@
 "Format" = "Biçim";
 "Format: author/repo-name" = "Biçim: yazar/depo adı";
 "Format: sha256: followed by 64 lowercase hex characters of the server's leaf DER certificate." = "Biçim: sha256: ardından sunucunun yaprak DER sertifikasına ait 64 küçük harf onaltılık karakter.";
+"Found {{0}} tools ({{1}}). Bearer token required — scan the pairing QR code or paste the token before saving." = "{{0}} araç bulundu ({{1}}). Bearer jetonu gerekli — kaydetmeden önce eşleştirme QR kodunu tarayın veya jetonu yapıştırın.";
+"Found {{0}} tools ({{1}}). No token required." = "{{0}} araç bulundu ({{1}}). Jeton gerekmiyor.";
 "Four short points. Tap one to read it in full." = "Dört kısa madde. Tamamını okumak için birine dokunun.";
 "Frame avg/max: %.1f / %.1f ms · drops: %d" = "Kare ortalama/maks: %.1f / %.1f ms · düşüşler: %d";
 "Frame captured" = "Yakalanan çerçeve";
@@ -895,6 +917,7 @@
 "Info" = "Bilgi";
 "Input request" = "Girdi isteği";
 "Input schema" = "Girdi şeması";
+"Insert" = "Ekle";
 "Insert Prompt" = "İstemi ekle";
 "Inserts this prompt so you can edit it" = "Düzenleyebilmeniz için bu istemi ekler";
 "Install LocalCoderBridge on your Mac to share Xcode context, run builds, and use Argent to drive the iOS simulator from this device." = "Bu cihazdan Xcode bağlamını paylaşmak, derlemeleri çalıştırmak ve Argent ile iOS simülatörünü sürmek için Mac'inize LocalCoderBridge'i yükleyin.";
@@ -1005,7 +1028,9 @@
 "Load your model to start" = "Başlamak için modelinizi yükleyin";
 "Loaded" = "Belleğe yüklü";
 "Loaded model does not support vision (mmproj mismatch?)" = "Yüklenen model vizyonu desteklemiyor (mmproj uyumsuzluğu?)";
+"Loaded pairing payload with Bearer token for {{0}}. Tap Save." = "{{0}} için Bearer jetonlu eşleştirme verisi yüklendi. Kaydet'e dokunun.";
 "Loaded {{0}} instead" = "Bunun yerine {{0}} yüklendi";
+"Loaded {{0}} without a token. Enter a Bearer token if your hub requires authentication." = "{{0}} jeton olmadan yüklendi. Hub kimlik doğrulaması gerektiriyorsa bir Bearer jetonu girin.";
 "Loading" = "Yükleniyor";
 "Loading FastVLM…" = "FastVLM yükleniyor…";
 "Loading VLM..." = "VLM yükleniyor...";
@@ -1048,6 +1073,8 @@
 "MCP Server" = "MCP Sunucusu";
 "MCP Servers" = "MCP Sunucuları";
 "MCP Servers ({{0}})" = "MCP Sunucuları ({{0}})";
+"MCP off · {{0}} configured" = "MCP kapalı · {{0}} yapılandırıldı";
+"MCP ready · {{0}} disconnected" = "MCP hazır · {{0}} bağlantısız";
 "MCP resource or prompt" = "MCP kaynağı veya istemi";
 "MCP servers" = "MCP sunucuları";
 "MCP servers are external endpoints you configure explicitly. Tool calls and resource reads send data to that server and require your approval by default. Server sessions close when the app moves to the background." = "MCP sunucuları açıkça yapılandırdığınız harici uç noktalardır. Araç çağrıları ve kaynak okumaları oraya veri gönderir ve varsayılan olarak onayınızı gerektirir. Uygulama arka plana geçtiğinde oturumlar kapanır.";
@@ -1080,6 +1107,7 @@
 "Macro stopped" = "Makro durduruldu";
 "Magenta" = "Macenta";
 "Manage" = "Üstesinden gelmek";
+"Manage MCP Servers" = "MCP sunucularını yönet";
 "Manage on-device AI models" = "Cihaz içi yapay zeka modellerini yönet";
 "Max tokens" = "Maks token";
 "Max tokens: {{0}} · Local model only" = "Maks. belirteç: {{0}} · Yalnızca yerel model";
@@ -1209,6 +1237,7 @@
 "No model loaded" = "Model yüklü değil";
 "No models downloaded yet" = "Henüz model indirilmedi";
 "No models installed yet" = "Henüz yüklü model yok";
+"No nearby MCP hubs found." = "Yakında MCP hub bulunamadı.";
 "No network activity" = "Ağ etkinliği yok";
 "No paired Mac with agent support. Pair (or re-pair) from the Mac tab first." = "Temsilci desteğine sahip eşleştirilmiş Mac yok. Önce Mac sekmesinden eşleştirin (veya yeniden eşleştirin).";
 "No paired Mac. Open the Mac tab to pair." = "Eşleştirilmiş Mac yok. Eşleştirmek için Mac sekmesini açın.";
@@ -1221,6 +1250,7 @@
 "No results in this category. Choose All to see more models." = "Bu kategoride sonuç yok. Daha fazla model görmek için Tümü'nü seçin.";
 "No review available." = "İnceleme mevcut değil.";
 "No review available. Ask a question below to analyse this capture further." = "İnceleme mevcut değil. Bu yakalamayı daha ayrıntılı analiz etmek için aşağıda bir soru sorun.";
+"No roots configured." = "Yapılandırılmış kök yok.";
 "No successful sync in this session" = "Bu oturumda başarılı senkronizasyon yok";
 "No tools advertised by this server." = "Bu sunucu herhangi bir araç sunmuyor.";
 "No voice selected." = "Ses seçilmedi.";
@@ -1363,9 +1393,11 @@
 "Paradee (neural)" = "Paradee (sinirsel)";
 "Paradee — Tiny Neural" = "Paradee — Minik Nöral";
 "Parental PIN" = "Ebeveyn PIN’i";
+"Parse" = "Çözümle";
 "Partial downloads" = "Kısmi indirmeler";
 "Past conversations" = "Geçmiş sohbetler";
 "Paste" = "Yapıştır";
+"Paste QR" = "QR Yapıştır";
 "Paste a personal access token to download gated models like Gemma source weights, Llama 3, and Ministral. Generate one at huggingface.co/settings/tokens (read access is enough)." = "Gemma kaynak ağırlıkları, Llama 3 ve Ministral gibi geçişli modelleri indirmek için kişisel bir erişim belirteci yapıştırın. huggingface.co/settings/tokens adresinden bir tane oluşturun (okuma erişimi yeterlidir).";
 "Paste bearer token" = "Bearer belirtecini yapıştır";
 "Paste text" = "Metni yapıştır";
@@ -1389,6 +1421,7 @@
 "Pick models again" = "Modelleri tekrar seç";
 "Pick two different models to compare." = "Karşılaştırmak için iki farklı model seçin.";
 "Pick your client format" = "İstemci biçiminizi seçin";
+"Ping" = "Ping";
 "Plain HTTP is unencrypted on your local network. Anyone on it can read your API key, prompts, and replies. The server stops when the app backgrounds." = "Düz HTTP yerel ağınızda şifrelenmez. Ağdaki herkes API anahtarınızı, istemlerinizi ve yanıtlarınızı okuyabilir. Uygulama arka planda olduğunda sunucu durur.";
 "Plain LAN HTTP: {{0}}" = "Düz LAN HTTP: {{0}}";
 "Plan a feature" = "Bir özellik planlayın";
@@ -1397,12 +1430,15 @@
 "Playing" = "Oynanıyor";
 "Please select a visual model first." = "Lütfen önce görsel bir model seçin.";
 "Point at something and tap the shutter." = "Bir şeye doğrultun ve deklanşöre dokunun.";
+"Point at the QR code in vzrmcp → Connect" = "vzrmcp → Connect ekranındaki QR kodunu okutun";
 "Point at the QR code on your Mac" = "Mac'inizdeki QR kodunun üzerine gelin";
 "Point the camera at a terminal or code editor." = "Kamerayı bir terminal veya kod editörüne yöneltin.";
 "Point the camera at code, screens, whiteboards, or everyday objects using built-in OCR or a local vision model." = "Kamerayı kodlara, ekranlara, beyaz tahtalara veya günlük nesnelere doğrultun; yerleşik OCR veya yerel bir görü modeli kullanın.";
+"Pong · {{0}} ms" = "Pong · {{0}} ms";
 "Port" = "Liman";
 "Ports 1024–65535. Applying a change restarts an enabled server." = "Bağlantı noktaları 1024–65535. Bir değişikliğin uygulanması etkinleştirilmiş bir sunucuyu yeniden başlatır.";
 "Português" = "Portekizce";
+"Potential prompt-injection markers were neutralized." = "Olası istem enjeksiyonu işaretleri etkisiz hale getirildi.";
 "Pre-fetching FastVLM in the background" = "FastVLM arka planda önceden indiriliyor";
 "Precise" = "Kesin";
 "Prefix a message with /mac when paired with a Mac to run approved desktop agent tools." = "Bir Mac ile eşleştirildiğinde, onaylanmış masaüstü ajan araçlarını çalıştırmak için mesajın başına /mac ekleyin.";
@@ -1447,7 +1483,9 @@
 "Q4_K_M · 32.9 GB · hybrid MoE · Mac only" = "Q4_K_M · 32,9 GB · hibrit MoE · Yalnızca Mac";
 "Q4_K_M · 8.5 GB · SSD MoE · 12 GB RAM" = "Q4_K_M · 8,5 GB · SSD MoE · 12 GB RAM";
 "Q8_0 · 49 GB · hybrid MoE · Mac only" = "Q8_0 · 49 GB · hybrid MoE · Mac only";
+"QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0" = "QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0";
 "QAD 4-bit · 1.05 GB · LFM Open License v1.0" = "QAD 4-bit · 1.05 GB · LFM Open License v1.0";
+"QR Pairing" = "QR Eşleştirme";
 "QUALITY" = "KALİTE";
 "QUANT" = "QUANT";
 "QUICK GUIDE" = "HIZLI KILAVUZ";
@@ -1471,7 +1509,10 @@
 "Read" = "Okundu";
 "Read provider privacy policy" = "Sağlayıcı gizlilik politikasını okuyun";
 "Read-aloud needs a vision model to describe the scene." = "Sesli okuma, sahneyi tanımlamak için bir görüntü modeline ihtiyaç duyar.";
+"Read-only" = "Salt okunur";
+"Reading resource…" = "Kaynak okunuyor…";
 "Reading the frame…" = "Çerçeveyi okumak…";
+"Reading…" = "Okunuyor…";
 "Ready" = "Hazır";
 "Ready for requests" = "İsteklere hazır";
 "Ready to use · %@" = "Kullanıma hazır · %1$@";
@@ -1529,6 +1570,7 @@
 "Required for gated repos (google/gemma-*, meta-llama/*, mistralai/Ministral-*). Stored in Keychain." = "Geçitli depolar için gereklidir (google/gemma-*, meta-llama/*, mistralai/Ministral-*). Anahtarlıkta saklanır.";
 "Requires a high-memory iPhone or iPad; Apple silicon Macs are also supported. Exact fit depends on live memory." = "Yüksek belleğe sahip bir iPhone veya iPad gerektirir; Apple silikon Mac'ler de desteklenmektedir. Tam uyum canlı belleğe bağlıdır.";
 "Requires iOS 27" = "iOS 27 gerektirir";
+"Rescan" = "Yeniden tara";
 "Reset" = "Sıfırla";
 "Reset %@ standings?" = "%1$@ sıralaması sıfırlansın mı?";
 "Reset %@ to default" = "%1$@'yi varsayılana sıfırla";
@@ -1539,6 +1581,7 @@
 "Reset {{0}} standings?" = "{{0}} sıralaması sıfırlansın mı?";
 "Reset {{0}} to default" = "{{0}}'yi varsayılana sıfırla";
 "Resource read" = "Kaynak okuma";
+"Resource template" = "Kaynak şablonu";
 "Resources" = "Kaynaklar";
 "Response length" = "Yanıt uzunluğu";
 "Response style" = "Yanıt stili";
@@ -1572,6 +1615,7 @@
 "Route: %@" = "Rota: %1$@";
 "Route: {{0}}" = "Rota: {{0}}";
 "Routes through argent.run on the Mac (approval required). Covers the ~49 long-tail tools." = "Mac'te argent.run aracılığıyla rotalar (onay gereklidir). ~49 uzun kuyruklu aracı kapsar.";
+"Run" = "Çalıştır";
 "Run a lens capture first." = "Önce bir lens yakalama işlemi gerçekleştirin.";
 "Run local model?" = "Yerel model çalıştırılsın mı?";
 "Run macro" = "Makro çalıştır";
@@ -1580,7 +1624,9 @@
 "Run open language models on your phone." = "Telefonunuzda açık dil modellerini çalıştırın.";
 "Running on CPU" = "CPU üzerinde çalışıyor";
 "Running on {{0}}:{{1}}" = "{{0}}:{{1}} üzerinde çalışıyor";
+"Running tool…" = "Araç çalıştırılıyor…";
 "Running {{0}}" = "{{0}} çalıştırılıyor";
+"Running…" = "Çalışıyor…";
 "Runs all steps of the selected macro" = "Seçilen makronun tüm adımlarını çalıştırır";
 "Runs on" = "Uyumlu cihazlar";
 "Runs on supported iPhone, iPad, and Apple silicon Mac devices." = "Desteklenen iPhone, iPad ve Apple silikon Mac cihazlarında çalışır.";
@@ -1613,7 +1659,11 @@
 "Say something — I'm listening." = "Bir şey söyleyin — dinliyorum.";
 "Scan" = "Tara";
 "Scan Mac QR" = "Mac QR'ı tara";
+"Scan QR" = "QR Tara";
+"Scan QR / Pair local hub" = "QR tara / Yerel hub eşleştir";
+"Scan QR code" = "QR kodunu tara";
 "Scan code with the camera or talk hands-free." = "Kamerayla kodu tarayın veya ellerinizi kullanmadan konuşun.";
+"Scan vzrmcp QR" = "vzrmcp QR Tara";
 "Scan your Mac's QR code" = "Mac'inizin QR kodunu tarayın";
 "Scan your Mac's QR code, confirm the fingerprint, and keep a model loaded here for desktop inference." = "Mac'inizin QR kodunu tarayın, parmak izini onaylayın ve masaüstü çıkarımı için burada bir model yüklü tutun.";
 "Scanner failed" = "Tarayıcı başarısız oldu";
@@ -1638,6 +1688,7 @@
 "Search voice models" = "Ses modellerini arayın";
 "Search voices" = "Sesleri ara";
 "Searching" = "Arama";
+"Searching for local MCP hubs…" = "Yerel MCP hub'ları aranıyor…";
 "Section" = "Bölüm";
 "See all" = "Tümünü gör";
 "See the preview and follow launch updates." = "Önizlemeyi görün ve lansman güncellemelerini takip edin.";
@@ -1651,6 +1702,7 @@
 "Select an installed model to serve requests on this device." = "Bu cihazdaki istekleri yerine getirmek için yüklü bir model seçin.";
 "Select the models you want to keep. Required and currently active models start selected; everything else can be removed in one step." = "Saklamak istediğiniz modelleri seçin. Gerekli ve şu anda aktif olan modeller seçilmeye başlar; geri kalan her şey tek adımda kaldırılabilir.";
 "Selected" = "Seçili";
+"Selected {{0}}. Probing capabilities…" = "{{0}} seçildi. Yetenekler sorgulanıyor…";
 "Send" = "Göndermek";
 "Send commands to a paired Mac" = "Eşleştirilmiş bir Mac'e komut gönderin";
 "Send message" = "Mesaj gönder";
@@ -1666,6 +1718,7 @@
 "Server couldn't start" = "Sunucu başlatılamadı";
 "Server couldn’t start" = "Sunucu başlatılamadı";
 "Server enabled" = "Sunucu etkin";
+"Server instructions (untrusted)" = "Sunucu talimatları (güvenilmeyen)";
 "Server log" = "Sunucu günlüğü";
 "Server log level" = "Sunucu günlük düzeyi";
 "Server name" = "Sunucu adı";
@@ -1854,6 +1907,7 @@
 "Test" = "Test";
 "Test actions" = "Test eylemleri";
 "Test connection" = "Bağlantıyı test et";
+"Test tool" = "Aracı test et";
 "Test voice restore toast" = "Ses geri yükleme tostunu test edin";
 "Testing…" = "Test ediliyor…";
 "Text & code" = "Metin ve kod";
@@ -1926,6 +1980,7 @@
 "This model needs {{0}} and you're on a cellular or hotspot connection, which may use your data plan. You can also wait for Wi-Fi." = "Bu model {{0}} gerektiriyor ve hücresel veya hotspot bağlantısındasınız; bu, veri paketinizi kullanabilir. Wi-Fi'ı da bekleyebilirsiniz.";
 "This one-time attempt gives %@ a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress." = "Bu tek seferlik deneme, %1$@'a daha küçük bir bellek marjı sağlar. Modelin kullanılabilir hafızayı aşması, cihazın çok ısınması veya hafıza kurtarma işleminin devam etmesi halinde uygulama yine de yüklemeyi reddedecektir.";
 "This one-time attempt gives {{0}} a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress." = "Bu tek seferlik deneme, {{0}}'a daha küçük bir bellek marjı sağlar. Modelin kullanılabilir hafızayı aşması, cihazın çok ısınması veya hafıza kurtarma işleminin devam etmesi halinde uygulama yine de yüklemeyi reddedecektir.";
+"This prompt takes no arguments." = "Bu istem argüman almıyor.";
 "This removes leftover files from downloads that were cancelled or failed partway. Installed and in-progress models are not affected." = "Bu, iptal edilen veya kısmen başarısız olan indirmelerden kalan dosyaları kaldırır. Kurulu ve devam eden modeller etkilenmez.";
 "This removes the server configuration and deletes its stored credentials from the Keychain." = "Bu işlem sunucu yapılandırmasını kaldırır ve kayıtlı kimlik bilgilerini Keychain’den siler.";
 "This repo is stored locally, but iOS Local LLM can only switch between Apple System Voice, KittenTTS, and Kokoro right now." = "Bu depo yerel olarak depolanır, ancak iOS Yerel LLM şu anda yalnızca Apple System Voice, KittenTTS ve Kokoro arasında geçiş yapabilmektedir.";
@@ -1949,6 +2004,7 @@
 "Token saved · {{0}}" = "Jeton kaydedildi · {{0}}";
 "Tokenizer not loaded: {{0}}" = "Belirteçleyici yüklenmedi: {{0}}";
 "Tokenizer produced invalid token id {{0}}" = "Jetonlaştırıcı geçersiz jeton kimliği {{0}} üretti";
+"Tokens, custom headers, and OAuth sessions stay in device-only Keychain. Sessions close when the app backgrounds." = "Jetonlar, özel üstbilgiler ve OAuth oturumları yalnızca cihazdaki Anahtar Zinciri'nde kalır. Oturumlar arka planda kapanır.";
 "Too many attempts. Try again after five minutes." = "Çok fazla deneme yapıldı. Beş dakika sonra tekrar deneyin.";
 "Tool approval" = "Araç onayı";
 "Tool call" = "Araç çağrısı";
@@ -2000,6 +2056,8 @@
 "Unload model (free RAM)" = "Modeli boşalt (boş RAM)";
 "Unlock image generation" = "Görsel üretiminin kilidini aç";
 "Unlock image generation with the parental PIN to download models." = "Modelleri indirmek için ebeveyn PIN'iyle görüntü oluşturmanın kilidini açın.";
+"Unrecognised QR code. Scan the QR code shown in vzrmcp → Connect." = "Tanınmayan QR kodu. vzrmcp → Connect ekranındaki QR kodunu tarayın.";
+"Unrecognised pairing link or QR code. Scan the QR code shown in vzrmcp → Connect." = "Tanınmayan eşleştirme bağlantısı veya QR kodu. vzrmcp → Bağlan bölümündeki QR kodunu tarayın.";
 "Unsubscribe" = "Abonelikten çık";
 "Unsupported architecture: {{0}}" = "Desteklenmeyen mimari: {{0}}";
 "Unsupported content type" = "Desteklenmeyen içerik türü";
@@ -2007,6 +2065,7 @@
 "Unsupported voice catalog schema {{0}}." = "Desteklenmeyen sesli katalog şeması {{0}}.";
 "Untitled chat" = "Başlıksız sohbet";
 "Update" = "Güncelleme";
+"Update credentials" = "Kimlik bilgilerini güncelle";
 "Update your clients with the new key." = "İstemcilerinizi yeni anahtarla güncelleyin.";
 "Updated" = "Güncellendi";
 "Usage history cleared" = "Kullanım geçmişi temizlendi";
@@ -2160,6 +2219,7 @@
 "accepted v{{0}} on {{1}}" = "{{1}} tarihinde v{{0}} kabul edildi";
 "active" = "aktif";
 "activity" = "aktivite";
+"add & pair" = "ekle ve eşleştir";
 "agree and continue" = "kabul et ve devam et";
 "ai can be wrong — always verify" = "yapay zekâ yanılabilir — her zaman doğrulayın";
 "ai output disclaimer" = "yapay zekâ çıktıları hakkında uyarı";
@@ -2191,6 +2251,7 @@
 "argent not installed" = "argent yüklü değil";
 "argent · not responding" = "argent · yanıt vermiyor";
 "argent · ready" = "argent · hazır";
+"arguments (json)" = "argümanlar (json)";
 "arrow.down.circle" = "arrow.down.circle";
 "ask" = "sormak";
 "ask about this image…" = "Bu görseli sorun…";
@@ -2251,6 +2312,7 @@
 "compute" = "hesaplama";
 "configured servers" = "Yapılandırılmış sunucular";
 "connection" = "bağlantı";
+"content (untrusted)" = "içerik (güvenilmeyen)";
 "contestants" = "yarışmacılar";
 "copied" = "Kopyalandı";
 "copy" = "Kopyala";
@@ -2450,6 +2512,7 @@
 "multi-step prompts · output of step N feeds step N+1" = "çok adımlı istemler · adım N'nin çıktısı adım N+1'i besler";
 "name" = "isim";
 "native tree" = "yerli ağaç";
+"nearby on wi-fi" = "wi-fi'de yakında";
 "network" = "ağ";
 "neural TTS" = "sinirsel TTS";
 "new persona" = "yeni kişilik";
@@ -2495,6 +2558,7 @@
 "output" = "çıktı";
 "override (default %@)" = "geçersiz kıl (varsayılan %1$@)";
 "override (default {{0}})" = "geçersiz kıl (varsayılan {{0}})";
+"pair via link or qr" = "bağlantı veya qr ile eşleştir";
 "paper" = "kağıt";
 "paste" = "yapıştır";
 "paste API key" = "API anahtarını yapıştır";
@@ -2550,6 +2614,7 @@
 "reasoning" = "muhakeme";
 "reasoning…" = "muhakeme…";
 "recent" = "son";
+"recent activity" = "son etkinlik";
 "recommended" = "önerilen";
 "recorded" = "kaydedildi";
 "red" = "kırmızı";
@@ -2576,6 +2641,7 @@
 "right →" = "sağ →";
 "rightM" = "sağM";
 "robots.txt disallows fetching {{0}}." = "robots.txt, {{0}} dosyasının getirilmesine izin vermiyor.";
+"roots" = "kökler";
 "run" = "koşmak";
 "run benchmark" = "karşılaştırmayı çalıştır";
 "run both" = "ikisini de çalıştır";
@@ -2721,6 +2787,7 @@
 "upM" = "yukarı M";
 "updated · {{0}}" = "güncellendi · {{0}}";
 "upside down" = "baş aşağı";
+"uri" = "uri";
 "url / scheme" = "URL / şema";
 "usage_history" = "kullanım_geçmişi";
 "verdict" = "hüküm";
@@ -2736,6 +2803,8 @@
 "voice on" = "ses açık";
 "voice settings" = "ses ayarları";
 "volume" = "hacim";
+"vzrmcp QR Pairing" = "vzrmcp QR Eşleştirme";
+"vzrmcp://pair?… or QR JSON" = "vzrmcp://pair?… veya QR JSON";
 "v{{0}}" = "v{{0}}";
 "waiting for first token…" = "ilk jetonu bekliyorum…";
 "want more models?" = "daha fazla model mi?";
@@ -2757,13 +2826,18 @@
 "{{0}} / {{1}} completed" = "{{0}} / {{1}} tamamlandı";
 "{{0}} Code" = "{{0}} Kodu";
 "{{0}} GiB" = "{{0}} GiB";
+"{{0}} MCP" = "{{0}} MCP";
+"{{0}} MCP · {{1}} tools" = "{{0}} MCP · {{1}} araç";
+"{{0}} added" = "{{0}} eklendi";
 "{{0}} app icon" = "{{0}} uygulama simgesi";
 "{{0}} chunks" = "{{0}} parça";
 "{{0}} chunks · {{1}}" = "{{0}} parça · {{1}}";
+"{{0}} connected · {{1}} active tools" = "{{0}} bağlı · {{1}} etkin araç";
 "{{0}} connected · {{1}} active tools · ~{{2}} prompt tokens" = "{{0}} bağlı · {{1}} etkin araç · ~{{2}} istem belirteci";
 "{{0}} copied" = "{{0}} kopyalandı";
 "{{0}} failed to load" = "{{0}} yüklenemedi";
 "{{0}} from cancelled or failed downloads" = "İptal edilen veya başarısız olan indirmelerden {{0}}";
+"{{0}} hub(s) found" = "{{0}} hub bulundu";
 "{{0}} image{{1}} attached" = "{{0}} resim{{1}} eklendi";
 "{{0}} installed · {{1}}" = "{{0}} yüklü · {{1}}";
 "{{0}} is available in Files." = "{{0}}, Dosyalar'da mevcuttur.";
@@ -2779,6 +2853,7 @@
 "{{0}} needs more storage" = "{{0}} daha fazla depolama alanına ihtiyaç duyuyor";
 "{{0}} pages scanned" = "{{0}} taranan sayfalar";
 "{{0}} paired" = "{{0}} eşlendi";
+"{{0}} paused" = "{{0}} duraklatıldı";
 "{{0}} produced audio" = "{{0}} ses üretti";
 "{{0}} requires a Hugging Face token. Add one in Settings → API Settings, then retry." = "{{0}}, Sarılma Yüzü jetonunu gerektirir. Ayarlar → API Ayarları'na bir tane ekleyin ve tekrar deneyin.";
 "{{0}} runs entirely on-device via {{1}}. No servers. No keys. No telemetry." = "{{0}}, {{1}} aracılığıyla tamamen cihaz üzerinde çalışır. Sunucu yok. Anahtar yok. Telemetri yok.";

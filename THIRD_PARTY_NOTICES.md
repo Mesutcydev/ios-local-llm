@@ -316,3 +316,17 @@ Additional LFM3 GGUF packages use the same reviewed LFM Open License v1.0:
 
 Both license texts match the retained LFM license apart from whitespace.
 The runtime pin includes the merged upstream Audio/Omni integration (#31257).
+
+Optional DFlash2 speculative-decoding drafter GGUF packages from the
+`LiquidAI/lfm3-drafters` collection use the same reviewed LFM Open License v1.0
+(whitespace-identical to `LICENSES/LFM-Open-License-v1.0.txt`):
+
+| Repository | Revision | Selected artifacts |
+| --- | --- | --- |
+| [LFM3-1.7B-DFlash2-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2-GGUF) | `d061c25fbbc1c516a1e0ff077e0195bf860d2277` | `LFM3-1.7B-DFlash2-Q4_0.gguf`, `LICENSE` |
+| [LFM3-VL-2B-DFlash2-GGUF](https://huggingface.co/LiquidAI/LFM3-VL-2B-DFlash2-GGUF) | `029d22bdaef815fd6ec44e9a6b01521b947a1729` | `LFM3-VL-2B-DFlash2-Q4_0.gguf`, `LICENSE` |
+
+DFlash2 speculative decoding runs natively through the pinned MIT
+`ThirdParty/llama.cpp` runtime (`075e6c75d`). Source code and assets from
+`Liquid4All/lfm3-metal` are intentionally not included because that repository
+currently publishes no license file and targets Metal 4 / Apple10+ GPUs only.

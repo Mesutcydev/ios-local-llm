@@ -9,7 +9,13 @@ struct MCPSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
 
-    @State private var showingAddServer = false
+    private struct EditorTarget: Identifiable {
+        let id = UUID()
+        let existing: MCPServerConfig?
+        let autoOpenQR: Bool
+    }
+
+    @State private var editorTarget: EditorTarget?
     @State private var showingActivity = false
     @State private var serverPendingDelete: MCPServerConfig?
 
@@ -20,10 +26,10 @@ struct MCPSettingsView: View {
             return loc.t("Active model context ({{0}} tokens) is too small for MCP tool schemas. Switch to a larger model to expose MCP tools.")
                 .replacingOccurrences(of: "{{0}}", with: "\(budget)")
         }
-        let budgetedCount = ToolPromptBuilder.budgetedMCPTools(
+        let budgetedCount = ToolPromptBuilder.planMCPTools(
             from: ToolRegistry.shared.activeMCPTools,
             inputBudgetTokens: budget
-        ).count
+        ).tools.count
         if budgetedCount < manager.activeMCPToolCount {
             return loc.t("Showing {{0}} of {{1}} active MCP tools to stay within the active model's prompt budget.")
                 .replacingOccurrences(of: "{{0}}", with: "\(budgetedCount)")
@@ -37,10 +43,16 @@ struct MCPSettingsView: View {
             ScrollView {
                 VStack(spacing: 0) {
                     header
-                    privacySection
+                    if !manager.settings.hasAcceptedPrivacyDisclosure {
+                        privacySection
+                    }
                     statusSection
                     serversSection
+                    actionsSection
                     activitySection
+                    if manager.settings.hasAcceptedPrivacyDisclosure {
+                        privacyFootnote
+                    }
                 }
                 .frame(maxWidth: AppLayout.readingWidth)
                 .frame(maxWidth: .infinity)
@@ -51,9 +63,9 @@ struct MCPSettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
                     Button {
-                        showingAddServer = true
+                        editorTarget = EditorTarget(existing: nil, autoOpenQR: false)
                     } label: {
                         Image(systemName: "plus")
                     }
@@ -65,9 +77,20 @@ struct MCPSettingsView: View {
                         .foregroundColor(T.ink)
                 }
             }
-            .sheet(isPresented: $showingAddServer) {
-                MCPServerEditorView(existing: nil) {}
-                    .preferredColorScheme(appSettings.resolvedColorScheme)
+            .sheet(item: $editorTarget) { target in
+                MCPServerEditorView(
+                    existing: target.existing,
+                    startWithQRScanner: target.autoOpenQR,
+                    onSavedServer: { savedID in
+                        if target.autoOpenQR,
+                           let saved = manager.server(for: savedID),
+                           saved.enabled,
+                           saved.authMode != .oauth2 {
+                            Task { await manager.connect(serverID: savedID) }
+                        }
+                    }
+                ) {}
+                .preferredColorScheme(appSettings.resolvedColorScheme)
             }
             .sheet(isPresented: $showingActivity) {
                 MCPActivityLogView()
@@ -115,17 +138,25 @@ struct MCPSettingsView: View {
                     .font(T.sans(12))
                     .foregroundColor(T.ink2)
                     .fixedSize(horizontal: false, vertical: true)
-                if !manager.settings.hasAcceptedPrivacyDisclosure {
-                    Button(loc.t("Acknowledge")) {
-                        manager.acceptPrivacyDisclosure()
-                    }
-                    .font(T.sans(12, .semibold))
-                    .glassButton(prominent: true)
-                    .padding(.top, Space.xxs)
+                Button(loc.t("Acknowledge")) {
+                    manager.acceptPrivacyDisclosure()
                 }
+                .font(T.sans(12, .semibold))
+                .glassButton(prominent: true)
+                .padding(.top, Space.xxs)
             }
             .padding(Space.m)
         }
+    }
+
+    private var privacyFootnote: some View {
+        Text(loc.t("Tokens, custom headers, and OAuth sessions stay in device-only Keychain. Sessions close when the app backgrounds."))
+            .font(T.sans(11))
+            .foregroundColor(T.ink3)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Space.m)
+            .padding(.top, Space.s)
     }
 
     private var statusSection: some View {
@@ -142,7 +173,7 @@ struct MCPSettingsView: View {
                     loc.t("{{0}} connected · {{1}} active tools · ~{{2}} prompt tokens")
                         .replacingOccurrences(of: "{{0}}", with: "\(manager.connectedServerCount)")
                         .replacingOccurrences(of: "{{1}}", with: "\(manager.activeMCPToolCount)")
-                        .replacingOccurrences(of: "{{2}}", with: "\(manager.estimatedToolPromptTokens)")
+                        .replacingOccurrences(of: "{{2}}", with: "\(manager.estimatedToolPromptTokens(forInputBudget: assistant.currentInputBudget))")
                 )
                 .font(T.mono(11))
                 .foregroundColor(T.ink3)
@@ -162,13 +193,17 @@ struct MCPSettingsView: View {
         KSection(title: "configured servers") {
             if manager.servers.isEmpty {
                 VStack(spacing: Space.s) {
-                    Text(loc.t("No MCP servers added yet."))
-                        .font(T.sans(13))
+                    Image(systemName: "server.rack")
+                        .font(.title2)
                         .foregroundColor(T.ink3)
-                    Button(loc.t("Add MCP server")) {
-                        showingAddServer = true
-                    }
-                    .glassButton(prominent: true)
+                        .accessibilityHidden(true)
+                    Text(loc.t("No MCP servers added yet."))
+                        .font(T.sans(13, .medium))
+                        .foregroundColor(T.ink2)
+                    Text(loc.t("Add an HTTPS or local-network MCP endpoint to inspect its tools, resources, and prompts."))
+                        .font(T.sans(12))
+                        .foregroundColor(T.ink3)
+                        .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(Space.m)
@@ -179,6 +214,60 @@ struct MCPSettingsView: View {
                         serverRow(server)
                     }
                 }
+            }
+        }
+    }
+
+    private var actionsSection: some View {
+        KSection(title: "add & pair") {
+            VStack(spacing: 0) {
+                Button {
+                    editorTarget = EditorTarget(existing: nil, autoOpenQR: false)
+                } label: {
+                    HStack(spacing: Space.s) {
+                        Image(systemName: "plus")
+                            .foregroundColor(T.accent)
+                            .frame(width: Size.tile, height: Size.tile)
+                            .background(T.accent.opacity(T.isDark ? 0.18 : 0.10), in: RoundedRectangle(cornerRadius: Radius.inner))
+                        Text(loc.t("Add MCP server"))
+                            .font(T.sans(14, .medium))
+                            .foregroundColor(T.ink)
+                        Spacer()
+                        Image(systemName: "chevron.forward")
+                            .font(.caption2)
+                            .foregroundColor(T.ink3)
+                    }
+                    .padding(Space.m)
+                    .frame(minHeight: Size.control)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("mcp.servers.add")
+
+                Rectangle().fill(T.rule).frame(height: 1)
+
+                Button {
+                    editorTarget = EditorTarget(existing: nil, autoOpenQR: BridgeQRScannerView.isAvailable)
+                } label: {
+                    HStack(spacing: Space.s) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .foregroundColor(T.accent)
+                            .frame(width: Size.tile, height: Size.tile)
+                            .background(T.accent.opacity(T.isDark ? 0.18 : 0.10), in: RoundedRectangle(cornerRadius: Radius.inner))
+                        Text(loc.t("Scan QR / Pair local hub"))
+                            .font(T.sans(14, .medium))
+                            .foregroundColor(T.ink)
+                        Spacer()
+                        Image(systemName: "chevron.forward")
+                            .font(.caption2)
+                            .foregroundColor(T.ink3)
+                    }
+                    .padding(Space.m)
+                    .frame(minHeight: Size.control)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("mcp.servers.pair")
             }
         }
     }
@@ -194,6 +283,7 @@ struct MCPSettingsView: View {
             }
         }()
         let stateDescription: String = {
+            if !server.enabled { return loc.t("Disabled") }
             switch state {
             case .connected: return loc.t("Connected")
             case .connecting: return loc.t("Connecting…")
@@ -202,7 +292,26 @@ struct MCPSettingsView: View {
             case .disconnected: return loc.t("Disconnected")
             }
         }()
-        let rowSubtitle: String? = {
+        let protocolVersion: String? = {
+            if case .connected(let version, _, _) = state { return version }
+            return nil
+        }()
+        let summaryText: String = {
+            if !server.enabled {
+                return "\(stateDescription) · \(server.hostDisplay)"
+            }
+            if state.isConnected {
+                let toolsCount = manager.toolsByServer[server.id]?.count ?? 0
+                let resourcesCount = manager.resourcesByServer[server.id]?.count ?? 0
+                let promptsCount = manager.promptsByServer[server.id]?.count ?? 0
+                return loc.t("Connected · {{0}} tools · {{1}} resources · {{2}} prompts")
+                    .replacingOccurrences(of: "{{0}}", with: "\(toolsCount)")
+                    .replacingOccurrences(of: "{{1}}", with: "\(resourcesCount)")
+                    .replacingOccurrences(of: "{{2}}", with: "\(promptsCount)")
+            }
+            return "\(stateDescription) · \(server.hostDisplay)"
+        }()
+        let rowDetail: String? = {
             switch state {
             case .authRequired(let msg): return msg
             case .error(let msg): return msg
@@ -216,17 +325,32 @@ struct MCPSettingsView: View {
                 MCPServerDetailView(serverID: server.id)
             } label: {
                 HStack(spacing: Space.s) {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: Space.xs, height: Space.xs)
+                    Image(systemName: state.isConnected ? "checkmark.circle" : "server.rack")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(dotColor)
+                        .frame(width: Size.tile, height: Size.tile)
+                        .background(dotColor.opacity(T.isDark ? 0.18 : 0.12), in: RoundedRectangle(cornerRadius: Radius.inner))
                         .accessibilityLabel(stateDescription)
+
                     VStack(alignment: .leading, spacing: Space.hair) {
-                        Text(verbatim: server.name)
-                            .font(T.sans(14, .semibold))
-                            .foregroundColor(T.ink)
-                        Text(verbatim: server.hostDisplay)
+                        HStack(spacing: Space.xs) {
+                            Text(verbatim: server.name)
+                                .font(T.sans(14, .semibold))
+                                .foregroundColor(T.ink)
+                                .lineLimit(1)
+                            if let protocolVersion {
+                                Text(verbatim: protocolVersion)
+                                    .font(.caption2.monospaced())
+                                    .foregroundColor(T.ink3)
+                                    .padding(.horizontal, Space.xs)
+                                    .padding(.vertical, Space.hair)
+                                    .background(T.ink.opacity(0.08), in: Capsule())
+                            }
+                        }
+                        Text(verbatim: summaryText)
                             .font(T.mono(11))
                             .foregroundColor(T.ink3)
+                            .lineLimit(1)
                         if rugPullCount > 0 {
                             Text(
                                 loc.t("{{0}} tool schema change(s) paused")
@@ -234,10 +358,10 @@ struct MCPSettingsView: View {
                             )
                             .font(T.sans(11))
                             .foregroundColor(T.warn)
-                        } else if let rowSubtitle {
-                            Text(rowSubtitle)
+                        } else if let rowDetail {
+                            Text(verbatim: rowDetail)
                                 .font(T.sans(11))
-                                .foregroundColor(state == .error(rowSubtitle) ? T.bad : T.warn)
+                                .foregroundColor(state == .error(rowDetail) ? T.bad : T.warn)
                                 .lineLimit(1)
                         }
                     }
@@ -271,8 +395,37 @@ struct MCPSettingsView: View {
         }
         .padding(Space.m)
         .contextMenu {
-            Button(loc.t("Delete Server"), role: .destructive) {
+            Button {
+                editorTarget = EditorTarget(existing: server, autoOpenQR: false)
+            } label: {
+                Label(loc.t("Edit Server"), systemImage: "slider.horizontal.3")
+            }
+            if state.isConnected {
+                Button {
+                    Task { await manager.refreshCapabilities(serverID: server.id) }
+                } label: {
+                    Label(loc.t("Refresh"), systemImage: "arrow.clockwise")
+                }
+            }
+            if server.enabled {
+                let actionSymbol = state.isConnected ? "xmark.circle" : "bolt"
+                Button {
+                    Task {
+                        if state.isConnected {
+                            await manager.disconnect(serverID: server.id)
+                        } else {
+                            await manager.connect(serverID: server.id)
+                        }
+                    }
+                } label: {
+                    Label(loc.t(state.isConnected ? "Disconnect" : "Connect"), systemImage: actionSymbol)
+                }
+            }
+            Divider()
+            Button(role: .destructive) {
                 serverPendingDelete = server
+            } label: {
+                Label(loc.t("Delete Server"), systemImage: "trash")
             }
         }
     }
@@ -301,6 +454,103 @@ struct MCPSettingsView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+        }
+    }
+}
+
+// MARK: - MCPQRScannerSheet
+
+struct MCPQRScannerSheet: View {
+    @Binding var isPresented: Bool
+    let onScanned: (String) -> Void
+    @ObservedObject private var loc = LocalizationService.shared
+    @Environment(\.koduTheme) private var T
+    @State private var cameraReady = false
+    @State private var scannerStatusMessage: String?
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            if !BridgeQRScannerView.isAvailable {
+                LiquidPinkBackdrop()
+                Text("Camera scanner not available on this device.")
+                    .font(T.mono(14))
+                    .foregroundColor(T.ink2)
+                    .multilineTextAlignment(.center)
+                    .padding(Space.m)
+            } else if let status = scannerStatusMessage {
+                LiquidPinkBackdrop()
+                Text(verbatim: status)
+                    .font(T.mono(14))
+                    .foregroundColor(T.ink2)
+                    .multilineTextAlignment(.center)
+                    .padding(Space.m)
+            } else if isPresented && cameraReady {
+                BridgeQRScannerView(
+                    onScanned: { payload in
+                        Diagnostics.shared.breadcrumb("QR scanner matched · source=mcp", category: "assistant")
+                        isPresented = false
+                        onScanned(payload)
+                    },
+                    onStatusMessage: { message in
+                        scannerStatusMessage = message
+                    }
+                )
+                .ignoresSafeArea()
+            } else {
+                Color.black.ignoresSafeArea()
+                if isPresented {
+                    VStack(spacing: Space.s) {
+                        Spacer()
+                        ProgressView()
+                            .tint(.white)
+                        Text(loc.t("Preparing…"))
+                            .font(T.mono(13))
+                            .foregroundColor(.white.opacity(0.85))
+                        Spacer()
+                    }
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button {
+                    isPresented = false
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(.title))
+                        .foregroundColor(.white.opacity(0.88))
+                        .shadow(radius: 4)
+                }
+                .buttonStyle(.plain)
+                .padding(Space.m)
+                .accessibilityLabel("Close QR scanner")
+            }
+
+            VStack {
+                Spacer()
+                Text("Point at the QR code in vzrmcp → Connect")
+                    .font(T.mono(13, .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.s)
+                    .background(Color.black.opacity(0.58).clipShape(Capsule()))
+                    .padding(.bottom, 60)
+            }
+        }
+        .task {
+            Diagnostics.shared.breadcrumb(
+                "QR scanner open · source=mcp · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
+                category: "assistant"
+            )
+            await CodingAssistantService.shared.pauseBackgroundWorkForCamera(reason: "mcp-qr")
+            guard !Task.isCancelled else { return }
+            cameraReady = true
+        }
+        .onDisappear {
+            Diagnostics.shared.breadcrumb(
+                "QR scanner closed · source=mcp · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
+                category: "assistant"
+            )
         }
     }
 }

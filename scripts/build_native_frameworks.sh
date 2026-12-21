@@ -31,6 +31,13 @@ qwen4_perf_patch="${repository_root}/Patches/llama.cpp-qwen4-apple-perf.patch"
 if [[ -f "$qwen4_perf_patch" ]] && ! git -C "$llama_root" apply --reverse --check "$qwen4_perf_patch" 2>/dev/null; then
   git -C "$llama_root" apply "$qwen4_perf_patch"
 fi
+# Clean-room MIT DFlash2 optimizations: preserve recurrent rollback idx across
+# seq_cp/seq_keep for 2-branch tree verification, and skip dead anchor row 0 in
+# the single-sequence DFlash2 LM head + top_k selector pass.
+dflash2_perf_patch="${repository_root}/Patches/llama.cpp-dflash2-perf.patch"
+if [[ -f "$dflash2_perf_patch" ]] && ! git -C "$llama_root" apply --reverse --check "$dflash2_perf_patch" 2>/dev/null; then
+  git -C "$llama_root" apply "$dflash2_perf_patch"
+fi
 if [[ -e "${llama_root}/build-apple/llama.xcframework" ]]; then
   echo "error: generated llama.xcframework already exists; remove it before rebuilding" >&2
   exit 1

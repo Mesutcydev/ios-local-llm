@@ -1,8 +1,12 @@
 import MCPCore
 import SwiftUI
+import UIKit
 
 struct MCPServerEditorView: View {
     let existing: MCPServerConfig?
+    var startWithQRScanner: Bool = false
+    var prefilledPayload: MCPPairingQRPayload? = nil
+    var onSavedServer: ((UUID) -> Void)? = nil
     let onSave: () -> Void
 
     @ObservedObject private var manager = MCPManager.shared
@@ -10,6 +14,7 @@ struct MCPServerEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
 
+    @State private var discovery = MCPBonjourDiscovery()
     @State private var name = ""
     @State private var urlString = ""
     @State private var transportMode: MCPTransportMode = .auto
@@ -25,6 +30,9 @@ struct MCPServerEditorView: View {
     @State private var oauthClientID = ""
     @State private var oauthScopes = ""
     @State private var rootsText = ""
+    @State private var pairingInput = ""
+    @State private var pairingStatus: String?
+    @State private var pairingStatusIsWarning = false
     @State private var isTesting = false
     @State private var testStatus: String?
     @State private var testFailed = false
@@ -34,7 +42,10 @@ struct MCPServerEditorView: View {
     @State private var isAuthenticatingOAuth = false
     @State private var activeTestTask: Task<Void, Never>?
     @State private var activeOAuthTask: Task<Void, Never>?
+    @State private var probeTask: Task<Void, Never>?
     @State private var didLoad = false
+    @State private var didAutoOpenQR = false
+    @State private var showingQRScanner = false
 
     private var hasStoredBearer: Bool {
         _ = manager.credentialsRevision
@@ -64,6 +75,10 @@ struct MCPServerEditorView: View {
                                 .padding(.top, Space.s)
                                 .id("validationBanner")
                         }
+                        if existing == nil {
+                            nearbyDiscoverySection
+                        }
+                        pairingSection
                         identitySection
                         transportAndSecuritySection
                         authSection
@@ -92,8 +107,29 @@ struct MCPServerEditorView: View {
                     Button(loc.t("Save")) { saveServer() }
                 }
             }
-            .onAppear { loadIfNeeded() }
+            .onAppear {
+                loadIfNeeded()
+                if existing == nil {
+                    discovery.start()
+                }
+            }
+            .task {
+                guard startWithQRScanner, !didAutoOpenQR, BridgeQRScannerView.isAvailable else { return }
+                didAutoOpenQR = true
+                await CodingAssistantService.shared.pauseBackgroundWorkForCamera(reason: "mcp-qr-auto")
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                showingQRScanner = true
+            }
+            .sheet(isPresented: $showingQRScanner) {
+                MCPQRScannerSheet(isPresented: $showingQRScanner) { raw in
+                    applyPairingInput(raw, flexible: false)
+                }
+            }
             .onDisappear {
+                discovery.stop()
+                probeTask?.cancel()
+                probeTask = nil
                 activeTestTask?.cancel()
                 activeTestTask = nil
                 activeOAuthTask?.cancel()
@@ -101,6 +137,159 @@ struct MCPServerEditorView: View {
             }
         }
     }
+
+    // MARK: - Nearby Bonjour Discovery
+
+    private var nearbyDiscoverySection: some View {
+        KSection(title: "nearby on wi-fi") {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: Space.s) {
+                    if discovery.isSearching {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(T.accent)
+                            .accessibilityHidden(true)
+                    }
+                    Text(verbatim: discoveryStatusLabel)
+                        .font(T.sans(12))
+                        .foregroundColor(T.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: Space.xs)
+                    Button(loc.t("Rescan")) {
+                        discovery.start()
+                    }
+                    .font(T.sans(12, .semibold))
+                    .glassButton()
+                    .accessibilityIdentifier("mcp.discovery.rescan")
+                }
+                .padding(Space.m)
+
+                ForEach(discovery.discoveredServers) { endpoint in
+                    Rectangle().fill(T.rule).frame(height: 1)
+                    Button {
+                        applyDiscoveredEndpoint(endpoint)
+                    } label: {
+                        VStack(alignment: .leading, spacing: Space.hair) {
+                            HStack(spacing: Space.xs) {
+                                Image(systemName: "dot.radiowaves.left.and.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(T.accent)
+                                Text(verbatim: endpoint.name)
+                                    .font(T.sans(14, .semibold))
+                                    .foregroundColor(T.ink)
+                                if let version = endpoint.version, !version.isEmpty {
+                                    Text(verbatim: "v\(version)")
+                                        .font(.caption2.monospaced())
+                                        .foregroundColor(T.ink3)
+                                        .padding(.horizontal, Space.xs)
+                                        .padding(.vertical, Space.hair)
+                                        .background(T.ink.opacity(0.08), in: Capsule())
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.forward")
+                                    .font(.caption2)
+                                    .foregroundColor(T.ink3)
+                            }
+                            Text(verbatim: endpoint.hostPortDisplay)
+                                .font(T.mono(11))
+                                .foregroundColor(T.ink3)
+                            if !endpoint.packs.isEmpty {
+                                Text(verbatim: endpoint.packs.joined(separator: " · "))
+                                    .font(T.sans(11))
+                                    .foregroundColor(T.ink2)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(Space.m)
+                        .frame(minHeight: Size.control)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("mcp.discovery.server.\(endpoint.name)")
+                }
+            }
+        }
+    }
+
+    private var discoveryStatusLabel: String {
+        if !discovery.discoveredServers.isEmpty {
+            return loc.t("{{0}} hub(s) found")
+                .replacingOccurrences(of: "{{0}}", with: "\(discovery.discoveredServers.count)")
+        }
+        if let err = discovery.lastError {
+            return err
+        }
+        return discovery.isSearching
+            ? loc.t("Searching for local MCP hubs…")
+            : loc.t("No nearby MCP hubs found.")
+    }
+
+    // MARK: - Pairing Link / QR
+
+    private var pairingSection: some View {
+        KSection(title: "pair via link or qr") {
+            VStack(alignment: .leading, spacing: Space.s) {
+                HStack(spacing: Space.s) {
+                    TextField(loc.t("vzrmcp://pair?… or QR JSON"), text: $pairingInput)
+                        .font(T.mono(11))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .padding(Space.s)
+                        .frame(minHeight: Size.control)
+                        .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.surface))
+                        .overlay(RoundedRectangle(cornerRadius: Radius.inner).stroke(T.rule, lineWidth: 1))
+                        .accessibilityIdentifier("mcp.editor.pairingInput")
+
+                    Button(loc.t("Parse")) {
+                        applyPairingInput(pairingInput, flexible: true)
+                    }
+                    .font(T.sans(12, .semibold))
+                    .glassButton()
+                    .disabled(pairingInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("mcp.editor.pairingParse")
+                }
+
+                HStack(spacing: Space.s) {
+                    if BridgeQRScannerView.isAvailable {
+                        Button {
+                            showingQRScanner = true
+                        } label: {
+                            Label(loc.t("Scan QR code"), systemImage: "qrcode.viewfinder")
+                                .font(T.sans(12, .semibold))
+                        }
+                        .glassButton(prominent: true)
+                        .accessibilityIdentifier("mcp.editor.scanQR")
+                    }
+                    Button {
+                        if let raw = UIPasteboard.general.string {
+                            applyPairingInput(raw, flexible: true)
+                        } else {
+                            validationError = loc.t("Clipboard is empty.")
+                        }
+                    } label: {
+                        Label(loc.t("Paste"), systemImage: "doc.on.clipboard")
+                            .font(T.sans(12, .semibold))
+                    }
+                    .glassButton()
+                }
+
+                if let pairingStatus {
+                    Text(verbatim: pairingStatus)
+                        .font(T.sans(11, .medium))
+                        .foregroundColor(pairingStatusIsWarning ? T.warn : T.good)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Text(loc.t("Accepts vzrmcp://pair, mcp://pair, vzrmcp://connect, QR JSON, or a direct HTTP(S) URL. Selecting a hub only pre-fills this form."))
+                    .font(T.sans(11))
+                    .foregroundColor(T.ink3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(Space.m)
+        }
+    }
+
+    // MARK: - Server Identity
 
     private var identitySection: some View {
         KSection(title: "server") {
@@ -371,9 +560,100 @@ struct MCPServerEditorView: View {
         }
     }
 
+    // MARK: - Helpers
+
+    @discardableResult
+    private func applyPairingInput(_ raw: String, flexible: Bool) -> Bool {
+        let parsed = flexible
+            ? MCPPairingQRPayload.parseFlexible(raw)
+            : MCPPairingQRPayload.parse(raw)
+        guard let payload = parsed else {
+            validationError = loc.t("Unrecognised pairing link or QR code. Scan the QR code shown in vzrmcp → Connect.")
+            pairingStatus = nil
+            return false
+        }
+        applyPayload(payload)
+        pairingInput = ""
+        HapticManager.impact(.light)
+        return true
+    }
+
+    private func applyPayload(_ payload: MCPPairingQRPayload) {
+        name = payload.name
+        urlString = payload.urlString
+        transportMode = payload.transportMode
+        allowInsecureLANHTTP = payload.isPlainHTTP
+        if payload.token.isEmpty {
+            pairingStatus = loc.t("Loaded {{0}} without a token. Enter a Bearer token if your hub requires authentication.")
+                .replacingOccurrences(of: "{{0}}", with: payload.name)
+            pairingStatusIsWarning = true
+        } else {
+            authMode = .bearer
+            bearerToken = payload.token
+            clearStoredBearer = false
+            pairingStatus = loc.t("Loaded pairing payload with Bearer token for {{0}}. Tap Save.")
+                .replacingOccurrences(of: "{{0}}", with: payload.name)
+            pairingStatusIsWarning = false
+        }
+        validationError = nil
+    }
+
+    private func applyDiscoveredEndpoint(_ endpoint: MCPDiscoveredEndpoint) {
+        name = endpoint.name
+        urlString = endpoint.url.absoluteString
+        transportMode = .streamableHTTP
+        allowInsecureLANHTTP = (endpoint.url.scheme?.lowercased() == "http")
+        if endpoint.name.lowercased().contains("vzrmcp") && authMode == .none {
+            authMode = .bearer
+        }
+        pairingStatus = loc.t("Selected {{0}}. Probing capabilities…")
+            .replacingOccurrences(of: "{{0}}", with: endpoint.name)
+        pairingStatusIsWarning = false
+        validationError = nil
+        HapticManager.impact(.light)
+
+        probeTask?.cancel()
+        let selectedURL = endpoint.url
+        let selectedURLString = selectedURL.absoluteString
+        let allowHTTP = allowInsecureLANHTTP
+        let selectedName = endpoint.name
+        probeTask = Task {
+            guard let info = await MCPBonjourDiscovery.probeDiscoveryMetadata(
+                endpointURL: selectedURL,
+                allowInsecureLANHTTP: allowHTTP
+            ) else {
+                return
+            }
+            guard !Task.isCancelled, urlString == selectedURLString else { return }
+            let hasEnteredToken = !bearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if info.authRequired && authMode == .none {
+                authMode = .bearer
+            } else if !info.authRequired && authMode == .bearer && !hasEnteredToken && !hasStoredBearer {
+                authMode = .none
+            }
+            let packLabel = info.enabledPacks.isEmpty ? loc.t("none") : info.enabledPacks.joined(separator: ", ")
+            if info.authRequired {
+                pairingStatus = loc.t("Found {{0}} tools ({{1}}). Bearer token required — scan the pairing QR code or paste the token before saving.")
+                    .replacingOccurrences(of: "{{0}}", with: "\(info.toolCount)")
+                    .replacingOccurrences(of: "{{1}}", with: packLabel)
+                pairingStatusIsWarning = true
+            } else {
+                pairingStatus = loc.t("Found {{0}} tools ({{1}}). No token required.")
+                    .replacingOccurrences(of: "{{0}}", with: "\(info.toolCount)")
+                    .replacingOccurrences(of: "{{1}}", with: packLabel)
+                pairingStatusIsWarning = false
+            }
+            _ = selectedName
+        }
+    }
+
     private func loadIfNeeded() {
         guard !didLoad else { return }
         didLoad = true
+        if let prefilledPayload {
+            applyPayload(prefilledPayload)
+            return
+        }
         guard let existing else { return }
         name = existing.name
         urlString = existing.urlString
@@ -454,43 +734,82 @@ struct MCPServerEditorView: View {
         }
 
         validationError = nil
+        let latest = existing.flatMap { manager.server(for: $0.id) } ?? existing
+        let enteredOAuthClientID = oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveOAuthClientID = enteredOAuthClientID.isEmpty
+            ? (latest?.oauthClientID ?? "")
+            : enteredOAuthClientID
         return MCPServerConfig(
-            id: existing?.id ?? UUID(),
+            id: latest?.id ?? UUID(),
             name: trimmedName,
-            slug: existing?.slug ?? MCPNamespace.slugify(trimmedName, maxLength: 18),
+            slug: latest?.slug ?? MCPNamespace.slugify(trimmedName, maxLength: 18),
             urlString: trimmedURL,
             transportMode: transportMode,
             authMode: authMode,
             allowInsecureLANHTTP: allowInsecureLANHTTP,
             tlsPinSHA256: pin,
             approvalPolicy: approvalPolicy,
-            enabled: existing?.enabled ?? true,
-            disabledToolNames: existing?.disabledToolNames ?? [],
-            pinnedToolHashes: existing?.pinnedToolHashes ?? [:],
+            enabled: latest?.enabled ?? true,
+            disabledToolNames: latest?.disabledToolNames ?? [],
+            pinnedToolHashes: latest?.pinnedToolHashes ?? [:],
             customHeaderNames: authMode == .customHeaders ? Array(customHeaders.keys.sorted()) : [],
-            oauthClientID: oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines),
+            oauthClientID: effectiveOAuthClientID,
             oauthScopes: oauthScopes.trimmingCharacters(in: .whitespacesAndNewlines),
-            oauthTokenEndpoint: existing?.oauthTokenEndpoint ?? "",
-            oauthResourceURI: existing?.oauthResourceURI ?? "",
+            oauthTokenEndpoint: latest?.oauthTokenEndpoint ?? "",
+            oauthResourceURI: latest?.oauthResourceURI ?? "",
             roots: roots,
-            maxToolOutputChars: existing?.maxToolOutputChars ?? 12_000
+            maxToolOutputChars: latest?.maxToolOutputChars ?? 12_000
         )
     }
 
     private func saveServer() {
-        guard let config = buildConfig() else { return }
-        let bearerToSave: String? = (authMode == .bearer && !bearerToken.isEmpty) ? bearerToken : nil
+        if !pairingInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard applyPairingInput(pairingInput, flexible: true) else { return }
+        }
+        let trimmedBearer = MCPCredentialStore.normalizedBearerToken(bearerToken)
+        if authMode == .bearer && trimmedBearer.isEmpty && !hasStoredBearer {
+            validationError = loc.t("Enter a Bearer token or scan a pairing QR code before saving.")
+            return
+        }
+        guard var config = buildConfig() else { return }
+        let bearerToSave: String? = (authMode == .bearer && !trimmedBearer.isEmpty) ? trimmedBearer : nil
         let headersToSave: [String: String]? = (authMode == .customHeaders) ? customHeaders : nil
+
+        let saved: Bool
         if existing != nil {
-            manager.updateServer(
+            saved = manager.updateServer(
                 config,
                 bearerToken: bearerToSave,
                 clearBearerToken: clearStoredBearer && bearerToSave == nil,
                 customHeaders: headersToSave
             )
         } else {
-            manager.addServer(config, bearerToken: bearerToSave, customHeaders: headersToSave)
+            let canonicalTarget = MCPPairingQRPayload.canonicalEndpointKey(for: config.urlString)
+            if let matchingExisting = manager.servers.first(where: {
+                $0.urlString == config.urlString
+                    || MCPPairingQRPayload.canonicalEndpointKey(for: $0.urlString) == canonicalTarget
+            }) {
+                config.id = matchingExisting.id
+                config.disabledToolNames = matchingExisting.disabledToolNames
+                config.pinnedToolHashes = matchingExisting.pinnedToolHashes
+                if config.roots.isEmpty {
+                    config.roots = matchingExisting.roots
+                }
+                saved = manager.updateServer(
+                    config,
+                    bearerToken: bearerToSave,
+                    clearBearerToken: false,
+                    customHeaders: headersToSave
+                )
+            } else {
+                saved = manager.addServer(config, bearerToken: bearerToSave, customHeaders: headersToSave)
+            }
         }
+        guard saved else {
+            validationError = MCPManager.PairingQRError.credentialSaveFailed.localizedDescription
+            return
+        }
+        onSavedServer?(config.id)
         onSave()
         dismiss()
     }

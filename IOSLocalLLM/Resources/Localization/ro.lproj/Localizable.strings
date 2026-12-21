@@ -6,10 +6,12 @@
 "%.0f%% win · %d games" = "%.0f%% câștig · %d jocuri";
 "%.1f%%" = "%.1f%%";
 "%@ Code" = "%1$@ Cod";
+"%@ added" = "%@ adăugat";
 "%@ app icon" = "%1$@ pictograma aplicației";
 "%@ from cancelled or failed downloads" = "%1$@ din descărcări anulate sau eșuate";
 "%@ mode" = "modul %1$@";
 "%@ runs entirely on-device via %@. No servers. No keys. No telemetry." = "%1$@ rulează în întregime pe dispozitiv prin %2$@. Fără servere. Fără chei. Fără telemetrie.";
+"%lld MCP" = "%lld MCP";
 "%lld chunks" = "%1$lld bucăți";
 "%lld chunks · %@" = "%1$lld bucăți · %2$@";
 "%lld installed · %@" = "%1$lld instalat · %2$@";
@@ -87,6 +89,7 @@
 "APPLE PRIVATE CLOUD" = "APPLE PRIVAT CLOUD";
 "ASSISTANT" = "ASISTENT";
 "About" = "Despre";
+"Accepts vzrmcp://pair, mcp://pair, vzrmcp://connect, QR JSON, or a direct HTTP(S) URL. Selecting a hub only pre-fills this form." = "Acceptă vzrmcp://pair, mcp://pair, vzrmcp://connect, JSON QR sau un URL HTTP(S) direct. Selectarea unui hub doar precompletează acest formular.";
 "Access Token" = "Token de acces";
 "Access required" = "Accesul necesar";
 "Acknowledge" = "Confirmă";
@@ -100,9 +103,12 @@
 "Add MCP Server" = "Adaugă server MCP";
 "Add MCP server" = "Adaugă server MCP";
 "Add a prompt or attachment" = "Adăugați o solicitare sau un atașament";
+"Add an HTTPS or local-network MCP endpoint to inspect its tools, resources, and prompts." = "Adaugă un endpoint MCP HTTPS sau de rețea locală pentru a-i inspecta uneltele, resursele și prompturile.";
 "Add an MLX folder with `config.json` and weights, then surface it in Installed immediately." = "Adăugați un folder MLX cu `config.json` și greutăți, apoi afișați-l imediat în Instalat.";
 "Add files" = "Adăugați fișiere";
 "Add files or paste text to chat with your own content." = "Adăugați fișiere sau inserați text pentru a discuta cu propriul dvs. conținut.";
+"Add root" = "Adaugă rădăcină";
+"Add vzrmcp server?" = "Adaugi serverul vzrmcp?";
 "Added to Knowledge Base" = "Adăugat la baza de cunoștințe";
 "Advanced" = "Avansat";
 "Advanced & Diagnostics" = "Avansat și diagnosticare";
@@ -170,6 +176,7 @@
 "Apple's on-device model requires iOS 26 or later." = "Modelul Apple pe dispozitiv necesită iOS 26 sau o versiune ulterioară.";
 "Apple's system model is still downloading — try again shortly." = "Modelul de sistem Apple încă se descarcă - încercați din nou în scurt timp.";
 "Apply" = "Aplicați";
+"Approval" = "Aprobare";
 "Approval policy: {{0}}" = "Politică de aprobare: {{0}}";
 "Approved on Mac → focused %@" = "Aprobat pe Mac → concentrat %1$@";
 "Approved on Mac → focused {{0}}" = "Aprobat pe Mac → concentrat {{0}}";
@@ -204,6 +211,7 @@
 "Assistant, %@" = "Asistent, %1$@";
 "Assistant, API keys, models" = "Asistent, chei API, modele";
 "Assistant, {{0}}" = "Asistent, {{0}}";
+"Attach" = "Atașează";
 "Attach Resource" = "Atașează resursa";
 "Attach photos or documents directly in the composer, or index local folders in Knowledge Base for grounded answers." = "Atașează fotografii sau documente direct în compozitor sau indexează dosarele locale în Baza de cunoștințe pentru răspunsuri fundamentate.";
 "Attach photos, files, or docs" = "Atașează fotografii, fișiere sau documente";
@@ -368,8 +376,10 @@
 "Clears Elo ratings and win/loss records for {{0}} models on this device." = "Șterge evaluările Elo și înregistrările de câștig/înfrângere pentru {{0}} modele de pe acest dispozitiv.";
 "Client ID (optional with dynamic registration)" = "ID client (opțional cu înregistrare dinamică)";
 "Client format" = "Format client";
+"Clipboard is empty." = "Clipboard-ul este gol.";
 "Close" = "Aproape";
 "Close Lens" = "Închide Lens";
+"Close QR scanner" = "Închide scanerul QR";
 "Closing connections and stopping API work." = "Închiderea conexiunilor și oprirea funcționării API.";
 "Cloud models cannot be served by the local API." = "Modelele cloud nu pot fi servite de API-ul local.";
 "Cloud sync, parental controls, reset and legal notices" = "Sincronizare în cloud, control parental, resetare și notificări legale";
@@ -401,6 +411,7 @@
 "Confirm parental PIN" = "Confirmați codul PIN parental";
 "Connect" = "Conectează";
 "Connect a server in MCP Settings to attach resources or insert server prompts." = "Conectează un server în setările MCP pentru a atașa resurse sau a insera prompturi.";
+"Connect an MCP server or scan a vzrmcp QR code" = "Conectează un server MCP sau scanează un cod QR vzrmcp";
 "Connect both devices to the same network. Replace IPHONE_IP with this device’s address." = "Conectați ambele dispozitive la aceeași rețea. Înlocuiți IPHONE_IP cu adresa acestui dispozitiv.";
 "Connect desktop editors, scripts, or agent frameworks to your device over your local Wi-Fi." = "Conectează editoarele desktop, scripturile sau framework-urile de agenți la dispozitivul tău, prin Wi-Fi-ul local.";
 "Connect external Streamable HTTP or legacy SSE servers to extend your assistant with tools, resources, and prompts." = "Conectează servere externe Streamable HTTP sau SSE vechi pentru a extinde asistentul cu instrumente, resurse și prompturi.";
@@ -409,7 +420,12 @@
 "Connect your tools to a model running on this device." = "Conectați-vă instrumentele la un model care rulează pe acest dispozitiv.";
 "Connected" = "Conectat";
 "Connected to {{0}} ({{1}} · {{2}}): {{3}} tools, {{4}} resources, {{5}} prompts." = "Conectat la {{0}} ({{1}} · {{2}}): {{3}} instrumente, {{4}} resurse, {{5}} prompturi.";
+"Connected · {{0}} tools" = "Conectat · {{0}} unelte";
+"Connected · {{0}} tools · {{1}} resources · {{2}} prompts" = "Conectat · {{0}} unelte · {{1}} resurse · {{2}} prompturi";
+"Connected · {{0}} · {{1}}" = "Conectat · {{0}} · {{1}}";
 "Connected · {{0}} · {{1}} · {{2}}" = "Conectat · {{0}} · {{1}} · {{2}}";
+"Connecting MCP…" = "Se conectează MCP…";
+"Connecting in MCP Servers." = "Se conectează în Servere MCP.";
 "Connecting…" = "Se conectează…";
 "Connection error" = "Eroare de conexiune";
 "Connection, tool, resource, prompt, and security events appear here. Secrets and payloads are never logged." = "Aici apar evenimente de conectare, instrumente, resurse, prompturi și securitate. Secretele și conținuturile nu sunt jurnalizate.";
@@ -538,6 +554,7 @@
 "Describes what the camera sees — useful for diagrams, whiteboards, UI screenshots, or any non-code scene." = "Descrie ceea ce vede camera - util pentru diagrame, table albe, capturi de ecran cu interfață sau orice scenă fără cod.";
 "Description-guided expressive speech." = "Discurs expresiv ghidat de descriere.";
 "Desktop Coupling" = "Cuplaj pentru desktop";
+"Destructive" = "Distructiv";
 "Destructive hint: this tool may modify or delete external data." = "Avertisment distructiv: acest instrument poate modifica sau șterge date externe.";
 "Detailed" = "Detaliat";
 "Details" = "Detalii";
@@ -625,6 +642,7 @@
 "Edit" = "Edita";
 "Edit & resend" = "Editați și retrimiteți";
 "Edit MCP Server" = "Editează serverul MCP";
+"Edit Server" = "Editează serverul";
 "Edit your Lens question" = "Editează-ți întrebarea Lens";
 "Effective settings" = "Setări eficiente";
 "Efficient on-device speech recognition." = "Recunoaștere eficientă a vorbirii pe dispozitiv.";
@@ -652,9 +670,11 @@
 "English Whisper Small." = "English Whisper Small.";
 "English Whisper Tiny." = "English Whisper Tiny.";
 "Enhanced" = "Îmbunătățit";
+"Enter a Bearer token or scan a pairing QR code before saving." = "Introdu un token Bearer sau scanează un cod QR de asociere înainte de salvare.";
 "Enter a prompt first" = "Introduceți mai întâi o solicitare";
 "Enter a question about the camera view" = "Introduceți o întrebare despre vizualizarea camerei";
 "Enter a server name." = "Introdu un nume de server.";
+"Enter a valid JSON arguments object." = "Introdu un obiect JSON valid cu argumente.";
 "Enter a valid server URL." = "Introdu un URL de server valid.";
 "Enter both a header name and value." = "Introdu atât numele, cât și valoarea antetului.";
 "Enter input text first" = "Introduceți mai întâi textul introdus";
@@ -762,6 +782,8 @@
 "Format" = "Format";
 "Format: author/repo-name" = "Format: autor/nume repo";
 "Format: sha256: followed by 64 lowercase hex characters of the server's leaf DER certificate." = "Format: sha256: urmat de 64 de caractere hexazecimale minuscule ale certificatului DER final al serverului.";
+"Found {{0}} tools ({{1}}). Bearer token required — scan the pairing QR code or paste the token before saving." = "Găsite {{0}} unelte ({{1}}). Token Bearer necesar — scanează QR-ul de asociere sau lipește tokenul înainte de salvare.";
+"Found {{0}} tools ({{1}}). No token required." = "Găsite {{0}} unelte ({{1}}). Nu este necesar token.";
 "Four short points. Tap one to read it in full." = "Patru puncte scurte. Atingeți unul pentru a-l citi integral.";
 "Frame avg/max: %.1f / %.1f ms · drops: %d" = "Cadru mediu/max: %.1f / %.1f ms · scăderi: %d";
 "Frame captured" = "Cadru capturat";
@@ -895,6 +917,7 @@
 "Info" = "Informații";
 "Input request" = "Cerere de intrare";
 "Input schema" = "Schema de intrare";
+"Insert" = "Inserează";
 "Insert Prompt" = "Inserează promptul";
 "Inserts this prompt so you can edit it" = "Inserează această solicitare pentru a o putea edita";
 "Install LocalCoderBridge on your Mac to share Xcode context, run builds, and use Argent to drive the iOS simulator from this device." = "Instalați LocalCoderBridge pe Mac pentru a partaja contextul Xcode, a rula versiuni și a utiliza Argent pentru a conduce simulatorul iOS de pe acest dispozitiv.";
@@ -1005,7 +1028,9 @@
 "Load your model to start" = "Încărcați modelul dvs. pentru a începe";
 "Loaded" = "Încărcat";
 "Loaded model does not support vision (mmproj mismatch?)" = "Modelul încărcat nu acceptă viziunea (nepotrivire mmproj?)";
+"Loaded pairing payload with Bearer token for {{0}}. Tap Save." = "Datele de asociere cu token Bearer au fost încărcate pentru {{0}}. Apasă Salvează.";
 "Loaded {{0}} instead" = "În schimb, s-a încărcat {{0}}";
+"Loaded {{0}} without a token. Enter a Bearer token if your hub requires authentication." = "S-a încărcat {{0}} fără token. Introdu un token Bearer dacă hubul necesită autentificare.";
 "Loading" = "Încărcare";
 "Loading FastVLM…" = "Se încarcă FastVLM...";
 "Loading VLM..." = "Se încarcă VLM...";
@@ -1048,6 +1073,8 @@
 "MCP Server" = "Server MCP";
 "MCP Servers" = "Servere MCP";
 "MCP Servers ({{0}})" = "Servere MCP ({{0}})";
+"MCP off · {{0}} configured" = "MCP oprit · {{0}} configurate";
+"MCP ready · {{0}} disconnected" = "MCP pregătit · {{0}} deconectate";
 "MCP resource or prompt" = "Resursă sau prompt MCP";
 "MCP servers" = "Servere MCP";
 "MCP servers are external endpoints you configure explicitly. Tool calls and resource reads send data to that server and require your approval by default. Server sessions close when the app moves to the background." = "Serverele MCP sunt puncte finale externe configurate explicit. Apelurile de instrumente și citirile de resurse trimit date acolo și necesită aprobare implicit. Sesiunile se închid în fundal.";
@@ -1080,6 +1107,7 @@
 "Macro stopped" = "Macro s-a oprit";
 "Magenta" = "Magenta";
 "Manage" = "Gestionează";
+"Manage MCP Servers" = "Gestionează serverele MCP";
 "Manage on-device AI models" = "Gestionați modelele AI pe dispozitiv";
 "Max tokens" = "Max jetoane";
 "Max tokens: {{0}} · Local model only" = "Tokeni max.: {{0}} · Doar model local";
@@ -1209,6 +1237,7 @@
 "No model loaded" = "Niciun model încărcat";
 "No models downloaded yet" = "Nu au fost încă descărcate modele";
 "No models installed yet" = "Nu există încă modele instalate";
+"No nearby MCP hubs found." = "Nu s-au găsit huburi MCP în apropiere.";
 "No network activity" = "Nicio activitate în rețea";
 "No paired Mac with agent support. Pair (or re-pair) from the Mac tab first." = "Niciun Mac asociat cu suport agent. Asociați (sau reîmperecheați) mai întâi din fila Mac.";
 "No paired Mac. Open the Mac tab to pair." = "Niciun Mac asociat. Deschideți fila Mac pentru a asocia.";
@@ -1221,6 +1250,7 @@
 "No results in this category. Choose All to see more models." = "Nu există rezultate în această categorie. Alegeți Toate pentru a vedea mai multe modele.";
 "No review available." = "Nu există recenzii disponibile.";
 "No review available. Ask a question below to analyse this capture further." = "Nu există recenzii disponibile. Pune o întrebare de mai jos pentru a analiza în continuare această captură.";
+"No roots configured." = "Nicio rădăcină configurată.";
 "No successful sync in this session" = "Nicio sincronizare reușită în această sesiune";
 "No tools advertised by this server." = "Acest server nu anunță instrumente.";
 "No voice selected." = "Nicio voce selectată.";
@@ -1363,9 +1393,11 @@
 "Paradee (neural)" = "Paradee (neural)";
 "Paradee — Tiny Neural" = "Paradee — Tiny Neural";
 "Parental PIN" = "PIN parental";
+"Parse" = "Analizează";
 "Partial downloads" = "Descărcări parțiale";
 "Past conversations" = "Conversații din trecut";
 "Paste" = "Pastă";
+"Paste QR" = "Lipește QR";
 "Paste a personal access token to download gated models like Gemma source weights, Llama 3, and Ministral. Generate one at huggingface.co/settings/tokens (read access is enough)." = "Lipiți un simbol de acces personal pentru a descărca modele cu blocare precum Gemma source weights, Llama 3 și Ministral. Generați unul la huggingface.co/settings/tokens (accesul de citire este suficient).";
 "Paste bearer token" = "Lipește tokenul bearer";
 "Paste text" = "Lipiți text";
@@ -1389,6 +1421,7 @@
 "Pick models again" = "Alege din nou modele";
 "Pick two different models to compare." = "Alege două modele diferite pentru a compara.";
 "Pick your client format" = "Alege formatul clientului";
+"Ping" = "Ping";
 "Plain HTTP is unencrypted on your local network. Anyone on it can read your API key, prompts, and replies. The server stops when the app backgrounds." = "HTTP simplu nu este criptat în rețeaua dvs. locală. Oricine din ea poate citi cheia dvs. API, solicitările și răspunsurile. Serverul se oprește când aplicația face fundal.";
 "Plain LAN HTTP: {{0}}" = "HTTP LAN simplu: {{0}}";
 "Plan a feature" = "Planificați o caracteristică";
@@ -1397,12 +1430,15 @@
 "Playing" = "Joc";
 "Please select a visual model first." = "Vă rugăm să selectați mai întâi un model vizual.";
 "Point at something and tap the shutter." = "Îndreptați spre ceva și atingeți obturatorul.";
+"Point at the QR code in vzrmcp → Connect" = "Îndreaptă spre codul QR din vzrmcp → Conectare";
 "Point at the QR code on your Mac" = "Indicați codul QR de pe Mac";
 "Point the camera at a terminal or code editor." = "Îndreptați camera către un terminal sau un editor de coduri.";
 "Point the camera at code, screens, whiteboards, or everyday objects using built-in OCR or a local vision model." = "Îndreaptă camera spre cod, ecrane, table albe sau obiecte de zi cu zi, folosind OCR integrat sau un model de viziune local.";
+"Pong · {{0}} ms" = "Pong · {{0}} ms";
 "Port" = "Port";
 "Ports 1024–65535. Applying a change restarts an enabled server." = "Porturile 1024–65535. Aplicarea unei modificări repornește un server activat.";
 "Português" = "portugheză";
+"Potential prompt-injection markers were neutralized." = "Posibili markeri de injectare a promptului au fost neutralizați.";
 "Pre-fetching FastVLM in the background" = "Preluare FastVLM în fundal";
 "Precise" = "Precis";
 "Prefix a message with /mac when paired with a Mac to run approved desktop agent tools." = "Începe un mesaj cu /mac când ești asociat cu un Mac, pentru a rula instrumentele agent de desktop aprobate.";
@@ -1447,7 +1483,9 @@
 "Q4_K_M · 32.9 GB · hybrid MoE · Mac only" = "Q4_K_M · 32,9 GB · MoE hibrid · Doar Mac";
 "Q4_K_M · 8.5 GB · SSD MoE · 12 GB RAM" = "Q4_K_M · 8,5 GB · MoE SSD · 12 GB RAM";
 "Q8_0 · 49 GB · hybrid MoE · Mac only" = "Q8_0 · 49 GB · hybrid MoE · Mac only";
+"QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0" = "QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0";
 "QAD 4-bit · 1.05 GB · LFM Open License v1.0" = "QAD 4-bit · 1.05 GB · LFM Open License v1.0";
+"QR Pairing" = "Asociere QR";
 "QUALITY" = "CALITATE";
 "QUANT" = "QUANT";
 "QUICK GUIDE" = "GHID RAPID";
@@ -1471,7 +1509,10 @@
 "Read" = "Citire";
 "Read provider privacy policy" = "Citiți politica de confidențialitate a furnizorului";
 "Read-aloud needs a vision model to describe the scene." = "Citirea cu voce tare are nevoie de un model de viziune pentru a descrie scena.";
+"Read-only" = "Doar citire";
+"Reading resource…" = "Se citește resursa…";
 "Reading the frame…" = "Citind cadrul...";
+"Reading…" = "Se citește…";
 "Ready" = "Gata";
 "Ready for requests" = "Gata pentru cereri";
 "Ready to use · %@" = "Gata de utilizare · %1$@";
@@ -1529,6 +1570,7 @@
 "Required for gated repos (google/gemma-*, meta-llama/*, mistralai/Ministral-*). Stored in Keychain." = "Necesar pentru repos-uri închise (google/gemma-*, meta-llama/*, mistralai/Ministral-*). Stocat în breloc.";
 "Requires a high-memory iPhone or iPad; Apple silicon Macs are also supported. Exact fit depends on live memory." = "Necesită un iPhone sau iPad cu memorie mare; Mac-urile Apple silicon sunt, de asemenea, acceptate. Potrivirea exactă depinde de memoria live.";
 "Requires iOS 27" = "Necesită iOS 27";
+"Rescan" = "Rescanează";
 "Reset" = "Resetare";
 "Reset %@ standings?" = "Resetați clasamentul %1$@?";
 "Reset %@ to default" = "Resetați %1$@ la valoarea prestabilită";
@@ -1539,6 +1581,7 @@
 "Reset {{0}} standings?" = "Resetați clasamentul {{0}}?";
 "Reset {{0}} to default" = "Resetați {{0}} la valoarea prestabilită";
 "Resource read" = "Citire resursă";
+"Resource template" = "Șablon resursă";
 "Resources" = "Resurse";
 "Response length" = "Lungimea răspunsului";
 "Response style" = "Stilul de răspuns";
@@ -1572,6 +1615,7 @@
 "Route: %@" = "Traseu: %1$@";
 "Route: {{0}}" = "Traseu: {{0}}";
 "Routes through argent.run on the Mac (approval required). Covers the ~49 long-tail tools." = "Rute prin argent.run pe Mac (este nevoie de aprobare). Acoperă ~49 de unelte cu coadă lungă.";
+"Run" = "Rulează";
 "Run a lens capture first." = "Mai întâi executați o captură cu obiectiv.";
 "Run local model?" = "Rulezi modelul local?";
 "Run macro" = "Rulați macro";
@@ -1580,7 +1624,9 @@
 "Run open language models on your phone." = "Rulați modele de limbă deschisă pe telefon.";
 "Running on CPU" = "Rulează pe CPU";
 "Running on {{0}}:{{1}}" = "Rulează pe {{0}}:{{1}}";
+"Running tool…" = "Se rulează unealta…";
 "Running {{0}}" = "Rulează {{0}}";
+"Running…" = "Rulează…";
 "Runs all steps of the selected macro" = "Rulează toți pașii macrocomenzii selectate";
 "Runs on" = "Rulează pe";
 "Runs on supported iPhone, iPad, and Apple silicon Mac devices." = "Funcționează pe dispozitivele iPhone, iPad și Apple silicon Mac acceptate.";
@@ -1613,7 +1659,11 @@
 "Say something — I'm listening." = "Spune ceva - te ascult.";
 "Scan" = "Scanează";
 "Scan Mac QR" = "Scanați Mac QR";
+"Scan QR" = "Scanează QR";
+"Scan QR / Pair local hub" = "Scanează QR / Asociază hub local";
+"Scan QR code" = "Scanează codul QR";
 "Scan code with the camera or talk hands-free." = "Scanează codul cu camera sau vorbește cu mâinile libere.";
+"Scan vzrmcp QR" = "Scanează QR vzrmcp";
 "Scan your Mac's QR code" = "Scanează codul QR al Mac-ului tău";
 "Scan your Mac's QR code, confirm the fingerprint, and keep a model loaded here for desktop inference." = "Scanează codul QR al Mac-ului, confirmă amprenta și păstrează aici un model încărcat pentru inferența de pe desktop.";
 "Scanner failed" = "Scanerul a eșuat";
@@ -1638,6 +1688,7 @@
 "Search voice models" = "Căutați modele de voce";
 "Search voices" = "Caută voci";
 "Searching" = "Căutând";
+"Searching for local MCP hubs…" = "Se caută huburi MCP locale…";
 "Section" = "Secțiune";
 "See all" = "Vezi tot";
 "See the preview and follow launch updates." = "Vedeți previzualizarea și urmăriți actualizările de lansare.";
@@ -1651,6 +1702,7 @@
 "Select an installed model to serve requests on this device." = "Selectați un model instalat pentru a servi cererile pe acest dispozitiv.";
 "Select the models you want to keep. Required and currently active models start selected; everything else can be removed in one step." = "Selectați modelele pe care doriți să le păstrați. Modelele necesare și active în prezent încep selectate; totul poate fi eliminat într-un singur pas.";
 "Selected" = "Selectat";
+"Selected {{0}}. Probing capabilities…" = "Selectat {{0}}. Se verifică capabilitățile…";
 "Send" = "Trimite";
 "Send commands to a paired Mac" = "Trimite comenzi către un Mac asociat";
 "Send message" = "Trimite mesaj";
@@ -1666,6 +1718,7 @@
 "Server couldn't start" = "Serverul nu a putut porni";
 "Server couldn’t start" = "Serverul nu a putut porni";
 "Server enabled" = "Server activat";
+"Server instructions (untrusted)" = "Instrucțiuni server (neîncrezătoare)";
 "Server log" = "Jurnal server";
 "Server log level" = "Nivel de jurnalizare server";
 "Server name" = "Nume server";
@@ -1854,6 +1907,7 @@
 "Test" = "Test";
 "Test actions" = "Acțiuni de testare";
 "Test connection" = "Testează conexiunea";
+"Test tool" = "Testează unealta";
 "Test voice restore toast" = "Testați toast pentru restaurarea vocii";
 "Testing…" = "Se testează…";
 "Text & code" = "Text și cod";
@@ -1926,6 +1980,7 @@
 "This model needs {{0}} and you're on a cellular or hotspot connection, which may use your data plan. You can also wait for Wi-Fi." = "Acest model are nevoie de {{0}}, iar tu folosești o conexiune mobilă sau un hotspot, care poate consuma din abonamentul de date. Poți aștepta și o rețea Wi-Fi.";
 "This one-time attempt gives %@ a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress." = "Această încercare unică îi oferă %1$@ o marjă de memorie mai mică. Aplicația va refuza încărcarea dacă modelul depășește memoria disponibilă, dispozitivul este prea fierbinte sau recuperarea memoriei este în curs.";
 "This one-time attempt gives {{0}} a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress." = "Această încercare unică îi oferă {{0}} o marjă de memorie mai mică. Aplicația va refuza încărcarea dacă modelul depășește memoria disponibilă, dispozitivul este prea fierbinte sau recuperarea memoriei este în curs.";
+"This prompt takes no arguments." = "Acest prompt nu necesită argumente.";
 "This removes leftover files from downloads that were cancelled or failed partway. Installed and in-progress models are not affected." = "Aceasta elimină fișierele rămase din descărcări care au fost anulate sau au eșuat parțial. Modelele instalate și în curs nu sunt afectate.";
 "This removes the server configuration and deletes its stored credentials from the Keychain." = "Aceasta elimină configurația serverului și șterge acreditările salvate din Keychain.";
 "This repo is stored locally, but iOS Local LLM can only switch between Apple System Voice, KittenTTS, and Kokoro right now." = "Acest repo este stocat local, dar iOS Local LLM poate comuta doar între Apple System Voice, KittenTTS și Kokoro chiar acum.";
@@ -1949,6 +2004,7 @@
 "Token saved · {{0}}" = "Indicativ salvat · {{0}}";
 "Tokenizer not loaded: {{0}}" = "Tokenizer nu a fost încărcat: {{0}}";
 "Tokenizer produced invalid token id {{0}}" = "Tokenizerul a produs un cod de simbol nevalid {{0}}";
+"Tokens, custom headers, and OAuth sessions stay in device-only Keychain. Sessions close when the app backgrounds." = "Tokenurile, antetele personalizate și sesiunile OAuth rămân în Keychain-ul dispozitivului. Sesiunile se închid în fundal.";
 "Too many attempts. Try again after five minutes." = "Prea multe încercări. Încercați din nou după cinci minute.";
 "Tool approval" = "Aprobare instrumente";
 "Tool call" = "Apel instrument";
@@ -2000,6 +2056,8 @@
 "Unload model (free RAM)" = "Descărcați modelul (RAM liberă)";
 "Unlock image generation" = "Deblocați generarea de imagini";
 "Unlock image generation with the parental PIN to download models." = "Deblocați generarea de imagini cu PIN-ul parental pentru a descărca modele.";
+"Unrecognised QR code. Scan the QR code shown in vzrmcp → Connect." = "Cod QR nerecunoscut. Scanează codul QR afișat în vzrmcp → Conectare.";
+"Unrecognised pairing link or QR code. Scan the QR code shown in vzrmcp → Connect." = "Link de asociere sau cod QR nerecunoscut. Scanează codul QR din vzrmcp → Conectare.";
 "Unsubscribe" = "Dezabonează-te";
 "Unsupported architecture: {{0}}" = "Arhitectură neacceptată: {{0}}";
 "Unsupported content type" = "Tip de conținut neacceptat";
@@ -2007,6 +2065,7 @@
 "Unsupported voice catalog schema {{0}}." = "Schema catalogului vocal neacceptată {{0}}.";
 "Untitled chat" = "Chat fără titlu";
 "Update" = "Actualizare";
+"Update credentials" = "Actualizează datele de autentificare";
 "Update your clients with the new key." = "Actualizați-vă clienții cu noua cheie.";
 "Updated" = "Actualizat";
 "Usage history cleared" = "Istoricul utilizării a fost șters";
@@ -2160,6 +2219,7 @@
 "accepted v{{0}} on {{1}}" = "acceptat v{{0}} pe {{1}}";
 "active" = "activ";
 "activity" = "activitate";
+"add & pair" = "adaugă și asociază";
 "agree and continue" = "de acord si continua";
 "ai can be wrong — always verify" = "ai poate greși - verifica întotdeauna";
 "ai output disclaimer" = "ai declinare a răspunderii";
@@ -2191,6 +2251,7 @@
 "argent not installed" = "argent nu este instalat";
 "argent · not responding" = "argent · nu răspunde";
 "argent · ready" = "argent · gata";
+"arguments (json)" = "argumente (json)";
 "arrow.down.circle" = "arrow.down.circle";
 "ask" = "intreaba";
 "ask about this image…" = "intreaba despre aceasta imagine...";
@@ -2251,6 +2312,7 @@
 "compute" = "calcula";
 "configured servers" = "Servere configurate";
 "connection" = "conexiune";
+"content (untrusted)" = "conținut (neîncrezător)";
 "contestants" = "concurenți";
 "copied" = "Copiat";
 "copy" = "Copie";
@@ -2450,6 +2512,7 @@
 "multi-step prompts · output of step N feeds step N+1" = "solicitări în mai mulți pași · ieșirea pasului N alimentează pasul N+1";
 "name" = "nume";
 "native tree" = "arbore nativ";
+"nearby on wi-fi" = "în apropiere pe wi-fi";
 "network" = "reţea";
 "neural TTS" = "TTS neural";
 "new persona" = "personaj nou";
@@ -2495,6 +2558,7 @@
 "output" = "ieșire";
 "override (default %@)" = "suprascrie (implicit %1$@)";
 "override (default {{0}})" = "suprascrie (implicit {{0}})";
+"pair via link or qr" = "asociază prin link sau qr";
 "paper" = "hârtie";
 "paste" = "pastă";
 "paste API key" = "inserați cheia API";
@@ -2550,6 +2614,7 @@
 "reasoning" = "raţionament";
 "reasoning…" = "raţionament…";
 "recent" = "recent";
+"recent activity" = "activitate recentă";
 "recommended" = "recomandat";
 "recorded" = "înregistrate";
 "red" = "roşu";
@@ -2576,6 +2641,7 @@
 "right →" = "dreapta →";
 "rightM" = "dreaptaM";
 "robots.txt disallows fetching {{0}}." = "robots.txt nu permite preluarea {{0}}.";
+"roots" = "rădăcini";
 "run" = "alerga";
 "run benchmark" = "rulați benchmark";
 "run both" = "alerga pe amândouă";
@@ -2721,6 +2787,7 @@
 "upM" = "susM";
 "updated · {{0}}" = "actualizat · {{0}}";
 "upside down" = "cu susul în jos";
+"uri" = "uri";
 "url / scheme" = "url/schemă";
 "usage_history" = "usage_istory";
 "verdict" = "verdict";
@@ -2736,6 +2803,8 @@
 "voice on" = "vocea activată";
 "voice settings" = "setări vocale";
 "volume" = "volum";
+"vzrmcp QR Pairing" = "Asociere QR vzrmcp";
+"vzrmcp://pair?… or QR JSON" = "vzrmcp://pair?… sau JSON QR";
 "v{{0}}" = "v{{0}}";
 "waiting for first token…" = "astept primul simbol...";
 "want more models?" = "vrei mai multe modele?";
@@ -2757,13 +2826,18 @@
 "{{0}} / {{1}} completed" = "{{0}} / {{1}} finalizate";
 "{{0}} Code" = "{{0}} Cod";
 "{{0}} GiB" = "{{0}} GiB";
+"{{0}} MCP" = "{{0}} MCP";
+"{{0}} MCP · {{1}} tools" = "{{0}} MCP · {{1}} unelte";
+"{{0}} added" = "{{0}} adăugat";
 "{{0}} app icon" = "{{0}} pictograma aplicației";
 "{{0}} chunks" = "{{0}} bucăți";
 "{{0}} chunks · {{1}}" = "{{0}} bucăți · {{1}}";
+"{{0}} connected · {{1}} active tools" = "{{0}} conectate · {{1}} unelte active";
 "{{0}} connected · {{1}} active tools · ~{{2}} prompt tokens" = "{{0}} conectate · {{1}} instrumente active · ~{{2}} tokeni prompt";
 "{{0}} copied" = "{{0}} copiat";
 "{{0}} failed to load" = "{{0}} nu s-a încărcat";
 "{{0}} from cancelled or failed downloads" = "{{0}} din descărcări anulate sau eșuate";
+"{{0}} hub(s) found" = "{{0}} hub(uri) găsit(e)";
 "{{0}} image{{1}} attached" = "{{0}} imagine{{1}} atașată";
 "{{0}} installed · {{1}}" = "{{0}} instalat · {{1}}";
 "{{0}} is available in Files." = "{{0}} este disponibil în Fișiere.";
@@ -2779,6 +2853,7 @@
 "{{0}} needs more storage" = "{{0}} are nevoie de mai mult spațiu de stocare";
 "{{0}} pages scanned" = "{{0}} pagini scanate";
 "{{0}} paired" = "{{0}} asociat";
+"{{0}} paused" = "{{0}} în pauză";
 "{{0}} produced audio" = "{{0}} a produs audio";
 "{{0}} requires a Hugging Face token. Add one in Settings → API Settings, then retry." = "{{0}} necesită un simbol Hugging Face. Adăugați unul în Setări → Setări API, apoi reîncercați.";
 "{{0}} runs entirely on-device via {{1}}. No servers. No keys. No telemetry." = "{{0}} rulează în întregime pe dispozitiv prin {{1}}. Fără servere. Fără chei. Fără telemetrie.";

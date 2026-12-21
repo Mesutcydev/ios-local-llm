@@ -230,6 +230,127 @@ final class ModelCategoryInferenceTests: XCTestCase {
         XCTAssertTrue(vision.capabilities.contains(.vision))
     }
 
+    @MainActor
+    func test_lfm3DFlash2CatalogEntriesPinDraftersAndReuseBaseDirectories() throws {
+        let catalog = ModelDownloadCenter.shared.models
+        let baseText = try XCTUnwrap(catalog.first { $0.id == "lfm3-1.7b-gguf" })
+        let specText = try XCTUnwrap(catalog.first { $0.id == "lfm3-1.7b-dflash2-gguf" })
+        XCTAssertEqual(specText.runtime, .llamaCpp)
+        XCTAssertEqual(specText.sourceRepoID, "LiquidAI/LFM3-1.7B-GGUF")
+        XCTAssertEqual(specText.downloader?.destination.standardizedFileURL.path,
+                       baseText.downloader?.destination.standardizedFileURL.path)
+        XCTAssertNotEqual(specText.downloader?.resumeKey, baseText.downloader?.resumeKey)
+        XCTAssertEqual(specText.downloader?.companionSources.count, 1)
+        XCTAssertEqual(specText.downloader?.companionSources.first?.repoID, "LiquidAI/LFM3-1.7B-DFlash2-GGUF")
+        XCTAssertEqual(specText.downloader?.companionSources.first?.branch, "d061c25fbbc1c516a1e0ff077e0195bf860d2277")
+        XCTAssertEqual(specText.downloader?.companionSources.first?.subdirectory, "DFlash2")
+        XCTAssertEqual(specText.downloader?.companionSources.first?.fileAllowlist, [
+            "LFM3-1.7B-DFlash2-Q4_0.gguf", "LICENSE",
+        ])
+
+        let baseVision = try XCTUnwrap(catalog.first { $0.id == "LiquidAI/LFM3-VL-2B-GGUF" })
+        let specVision = try XCTUnwrap(catalog.first { $0.id == "LiquidAI/LFM3-VL-2B-DFlash2-GGUF" })
+        XCTAssertEqual(specVision.category, .vlm)
+        XCTAssertEqual(specVision.runtime, .llamaCpp)
+        XCTAssertNotEqual(specVision.sourceRepoID, baseVision.sourceRepoID)
+        XCTAssertEqual(specVision.downloader?.repoID, "LiquidAI/LFM3-VL-2B-GGUF")
+        XCTAssertEqual(specVision.downloader?.destination.standardizedFileURL.path,
+                       baseVision.downloader?.destination.standardizedFileURL.path)
+        XCTAssertNotEqual(specVision.downloader?.resumeKey, baseVision.downloader?.resumeKey)
+        XCTAssertEqual(specVision.downloader?.companionSources.first?.repoID, "LiquidAI/LFM3-VL-2B-DFlash2-GGUF")
+        XCTAssertEqual(specVision.downloader?.companionSources.first?.branch, "029d22bdaef815fd6ec44e9a6b01521b947a1729")
+        XCTAssertTrue(specVision.capabilities.contains(.vision))
+        XCTAssertTrue(specVision.capabilities.contains(.fast))
+        XCTAssertEqual(baseVision.contextWindowTokens, 4_096)
+        XCTAssertEqual(specVision.contextWindowTokens, 4_096)
+        XCTAssertEqual(ModelFamily.inferID(from: specText.sourceRepoID), "lfm3")
+        XCTAssertEqual(ModelFamily.displayName(forID: "lfm3"), "LFM3")
+        XCTAssertEqual(ModelFamily.inferID(from: specVision.sourceRepoID), "lfm3-vl")
+        XCTAssertEqual(ModelFamily.displayName(forID: "lfm3-vl"), "LFM3 VL")
+        XCTAssertEqual(
+            WorkspaceModelSpec.cells(model: baseVision).first { $0.label == "QUANT" }?.value,
+            "Q4_0"
+        )
+        XCTAssertEqual(
+            WorkspaceModelSpec.cells(model: specVision).first { $0.label == "QUANT" }?.value,
+            "Q4_0"
+        )
+        XCTAssertTrue(
+            LocalModelRegistry.descriptor(for: specVision, forcedRole: .assistant).supportsTools
+        )
+
+        XCTAssertTrue(try XCTUnwrap(AssistantModelCatalog.model(forID: "lfm3-1.7b-dflash2-gguf")).isDFlash2)
+        XCTAssertFalse(try XCTUnwrap(AssistantModelCatalog.model(forID: "lfm3-1.7b-gguf")).isDFlash2)
+        XCTAssertFalse(try XCTUnwrap(AssistantModelCatalog.model(forID: "lfm3-audio-2b-gguf")).isDFlash2)
+        XCTAssertFalse(try XCTUnwrap(AssistantModelCatalog.model(forID: "lfm3-omni-2b-gguf")).isDFlash2)
+
+        XCTAssertTrue(specText.isDFlash2)
+        XCTAssertTrue(specVision.isDFlash2)
+        XCTAssertFalse(baseText.isDFlash2)
+        XCTAssertFalse(baseVision.isDFlash2)
+        XCTAssertFalse(try XCTUnwrap(catalog.first { $0.id == "lfm3-audio-2b-gguf" }).isDFlash2)
+        XCTAssertFalse(try XCTUnwrap(catalog.first { $0.id == "lfm3-omni-2b-gguf" }).isDFlash2)
+        XCTAssertEqual(
+            LocalModelRegistry.visionRuntime(forStoredSelectionID: "LiquidAI/LFM3-VL-2B-GGUF", catalog: catalog),
+            .llamaCpp
+        )
+        XCTAssertEqual(
+            LocalModelRegistry.visionRuntime(forStoredSelectionID: "LiquidAI/LFM3-VL-2B-DFlash2-GGUF", catalog: catalog),
+            .llamaCpp
+        )
+        XCTAssertEqual(
+            LocalModelRegistry.visionRuntime(forStoredSelectionID: "mlx-community/Qwen3-VL-2B-Instruct-4bit", catalog: catalog),
+            .mlx
+        )
+    }
+
+    @MainActor
+    func test_hfDownloaderCompanionReadinessAndSharedDeletion() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dflash2-dl-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let companion = HFModelDownloadManager.CompanionSource(
+            repoID: "LiquidAI/LFM3-1.7B-DFlash2-GGUF",
+            branch: "d061c25fbbc1c516a1e0ff077e0195bf860d2277",
+            fileAllowlist: ["LFM3-1.7B-DFlash2-Q4_0.gguf", "LICENSE"],
+            subdirectory: "DFlash2"
+        )
+        let manager = HFModelDownloadManager(
+            repoID: "LiquidAI/LFM3-1.7B-GGUF",
+            destination: root,
+            branch: "b3f2ae5d73cd3c91bf40e8ba752c648aa05dffdf",
+            fileAllowlist: ["LFM3-1.7B-QAD-Q4_0.gguf", "LICENSE"],
+            companionSources: [companion]
+        )
+
+        let baseFile = root.appendingPathComponent("LFM3-1.7B-QAD-Q4_0.gguf")
+        let baseLicense = root.appendingPathComponent("LICENSE")
+        let draftDir = root.appendingPathComponent("DFlash2", isDirectory: true)
+        let draftFile = draftDir.appendingPathComponent("LFM3-1.7B-DFlash2-Q4_0.gguf")
+        let draftLicense = draftDir.appendingPathComponent("LICENSE")
+
+        try Data("GGUF".utf8).write(to: baseFile)
+        try Data("LFM".utf8).write(to: baseLicense)
+        manager.checkIfReady()
+        XCTAssertEqual(manager.state, .idle)
+
+        try FileManager.default.createDirectory(at: draftDir, withIntermediateDirectories: true)
+        try Data("GGUF".utf8).write(to: draftFile)
+        try Data("LFM".utf8).write(to: draftLicense)
+        manager.checkIfReady()
+        XCTAssertEqual(manager.state, .ready)
+
+        try await manager.delete(preservingSharedPaths: ["LFM3-1.7B-QAD-Q4_0.gguf", "LICENSE"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: baseFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: baseLicense.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: draftFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: draftLicense.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: draftDir.path))
+        XCTAssertEqual(manager.state, .idle)
+    }
+
     func test_importedGGUFVLMTailDirectoryIsRecognized() throws {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let folder = "local_LFM3-VL-import-test-\(UUID().uuidString)"

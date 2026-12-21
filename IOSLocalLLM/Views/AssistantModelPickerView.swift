@@ -660,6 +660,9 @@ struct AssistantModelPickerView: View {
                                 KModelName(model.displayName,
                                            font: T.display(17, .semibold),
                                            color: T.ink)
+                                if model.isDFlash2 {
+                                    KDFlash2Pill()
+                                }
                                 if model.id == assistant.activeModel.id,
                                    assistant.state == .ready {
                                     KActivePill(text: "active")

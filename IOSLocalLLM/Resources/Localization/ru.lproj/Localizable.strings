@@ -6,10 +6,12 @@
 "%.0f%% win · %d games" = "%.0f%% побед · %d игр";
 "%.1f%%" = "%.1f%%";
 "%@ Code" = "%1$@ Код";
+"%@ added" = "%@ добавлен";
 "%@ app icon" = "Значок приложения %1$@";
 "%@ from cancelled or failed downloads" = "%1$@ из-за отмененных или неудачных загрузок";
 "%@ mode" = "режим %1$@";
 "%@ runs entirely on-device via %@. No servers. No keys. No telemetry." = "%1$@ полностью работает на устройстве через %2$@. Никаких серверов. Никаких ключей. Никакой телеметрии.";
+"%lld MCP" = "%lld MCP";
 "%lld chunks" = "%1$lld фрагментов";
 "%lld chunks · %@" = "%1$lld фрагментов · %2$@";
 "%lld installed · %@" = "%1$lld установлено · %2$@";
@@ -87,6 +89,7 @@
 "APPLE PRIVATE CLOUD" = "ЯБЛОКО ЧАСТНОЕ ОБЛАКО";
 "ASSISTANT" = "АССИСТЕНТ";
 "About" = "О";
+"Accepts vzrmcp://pair, mcp://pair, vzrmcp://connect, QR JSON, or a direct HTTP(S) URL. Selecting a hub only pre-fills this form." = "Поддерживаются vzrmcp://pair, mcp://pair, vzrmcp://connect, QR JSON или прямой URL HTTP(S). Выбор хаба только заполняет эту форму.";
 "Access Token" = "Токен доступа";
 "Access required" = "Требуется доступ";
 "Acknowledge" = "Подтвердить";
@@ -100,9 +103,12 @@
 "Add MCP Server" = "Добавить сервер MCP";
 "Add MCP server" = "Добавить MCP-сервер";
 "Add a prompt or attachment" = "Добавить подсказку или вложение";
+"Add an HTTPS or local-network MCP endpoint to inspect its tools, resources, and prompts." = "Добавьте HTTPS или локальный MCP-сервер, чтобы просматривать его инструменты, ресурсы и промпты.";
 "Add an MLX folder with `config.json` and weights, then surface it in Installed immediately." = "Добавьте папку MLX с `config.json` и весами, а затем немедленно поместите ее в список Установлено.";
 "Add files" = "Добавить файлы";
 "Add files or paste text to chat with your own content." = "Добавляйте файлы или вставляйте текст в чат со своим собственным контентом.";
+"Add root" = "Добавить корень";
+"Add vzrmcp server?" = "Добавить сервер vzrmcp?";
 "Added to Knowledge Base" = "Добавлено в базу знаний";
 "Advanced" = "Передовой";
 "Advanced & Diagnostics" = "Расширенные возможности и диагностика";
@@ -170,6 +176,7 @@
 "Apple's on-device model requires iOS 26 or later." = "Для модели Apple на устройстве требуется iOS 26 или новее.";
 "Apple's system model is still downloading — try again shortly." = "Модель системы Apple все еще загружается. Повторите попытку позже.";
 "Apply" = "Применять";
+"Approval" = "Подтверждение";
 "Approval policy: {{0}}" = "Политика подтверждения: {{0}}";
 "Approved on Mac → focused %@" = "Одобрено для Mac → ориентировано на %1$@";
 "Approved on Mac → focused {{0}}" = "Одобрено для Mac → ориентировано на {{0}}";
@@ -204,6 +211,7 @@
 "Assistant, %@" = "Ассистент, %1$@";
 "Assistant, API keys, models" = "помощник, ключи API, модели";
 "Assistant, {{0}}" = "Ассистент, {{0}}";
+"Attach" = "Прикрепить";
 "Attach Resource" = "Прикрепить ресурс";
 "Attach photos or documents directly in the composer, or index local folders in Knowledge Base for grounded answers." = "Прикрепляйте фото или документы прямо в поле ввода или индексируйте локальные папки в базе знаний для обоснованных ответов.";
 "Attach photos, files, or docs" = "Прикрепляйте фото, файлы или документы";
@@ -368,8 +376,10 @@
 "Clears Elo ratings and win/loss records for {{0}} models on this device." = "Очищает рейтинги Эло и записи побед/проигрышей для моделей {{0}} на этом устройстве.";
 "Client ID (optional with dynamic registration)" = "ID клиента (необязательно при динамической регистрации)";
 "Client format" = "Формат клиента";
+"Clipboard is empty." = "Буфер обмена пуст.";
 "Close" = "Закрыть";
 "Close Lens" = "Закрыть объектив";
+"Close QR scanner" = "Закрыть сканер QR";
 "Closing connections and stopping API work." = "Закрытие соединений и остановка работы API.";
 "Cloud models cannot be served by the local API." = "Облачные модели не могут обслуживаться локальным API.";
 "Cloud sync, parental controls, reset and legal notices" = "Облачная синхронизация, родительский контроль, сброс настроек и юридические уведомления.";
@@ -401,6 +411,7 @@
 "Confirm parental PIN" = "Подтвердить родительский PIN-код";
 "Connect" = "Подключить";
 "Connect a server in MCP Settings to attach resources or insert server prompts." = "Подключите сервер в настройках MCP, чтобы прикреплять ресурсы или вставлять запросы.";
+"Connect an MCP server or scan a vzrmcp QR code" = "Подключите MCP-сервер или отсканируйте QR-код vzrmcp";
 "Connect both devices to the same network. Replace IPHONE_IP with this device’s address." = "Подключите оба устройства к одной сети. Замените IPHONE_IP адресом этого устройства.";
 "Connect desktop editors, scripts, or agent frameworks to your device over your local Wi-Fi." = "Подключите редакторы кода, скрипты или фреймворки агентов к своему устройству по локальной сети Wi-Fi.";
 "Connect external Streamable HTTP or legacy SSE servers to extend your assistant with tools, resources, and prompts." = "Подключайте внешние серверы Streamable HTTP или устаревшие SSE, чтобы расширить ассистента инструментами, ресурсами и запросами.";
@@ -409,7 +420,12 @@
 "Connect your tools to a model running on this device." = "Подключите свои инструменты к модели, работающей на этом устройстве.";
 "Connected" = "Подключено";
 "Connected to {{0}} ({{1}} · {{2}}): {{3}} tools, {{4}} resources, {{5}} prompts." = "Подключено к {{0}} ({{1}} · {{2}}): {{3}} инструментов, {{4}} ресурсов, {{5}} промптов.";
+"Connected · {{0}} tools" = "Подключено · {{0}} инструментов";
+"Connected · {{0}} tools · {{1}} resources · {{2}} prompts" = "Подключено · {{0}} инстр. · {{1}} рес. · {{2}} промпт.";
+"Connected · {{0}} · {{1}}" = "Подключено · {{0}} · {{1}}";
 "Connected · {{0}} · {{1}} · {{2}}" = "Подключено · {{0}} · {{1}} · {{2}}";
+"Connecting MCP…" = "Подключение MCP…";
+"Connecting in MCP Servers." = "Подключение в разделе MCP-серверы.";
 "Connecting…" = "Подключение…";
 "Connection error" = "Ошибка подключения";
 "Connection, tool, resource, prompt, and security events appear here. Secrets and payloads are never logged." = "Здесь отображаются события подключений, инструментов, ресурсов, запросов и безопасности. Секреты и данные не записываются.";
@@ -538,6 +554,7 @@
 "Describes what the camera sees — useful for diagrams, whiteboards, UI screenshots, or any non-code scene." = "Описывает то, что видит камера — полезно для диаграмм, досок, снимков экрана пользовательского интерфейса или любой сцены, не связанной с кодом.";
 "Description-guided expressive speech." = "Экспрессивная речь, направляемая описанием.";
 "Desktop Coupling" = "Настольное соединение";
+"Destructive" = "Опасное";
 "Destructive hint: this tool may modify or delete external data." = "Деструктивное действие: этот инструмент может изменить или удалить внешние данные.";
 "Detailed" = "Подробный";
 "Details" = "Подробности";
@@ -625,6 +642,7 @@
 "Edit" = "Изменить";
 "Edit & resend" = "Изменить и отправить снова";
 "Edit MCP Server" = "Изменить сервер MCP";
+"Edit Server" = "Изменить сервер";
 "Edit your Lens question" = "Измените свой вопрос по Lens";
 "Effective settings" = "Эффективные настройки";
 "Efficient on-device speech recognition." = "Эффективное распознавание речи на устройстве.";
@@ -652,9 +670,11 @@
 "English Whisper Small." = "Английский шепот маленький.";
 "English Whisper Tiny." = "Английский шепот крошка.";
 "Enhanced" = "Улучшенный";
+"Enter a Bearer token or scan a pairing QR code before saving." = "Перед сохранением введите Bearer-токен или отсканируйте QR-код сопряжения.";
 "Enter a prompt first" = "Сначала введите подсказку";
 "Enter a question about the camera view" = "Введите вопрос о виде камеры";
 "Enter a server name." = "Введите имя сервера.";
+"Enter a valid JSON arguments object." = "Введите корректный JSON-объект аргументов.";
 "Enter a valid server URL." = "Введите корректный URL сервера.";
 "Enter both a header name and value." = "Введите и имя, и значение заголовка.";
 "Enter input text first" = "Сначала введите текст";
@@ -762,6 +782,8 @@
 "Format" = "Формат";
 "Format: author/repo-name" = "Формат: автор/имя репозитория";
 "Format: sha256: followed by 64 lowercase hex characters of the server's leaf DER certificate." = "Формат: sha256: и 64 строчных шестнадцатеричных символа конечного DER-сертификата сервера.";
+"Found {{0}} tools ({{1}}). Bearer token required — scan the pairing QR code or paste the token before saving." = "Найдено инструментов: {{0}} ({{1}}). Требуется Bearer-токен — отсканируйте QR сопряжения или вставьте токен перед сохранением.";
+"Found {{0}} tools ({{1}}). No token required." = "Найдено инструментов: {{0}} ({{1}}). Токен не требуется.";
 "Four short points. Tap one to read it in full." = "Четыре коротких пункта. Нажмите на любой, чтобы прочитать полностью.";
 "Frame avg/max: %.1f / %.1f ms · drops: %d" = "Среднее/макс. кадров: %.1f / %.1f мс · количество капель: %d";
 "Frame captured" = "Кадр захвачен";
@@ -895,6 +917,7 @@
 "Info" = "Инфо";
 "Input request" = "Запрос ввода";
 "Input schema" = "Схема ввода";
+"Insert" = "Вставить";
 "Insert Prompt" = "Вставить запрос";
 "Inserts this prompt so you can edit it" = "Вставляет это приглашение, чтобы вы могли его редактировать.";
 "Install LocalCoderBridge on your Mac to share Xcode context, run builds, and use Argent to drive the iOS simulator from this device." = "Установите LocalCoderBridge на ваш Mac для обмена контекстом Xcode, запуска сборок и управления симулятором iOS с этого устройства через Argent.";
@@ -1005,7 +1028,9 @@
 "Load your model to start" = "Загрузите свою модель для начала";
 "Loaded" = "Загружено";
 "Loaded model does not support vision (mmproj mismatch?)" = "Загруженная модель не поддерживает зрение (несоответствие mmproj?)";
+"Loaded pairing payload with Bearer token for {{0}}. Tap Save." = "Данные сопряжения с Bearer-токеном загружены для {{0}}. Нажмите «Сохранить».";
 "Loaded {{0}} instead" = "Вместо этого загружен {{0}}";
+"Loaded {{0}} without a token. Enter a Bearer token if your hub requires authentication." = "Загружено {{0}} без токена. Введите Bearer-токен, если хаб требует аутентификацию.";
 "Loading" = "Загрузка";
 "Loading FastVLM…" = "Загрузка FastVLM…";
 "Loading VLM..." = "Загрузка VLM...";
@@ -1048,6 +1073,8 @@
 "MCP Server" = "Сервер MCP";
 "MCP Servers" = "MCP-серверы";
 "MCP Servers ({{0}})" = "Серверы MCP ({{0}})";
+"MCP off · {{0}} configured" = "MCP выкл. · настроено: {{0}}";
+"MCP ready · {{0}} disconnected" = "MCP готово · отключено: {{0}}";
 "MCP resource or prompt" = "Ресурс или запрос MCP";
 "MCP servers" = "MCP-серверы";
 "MCP servers are external endpoints you configure explicitly. Tool calls and resource reads send data to that server and require your approval by default. Server sessions close when the app moves to the background." = "MCP-серверы — это внешние конечные точки, которые вы настраиваете явно. Вызовы инструментов и чтение ресурсов отправляют туда данные и по умолчанию требуют подтверждения. Сессии закрываются в фоне.";
@@ -1080,6 +1107,7 @@
 "Macro stopped" = "Макрос остановлен";
 "Magenta" = "Пурпурный";
 "Manage" = "Управлять";
+"Manage MCP Servers" = "Управление серверами MCP";
 "Manage on-device AI models" = "Управление ИИ-моделями на устройстве";
 "Max tokens" = "Макс. токенов";
 "Max tokens: {{0}} · Local model only" = "Макс. токенов: {{0}} · Только локальная модель";
@@ -1209,6 +1237,7 @@
 "No model loaded" = "Модель не загружена";
 "No models downloaded yet" = "Модели еще не загружены";
 "No models installed yet" = "Модели ещё не установлены";
+"No nearby MCP hubs found." = "MCP-хабы поблизости не найдены.";
 "No network activity" = "Нет сетевой активности";
 "No paired Mac with agent support. Pair (or re-pair) from the Mac tab first." = "Нет сопряженного Mac с поддержкой агента. Сначала выполните сопряжение (или повторное сопряжение) на вкладке Mac.";
 "No paired Mac. Open the Mac tab to pair." = "Нет сопряженного Mac. Откройте вкладку Mac для сопряжения.";
@@ -1221,6 +1250,7 @@
 "No results in this category. Choose All to see more models." = "В этой категории нет результатов. Выберите «Все», чтобы увидеть больше моделей.";
 "No review available." = "Нет доступных обзоров.";
 "No review available. Ask a question below to analyse this capture further." = "Нет доступных обзоров. Задайте вопрос ниже, чтобы проанализировать этот снимок дальше.";
+"No roots configured." = "Корни не настроены.";
 "No successful sync in this session" = "Не удалось выполнить синхронизацию в этом сеансе";
 "No tools advertised by this server." = "Этот сервер не предоставляет инструментов.";
 "No voice selected." = "Голос не выбран.";
@@ -1363,9 +1393,11 @@
 "Paradee (neural)" = "Paradee (нейронный)";
 "Paradee — Tiny Neural" = "Paradee — крошечный нейронный";
 "Parental PIN" = "Родительский PIN-код";
+"Parse" = "Разобрать";
 "Partial downloads" = "Частичные загрузки";
 "Past conversations" = "Прошлые беседы";
 "Paste" = "Вставить";
+"Paste QR" = "Вставить QR";
 "Paste a personal access token to download gated models like Gemma source weights, Llama 3, and Ministral. Generate one at huggingface.co/settings/tokens (read access is enough)." = "Вставьте токен личного доступа, чтобы загрузить закрытые модели, такие как исходные гири Gemma, Llama 3 и Ministral. Создайте его на страницеhuggingface.co/settings/tokens (достаточно доступа для чтения).";
 "Paste bearer token" = "Вставить bearer-токен";
 "Paste text" = "Вставить текст";
@@ -1389,6 +1421,7 @@
 "Pick models again" = "Выбрать модели заново";
 "Pick two different models to compare." = "Выберите две разные модели для сравнения.";
 "Pick your client format" = "Выберите формат клиента";
+"Ping" = "Пинг";
 "Plain HTTP is unencrypted on your local network. Anyone on it can read your API key, prompts, and replies. The server stops when the app backgrounds." = "Незашифрованный HTTP не шифруется в вашей локальной сети. Любой в ней может прочитать ваш ключ API, запросы и ответы. Сервер останавливается, когда приложение работает в фоновом режиме.";
 "Plain LAN HTTP: {{0}}" = "Обычный LAN HTTP: {{0}}";
 "Plan a feature" = "Планирование функции";
@@ -1397,12 +1430,15 @@
 "Playing" = "Играя";
 "Please select a visual model first." = "Сначала выберите визуальную модель.";
 "Point at something and tap the shutter." = "Наведите на что-нибудь и коснитесь затвора.";
+"Point at the QR code in vzrmcp → Connect" = "Наведите на QR-код в vzrmcp → Connect";
 "Point at the QR code on your Mac" = "Наведите указатель мыши на QR-код на вашем Mac.";
 "Point the camera at a terminal or code editor." = "Направьте камеру на терминал или редактор кода.";
 "Point the camera at code, screens, whiteboards, or everyday objects using built-in OCR or a local vision model." = "Наведите камеру на код, экраны, доски или повседневные предметы, используя встроенный OCR или локальную модель зрения.";
+"Pong · {{0}} ms" = "Понг · {{0}} мс";
 "Port" = "Порт";
 "Ports 1024–65535. Applying a change restarts an enabled server." = "Порты 1024–65535. Применение изменения перезапускает включенный сервер.";
 "Português" = "Португальский";
+"Potential prompt-injection markers were neutralized." = "Потенциальные маркеры инъекции промпта были нейтрализованы.";
 "Pre-fetching FastVLM in the background" = "Предзагрузка FastVLM в фоне";
 "Precise" = "Точный";
 "Prefix a message with /mac when paired with a Mac to run approved desktop agent tools." = "Начните сообщение с /mac, когда устройство сопряжено с Mac, чтобы запускать одобренные инструменты агента для рабочего стола.";
@@ -1447,7 +1483,9 @@
 "Q4_K_M · 32.9 GB · hybrid MoE · Mac only" = "Q4_K_M · 32,9 ГБ · гибридный MoE · Только Mac";
 "Q4_K_M · 8.5 GB · SSD MoE · 12 GB RAM" = "Q4_K_M · 8,5 ГБ · SSD MoE · 12 ГБ ОЗУ";
 "Q8_0 · 49 GB · hybrid MoE · Mac only" = "Q8_0 · 49 GB · hybrid MoE · Mac only";
+"QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0" = "QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0";
 "QAD 4-bit · 1.05 GB · LFM Open License v1.0" = "QAD 4-bit · 1.05 GB · LFM Open License v1.0";
+"QR Pairing" = "Сопряжение по QR";
 "QUALITY" = "КАЧЕСТВО";
 "QUANT" = "КВАНТ";
 "QUICK GUIDE" = "КРАТКОЕ РУКОВОДСТВО";
@@ -1471,7 +1509,10 @@
 "Read" = "Читать";
 "Read provider privacy policy" = "Прочтите политику конфиденциальности провайдера";
 "Read-aloud needs a vision model to describe the scene." = "Для чтения вслух необходима модель видения, описывающая сцену.";
+"Read-only" = "Только чтение";
+"Reading resource…" = "Чтение ресурса…";
 "Reading the frame…" = "Читаем кадр…";
+"Reading…" = "Чтение…";
 "Ready" = "Готово";
 "Ready for requests" = "Готов к запросам";
 "Ready to use · %@" = "Готово к использованию · %1$@";
@@ -1529,6 +1570,7 @@
 "Required for gated repos (google/gemma-*, meta-llama/*, mistralai/Ministral-*). Stored in Keychain." = "Требуется для закрытых репозиториев (google/gemma-*, Meta-llama/*, mistralai/Ministral-*). Хранится в связке ключей.";
 "Requires a high-memory iPhone or iPad; Apple silicon Macs are also supported. Exact fit depends on live memory." = "Требуется iPhone или iPad с большим объемом памяти; Также поддерживаются компьютеры Apple Silicon Mac. Точное соответствие зависит от живой памяти.";
 "Requires iOS 27" = "Требуется iOS 27.";
+"Rescan" = "Повторить";
 "Reset" = "Сброс";
 "Reset %@ standings?" = "Сбросить турнирную таблицу %1$@?";
 "Reset %@ to default" = "Сбросить %1$@ к значениям по умолчанию";
@@ -1539,6 +1581,7 @@
 "Reset {{0}} standings?" = "Сбросить турнирную таблицу {{0}}?";
 "Reset {{0}} to default" = "Сбросить {{0}} к значениям по умолчанию";
 "Resource read" = "Чтение ресурса";
+"Resource template" = "Шаблон ресурса";
 "Resources" = "Ресурсы";
 "Response length" = "Длина ответа";
 "Response style" = "Стиль ответа";
@@ -1572,6 +1615,7 @@
 "Route: %@" = "Маршрут: %1$@";
 "Route: {{0}}" = "Маршрут: {{0}}";
 "Routes through argent.run on the Mac (approval required). Covers the ~49 long-tail tools." = "Маршруты через argent.run на Mac (требуется одобрение). Охватывает ~49 инструментов с длинным хвостом.";
+"Run" = "Запустить";
 "Run a lens capture first." = "Сначала запустите захват объектива.";
 "Run local model?" = "Запустить локальную модель?";
 "Run macro" = "Запустить макрос";
@@ -1580,7 +1624,9 @@
 "Run open language models on your phone." = "Запускайте модели открытого языка на своем телефоне.";
 "Running on CPU" = "Работает на CPU";
 "Running on {{0}}:{{1}}" = "Работает на {{0}}:{{1}}";
+"Running tool…" = "Запуск инструмента…";
 "Running {{0}}" = "Запуск {{0}}";
+"Running…" = "Выполнение…";
 "Runs all steps of the selected macro" = "Запускает все шаги выбранного макроса.";
 "Runs on" = "Работает на";
 "Runs on supported iPhone, iPad, and Apple silicon Mac devices." = "Работает на поддерживаемых устройствах iPhone, iPad и Apple Silicon Mac.";
@@ -1613,7 +1659,11 @@
 "Say something — I'm listening." = "Скажите что-нибудь — я слушаю.";
 "Scan" = "Сканировать";
 "Scan Mac QR" = "Сканировать QR Mac";
+"Scan QR" = "Сканировать QR";
+"Scan QR / Pair local hub" = "Сканировать QR / Сопряжение хаба";
+"Scan QR code" = "Сканировать QR-код";
 "Scan code with the camera or talk hands-free." = "Сканируйте код камерой или говорите без помощи рук.";
+"Scan vzrmcp QR" = "Сканировать QR vzrmcp";
 "Scan your Mac's QR code" = "Отсканируйте QR-код вашего Mac";
 "Scan your Mac's QR code, confirm the fingerprint, and keep a model loaded here for desktop inference." = "Отсканируйте QR-код вашего Mac, подтвердите отпечаток и держите модель загруженной на этом устройстве для вычислений на Mac.";
 "Scanner failed" = "Сканер не удалось";
@@ -1638,6 +1688,7 @@
 "Search voice models" = "Поиск моделей голоса";
 "Search voices" = "Поиск голосов";
 "Searching" = "Идет поиск";
+"Searching for local MCP hubs…" = "Поиск локальных MCP-хабов…";
 "Section" = "Раздел";
 "See all" = "Показать все";
 "See the preview and follow launch updates." = "Смотрите предварительный просмотр и следите за обновлениями запуска.";
@@ -1651,6 +1702,7 @@
 "Select an installed model to serve requests on this device." = "Выберите установленную модель для обслуживания запросов на этом устройстве.";
 "Select the models you want to keep. Required and currently active models start selected; everything else can be removed in one step." = "Выберите модели, которые хотите сохранить. Требуемые и активные в данный момент модели начинают выбираться; все остальное можно удалить за один шаг.";
 "Selected" = "Выбрано";
+"Selected {{0}}. Probing capabilities…" = "Выбрано: {{0}}. Проверка возможностей…";
 "Send" = "Отправлять";
 "Send commands to a paired Mac" = "Отправляйте команды на сопряженный Mac";
 "Send message" = "Отправить сообщение";
@@ -1666,6 +1718,7 @@
 "Server couldn't start" = "Не удалось запустить сервер";
 "Server couldn’t start" = "Сервер не смог запуститься";
 "Server enabled" = "Сервер включён";
+"Server instructions (untrusted)" = "Инструкции сервера (недоверенные)";
 "Server log" = "Журнал сервера";
 "Server log level" = "Уровень журнала сервера";
 "Server name" = "Имя сервера";
@@ -1854,6 +1907,7 @@
 "Test" = "Тест";
 "Test actions" = "Тестовые действия";
 "Test connection" = "Проверить соединение";
+"Test tool" = "Тест инструмента";
 "Test voice restore toast" = "Тестовое уведомление о восстановлении голоса";
 "Testing…" = "Проверка…";
 "Text & code" = "Текст и код";
@@ -1926,6 +1980,7 @@
 "This model needs {{0}} and you're on a cellular or hotspot connection, which may use your data plan. You can also wait for Wi-Fi." = "Этой модели нужно {{0}}, а вы подключены через сотовую сеть или точку доступа, что может расходовать ваш тарифный план. Можно также дождаться Wi-Fi.";
 "This one-time attempt gives %@ a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress." = "Эта разовая попытка дает %1$@ меньший запас памяти. Приложение по-прежнему откажется от загрузки, если модель превышает доступную память, устройство слишком горячее или выполняется восстановление памяти.";
 "This one-time attempt gives {{0}} a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress." = "Эта разовая попытка дает {{0}} меньший запас памяти. Приложение по-прежнему откажется от загрузки, если модель превышает доступную память, устройство слишком горячее или выполняется восстановление памяти.";
+"This prompt takes no arguments." = "Этот промпт не принимает аргументов.";
 "This removes leftover files from downloads that were cancelled or failed partway. Installed and in-progress models are not affected." = "При этом удаляются файлы, оставшиеся от загрузок, которые были отменены или завершились с ошибкой. Установленные и находящиеся в разработке модели не затрагиваются.";
 "This removes the server configuration and deletes its stored credentials from the Keychain." = "Это удалит конфигурацию сервера и его сохранённые учётные данные из Keychain.";
 "This repo is stored locally, but iOS Local LLM can only switch between Apple System Voice, KittenTTS, and Kokoro right now." = "Этот репозиторий хранится локально, но iOS Local LLM в данный момент может переключаться только между Apple System Voice, KittenTTS и Kokoro.";
@@ -1949,6 +2004,7 @@
 "Token saved · {{0}}" = "Токен сохранен · {{0}}";
 "Tokenizer not loaded: {{0}}" = "Токенизатор не загружен: {{0}}";
 "Tokenizer produced invalid token id {{0}}" = "Токенизатор выдал неверный идентификатор токена {{0}}";
+"Tokens, custom headers, and OAuth sessions stay in device-only Keychain. Sessions close when the app backgrounds." = "Токены, заголовки и OAuth-сессии хранятся только в Связке ключей устройства. Сессии закрываются в фоне.";
 "Too many attempts. Try again after five minutes." = "Слишком много попыток. Повторите попытку через пять минут.";
 "Tool approval" = "Подтверждение инструментов";
 "Tool call" = "Вызов инструмента";
@@ -2000,6 +2056,8 @@
 "Unload model (free RAM)" = "Выгрузить модель (свободную оперативную память)";
 "Unlock image generation" = "Разблокировать генерацию изображений";
 "Unlock image generation with the parental PIN to download models." = "Разблокируйте создание изображений с помощью родительского PIN-кода, чтобы загрузить модели.";
+"Unrecognised QR code. Scan the QR code shown in vzrmcp → Connect." = "Нераспознанный QR-код. Отсканируйте QR-код из vzrmcp → Connect.";
+"Unrecognised pairing link or QR code. Scan the QR code shown in vzrmcp → Connect." = "Нераспознанная ссылка или QR-код сопряжения. Отсканируйте QR-код в vzrmcp → Подключить.";
 "Unsubscribe" = "Отписаться";
 "Unsupported architecture: {{0}}" = "Неподдерживаемая архитектура: {{0}}";
 "Unsupported content type" = "Неподдерживаемый тип контента";
@@ -2007,6 +2065,7 @@
 "Unsupported voice catalog schema {{0}}." = "Неподдерживаемая схема голосового каталога {{0}}.";
 "Untitled chat" = "Безымянный чат";
 "Update" = "Обновлять";
+"Update credentials" = "Обновить данные входа";
 "Update your clients with the new key." = "Обновите своих клиентов новым ключом.";
 "Updated" = "Обновлено";
 "Usage history cleared" = "История использования очищена";
@@ -2160,6 +2219,7 @@
 "accepted v{{0}} on {{1}}" = "принят v{{0}} на {{1}}";
 "active" = "активно";
 "activity" = "активность";
+"add & pair" = "добавление и сопряжение";
 "agree and continue" = "согласиться и продолжить";
 "ai can be wrong — always verify" = "ИИ может ошибаться — всегда проверяйте";
 "ai output disclaimer" = "Отказ от ответственности за вывод AI";
@@ -2191,6 +2251,7 @@
 "argent not installed" = "серебро не установлено";
 "argent · not responding" = "серебристый · не отвечает";
 "argent · ready" = "серебро · готово";
+"arguments (json)" = "аргументы (json)";
 "arrow.down.circle" = "arrow.down.circle";
 "ask" = "просить";
 "ask about this image…" = "спроси об этом изображении…";
@@ -2251,6 +2312,7 @@
 "compute" = "вычислить";
 "configured servers" = "Настроенные серверы";
 "connection" = "связь";
+"content (untrusted)" = "содержимое (недоверенное)";
 "contestants" = "участники";
 "copied" = "Скопировано";
 "copy" = "Копировать";
@@ -2450,6 +2512,7 @@
 "multi-step prompts · output of step N feeds step N+1" = "многошаговые подсказки · вывод шага N подает шаг N+1";
 "name" = "имя";
 "native tree" = "родное дерево";
+"nearby on wi-fi" = "рядом по wi-fi";
 "network" = "сеть";
 "neural TTS" = "нейронные TTS";
 "new persona" = "новая личность";
@@ -2495,6 +2558,7 @@
 "output" = "выход";
 "override (default %@)" = "переопределить (по умолчанию %1$@)";
 "override (default {{0}})" = "переопределить (по умолчанию {{0}})";
+"pair via link or qr" = "сопряжение по ссылке или qr";
 "paper" = "бумага";
 "paste" = "вставить";
 "paste API key" = "вставить ключ API";
@@ -2550,6 +2614,7 @@
 "reasoning" = "рассуждение";
 "reasoning…" = "рассуждения…";
 "recent" = "недавний";
+"recent activity" = "недавняя активность";
 "recommended" = "рекомендовано";
 "recorded" = "записано";
 "red" = "красный";
@@ -2576,6 +2641,7 @@
 "right →" = "правильно →";
 "rightM" = "правильноМ";
 "robots.txt disallows fetching {{0}}." = "robots.txt запрещает получение {{0}}.";
+"roots" = "корни";
 "run" = "бегать";
 "run benchmark" = "запустить тест";
 "run both" = "запустить оба";
@@ -2721,6 +2787,7 @@
 "upM" = "вверхМ";
 "updated · {{0}}" = "обновлен · {{0}}";
 "upside down" = "с ног на голову";
+"uri" = "uri";
 "url / scheme" = "URL/схема";
 "usage_history" = "история использования_история";
 "verdict" = "приговор";
@@ -2736,6 +2803,8 @@
 "voice on" = "голос вкл";
 "voice settings" = "голосовые настройки";
 "volume" = "объем";
+"vzrmcp QR Pairing" = "Сопряжение vzrmcp по QR";
+"vzrmcp://pair?… or QR JSON" = "vzrmcp://pair?… или QR JSON";
 "v{{0}}" = "v{{0}}";
 "waiting for first token…" = "ждем первого токена…";
 "want more models?" = "нужно больше моделей?";
@@ -2757,13 +2826,18 @@
 "{{0}} / {{1}} completed" = "{{0}} / {{1}} завершено";
 "{{0}} Code" = "{{0}} Код";
 "{{0}} GiB" = "{{0}} GiB";
+"{{0}} MCP" = "{{0}} MCP";
+"{{0}} MCP · {{1}} tools" = "{{0}} MCP · {{1}} инстр.";
+"{{0}} added" = "{{0}} добавлен";
 "{{0}} app icon" = "Значок приложения {{0}}";
 "{{0}} chunks" = "{{0}} фрагментов";
 "{{0}} chunks · {{1}}" = "{{0}} фрагментов · {{1}}";
+"{{0}} connected · {{1}} active tools" = "подключено: {{0}} · активных инстр.: {{1}}";
 "{{0}} connected · {{1}} active tools · ~{{2}} prompt tokens" = "{{0}} подключено · {{1}} активных инструментов · ~{{2}} токенов";
 "{{0}} copied" = "{{0}} скопировано";
 "{{0}} failed to load" = "{{0}} не удалось загрузить";
 "{{0}} from cancelled or failed downloads" = "{{0}} из-за отмененных или неудачных загрузок";
+"{{0}} hub(s) found" = "Найдено хабов: {{0}}";
 "{{0}} image{{1}} attached" = "{{0}} изображение{{1}} прикреплено";
 "{{0}} installed · {{1}}" = "{{0}} установлено · {{1}}";
 "{{0}} is available in Files." = "{{0}} доступен в файлах.";
@@ -2779,6 +2853,7 @@
 "{{0}} needs more storage" = "{{0}} требуется больше места для хранения";
 "{{0}} pages scanned" = "Отсканировано {{0}} страниц";
 "{{0}} paired" = "{{0}} в паре";
+"{{0}} paused" = "на паузе: {{0}}";
 "{{0}} produced audio" = "{{0}} создал аудио";
 "{{0}} requires a Hugging Face token. Add one in Settings → API Settings, then retry." = "Для {{0}} требуется жетон Обнимающего лица. Добавьте его в «Настройки» → «Настройки API», затем повторите попытку.";
 "{{0}} runs entirely on-device via {{1}}. No servers. No keys. No telemetry." = "{{0}} полностью работает на устройстве через {{1}}. Никаких серверов. Никаких ключей. Никакой телеметрии.";

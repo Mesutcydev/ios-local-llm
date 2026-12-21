@@ -162,7 +162,7 @@ targets:
         # writes these into the generated Info.plist files on every run,
         # so hand-edits to those plists get reverted next regen — always
         # bump HERE first, then `xcodegen` to propagate.
-        CFBundleShortVersionString: "3.10.0"
+        CFBundleShortVersionString: "3.11.0"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         # OpenMono (SIL OFL 1.1, anomalyco/openmono) — bundled monospace used
         # by the mono() typography helper. Files copy flat to the bundle root.
@@ -185,6 +185,7 @@ targets:
           NSAllowsLocalNetworking: true
         NSBonjourServices:
           - _localllm._tcp
+          - _mcp._tcp
         NSSpeechRecognitionUsageDescription: "OnDevice LLM uses on-device speech recognition to turn your voice into text for dictation and voice conversations."
         # Permits iOS 26+ BGContinuedProcessingTask (.gpu) so user-initiated
         # local LLM and image-generation runs can finish safely if backgrounded.
@@ -224,7 +225,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: IOSLocalLLM/IOSLocalLLM.entitlements
         CODE_SIGN_STYLE: Automatic
         VERSIONING_SYSTEM: apple-generic
-        CURRENT_PROJECT_VERSION: "216"
+        CURRENT_PROJECT_VERSION: "226"
         # Private Cloud Compute requires a managed capability granted to the
         # developer account. Standard builds use the local-only entitlement
         # file. Enable FM_PCC and IOSLocalLLM-PCC.entitlements explicitly only
@@ -437,7 +438,7 @@ targets:
         CFBundleDisplayName: OnDevice LLM
         # Must match the main target's version above — App Store rejects
         # extension targets with mismatched marketing versions.
-        CFBundleShortVersionString: "3.10.0"
+        CFBundleShortVersionString: "3.11.0"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         ITSAppUsesNonExemptEncryption: false
         NSExtension:
@@ -457,7 +458,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: IOSLocalLLMShareExtension/IOSLocalLLMShareExtension.entitlements
         CODE_SIGN_STYLE: Automatic
         VERSIONING_SYSTEM: apple-generic
-        CURRENT_PROJECT_VERSION: "216"
+        CURRENT_PROJECT_VERSION: "226"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_EMIT_LOC_STRINGS: YES
 

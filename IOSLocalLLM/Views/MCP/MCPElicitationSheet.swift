@@ -13,6 +13,7 @@ struct MCPElicitationSheet: View {
     @Environment(\.koduTheme) private var T
     @State private var stringValues: [String: String] = [:]
     @State private var boolValues: [String: Bool] = [:]
+    @State private var multiValues: [String: Set<String>] = [:]
     @State private var touchedBoolKeys: Set<String> = []
     @State private var validationError: String?
     @State private var hasSubmitted = false
@@ -215,7 +216,29 @@ struct MCPElicitationSheet: View {
                     }
                 }
                 .pickerStyle(.menu)
+            } else if type == "array",
+                      let options = schema["items"]?["enum"]?.arrayValue?.compactMap(\.stringValue),
+                      !options.isEmpty {
+                Text(verbatim: label)
+                    .font(T.sans(12, .medium))
+                    .foregroundColor(T.ink2)
+                ForEach(options, id: \.self) { option in
+                    Toggle(isOn: Binding(
+                        get: { multiValues[key]?.contains(option) == true },
+                        set: { selected in
+                            var set = multiValues[key] ?? []
+                            if selected { set.insert(option) } else { set.remove(option) }
+                            multiValues[key] = set
+                        }
+                    )) {
+                        Text(verbatim: option)
+                            .font(T.sans(13))
+                            .foregroundColor(T.ink)
+                    }
+                    .tint(T.accent)
+                }
             } else {
+                let format = schema["format"]?.stringValue
                 Text(verbatim: label)
                     .font(T.sans(12, .medium))
                     .foregroundColor(T.ink2)
@@ -224,7 +247,9 @@ struct MCPElicitationSheet: View {
                     set: { stringValues[key] = $0 }
                 ))
                 .font(T.sans(13))
-                .keyboardType(type == "integer" ? .numbersAndPunctuation : (type == "number" ? .decimalPad : .default))
+                .textInputAutocapitalization(format == "email" || format == "uri" ? .never : .sentences)
+                .autocorrectionDisabled(format != nil)
+                .keyboardType(type == "integer" ? .numbersAndPunctuation : (type == "number" ? .decimalPad : (format == "email" ? .emailAddress : (format == "uri" ? .URL : .default))))
                 .padding(Space.s)
                 .frame(minHeight: Size.control)
                 .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.surface))
@@ -308,6 +333,17 @@ struct MCPElicitationSheet: View {
                     continue
                 }
                 result[key] = .string(chosen)
+            } else if type == "array",
+                      let options = field.schema["items"]?["enum"]?.arrayValue?.compactMap(\.stringValue),
+                      !options.isEmpty {
+                let selected = (multiValues[key] ?? []).sorted()
+                if selected.isEmpty && isRequired {
+                    validationError = loc.t("Fill in required field '{{0}}'.").replacingOccurrences(of: "{{0}}", with: key)
+                    return
+                }
+                if !selected.isEmpty || isRequired {
+                    result[key] = .array(selected.map { .string($0) })
+                }
             } else {
                 let raw = (stringValues[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if raw.isEmpty {

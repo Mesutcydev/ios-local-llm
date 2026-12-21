@@ -6,10 +6,12 @@
 "%.0f%% win · %d games" = "%.0f%% νίκη · %d παιχνίδια";
 "%.1f%%" = "%.1f%%";
 "%@ Code" = "%1$@ Κωδικός";
+"%@ added" = "Προστέθηκε: %@";
 "%@ app icon" = "%1$@ εικονίδιο εφαρμογής";
 "%@ from cancelled or failed downloads" = "%1$@ από ακυρωμένες ή αποτυχημένες λήψεις";
 "%@ mode" = "λειτουργία %1$@";
 "%@ runs entirely on-device via %@. No servers. No keys. No telemetry." = "Το %1$@ εκτελείται εξ ολοκλήρου στη συσκευή μέσω %2$@. Δεν υπάρχουν διακομιστές. Χωρίς κλειδιά. Χωρίς τηλεμετρία.";
+"%lld MCP" = "%lld MCP";
 "%lld chunks" = "%1$lld κομμάτια";
 "%lld chunks · %@" = "%1$lld κομμάτια · %2$@";
 "%lld installed · %@" = "%1$lld εγκατεστημένο · %2$@";
@@ -87,6 +89,7 @@
 "APPLE PRIVATE CLOUD" = "APPLE ΙΔΙΩΤΙΚΟ ΣΥΝΝΕΦΟ";
 "ASSISTANT" = "ΒΟΗΘΟΣ";
 "About" = "Για";
+"Accepts vzrmcp://pair, mcp://pair, vzrmcp://connect, QR JSON, or a direct HTTP(S) URL. Selecting a hub only pre-fills this form." = "Δέχεται vzrmcp://pair, mcp://pair, vzrmcp://connect, JSON QR ή απευθείας URL HTTP(S). Η επιλογή hub συμπληρώνει μόνο αυτή τη φόρμα.";
 "Access Token" = "Token πρόσβασης";
 "Access required" = "Απαιτείται πρόσβαση";
 "Acknowledge" = "Επιβεβαίωση";
@@ -100,9 +103,12 @@
 "Add MCP Server" = "Προσθήκη διακομιστή MCP";
 "Add MCP server" = "Προσθήκη διακομιστή MCP";
 "Add a prompt or attachment" = "Προσθήκη προτροπής ή συνημμένου";
+"Add an HTTPS or local-network MCP endpoint to inspect its tools, resources, and prompts." = "Προσθέστε ένα τελικό σημείο MCP HTTPS ή τοπικού δικτύου για να ελέγξετε τα εργαλεία, τους πόρους και τις προτροπές του.";
 "Add an MLX folder with `config.json` and weights, then surface it in Installed immediately." = "Προσθέστε έναν φάκελο MLX με «config.json» και βάρη και, στη συνέχεια, εμφανίστε τον αμέσως στο Installed.";
 "Add files" = "Προσθήκη αρχείων";
 "Add files or paste text to chat with your own content." = "Προσθέστε αρχεία ή επικολλήστε κείμενο για να συνομιλήσετε με το δικό σας περιεχόμενο.";
+"Add root" = "Προσθήκη ρίζας";
+"Add vzrmcp server?" = "Προσθήκη διακομιστή vzrmcp;";
 "Added to Knowledge Base" = "Προστέθηκε στη Γνωσιακή Βάση";
 "Advanced" = "Προχωρημένος";
 "Advanced & Diagnostics" = "Προηγμένα & Διαγνωστικά";
@@ -170,6 +176,7 @@
 "Apple's on-device model requires iOS 26 or later." = "Το μοντέλο της Apple στη συσκευή απαιτεί iOS 26 ή μεταγενέστερη έκδοση.";
 "Apple's system model is still downloading — try again shortly." = "Το μοντέλο συστήματος της Apple εξακολουθεί να γίνεται λήψη — δοκιμάστε ξανά σύντομα.";
 "Apply" = "Εφαρμόζω";
+"Approval" = "Έγκριση";
 "Approval policy: {{0}}" = "Πολιτική έγκρισης: {{0}}";
 "Approved on Mac → focused %@" = "Εγκρίθηκε σε Mac → εστίαση %1$@";
 "Approved on Mac → focused {{0}}" = "Εγκρίθηκε σε Mac → εστίαση {{0}}";
@@ -204,6 +211,7 @@
 "Assistant, %@" = "Βοηθός, %1$@";
 "Assistant, API keys, models" = "Βοηθός, κλειδιά API, μοντέλα";
 "Assistant, {{0}}" = "Βοηθός, {{0}}";
+"Attach" = "Επισύναψη";
 "Attach Resource" = "Επισύναψη πόρου";
 "Attach photos or documents directly in the composer, or index local folders in Knowledge Base for grounded answers." = "Επισυνάψτε φωτογραφίες ή έγγραφα απευθείας στο πεδίο μηνυμάτων ή ευρετηριάστε τοπικούς φακέλους στη Βάση γνώσεων για τεκμηριωμένες απαντήσεις.";
 "Attach photos, files, or docs" = "Επισυνάψτε φωτογραφίες, αρχεία ή έγγραφα";
@@ -368,8 +376,10 @@
 "Clears Elo ratings and win/loss records for {{0}} models on this device." = "Διαγράφει αξιολογήσεις Elo και ρεκόρ νίκης/ήττας για {{0}} μοντέλα σε αυτήν τη συσκευή.";
 "Client ID (optional with dynamic registration)" = "Αναγνωριστικό πελάτη (προαιρετικό με δυναμική εγγραφή)";
 "Client format" = "Μορφή πελάτη";
+"Clipboard is empty." = "Το πρόχειρο είναι κενό.";
 "Close" = "Κοντά";
 "Close Lens" = "Κλείσιμο φακού";
+"Close QR scanner" = "Κλείσιμο σαρωτή QR";
 "Closing connections and stopping API work." = "Κλείσιμο συνδέσεων και διακοπή της εργασίας του API.";
 "Cloud models cannot be served by the local API." = "Τα μοντέλα cloud δεν μπορούν να εξυπηρετηθούν από το τοπικό API.";
 "Cloud sync, parental controls, reset and legal notices" = "Συγχρονισμός cloud, γονικοί έλεγχοι, επαναφορά και νομικές ειδοποιήσεις";
@@ -401,6 +411,7 @@
 "Confirm parental PIN" = "Επιβεβαίωση γονικού PIN";
 "Connect" = "Σύνδεση";
 "Connect a server in MCP Settings to attach resources or insert server prompts." = "Συνδέστε έναν διακομιστή στις ρυθμίσεις MCP για να επισυνάψετε πόρους ή να εισαγάγετε προτροπές.";
+"Connect an MCP server or scan a vzrmcp QR code" = "Συνδέστε διακομιστή MCP ή σαρώστε κωδικό QR vzrmcp";
 "Connect both devices to the same network. Replace IPHONE_IP with this device’s address." = "Συνδέστε και τις δύο συσκευές στο ίδιο δίκτυο. Αντικαταστήστε το IPHONE_IP με τη διεύθυνση αυτής της συσκευής.";
 "Connect desktop editors, scripts, or agent frameworks to your device over your local Wi-Fi." = "Συνδέστε επεξεργαστές κώδικα για υπολογιστή, σενάρια ή πλαίσια πρακτόρων στη συσκευή σας μέσω τοπικού Wi-Fi.";
 "Connect external Streamable HTTP or legacy SSE servers to extend your assistant with tools, resources, and prompts." = "Συνδέστε εξωτερικούς διακομιστές Streamable HTTP ή παλαιότερους SSE για να επεκτείνετε τον βοηθό με εργαλεία, πόρους και προτροπές.";
@@ -409,7 +420,12 @@
 "Connect your tools to a model running on this device." = "Συνδέστε τα εργαλεία σας σε ένα μοντέλο που εκτελείται σε αυτήν τη συσκευή.";
 "Connected" = "Συνδεδεμένο";
 "Connected to {{0}} ({{1}} · {{2}}): {{3}} tools, {{4}} resources, {{5}} prompts." = "Συνδέθηκε με {{0}} ({{1}} · {{2}}): {{3}} εργαλεία, {{4}} πόροι, {{5}} προτροπές.";
+"Connected · {{0}} tools" = "Συνδεδεμένο · {{0}} εργαλεία";
+"Connected · {{0}} tools · {{1}} resources · {{2}} prompts" = "Συνδεδεμένο · {{0}} εργαλεία · {{1}} πόροι · {{2}} προτροπές";
+"Connected · {{0}} · {{1}}" = "Συνδεδεμένο · {{0}} · {{1}}";
 "Connected · {{0}} · {{1}} · {{2}}" = "Συνδεδεμένο · {{0}} · {{1}} · {{2}}";
+"Connecting MCP…" = "Σύνδεση MCP…";
+"Connecting in MCP Servers." = "Σύνδεση στους Διακομιστές MCP.";
 "Connecting…" = "Σύνδεση…";
 "Connection error" = "Σφάλμα σύνδεσης";
 "Connection, tool, resource, prompt, and security events appear here. Secrets and payloads are never logged." = "Εδώ εμφανίζονται συμβάντα σύνδεσης, εργαλείων, πόρων, προτροπών και ασφάλειας. Μυστικά και περιεχόμενα δεν καταγράφονται ποτέ.";
@@ -538,6 +554,7 @@
 "Describes what the camera sees — useful for diagrams, whiteboards, UI screenshots, or any non-code scene." = "Περιγράφει τι βλέπει η κάμερα — χρήσιμο για διαγράμματα, πίνακες, στιγμιότυπα οθόνης διεπαφής χρήστη ή οποιαδήποτε σκηνή χωρίς κώδικα.";
 "Description-guided expressive speech." = "Περιγραφή-καθοδηγούμενος εκφραστικός λόγος.";
 "Desktop Coupling" = "Επιτραπέζιος σύνδεσμος";
+"Destructive" = "Καταστροφικό";
 "Destructive hint: this tool may modify or delete external data." = "Προειδοποίηση καταστροφικής ενέργειας: αυτό το εργαλείο μπορεί να τροποποιήσει ή να διαγράψει εξωτερικά δεδομένα.";
 "Detailed" = "Λεπτομερής";
 "Details" = "Καθέκαστα";
@@ -625,6 +642,7 @@
 "Edit" = "Εκδίδω";
 "Edit & resend" = "Επεξεργασία & αποστολή εκ νέου";
 "Edit MCP Server" = "Επεξεργασία διακομιστή MCP";
+"Edit Server" = "Επεξεργασία διακομιστή";
 "Edit your Lens question" = "Επεξεργαστείτε την ερώτησή σας στο Lens";
 "Effective settings" = "Αποτελεσματικές ρυθμίσεις";
 "Efficient on-device speech recognition." = "Αποτελεσματική αναγνώριση ομιλίας στη συσκευή.";
@@ -652,9 +670,11 @@
 "English Whisper Small." = "English Whisper Small.";
 "English Whisper Tiny." = "English Whisper Tiny.";
 "Enhanced" = "Ενισχυμένο";
+"Enter a Bearer token or scan a pairing QR code before saving." = "Εισαγάγετε ένα Bearer token ή σαρώστε έναν κωδικό QR σύζευξης πριν από την αποθήκευση.";
 "Enter a prompt first" = "Εισαγάγετε πρώτα μια προτροπή";
 "Enter a question about the camera view" = "Εισαγάγετε μια ερώτηση σχετικά με την προβολή κάμερας";
 "Enter a server name." = "Εισαγάγετε ένα όνομα διακομιστή.";
+"Enter a valid JSON arguments object." = "Εισαγάγετε ένα έγκυρο αντικείμενο JSON ορισμάτων.";
 "Enter a valid server URL." = "Εισαγάγετε ένα έγκυρο URL διακομιστή.";
 "Enter both a header name and value." = "Εισαγάγετε τόσο το όνομα όσο και την τιμή της κεφαλίδας.";
 "Enter input text first" = "Εισαγάγετε πρώτα το κείμενο εισαγωγής";
@@ -762,6 +782,8 @@
 "Format" = "Σχήμα και διάταξις βιβλίου";
 "Format: author/repo-name" = "Μορφή: συγγραφέας/επώνυμο";
 "Format: sha256: followed by 64 lowercase hex characters of the server's leaf DER certificate." = "Μορφή: sha256: ακολουθούμενο από 64 πεζούς δεκαεξαδικούς χαρακτήρες του πιστοποιητικού DER φύλλου του διακομιστή.";
+"Found {{0}} tools ({{1}}). Bearer token required — scan the pairing QR code or paste the token before saving." = "Βρέθηκαν {{0}} εργαλεία ({{1}}). Απαιτείται Bearer token — σαρώστε το QR σύζευξης ή επικολλήστε το token πριν αποθηκεύσετε.";
+"Found {{0}} tools ({{1}}). No token required." = "Βρέθηκαν {{0}} εργαλεία ({{1}}). Δεν απαιτείται token.";
 "Four short points. Tap one to read it in full." = "Τέσσερα σύντομα σημεία. Πατήστε ένα για να το διαβάσετε ολόκληρο.";
 "Frame avg/max: %.1f / %.1f ms · drops: %d" = "Μέσος/μέγιστος καρέ: %.1f / %.1f ms · πέφτει: %d";
 "Frame captured" = "Το πλαίσιο καταγράφηκε";
@@ -895,6 +917,7 @@
 "Info" = "Πληροφορίες";
 "Input request" = "Αίτημα εισαγωγής";
 "Input schema" = "Σχήμα εισόδου";
+"Insert" = "Εισαγωγή";
 "Insert Prompt" = "Εισαγωγή προτροπής";
 "Inserts this prompt so you can edit it" = "Εισάγει αυτό το μήνυμα για να μπορείτε να το επεξεργαστείτε";
 "Install LocalCoderBridge on your Mac to share Xcode context, run builds, and use Argent to drive the iOS simulator from this device." = "Εγκαταστήστε το LocalCoderBridge στο Mac σας για να μοιραστείτε το περιβάλλον Xcode, να εκτελέσετε εκδόσεις και να χρησιμοποιήσετε το Argent για να οδηγήσετε τον προσομοιωτή iOS από αυτήν τη συσκευή.";
@@ -1005,7 +1028,9 @@
 "Load your model to start" = "Φορτώστε το μοντέλο σας για να ξεκινήσετε";
 "Loaded" = "Φορτωμένος";
 "Loaded model does not support vision (mmproj mismatch?)" = "Το φορτωμένο μοντέλο δεν υποστηρίζει όραση (ασυμφωνία mmproj;)";
+"Loaded pairing payload with Bearer token for {{0}}. Tap Save." = "Φορτώθηκαν δεδομένα σύζευξης με Bearer token για {{0}}. Πατήστε Αποθήκευση.";
 "Loaded {{0}} instead" = "Αντ' αυτού, φορτώθηκε {{0}}";
+"Loaded {{0}} without a token. Enter a Bearer token if your hub requires authentication." = "Φορτώθηκε το {{0}} χωρίς token. Εισαγάγετε Bearer token αν το hub απαιτεί έλεγχο ταυτότητας.";
 "Loading" = "Φόρτωση";
 "Loading FastVLM…" = "Φόρτωση FastVLM…";
 "Loading VLM..." = "Φόρτωση VLM...";
@@ -1048,6 +1073,8 @@
 "MCP Server" = "Διακομιστής MCP";
 "MCP Servers" = "Διακομιστές MCP";
 "MCP Servers ({{0}})" = "Διακομιστές MCP ({{0}})";
+"MCP off · {{0}} configured" = "MCP ανενεργό · {{0}} ρυθμισμένοι";
+"MCP ready · {{0}} disconnected" = "MCP έτοιμο · {{0}} αποσυνδεδεμένοι";
 "MCP resource or prompt" = "Πόρος ή προτροπή MCP";
 "MCP servers" = "Διακομιστές MCP";
 "MCP servers are external endpoints you configure explicitly. Tool calls and resource reads send data to that server and require your approval by default. Server sessions close when the app moves to the background." = "Οι διακομιστές MCP είναι εξωτερικά σημεία που ρυθμίζετε ρητά. Οι κλήσεις εργαλείων και οι αναγνώσεις πόρων στέλνουν δεδομένα εκεί και απαιτούν έγκριση από προεπιλογή. Οι συνεδρίες κλείνουν στο παρασκήνιο.";
@@ -1080,6 +1107,7 @@
 "Macro stopped" = "Η μακροεντολή σταμάτησε";
 "Magenta" = "Πορφύρα βαφή";
 "Manage" = "Διαχειρίζομαι";
+"Manage MCP Servers" = "Διαχείριση διακομιστών MCP";
 "Manage on-device AI models" = "Διαχειριστείτε μοντέλα AI στη συσκευή";
 "Max tokens" = "Μέγ. μάρκες";
 "Max tokens: {{0}} · Local model only" = "Μέγιστο tokens: {{0}} · Μόνο τοπικό μοντέλο";
@@ -1209,6 +1237,7 @@
 "No model loaded" = "Δεν έχει φορτωθεί μοντέλο";
 "No models downloaded yet" = "Δεν έχουν ληφθεί ακόμη μοντέλα";
 "No models installed yet" = "Δεν έχουν εγκατασταθεί ακόμη μοντέλα";
+"No nearby MCP hubs found." = "Δεν βρέθηκαν κοντινά hub MCP.";
 "No network activity" = "Καμία δραστηριότητα δικτύου";
 "No paired Mac with agent support. Pair (or re-pair) from the Mac tab first." = "Δεν υπάρχει ζεύξη Mac με υποστήριξη αντιπροσώπου. Πρώτα πραγματοποιήστε σύζευξη (ή επανασύζευξη) από την καρτέλα Mac.";
 "No paired Mac. Open the Mac tab to pair." = "Δεν υπάρχει ζεύξη Mac. Ανοίξτε την καρτέλα Mac για σύζευξη.";
@@ -1221,6 +1250,7 @@
 "No results in this category. Choose All to see more models." = "Δεν υπάρχουν αποτελέσματα σε αυτή την κατηγορία. Επιλέξτε Όλα για να δείτε περισσότερα μοντέλα.";
 "No review available." = "Δεν υπάρχει διαθέσιμη κριτική.";
 "No review available. Ask a question below to analyse this capture further." = "Δεν υπάρχει διαθέσιμη κριτική. Κάντε μια ερώτηση παρακάτω για να αναλύσετε περαιτέρω αυτήν τη λήψη.";
+"No roots configured." = "Δεν έχουν ρυθμιστεί ρίζες.";
 "No successful sync in this session" = "Δεν υπάρχει επιτυχής συγχρονισμός σε αυτήν την περίοδο λειτουργίας";
 "No tools advertised by this server." = "Αυτός ο διακομιστής δεν διαφημίζει εργαλεία.";
 "No voice selected." = "Δεν έχει επιλεγεί φωνή.";
@@ -1363,9 +1393,11 @@
 "Paradee (neural)" = "Paradee (νευρικό)";
 "Paradee — Tiny Neural" = "Paradee — Μικροσκοπικό νευρικό";
 "Parental PIN" = "Γονικό PIN";
+"Parse" = "Ανάλυση";
 "Partial downloads" = "Μερικές λήψεις";
 "Past conversations" = "Προηγούμενες συνομιλίες";
 "Paste" = "Πάστα";
+"Paste QR" = "Επικόλληση QR";
 "Paste a personal access token to download gated models like Gemma source weights, Llama 3, and Ministral. Generate one at huggingface.co/settings/tokens (read access is enough)." = "Επικολλήστε ένα προσωπικό διακριτικό πρόσβασης για να κατεβάσετε κλειστά μοντέλα όπως τα βάρη πηγών Gemma, το Llama 3 και το Ministral. Δημιουργήστε ένα στο huggingface.co/settings/tokens (αρκεί η πρόσβαση για ανάγνωση).";
 "Paste bearer token" = "Επικόλληση bearer token";
 "Paste text" = "Επικόλληση κειμένου";
@@ -1389,6 +1421,7 @@
 "Pick models again" = "Επιλέξτε ξανά μοντέλα";
 "Pick two different models to compare." = "Επιλέξτε δύο διαφορετικά μοντέλα για σύγκριση.";
 "Pick your client format" = "Επιλέξτε τη μορφή πελάτη σας";
+"Ping" = "Ping";
 "Plain HTTP is unencrypted on your local network. Anyone on it can read your API key, prompts, and replies. The server stops when the app backgrounds." = "Το απλό HTTP δεν είναι κρυπτογραφημένο στο τοπικό σας δίκτυο. Οποιοσδήποτε σε αυτό μπορεί να διαβάσει το κλειδί API σας, τα ερωτήματα και τις απαντήσεις σας. Ο διακομιστής σταματά όταν η εφαρμογή κάνει φόντο.";
 "Plain LAN HTTP: {{0}}" = "Απλό LAN HTTP: {{0}}";
 "Plan a feature" = "Σχεδιάστε ένα χαρακτηριστικό";
@@ -1397,12 +1430,15 @@
 "Playing" = "Παιχνίδι";
 "Please select a visual model first." = "Επιλέξτε πρώτα ένα οπτικό μοντέλο.";
 "Point at something and tap the shutter." = "Δείξτε κάτι και πατήστε το κλείστρο.";
+"Point at the QR code in vzrmcp → Connect" = "Στοχεύστε τον κωδικό QR στο vzrmcp → Σύνδεση";
 "Point at the QR code on your Mac" = "Δείξτε τον κωδικό QR στο Mac σας";
 "Point the camera at a terminal or code editor." = "Στρέψτε την κάμερα σε ένα τερματικό ή ένα πρόγραμμα επεξεργασίας κωδικών.";
 "Point the camera at code, screens, whiteboards, or everyday objects using built-in OCR or a local vision model." = "Στρέψτε την κάμερα σε κώδικα, οθόνες, λευκοπίνακες ή καθημερινά αντικείμενα, χρησιμοποιώντας το ενσωματωμένο OCR ή ένα τοπικό μοντέλο όρασης.";
+"Pong · {{0}} ms" = "Pong · {{0}} ms";
 "Port" = "Λιμάνι";
 "Ports 1024–65535. Applying a change restarts an enabled server." = "Θύρες 1024–65535. Η εφαρμογή μιας αλλαγής επανεκκινεί έναν ενεργοποιημένο διακομιστή.";
 "Português" = "Πορτογάλοι";
+"Potential prompt-injection markers were neutralized." = "Πιθανοί δείκτες έγχυσης προτροπής εξουδετερώθηκαν.";
 "Pre-fetching FastVLM in the background" = "Προανάκτηση του FastVLM στο παρασκήνιο";
 "Precise" = "Ακριβής";
 "Prefix a message with /mac when paired with a Mac to run approved desktop agent tools." = "Ξεκινήστε ένα μήνυμα με /mac όταν είστε συζευγμένοι με Mac, για να εκτελέσετε εγκεκριμένα εργαλεία επιφάνειας εργασίας του πράκτορα.";
@@ -1447,7 +1483,9 @@
 "Q4_K_M · 32.9 GB · hybrid MoE · Mac only" = "Q4_K_M · 32,9 GB · υβριδικό MoE · Μόνο Mac";
 "Q4_K_M · 8.5 GB · SSD MoE · 12 GB RAM" = "Q4_K_M · 8,5 GB · SSD MoE · 12 GB RAM";
 "Q8_0 · 49 GB · hybrid MoE · Mac only" = "Q8_0 · 49 GB · hybrid MoE · Mac only";
+"QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0" = "QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0";
 "QAD 4-bit · 1.05 GB · LFM Open License v1.0" = "QAD 4-bit · 1.05 GB · LFM Open License v1.0";
+"QR Pairing" = "Σύζευξη QR";
 "QUALITY" = "ΠΟΙΟΤΗΤΑ";
 "QUANT" = "ΚΒΑΝΤΙΣΜΟΣ";
 "QUICK GUIDE" = "ΓΡΗΓΟΡΟΣ ΟΔΗΓΟΣ";
@@ -1471,7 +1509,10 @@
 "Read" = "Ανάγνωση";
 "Read provider privacy policy" = "Διαβάστε την πολιτική απορρήτου του παρόχου";
 "Read-aloud needs a vision model to describe the scene." = "Η ανάγνωση φωναχτά χρειάζεται ένα μοντέλο όρασης για να περιγράψει τη σκηνή.";
+"Read-only" = "Μόνο ανάγνωση";
+"Reading resource…" = "Ανάγνωση πόρου…";
 "Reading the frame…" = "Διαβάζοντας το πλαίσιο…";
+"Reading…" = "Ανάγνωση…";
 "Ready" = "Έτοιμος";
 "Ready for requests" = "Έτοιμοι για αιτήματα";
 "Ready to use · %@" = "Έτοιμο για χρήση · %1$@";
@@ -1529,6 +1570,7 @@
 "Required for gated repos (google/gemma-*, meta-llama/*, mistralai/Ministral-*). Stored in Keychain." = "Απαιτείται για κλειστά repos (google/gemma-*, meta-llama/*, mistralai/Ministral-*). Αποθηκευμένο σε μπρελόκ.";
 "Requires a high-memory iPhone or iPad; Apple silicon Macs are also supported. Exact fit depends on live memory." = "Απαιτεί iPhone ή iPad υψηλής μνήμης. Υποστηρίζονται επίσης υπολογιστές Apple silicon Mac. Η ακριβής εφαρμογή εξαρτάται από τη ζωντανή μνήμη.";
 "Requires iOS 27" = "Απαιτεί iOS 27";
+"Rescan" = "Επανασάρωση";
 "Reset" = "Επαναφορά";
 "Reset %@ standings?" = "Επαναφορά της βαθμολογίας %1$@;";
 "Reset %@ to default" = "Επαναφέρετε το %1$@ στις προεπιλογές";
@@ -1539,6 +1581,7 @@
 "Reset {{0}} standings?" = "Επαναφορά της βαθμολογίας {{0}};";
 "Reset {{0}} to default" = "Επαναφέρετε το {{0}} στις προεπιλογές";
 "Resource read" = "Ανάγνωση πόρου";
+"Resource template" = "Πρότυπο πόρου";
 "Resources" = "Πόροι";
 "Response length" = "Μήκος απόκρισης";
 "Response style" = "Στυλ απόκρισης";
@@ -1572,6 +1615,7 @@
 "Route: %@" = "Διαδρομή: %1$@";
 "Route: {{0}}" = "Διαδρομή: {{0}}";
 "Routes through argent.run on the Mac (approval required). Covers the ~49 long-tail tools." = "Διαδρομές μέσω του argent.run στο Mac (απαιτείται έγκριση). Καλύπτει τα ~49 εργαλεία μακριάς ουράς.";
+"Run" = "Εκτέλεση";
 "Run a lens capture first." = "Εκτελέστε πρώτα μια λήψη φακού.";
 "Run local model?" = "Εκτέλεση τοπικού μοντέλου;";
 "Run macro" = "Εκτέλεση μακροεντολής";
@@ -1580,7 +1624,9 @@
 "Run open language models on your phone." = "Εκτελέστε μοντέλα ανοιχτής γλώσσας στο τηλέφωνό σας.";
 "Running on CPU" = "Εκτέλεση στη CPU";
 "Running on {{0}}:{{1}}" = "Εκτελείται σε {{0}}:{{1}}";
+"Running tool…" = "Εκτέλεση εργαλείου…";
 "Running {{0}}" = "Τρέξιμο {{0}}";
+"Running…" = "Εκτέλεση…";
 "Runs all steps of the selected macro" = "Εκτελεί όλα τα βήματα της επιλεγμένης μακροεντολής";
 "Runs on" = "Λειτουργεί σε";
 "Runs on supported iPhone, iPad, and Apple silicon Mac devices." = "Λειτουργεί σε υποστηριζόμενες συσκευές iPhone, iPad και Apple silicon Mac.";
@@ -1613,7 +1659,11 @@
 "Say something — I'm listening." = "Πες κάτι — ακούω.";
 "Scan" = "Σάρωση";
 "Scan Mac QR" = "Σάρωση Mac QR";
+"Scan QR" = "Σάρωση QR";
+"Scan QR / Pair local hub" = "Σάρωση QR / Σύζευξη τοπικού hub";
+"Scan QR code" = "Σάρωση κωδικού QR";
 "Scan code with the camera or talk hands-free." = "Σαρώστε κώδικα με την κάμερα ή μιλήστε χωρίς τα χέρια σας.";
+"Scan vzrmcp QR" = "Σάρωση QR vzrmcp";
 "Scan your Mac's QR code" = "Σαρώστε τον κωδικό QR του Mac σας";
 "Scan your Mac's QR code, confirm the fingerprint, and keep a model loaded here for desktop inference." = "Σαρώστε τον κωδικό QR του Mac σας, επιβεβαιώστε το αποτύπωμα και κρατήστε ένα μοντέλο φορτωμένο εδώ για εκτέλεση μοντέλων στο Mac.";
 "Scanner failed" = "Ο σαρωτής απέτυχε";
@@ -1638,6 +1688,7 @@
 "Search voice models" = "Αναζήτηση μοντέλων φωνής";
 "Search voices" = "Αναζήτηση φωνών";
 "Searching" = "Ερευνητικός";
+"Searching for local MCP hubs…" = "Αναζήτηση τοπικών hub MCP…";
 "Section" = "Ενότητα";
 "See all" = "Εμφάνιση όλων";
 "See the preview and follow launch updates." = "Δείτε την προεπισκόπηση και ακολουθήστε τις ενημερώσεις εκκίνησης.";
@@ -1651,6 +1702,7 @@
 "Select an installed model to serve requests on this device." = "Επιλέξτε ένα εγκατεστημένο μοντέλο για την εξυπηρέτηση αιτημάτων σε αυτήν τη συσκευή.";
 "Select the models you want to keep. Required and currently active models start selected; everything else can be removed in one step." = "Επιλέξτε τα μοντέλα που θέλετε να διατηρήσετε. Τα απαιτούμενα και ενεργά μοντέλα ξεκινούν επιλεγμένα. όλα τα άλλα μπορούν να αφαιρεθούν με ένα βήμα.";
 "Selected" = "Επιλεγμένο";
+"Selected {{0}}. Probing capabilities…" = "Επιλέχθηκε το {{0}}. Έλεγχος δυνατοτήτων…";
 "Send" = "Στέλνω";
 "Send commands to a paired Mac" = "Στείλτε εντολές σε ένα συζευγμένο Mac";
 "Send message" = "Αποστολή μηνύματος";
@@ -1666,6 +1718,7 @@
 "Server couldn't start" = "Ο διακομιστής δεν ξεκίνησε";
 "Server couldn’t start" = "Ο διακομιστής δεν μπόρεσε να ξεκινήσει";
 "Server enabled" = "Διακομιστής ενεργοποιημένος";
+"Server instructions (untrusted)" = "Οδηγίες διακομιστή (μη αξιόπιστες)";
 "Server log" = "Αρχείο διακομιστή";
 "Server log level" = "Επίπεδο καταγραφής διακομιστή";
 "Server name" = "Όνομα διακομιστή";
@@ -1854,6 +1907,7 @@
 "Test" = "Δοκιμή";
 "Test actions" = "Δοκιμαστικές ενέργειες";
 "Test connection" = "Δοκιμή σύνδεσης";
+"Test tool" = "Δοκιμή εργαλείου";
 "Test voice restore toast" = "Δοκιμή τοστ επαναφοράς φωνής";
 "Testing…" = "Δοκιμή…";
 "Text & code" = "Κείμενο & κώδικας";
@@ -1926,6 +1980,7 @@
 "This model needs {{0}} and you're on a cellular or hotspot connection, which may use your data plan. You can also wait for Wi-Fi." = "Αυτό το μοντέλο χρειάζεται {{0}} και είστε συνδεδεμένοι μέσω δικτύου κινητής ή hotspot, κάτι που μπορεί να καταναλώσει το πακέτο δεδομένων σας. Μπορείτε επίσης να περιμένετε για Wi-Fi.";
 "This one-time attempt gives %@ a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress." = "Αυτή η εφάπαξ προσπάθεια δίνει στο %1$@ μικρότερο περιθώριο μνήμης. Η εφαρμογή θα εξακολουθεί να αρνείται τη φόρτωση εάν το μοντέλο υπερβαίνει τη διαθέσιμη μνήμη, η συσκευή είναι πολύ ζεστή ή η ανάκτηση μνήμης βρίσκεται σε εξέλιξη.";
 "This one-time attempt gives {{0}} a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress." = "Αυτή η εφάπαξ προσπάθεια δίνει στο {{0}} μικρότερο περιθώριο μνήμης. Η εφαρμογή θα εξακολουθεί να αρνείται τη φόρτωση εάν το μοντέλο υπερβαίνει τη διαθέσιμη μνήμη, η συσκευή είναι πολύ ζεστή ή η ανάκτηση μνήμης βρίσκεται σε εξέλιξη.";
+"This prompt takes no arguments." = "Αυτή η προτροπή δεν δέχεται ορίσματα.";
 "This removes leftover files from downloads that were cancelled or failed partway. Installed and in-progress models are not affected." = "Αυτό αφαιρεί τα υπόλοιπα αρχεία από λήψεις που ακυρώθηκαν ή απέτυχαν εν μέρει. Τα εγκατεστημένα και τα μοντέλα σε εξέλιξη δεν επηρεάζονται.";
 "This removes the server configuration and deletes its stored credentials from the Keychain." = "Αυτό αφαιρεί τη διαμόρφωση του διακομιστή και διαγράφει τα αποθηκευμένα διαπιστευτήριά του από το Keychain.";
 "This repo is stored locally, but iOS Local LLM can only switch between Apple System Voice, KittenTTS, and Kokoro right now." = "Αυτό το αποθετήριο αποθηκεύεται τοπικά, αλλά το iOS Local LLM μπορεί να κάνει εναλλαγή μόνο μεταξύ Apple System Voice, KittenTTS και Kokoro αυτήν τη στιγμή.";
@@ -1949,6 +2004,7 @@
 "Token saved · {{0}}" = "Το διακριτικό αποθηκεύτηκε · {{0}}";
 "Tokenizer not loaded: {{0}}" = "Το tokenizer δεν φορτώθηκε: {{0}}";
 "Tokenizer produced invalid token id {{0}}" = "Το Tokenizer παρήγαγε μη έγκυρο αναγνωριστικό διακριτικού {{0}}";
+"Tokens, custom headers, and OAuth sessions stay in device-only Keychain. Sessions close when the app backgrounds." = "Τα tokens, οι προσαρμοσμένες κεφαλίδες και οι συνεδρίες OAuth μένουν μόνο στο Keychain της συσκευής. Οι συνεδρίες κλείνουν στο παρασκήνιο.";
 "Too many attempts. Try again after five minutes." = "Πάρα πολλές προσπάθειες. Δοκιμάστε ξανά μετά από πέντε λεπτά.";
 "Tool approval" = "Έγκριση εργαλείων";
 "Tool call" = "Κλήση εργαλείου";
@@ -2000,6 +2056,8 @@
 "Unload model (free RAM)" = "Ξεφόρτωση μοντέλου (δωρεάν RAM)";
 "Unlock image generation" = "Ξεκλείδωμα δημιουργίας εικόνων";
 "Unlock image generation with the parental PIN to download models." = "Ξεκλειδώστε τη δημιουργία εικόνων με το γονικό PIN για λήψη μοντέλων.";
+"Unrecognised QR code. Scan the QR code shown in vzrmcp → Connect." = "Μη αναγνωρισμένος κωδικός QR. Σαρώστε τον κωδικό QR στο vzrmcp → Σύνδεση.";
+"Unrecognised pairing link or QR code. Scan the QR code shown in vzrmcp → Connect." = "Μη αναγνωρισμένος σύνδεσμος σύζευξης ή QR. Σαρώστε το QR στο vzrmcp → Σύνδεση.";
 "Unsubscribe" = "Απεγγραφή";
 "Unsupported architecture: {{0}}" = "Μη υποστηριζόμενη αρχιτεκτονική: {{0}}";
 "Unsupported content type" = "Μη υποστηριζόμενος τύπος περιεχομένου";
@@ -2007,6 +2065,7 @@
 "Unsupported voice catalog schema {{0}}." = "Μη υποστηριζόμενο σχήμα καταλόγου φωνής {{0}}.";
 "Untitled chat" = "Συνομιλία χωρίς τίτλο";
 "Update" = "Εκσυγχρονίζω";
+"Update credentials" = "Ενημέρωση διαπιστευτηρίων";
 "Update your clients with the new key." = "Ενημερώστε τους πελάτες σας με το νέο κλειδί.";
 "Updated" = "Ενημερώθηκε";
 "Usage history cleared" = "Το ιστορικό χρήσης διαγράφηκε";
@@ -2160,6 +2219,7 @@
 "accepted v{{0}} on {{1}}" = "αποδεκτό v{{0}} στις {{1}}";
 "active" = "ενεργός";
 "activity" = "δραστηριότητα";
+"add & pair" = "προσθήκη & σύζευξη";
 "agree and continue" = "συμφωνώ και συνεχίζω";
 "ai can be wrong — always verify" = "μπορεί να είναι λάθος — πάντα να επαληθεύετε";
 "ai output disclaimer" = "αποποίηση ευθυνών εξόδου";
@@ -2191,6 +2251,7 @@
 "argent not installed" = "argent δεν έχει εγκατασταθεί";
 "argent · not responding" = "αρματίας · δεν ανταποκρίνεται";
 "argent · ready" = "argent · έτοιμος";
+"arguments (json)" = "ορίσματα (json)";
 "arrow.down.circle" = "arrow.down.circle";
 "ask" = "παρακαλώ";
 "ask about this image…" = "ρωτήστε για αυτή την εικόνα…";
@@ -2251,6 +2312,7 @@
 "compute" = "υπολογίζω";
 "configured servers" = "Ρυθμισμένοι διακομιστές";
 "connection" = "σύνδεση";
+"content (untrusted)" = "περιεχόμενο (μη αξιόπιστο)";
 "contestants" = "διαγωνιζόμενοι";
 "copied" = "Αντιγράφηκε";
 "copy" = "Αντίγραφο";
@@ -2450,6 +2512,7 @@
 "multi-step prompts · output of step N feeds step N+1" = "προτροπές πολλαπλών βημάτων · έξοδος του βήματος N τροφοδοτεί το βήμα N+1";
 "name" = "όνομα";
 "native tree" = "αυτοφυές δέντρο";
+"nearby on wi-fi" = "κοντά στο wi-fi";
 "network" = "δίκτυο";
 "neural TTS" = "νευρωνικό TTS";
 "new persona" = "νέα περσόνα";
@@ -2495,6 +2558,7 @@
 "output" = "παραγωγή";
 "override (default %@)" = "παράκαμψη (προεπιλογή %1$@)";
 "override (default {{0}})" = "παράκαμψη (προεπιλογή {{0}})";
+"pair via link or qr" = "σύζευξη με σύνδεσμο ή qr";
 "paper" = "χαρτί";
 "paste" = "πάστα";
 "paste API key" = "επικόλληση κλειδιού API";
@@ -2550,6 +2614,7 @@
 "reasoning" = "αιτιολογία";
 "reasoning…" = "αιτιολογία…";
 "recent" = "πρόσφατος";
+"recent activity" = "πρόσφατη δραστηριότητα";
 "recommended" = "συνιστάται";
 "recorded" = "εγγεγραμμένος";
 "red" = "κόκκινος";
@@ -2576,6 +2641,7 @@
 "right →" = "δεξιά →";
 "rightM" = "δεξιά Μ";
 "robots.txt disallows fetching {{0}}." = "Το robots.txt δεν επιτρέπει την ανάκτηση του {{0}}.";
+"roots" = "ρίζες";
 "run" = "τρέξιμο";
 "run benchmark" = "τρέχον σημείο αναφοράς";
 "run both" = "τρέξτε και τα δύο";
@@ -2721,6 +2787,7 @@
 "upM" = "upM";
 "updated · {{0}}" = "ενημερώθηκε · {{0}}";
 "upside down" = "ανάποδα";
+"uri" = "uri";
 "url / scheme" = "url / σχήμα";
 "usage_history" = "χρήση_ιστορικού";
 "verdict" = "ετυμηγορία";
@@ -2736,6 +2803,8 @@
 "voice on" = "φωνή ανοιχτή";
 "voice settings" = "ρυθμίσεις φωνής";
 "volume" = "τόμος";
+"vzrmcp QR Pairing" = "Σύζευξη QR vzrmcp";
+"vzrmcp://pair?… or QR JSON" = "vzrmcp://pair?… ή JSON QR";
 "v{{0}}" = "v{{0}}";
 "waiting for first token…" = "περιμένοντας το πρώτο κουπόνι…";
 "want more models?" = "θέλεις περισσότερα μοντέλα;";
@@ -2757,13 +2826,18 @@
 "{{0}} / {{1}} completed" = "{{0}} / {{1}} ολοκληρωμένα";
 "{{0}} Code" = "{{0}} Κωδικός";
 "{{0}} GiB" = "{{0}} GiB";
+"{{0}} MCP" = "{{0}} MCP";
+"{{0}} MCP · {{1}} tools" = "{{0}} MCP · {{1}} εργαλεία";
+"{{0}} added" = "Προστέθηκε: {{0}}";
 "{{0}} app icon" = "{{0}} εικονίδιο εφαρμογής";
 "{{0}} chunks" = "{{0}} κομμάτια";
 "{{0}} chunks · {{1}}" = "{{0}} κομμάτια · {{1}}";
+"{{0}} connected · {{1}} active tools" = "{{0}} συνδεδεμένοι · {{1}} ενεργά εργαλεία";
 "{{0}} connected · {{1}} active tools · ~{{2}} prompt tokens" = "{{0}} συνδεδεμένοι · {{1}} ενεργά εργαλεία · ~{{2}} tokens προτροπής";
 "{{0}} copied" = "{{0}} αντιγράφηκε";
 "{{0}} failed to load" = "Η φόρτωση του {{0}} απέτυχε";
 "{{0}} from cancelled or failed downloads" = "{{0}} από ακυρωμένες ή αποτυχημένες λήψεις";
+"{{0}} hub(s) found" = "Βρέθηκαν {{0}} hub";
 "{{0}} image{{1}} attached" = "{{0}} εικόνα{{1}} επισυνάπτεται";
 "{{0}} installed · {{1}}" = "{{0}} εγκατεστημένο · {{1}}";
 "{{0}} is available in Files." = "Το {{0}} είναι διαθέσιμο στα Αρχεία.";
@@ -2779,6 +2853,7 @@
 "{{0}} needs more storage" = "Το {{0}} χρειάζεται περισσότερο χώρο αποθήκευσης";
 "{{0}} pages scanned" = "{{0}} σελίδες σαρώθηκαν";
 "{{0}} paired" = "{{0}} ζεύγη";
+"{{0}} paused" = "{{0}} σε παύση";
 "{{0}} produced audio" = "{{0}} παρήγαγε ήχο";
 "{{0}} requires a Hugging Face token. Add one in Settings → API Settings, then retry." = "Το {{0}} απαιτεί ένα διακριτικό Hugging Face. Προσθέστε ένα στις Ρυθμίσεις → Ρυθμίσεις API και, στη συνέχεια, δοκιμάστε ξανά.";
 "{{0}} runs entirely on-device via {{1}}. No servers. No keys. No telemetry." = "Το {{0}} εκτελείται εξ ολοκλήρου στη συσκευή μέσω {{1}}. Δεν υπάρχουν διακομιστές. Χωρίς κλειδιά. Χωρίς τηλεμετρία.";

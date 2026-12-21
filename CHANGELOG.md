@@ -3,6 +3,40 @@
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and intends to use semantic version tags for source releases.
 
+## [3.11.0] - Builds 222–223 (LFM3 DFlash2 speculative decoding, MCP credential persistence, and QR stability)
+
+- **LFM3 DFlash2 speculative decoding & Model Library.** Adds official
+  Liquid AI DFlash2 Q4_0 speculative drafter presets (**LFM3 1.7B · DFlash2**
+  and **LFM3 VL 2B · DFlash2**) to Models → Catalog and the native `llama.cpp`
+  runtime, sharing base LFM3 weights without duplicating storage, using
+  zero-copy GPU feature transfer with headroom-aware fallback, exact greedy and
+  rejection sampling, and complete `4K` context, `4-bit` quant, `LFM3` /
+  `LFM3 VL` family, and Tools metadata.
+- **MCP QR credential persistence and auth recovery.** Hardens
+  `MCPCredentialStore` Keychain writes with delete-and-add fallback and error
+  propagation, aligns `MCPServerStore` file protection with
+  `completeFileProtectionUntilFirstUserAuthentication`, expands QR token key
+  and fragment parsing while stripping redundant `Bearer ` prefixes, preserves
+  existing stored bearer tokens on tokenless QR rescans, removes the
+  re-pairing disconnect/connect race, fixes `MCPServerEditorView` overwriting
+  OAuth refresh metadata on save, and preserves `Authorization` across
+  same-origin redirects.
+- **Lightweight AVFoundation QR scanner.** Replaces VisionKit's
+  `DataScannerViewController` with an `AVFoundation` QR scanner in MCP and Mac
+  Bridge pairing, fixes scanner sheet dismissal re-creation and nested-sheet
+  presentation timing, and drains background GGUF prewarm before opening the
+  camera (with proactive unload only below 600 MB raw kernel headroom).
+- **Safer MoE-streaming batch sizing and prewarm.** Computes `batch` size from
+  post-allocation spare memory (after subtracting MoE cache and KV budget), caps
+  iOS background prewarm chunks at 256 tokens for MoE-streaming models (512
+  otherwise), and skips/pauses prewarm below 1.2 GB raw kernel headroom.
+- **MCP slash commands and model tool awareness.** Publishes
+  `MCPManager.registryRevision` after `ToolRegistry` sync, lists connected MCP
+  servers and tools in a dedicated top row on `/` and matches all tools on
+  `/mcp`, injects full connected MCP tool inventory and anti-`knowledge_base`
+  guidance for both standard and LFM3 prompts, and parses LFM3 `<tool_call>`
+  invocations against all active MCP tools.
+
 ## [3.10.0] - Build 216 (opt-in MCP client)
 
 - **Opt-in MCP client (`Packages/MCPCore`).** Connect explicitly configured

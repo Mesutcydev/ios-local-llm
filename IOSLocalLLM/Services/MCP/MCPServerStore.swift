@@ -32,14 +32,21 @@ struct MCPServerStore {
     func save(_ state: PersistedState) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(state) else { return }
-        let directory = fileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUnlessOpen])
-        var resourceURL = fileURL
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? resourceURL.setResourceValues(values)
+        do {
+            let data = try encoder.encode(state)
+            let directory = fileURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            var resourceURL = fileURL
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? resourceURL.setResourceValues(values)
+        } catch {
+            Diagnostics.shared.breadcrumb(
+                "MCP server store save failed · count=\(state.servers.count)",
+                category: "mcp"
+            )
+        }
     }
 
     func deleteFromDisk() {

@@ -2,15 +2,18 @@ import MCPCore
 import SwiftUI
 
 struct MCPResourcePromptPickerView: View {
+    var initialTab: PickerTab? = nil
     let onAttachResource: (String, String) -> Void
     let onInsertPrompt: (String) -> Void
     let onOpenSettings: () -> Void
 
     @ObservedObject private var manager = MCPManager.shared
+    @ObservedObject private var appSettings = AppSettings.shared
     @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
-    @State private var selectedTab: PickerTab = .resources
+    @State private var selectedTab: PickerTab = .servers
+    @State private var didSelectInitialTab = false
     @State private var activePrompt: (server: MCPServerConfig, prompt: MCPPrompt)?
     @State private var activeTemplate: (server: MCPServerConfig, template: MCPResourceTemplate)?
     @State private var fieldValues: [String: String] = [:]
@@ -22,7 +25,7 @@ struct MCPResourcePromptPickerView: View {
     @State private var isLoading = false
 
     enum PickerTab: String, CaseIterable, Identifiable {
-        case resources, prompts
+        case servers, resources, prompts
         var id: String { rawValue }
     }
 
@@ -30,23 +33,33 @@ struct MCPResourcePromptPickerView: View {
         manager.servers.filter { $0.enabled && manager.state(for: $0.id).isConnected }
     }
 
-    private var hasAnyResources: Bool {
-        connectedServers.contains {
-            !(manager.resourcesByServer[$0.id] ?? []).isEmpty ||
-            !(manager.templatesByServer[$0.id] ?? []).isEmpty
+    private var totalResourceCount: Int {
+        connectedServers.reduce(0) { total, server in
+            total + (manager.resourcesByServer[server.id]?.count ?? 0)
+                + (manager.templatesByServer[server.id]?.count ?? 0)
         }
     }
 
-    private var hasAnyPrompts: Bool {
-        connectedServers.contains { !(manager.promptsByServer[$0.id] ?? []).isEmpty }
+    private var totalPromptCount: Int {
+        connectedServers.reduce(0) { total, server in
+            total + (manager.promptsByServer[server.id]?.count ?? 0)
+        }
+    }
+
+    private var hasAnyResources: Bool { totalResourceCount > 0 }
+    private var hasAnyPrompts: Bool { totalPromptCount > 0 }
+
+    private func tabTitle(_ base: String, count: Int) -> String {
+        count > 0 ? "\(loc.t(base)) (\(count))" : loc.t(base)
     }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker(loc.t("Type"), selection: $selectedTab) {
-                    Text(loc.t("Resources")).tag(PickerTab.resources)
-                    Text(loc.t("Prompts")).tag(PickerTab.prompts)
+                Picker(loc.t("Section"), selection: $selectedTab) {
+                    Text(verbatim: tabTitle("Servers", count: manager.servers.count)).tag(PickerTab.servers)
+                    Text(verbatim: tabTitle("Resources", count: totalResourceCount)).tag(PickerTab.resources)
+                    Text(verbatim: tabTitle("Prompts", count: totalPromptCount)).tag(PickerTab.prompts)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, Space.m)
@@ -54,7 +67,9 @@ struct MCPResourcePromptPickerView: View {
 
                 ScrollView {
                     VStack(spacing: 0) {
-                        if connectedServers.isEmpty {
+                        if selectedTab == .servers {
+                            serversTabContent
+                        } else if connectedServers.isEmpty {
                             emptyState
                         } else if let tpl = activeTemplate {
                             templateForm(server: tpl.server, template: tpl.template)
@@ -62,6 +77,8 @@ struct MCPResourcePromptPickerView: View {
                             promptForm(server: prm.server, prompt: prm.prompt)
                         } else {
                             switch selectedTab {
+                            case .servers:
+                                EmptyView()
                             case .resources:
                                 if hasAnyResources { resourcesList } else { noItemsState(message: "No resources advertised by connected servers.") }
                             case .prompts:
@@ -78,6 +95,7 @@ struct MCPResourcePromptPickerView: View {
                     }
                     .frame(maxWidth: AppLayout.readingWidth)
                     .frame(maxWidth: .infinity)
+                    .padding(.bottom, Space.l)
                 }
             }
             .background(LiquidPinkBackdrop())
@@ -94,6 +112,15 @@ struct MCPResourcePromptPickerView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(loc.t("Done"), systemImage: "checkmark") { dismiss() }
+                }
+            }
+            .onAppear {
+                guard !didSelectInitialTab else { return }
+                didSelectInitialTab = true
+                if let initialTab {
+                    selectedTab = initialTab
+                } else {
+                    selectedTab = connectedServers.isEmpty ? .servers : .resources
                 }
             }
             .onChange(of: selectedTab) { _, _ in
@@ -121,6 +148,160 @@ struct MCPResourcePromptPickerView: View {
         statusError = nil
         isLoading = false
     }
+
+    // MARK: - Servers Tab
+
+    private var serversTabContent: some View {
+        VStack(spacing: 0) {
+            KSection(title: "status") {
+                VStack(alignment: .leading, spacing: Space.s) {
+                    Toggle(loc.t("Enable MCP tools in chat"), isOn: Binding(
+                        get: { manager.settings.globalEnabled },
+                        set: { manager.setGlobalEnabled($0) }
+                    ))
+                    .font(T.sans(14))
+                    .tint(T.accent)
+
+                    Text(
+                        loc.t("{{0}} connected · {{1}} active tools")
+                            .replacingOccurrences(of: "{{0}}", with: "\(manager.connectedServerCount)")
+                            .replacingOccurrences(of: "{{1}}", with: "\(manager.activeMCPToolCount)")
+                    )
+                    .font(T.mono(11))
+                    .foregroundColor(T.ink3)
+                }
+                .padding(Space.m)
+            }
+
+            KSection(title: "configured servers") {
+                if manager.servers.isEmpty {
+                    VStack(spacing: Space.s) {
+                        Image(systemName: "server.rack")
+                            .font(.title2)
+                            .foregroundColor(T.ink3)
+                        Text(loc.t("No MCP servers added yet."))
+                            .font(T.sans(13))
+                            .foregroundColor(T.ink3)
+                        Button(loc.t("Open MCP Settings")) {
+                            onOpenSettings()
+                            dismiss()
+                        }
+                        .glassButton(prominent: true)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(Space.m)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(manager.servers.enumerated()), id: \.element.id) { index, server in
+                            if index > 0 { Rectangle().fill(T.rule).frame(height: 1) }
+                            chatServerRow(server)
+                        }
+                    }
+                }
+            }
+
+            if !manager.servers.isEmpty {
+                Button {
+                    onOpenSettings()
+                    dismiss()
+                } label: {
+                    Label(loc.t("Manage MCP Servers"), systemImage: "gearshape")
+                        .font(T.sans(13, .semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .glassButton()
+                .padding(.horizontal, Space.m)
+                .padding(.top, Space.m)
+            }
+        }
+    }
+
+    private func chatServerRow(_ server: MCPServerConfig) -> some View {
+        let state = manager.state(for: server.id)
+        let dotColor: Color = {
+            switch state {
+            case .connected: return T.good
+            case .connecting, .authRequired: return T.warn
+            case .error: return T.bad
+            case .disconnected: return T.ink3
+            }
+        }()
+        let subtitle: String = {
+            if !server.enabled {
+                return "\(loc.t("Disabled")) · \(server.hostDisplay)"
+            }
+            if state.isConnected {
+                let toolCount = manager.toolsByServer[server.id]?.count ?? 0
+                return loc.t("Connected · {{0}} tools")
+                    .replacingOccurrences(of: "{{0}}", with: "\(toolCount)")
+            }
+            switch state {
+            case .connecting: return loc.t("Connecting…")
+            case .authRequired: return loc.t("Sign in required")
+            case .error: return loc.t("Connection error")
+            case .disconnected, .connected: return "\(loc.t("Disconnected")) · \(server.hostDisplay)"
+            }
+        }()
+
+        return HStack(spacing: Space.s) {
+            NavigationLink {
+                MCPServerDetailView(
+                    serverID: server.id,
+                    onAttachResource: { name, text in
+                        onAttachResource(name, text)
+                        dismiss()
+                    },
+                    onInsertPrompt: { text in
+                        onInsertPrompt(text)
+                        dismiss()
+                    }
+                )
+                .preferredColorScheme(appSettings.resolvedColorScheme)
+            } label: {
+                HStack(spacing: Space.s) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: Space.xs, height: Space.xs)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: Space.hair) {
+                        Text(verbatim: server.name)
+                            .font(T.sans(14, .semibold))
+                            .foregroundColor(T.ink)
+                        Text(verbatim: subtitle)
+                            .font(T.mono(11))
+                            .foregroundColor(T.ink3)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: Space.xs)
+                }
+                .frame(minHeight: Size.control)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                Task {
+                    if state.isConnected {
+                        await manager.disconnect(serverID: server.id)
+                    } else {
+                        await manager.connect(serverID: server.id)
+                    }
+                }
+            } label: {
+                if state == .connecting {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text(loc.t(state.isConnected ? "Disconnect" : "Connect"))
+                        .font(T.sans(12, .semibold))
+                }
+            }
+            .glassButton()
+            .disabled(state == .connecting || !server.enabled)
+        }
+        .padding(Space.m)
+    }
+
+    // MARK: - Empty States
 
     private var emptyState: some View {
         VStack(spacing: Space.s) {
@@ -158,6 +339,8 @@ struct MCPResourcePromptPickerView: View {
         }
         .padding(.top, Space.xxl)
     }
+
+    // MARK: - Resources & Prompts Lists
 
     private var resourcesList: some View {
         VStack(spacing: 0) {
@@ -263,6 +446,8 @@ struct MCPResourcePromptPickerView: View {
             }
         }
     }
+
+    // MARK: - Forms
 
     private func templateForm(server: MCPServerConfig, template: MCPResourceTemplate) -> some View {
         KSection(title: template.displayTitle, verbatim: true) {

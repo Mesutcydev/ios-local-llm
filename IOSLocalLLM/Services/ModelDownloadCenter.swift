@@ -71,6 +71,12 @@ final class DownloadableModel: ObservableObject, Identifiable {
         return requested == .vlm && capabilities.contains(.vision)
     }
 
+    var isDFlash2: Bool {
+        downloader?.companionSources.isEmpty == false
+            || id.localizedCaseInsensitiveContains("dflash2")
+            || sourceRepoID.localizedCaseInsensitiveContains("dflash2")
+    }
+
     // The underlying downloader. Nil for entries that aren't downloaded
     // through this catalog (none in current usage — every catalog entry
     // sets this).
@@ -192,7 +198,32 @@ final class DownloadableModel: ObservableObject, Identifiable {
     }
     func cancel() { downloader?.cancel() }
     func pause() { downloader?.pause() }
-    func delete() async throws { try await downloader?.delete() }
+    func delete() async throws {
+        guard let downloader else { return }
+        let myRules = Set(downloader.allTrackedAllowlistRules ?? [])
+        let myDest = downloader.destination.standardizedFileURL.path
+        var sharedPaths = Set<String>()
+        if !myRules.isEmpty {
+            for other in ModelDownloadCenter.shared.models where other.id != id {
+                guard let otherDownloader = other.downloader,
+                      otherDownloader.destination.standardizedFileURL.path == myDest,
+                      otherDownloader.state == .ready || otherDownloader.state.isActive || otherDownloader.isPaused,
+                      let otherRules = otherDownloader.allTrackedAllowlistRules.map(Set.init) else {
+                    continue
+                }
+                // Preserve sibling base files when deleting a superset entry
+                // (e.g. removing LFM3 DFlash2 keeps base LFM3 weights). When
+                // deleting a base entry, do not block removal because of a
+                // superset companion entry — refreshAllStates() updates it.
+                if otherRules.isStrictSuperset(of: myRules) {
+                    continue
+                }
+                sharedPaths.formUnion(otherRules.intersection(myRules))
+            }
+        }
+        try await downloader.delete(preservingSharedPaths: sharedPaths)
+        ModelDownloadCenter.shared.refreshAllStates()
+    }
     func checkIfReady() { downloader?.checkIfReady() }
 }
 
@@ -765,7 +796,15 @@ final class ModelDownloadCenter: ObservableObject {
                     destination: dest,
                     branch: preset.downloadRevision
                         ?? Self.pinnedRevisions[preset.repoID] ?? "main",
-                    fileAllowlist: preset.downloadFiles
+                    fileAllowlist: preset.downloadFiles,
+                    companionSources: preset.companionDrafter.map { drafter in
+                        [HFModelDownloadManager.CompanionSource(
+                            repoID: drafter.repoID,
+                            branch: drafter.revision,
+                            fileAllowlist: drafter.files,
+                            subdirectory: drafter.subdirectory
+                        )]
+                    } ?? []
                 ),
                 repoID: preset.repoID,
                 capabilities: preset.capabilities,
@@ -806,6 +845,13 @@ final class ModelDownloadCenter: ObservableObject {
             /// do not infer it from a repository naming convention.
             var runtime: ModelRuntime = .mlx
             var revision: String = "main"
+            /// Optional overrides when a companion-drafter entry shares the
+            /// base VLM's folder without colliding with its picker identity.
+            var id: String? = nil
+            var sourceRepoIDOverride: String? = nil
+            var docURLOverride: String? = nil
+            var contextWindowTokens: Int? = nil
+            var companionSources: [HFModelDownloadManager.CompanionSource] = []
         }
         var curatedVLMs: [CuratedVLM] = [
             // Qwen3-VL family — Qwen3VL.swift in mlx-swift-examples.
@@ -873,7 +919,7 @@ final class ModelDownloadCenter: ObservableObject {
             ),
             CuratedVLM(
                 repoID: "LiquidAI/LFM3-VL-2B-GGUF",
-                displayName: "LFM3 VL 2B (QAD 4-bit GGUF)",
+                displayName: "LFM3 VL 2B",
                 sizeLabel: "~1.25 GB",
                 approxRAMBytes: 1_800_000_000,
                 capabilities: [.newRelease, .thinking],
@@ -884,7 +930,31 @@ final class ModelDownloadCenter: ObservableObject {
                     "LICENSE",
                 ],
                 runtime: .llamaCpp,
-                revision: "7c3b4a43c9023e80bf234fec5e826a3365c8dda8"
+                revision: "7c3b4a43c9023e80bf234fec5e826a3365c8dda8",
+                contextWindowTokens: 4_096
+            ),
+            CuratedVLM(
+                repoID: LFM3DFlash2Catalog.visionBaseRepoID,
+                displayName: "LFM3 VL 2B · DFlash2",
+                sizeLabel: "~1.48 GB",
+                approxRAMBytes: 2_300_000_000,
+                capabilities: [.newRelease, .fast, .thinking],
+                longDescription: "Liquid AI's LFM3 vision model paired with the official LFM3-VL-2B-DFlash2 speculative drafter (~232 MB). Uses a bounded 4K context. LFM Open License v1.0; commercial use is subject to its revenue terms.",
+                fileAllowlist: LFM3DFlash2Catalog.visionBaseFiles,
+                runtime: .llamaCpp,
+                revision: LFM3DFlash2Catalog.visionBaseRevision,
+                id: LFM3DFlash2Catalog.visionModelID,
+                sourceRepoIDOverride: LFM3DFlash2Catalog.visionModelID,
+                docURLOverride: "https://huggingface.co/\(LFM3DFlash2Catalog.visionModelID)",
+                contextWindowTokens: 4_096,
+                companionSources: [
+                    HFModelDownloadManager.CompanionSource(
+                        repoID: LFM3DFlash2Catalog.visionSpec.repoID,
+                        branch: LFM3DFlash2Catalog.visionSpec.revision,
+                        fileAllowlist: LFM3DFlash2Catalog.visionSpec.files,
+                        subdirectory: LFM3DFlash2Catalog.visionSpec.subdirectory
+                    ),
+                ]
             ),
         ]
         // Gemma 4 12B (4-bit) — Google's unified encoder-free multimodal
@@ -912,28 +982,32 @@ final class ModelDownloadCenter: ObservableObject {
             // Every entry in this list is a VLM, so .vision is implicit.
             var caps = vlm.capabilities
             caps.insert(.vision)
+            let effectiveID = vlm.id ?? vlm.repoID
+            let effectiveSourceRepoID = vlm.sourceRepoIDOverride ?? vlm.repoID
             models.append(DownloadableModel(
-                id: vlm.repoID,
+                id: effectiveID,
                 displayName: vlm.displayName,
                 // Human description first; repo id is demoted to the meta line.
                 subtitle: vlm.longDescription ?? vlm.repoID,
                 sizeLabel: vlm.sizeLabel,
                 category: .vlm,
                 isRequired: false,
-                docURL: "https://huggingface.co/\(vlm.repoID)",
+                docURL: vlm.docURLOverride ?? "https://huggingface.co/\(vlm.repoID)",
                 downloader: HFModelDownloadManager(
                     repoID: vlm.repoID,
                     destination: dest,
                     branch: vlm.revision == "main"
                         ? Self.pinnedRevisions[vlm.repoID] ?? "main"
                         : vlm.revision,
-                    fileAllowlist: vlm.fileAllowlist
+                    fileAllowlist: vlm.fileAllowlist,
+                    companionSources: vlm.companionSources
                 ),
-                repoID: vlm.repoID,
+                repoID: effectiveSourceRepoID,
                 capabilities: caps,
                 longDescription: vlm.longDescription,
                 runtime: vlm.runtime,
-                approxRAMBytes: vlm.approxRAMBytes
+                approxRAMBytes: vlm.approxRAMBytes,
+                contextWindowTokens: vlm.contextWindowTokens
             ))
         }
 

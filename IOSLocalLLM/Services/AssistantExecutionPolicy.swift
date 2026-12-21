@@ -409,6 +409,85 @@ struct GGUFLoadPolicy: Equatable, Sendable {
         return min(mainMoECacheBytes / 12, cap)
     }
 
+    /// Cap DFlash2 speculative drafts at 7 tokens per round (1×8 block, fitting
+    /// inside a single Metal `mul_mv_mma` 8-row tile). Adaptive verification
+    /// picks between a chain up to 7 drafts or a 2-branch tree (2×4 = 8 tokens).
+    static let dflashDefaultMaxDraftTokens: Int = 7
+
+    /// Maximum parallel sequence branches verified in a single DFlash2 target
+    /// forward pass (2×4 tree verification via `kv_unified` zero-copy branching).
+    static let dflashMaxVerifyBranches: Int = 2
+
+    /// Maximum DFlash2 speculative draft tokens allowed for this target/drafter
+    /// pair under live memory headroom. Returns 0 when the drafter should be
+    /// skipped so the target model still loads normally.
+    static func dflashDraftMaxTokens(
+        blockSize: Int,
+        nRsSeq: Int,
+        usesGPU: Bool,
+        spareMemoryBytes: Int64,
+        draftFileBytes: Int64
+    ) -> Int {
+        guard blockSize >= 2, draftFileBytes > 0 else { return 0 }
+        let reserve: Int64 = usesGPU ? 250_000_000 : 180_000_000
+        guard spareMemoryBytes >= draftFileBytes + reserve else { return 0 }
+        var maxDraft = min(blockSize - 1, Self.dflashDefaultMaxDraftTokens)
+        if nRsSeq > 0 {
+            maxDraft = min(maxDraft, nRsSeq)
+        }
+        return max(0, maxDraft)
+    }
+
+    /// Baseline sampled DFlash2 draft depth where skipping dead anchor row 0
+    /// keeps the draft 128K `Q6_K` LM head in a single Metal `r1ptg = 5` pass
+    /// (`ne11 = 5`) and target verification on `r1ptg = 3` (`ne11 = 6`).
+    static let dflashBaseDraftTokens: Int = 5
+
+    /// Selects per-round DFlash2 draft depth between `dflashBaseDraftTokens` (5)
+    /// and `maxDraft` (up to 7). Greedy decoding and short contexts (`frontier < 512`)
+    /// use `maxDraft` (7) for full `1×8` chain / `2×4` tree throughput; long-context
+    /// sampled prose (`frontier >= 512`) defaults to `5` for lowest per-round latency
+    /// and expands to `maxDraft` on hot acceptance streaks.
+    static func dflashAdaptiveRoundDraftCap(
+        maxDraft: Int,
+        frontier: Int,
+        isSampled: Bool,
+        lastAcceptedDrafts: Int,
+        ewmaAcceptedDrafts: Double
+    ) -> Int {
+        guard maxDraft > Self.dflashBaseDraftTokens else { return maxDraft }
+        if !isSampled || frontier < 512 {
+            return maxDraft
+        }
+        if lastAcceptedDrafts >= 4 || ewmaAcceptedDrafts >= 1.6 {
+            return maxDraft
+        }
+        return Self.dflashBaseDraftTokens
+    }
+
+    /// True when a standard GGUF assistant load should opportunistically warm
+    /// its text system prompt right after reaching `.ready`. Includes pure
+    /// vision GGUFs (e.g. LFM3-VL) so text Turn 1 skips ~1,150-token cold
+    /// prefill; image requests clear KV and DFlash2 state as usual.
+    static func shouldPrewarmGGUFSystemPrompt(
+        isAudioModel: Bool,
+        profile: GGUFGenerationProfile
+    ) -> Bool {
+        !isAudioModel && profile == .standard
+    }
+
+    /// Micro-batch size for DFlash2 draft context feature injection. Because
+    /// the draft context shares the parent context's Metal compute buffers
+    /// (`ctx_other = targetCtx`), matching up to 512 collapses 4×128
+    /// submissions per 512-token prefill/prewarm chunk into 1 with zero extra
+    /// compute-buffer RAM.
+    static func dflashDraftUbatchSize(
+        configuredBatch: UInt32,
+        blockSize: Int
+    ) -> UInt32 {
+        max(UInt32(max(1, blockSize)), min(configuredBatch, 512))
+    }
+
     static var defaultIsMacCatalyst: Bool {
         #if targetEnvironment(macCatalyst)
         return true
@@ -468,6 +547,20 @@ struct GGUFLoadPolicy: Equatable, Sendable {
         return max(64, min(contextSize, target))
     }
 
+    /// Minimum raw kernel headroom required on physical iOS to start or
+    /// continue opportunistic background system-prompt prewarm.
+    static let prewarmMinimumHeadroomBytes: Int64 = 1_200_000_000
+
+    /// Live spare memory left for compute buffers after subtracting the MoE
+    /// hot-expert cache and KV budget about to be allocated in `llama_init_from_model`.
+    static func postAllocationSpareMemory(
+        availableBytes: Int64,
+        moeCacheBytes: Int64,
+        kvBudgetBytes: Int64
+    ) -> Int64 {
+        max(0, availableBytes - max(0, moeCacheBytes) - max(0, kvBudgetBytes))
+    }
+
     /// Prefill chunk size for `LlamaCppVLM.generateText`. Aligns with the
     /// load-time `n_ubatch` so CPU-offloaded MoE models avoid multiplying
     /// routed-expert SSD sweeps across artificially tiny 128-token chunks.
@@ -475,6 +568,22 @@ struct GGUFLoadPolicy: Equatable, Sendable {
     static func prefillChunkSize(configuredBatch: UInt32, reuseContext: Bool) -> Int {
         guard reuseContext else { return 64 }
         return max(64, Int(configuredBatch))
+    }
+
+    /// Chunk size for background system-prompt prewarm. Keeps Mac Catalyst at
+    /// `configuredBatch`, caps iOS MoE-streaming models at 256 tokens so
+    /// background prewarm stays interruptible (user send, memory warning, or
+    /// opening the QR scanner) with a lower compute-buffer footprint, and caps
+    /// other iOS models at 512. Interactive sends still use `prefillChunkSize`.
+    static func prewarmChunkSize(
+        configuredBatch: UInt32,
+        streamMoEExpertsFromStorage: Bool,
+        isMacCatalyst: Bool = defaultIsMacCatalyst
+    ) -> Int {
+        let base = max(64, Int(configuredBatch))
+        if isMacCatalyst { return base }
+        let cap = streamMoEExpertsFromStorage ? 256 : 512
+        return min(base, cap)
     }
 
     /// Metal weight bytes expected on GPU under this policy.

@@ -172,6 +172,50 @@ enum LocalModelFileValidator {
         )
     }
 
+    /// True when `name` names a DFlash / DFlash2 speculative drafter GGUF.
+    static func isDFlashDrafterName(_ name: String) -> Bool {
+        let tokens = ggufNameTokens(name.lowercased())
+        return tokens.contains("dflash") || tokens.contains("dflash2")
+    }
+
+    /// True when `url` is a valid GGUF file carrying DFlash metadata (or a
+    /// magic-only test stub whose filename identifies a DFlash drafter).
+    static func isValidDFlashDrafterGGUF(_ url: URL) -> Bool {
+        guard isValidGGUFFile(url) else { return false }
+        if let meta = ggufHeaderMetadata(at: url), let arch = meta.architecture {
+            return arch.lowercased() == "dflash"
+        }
+        return isDFlashDrafterName(url.lastPathComponent)
+    }
+
+    /// First valid DFlash / DFlash2 speculative drafter GGUF under `dir`, or nil.
+    /// Curated presets pass explicit relative paths in `allowedFiles`; user-imported
+    /// folders pass `nil` to discover drop-in drafters by filename and header.
+    static func ggufDFlashDrafter(in dir: URL, allowedFiles: [String]? = nil) -> URL? {
+        if let allowedFiles {
+            return allowedFiles.compactMap { path -> URL? in
+                guard !path.hasPrefix("/"), !path.split(separator: "/").contains("..") else { return nil }
+                let url = dir.appendingPathComponent(path)
+                guard url.pathExtension.lowercased() == "gguf" else { return nil }
+                return url
+            }.first(where: isValidDFlashDrafterGGUF)
+        }
+        guard let files = recursiveFiles(in: dir) else { return nil }
+        return files
+            .filter { url in
+                url.pathExtension.lowercased() == "gguf"
+                    && isDFlashDrafterName(url.lastPathComponent)
+            }
+            .sorted { lhs, rhs in
+                let lhsRank = ggufQuantizationRank(lhs.lastPathComponent)
+                let rhsRank = ggufQuantizationRank(rhs.lastPathComponent)
+                return lhsRank != rhsRank
+                    ? lhsRank < rhsRank
+                    : lhs.lastPathComponent < rhs.lastPathComponent
+            }
+            .first(where: isValidDFlashDrafterGGUF)
+    }
+
     /// First valid vision-projector GGUF (`mmproj-*.gguf` or `*-mmproj-*.gguf`)
     /// under `dir`, or nil.
     static func ggufProjector(in dir: URL, allowedFiles: [String]? = nil) -> URL? {

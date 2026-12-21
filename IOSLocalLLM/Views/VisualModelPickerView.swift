@@ -416,9 +416,14 @@ struct VisualModelPickerView: View {
                     .padding(.top, Space.hair)
                 KVendorThumb(vendor: vendor, size: .row)
                 VStack(alignment: .leading, spacing: Space.xxs) {
-                    KModelName(m.displayName,
-                               font: T.mono(13, .semibold),
-                               color: T.ink)
+                    HStack(alignment: .center, spacing: Space.xs) {
+                        KModelName(m.displayName,
+                                   font: T.mono(13, .semibold),
+                                   color: T.ink)
+                        if m.isDFlash2 {
+                            KDFlash2Pill()
+                        }
+                    }
                     badgeRow(
                         formatLabel: VisualModelInstallStatus.formatLabel(for: m),
                         ramBytes: ram,
@@ -474,6 +479,9 @@ struct VisualModelPickerView: View {
                         KModelName(m.displayName,
                                    font: T.mono(13, .semibold),
                                    color: T.ink)
+                        if m.isDFlash2 {
+                            KDFlash2Pill()
+                        }
                         if isSelected {
                             KActivePill(text: loc.t("active"))
                         }

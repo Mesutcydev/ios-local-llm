@@ -512,7 +512,14 @@ public final class MCPURLSessionDelegate: NSObject, URLSessionDelegate, URLSessi
             sanitized.setValue(nil, forHTTPHeaderField: "Mcp-Session-Id")
             return sanitized
         }
-        return request
+        // URLSession may drop Authorization on same-origin redirects (e.g. /mcp -> /mcp/).
+        // Re-apply it only when the redirect stays strictly on the same origin.
+        var redirected = request
+        if redirected.value(forHTTPHeaderField: "Authorization") == nil,
+           let auth = task.originalRequest?.value(forHTTPHeaderField: "Authorization") {
+            redirected.setValue(auth, forHTTPHeaderField: "Authorization")
+        }
+        return redirected
     }
 
     private func setPinFailed() {

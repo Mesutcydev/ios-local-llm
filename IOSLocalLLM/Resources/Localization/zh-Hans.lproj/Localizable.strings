@@ -6,10 +6,12 @@
 "%.0f%% win · %d games" = "%.0f%% 获胜 · %d 场比赛";
 "%.1f%%" = "%.1f%%";
 "%@ Code" = "%1$@ 代码";
+"%@ added" = "已添加 %@";
 "%@ app icon" = "%1$@ 应用程序图标";
 "%@ from cancelled or failed downloads" = "下载取消或失败导致 %1$@";
 "%@ mode" = "%1$@模式";
 "%@ runs entirely on-device via %@. No servers. No keys. No telemetry." = "%1$@ 通过 %2$@ 完全在设备上运行。没有服务器。没有钥匙。没有遥测。";
+"%lld MCP" = "%lld MCP";
 "%lld chunks" = "%1$lld 块";
 "%lld chunks · %@" = "%1$lld 块 · %2$@";
 "%lld installed · %@" = "已安装 %1$lld · %2$@";
@@ -87,6 +89,7 @@
 "APPLE PRIVATE CLOUD" = "苹果私有云";
 "ASSISTANT" = "助手";
 "About" = "关于";
+"Accepts vzrmcp://pair, mcp://pair, vzrmcp://connect, QR JSON, or a direct HTTP(S) URL. Selecting a hub only pre-fills this form." = "支持 vzrmcp://pair、mcp://pair、vzrmcp://connect、QR JSON 或直接的 HTTP(S) URL。选择中心只会预填此表单。";
 "Access Token" = "访问令牌";
 "Access required" = "需要访问";
 "Acknowledge" = "确认";
@@ -100,9 +103,12 @@
 "Add MCP Server" = "添加 MCP 服务器";
 "Add MCP server" = "添加 MCP 服务器";
 "Add a prompt or attachment" = "添加提示或附件";
+"Add an HTTPS or local-network MCP endpoint to inspect its tools, resources, and prompts." = "添加 HTTPS 或局域网 MCP 端点以查看其工具、资源和提示。";
 "Add an MLX folder with `config.json` and weights, then surface it in Installed immediately." = "添加包含“config.json”和权重的 MLX 文件夹，然后将其显示在“立即安装”中。";
 "Add files" = "添加文件";
 "Add files or paste text to chat with your own content." = "添加文件或粘贴文本以与您自己的内容聊天。";
+"Add root" = "添加根目录";
+"Add vzrmcp server?" = "添加 vzrmcp 服务器？";
 "Added to Knowledge Base" = "添加到知识库";
 "Advanced" = "先进的";
 "Advanced & Diagnostics" = "高级与诊断";
@@ -170,6 +176,7 @@
 "Apple's on-device model requires iOS 26 or later." = "Apple 的设备端模型需要 iOS 26 或更高版本。";
 "Apple's system model is still downloading — try again shortly." = "Apple 的系统模型仍在下载 - 请稍后再试。";
 "Apply" = "申请";
+"Approval" = "需审批";
 "Approval policy: {{0}}" = "审批策略：{{0}}";
 "Approved on Mac → focused %@" = "在 Mac 上获得批准 → 重点关注 %1$@";
 "Approved on Mac → focused {{0}}" = "在 Mac 上获得批准 → 重点关注 {{0}}";
@@ -204,6 +211,7 @@
 "Assistant, %@" = "助理，%1$@";
 "Assistant, API keys, models" = "助手、API 密钥、模型";
 "Assistant, {{0}}" = "助理，{{0}}";
+"Attach" = "附加";
 "Attach Resource" = "附加资源";
 "Attach photos or documents directly in the composer, or index local folders in Knowledge Base for grounded answers." = "直接在输入框中附加照片或文档，或将本地文件夹编入知识库索引，以获得有依据的回答。";
 "Attach photos, files, or docs" = "附加照片、文件或文档";
@@ -368,8 +376,10 @@
 "Clears Elo ratings and win/loss records for {{0}} models on this device." = "清除此设备上 {{0}} 个模型的 Elo 评级和胜/负记录。";
 "Client ID (optional with dynamic registration)" = "客户端 ID（动态注册时可选）";
 "Client format" = "客户端格式";
+"Clipboard is empty." = "剪贴板为空。";
 "Close" = "关闭";
 "Close Lens" = "关闭镜头";
+"Close QR scanner" = "关闭二维码扫描器";
 "Closing connections and stopping API work." = "关闭连接并停止 API 工作。";
 "Cloud models cannot be served by the local API." = "本地 API 无法提供云模型服务。";
 "Cloud sync, parental controls, reset and legal notices" = "云同步、家长控制、重置和法律声明";
@@ -401,6 +411,7 @@
 "Confirm parental PIN" = "确认家长 PIN 码";
 "Connect" = "连接";
 "Connect a server in MCP Settings to attach resources or insert server prompts." = "请在 MCP 设置中连接服务器以附加资源或插入提示词。";
+"Connect an MCP server or scan a vzrmcp QR code" = "连接 MCP 服务器或扫描 vzrmcp 二维码";
 "Connect both devices to the same network. Replace IPHONE_IP with this device’s address." = "将两个设备连接到同一网络。将 IPHONE_IP 替换为该设备的地址。";
 "Connect desktop editors, scripts, or agent frameworks to your device over your local Wi-Fi." = "通过本地 Wi-Fi 将桌面编辑器、脚本或代理框架连接到你的设备。";
 "Connect external Streamable HTTP or legacy SSE servers to extend your assistant with tools, resources, and prompts." = "连接外部 Streamable HTTP 或旧版 SSE 服务器，为助手扩展工具、资源和提示词。";
@@ -409,7 +420,12 @@
 "Connect your tools to a model running on this device." = "将您的工具连接到在此设备上运行的模型。";
 "Connected" = "已连接";
 "Connected to {{0}} ({{1}} · {{2}}): {{3}} tools, {{4}} resources, {{5}} prompts." = "已连接到 {{0}}（{{1}} · {{2}}）：{{3}} 个工具、{{4}} 个资源、{{5}} 个提示。";
+"Connected · {{0}} tools" = "已连接 · {{0}} 个工具";
+"Connected · {{0}} tools · {{1}} resources · {{2}} prompts" = "已连接 · {{0}} 工具 · {{1}} 资源 · {{2}} 提示";
+"Connected · {{0}} · {{1}}" = "已连接 · {{0}} · {{1}}";
 "Connected · {{0}} · {{1}} · {{2}}" = "已连接 · {{0}} · {{1}} · {{2}}";
+"Connecting MCP…" = "正在连接 MCP…";
+"Connecting in MCP Servers." = "正在 MCP 服务器中连接。";
 "Connecting…" = "正在连接…";
 "Connection error" = "连接错误";
 "Connection, tool, resource, prompt, and security events appear here. Secrets and payloads are never logged." = "连接、工具、资源、提示词和安全事件会显示在这里。绝不会记录密钥或内容。";
@@ -538,6 +554,7 @@
 "Describes what the camera sees — useful for diagrams, whiteboards, UI screenshots, or any non-code scene." = "描述相机看到的内容 - 对于图表、白板、UI 屏幕截图或任何非代码场景很有用。";
 "Description-guided expressive speech." = "以描述为指导的表达性演讲。";
 "Desktop Coupling" = "桌面耦合";
+"Destructive" = "破坏性";
 "Destructive hint: this tool may modify or delete external data." = "破坏性提示：此工具可能会修改或删除外部数据。";
 "Detailed" = "详细";
 "Details" = "细节";
@@ -625,6 +642,7 @@
 "Edit" = "编辑";
 "Edit & resend" = "编辑并重发";
 "Edit MCP Server" = "编辑 MCP 服务器";
+"Edit Server" = "编辑服务器";
 "Edit your Lens question" = "编辑您的镜头问题";
 "Effective settings" = "有效设置";
 "Efficient on-device speech recognition." = "高效的设备上语音识别。";
@@ -652,9 +670,11 @@
 "English Whisper Small." = "英语耳语小。";
 "English Whisper Tiny." = "英语耳语小。";
 "Enhanced" = "增强型";
+"Enter a Bearer token or scan a pairing QR code before saving." = "保存前请输入 Bearer 令牌或扫描配对二维码。";
 "Enter a prompt first" = "先输入提示";
 "Enter a question about the camera view" = "输入有关相机视图的问题";
 "Enter a server name." = "请输入服务器名称。";
+"Enter a valid JSON arguments object." = "请输入有效的 JSON 参数对象。";
 "Enter a valid server URL." = "请输入有效的服务器 URL。";
 "Enter both a header name and value." = "请同时输入请求头名称和值。";
 "Enter input text first" = "首先输入输入文字";
@@ -762,6 +782,8 @@
 "Format" = "格式";
 "Format: author/repo-name" = "格式：作者/仓库名称";
 "Format: sha256: followed by 64 lowercase hex characters of the server's leaf DER certificate." = "格式：sha256: 后跟服务器叶 DER 证书的 64 位小写十六进制字符。";
+"Found {{0}} tools ({{1}}). Bearer token required — scan the pairing QR code or paste the token before saving." = "找到 {{0}} 个工具（{{1}}）。需要 Bearer 令牌 — 请在保存前扫描配对二维码或粘贴令牌。";
+"Found {{0}} tools ({{1}}). No token required." = "找到 {{0}} 个工具（{{1}}）。无需令牌。";
 "Four short points. Tap one to read it in full." = "四个要点。轻点任意一项即可阅读全文。";
 "Frame avg/max: %.1f / %.1f ms · drops: %d" = "帧平均值/最大值：%.1f / %.1f ms · 掉落数：%d";
 "Frame captured" = "捕获的帧";
@@ -895,6 +917,7 @@
 "Info" = "信息";
 "Input request" = "输入请求";
 "Input schema" = "输入模式";
+"Insert" = "插入";
 "Insert Prompt" = "插入提示词";
 "Inserts this prompt so you can edit it" = "插入此提示以便您可以对其进行编辑";
 "Install LocalCoderBridge on your Mac to share Xcode context, run builds, and use Argent to drive the iOS simulator from this device." = "在 Mac 上安装 LocalCoderBridge，以共享 Xcode 上下文、运行构建，并使用 Argent 从此设备驱动 iOS 模拟器。";
@@ -1005,7 +1028,9 @@
 "Load your model to start" = "加载模型开始";
 "Loaded" = "已加载";
 "Loaded model does not support vision (mmproj mismatch?)" = "加载的模型不支持视觉（mmproj 不匹配？）";
+"Loaded pairing payload with Bearer token for {{0}}. Tap Save." = "已加载 {{0}} 的配对信息（含 Bearer 令牌）。请轻点保存。";
 "Loaded {{0}} instead" = "改为加载 {{0}}";
+"Loaded {{0}} without a token. Enter a Bearer token if your hub requires authentication." = "已加载 {{0}}（不含令牌）。如果该中心需要身份验证，请输入 Bearer 令牌。";
 "Loading" = "加载中";
 "Loading FastVLM…" = "正在加载 FastVLM…";
 "Loading VLM..." = "正在加载VLM...";
@@ -1048,6 +1073,8 @@
 "MCP Server" = "MCP 服务器";
 "MCP Servers" = "MCP 服务器";
 "MCP Servers ({{0}})" = "MCP 服务器（{{0}}）";
+"MCP off · {{0}} configured" = "MCP 已关闭 · 已配置 {{0}} 个";
+"MCP ready · {{0}} disconnected" = "MCP 就绪 · {{0}} 个未连接";
 "MCP resource or prompt" = "MCP 资源或提示词";
 "MCP servers" = "MCP 服务器";
 "MCP servers are external endpoints you configure explicitly. Tool calls and resource reads send data to that server and require your approval by default. Server sessions close when the app moves to the background." = "MCP 服务器是你明确配置的外部端点。工具调用和资源读取会向该服务器发送数据，默认需要你的批准。应用进入后台时会关闭会话。";
@@ -1080,6 +1107,7 @@
 "Macro stopped" = "宏已停止";
 "Magenta" = "品红";
 "Manage" = "管理";
+"Manage MCP Servers" = "管理 MCP 服务器";
 "Manage on-device AI models" = "管理设备端 AI 模型";
 "Max tokens" = "最大令牌数";
 "Max tokens: {{0}} · Local model only" = "最大令牌数：{{0}} · 仅限本地模型";
@@ -1209,6 +1237,7 @@
 "No model loaded" = "未加载模型";
 "No models downloaded yet" = "尚未下载模型";
 "No models installed yet" = "尚未安装模型";
+"No nearby MCP hubs found." = "未在附近发现 MCP 中心。";
 "No network activity" = "无网络活动";
 "No paired Mac with agent support. Pair (or re-pair) from the Mac tab first." = "没有与代理支持配对的 Mac。首先从 Mac 选项卡进行配对（或重新配对）。";
 "No paired Mac. Open the Mac tab to pair." = "没有配对的 Mac。打开 Mac 选项卡进行配对。";
@@ -1221,6 +1250,7 @@
 "No results in this category. Choose All to see more models." = "此类别中没有结果。选择全部以查看更多型号。";
 "No review available." = "没有可用的评论。";
 "No review available. Ask a question below to analyse this capture further." = "没有可用的评论。请提出以下问题以进一步分析此捕获。";
+"No roots configured." = "未配置根目录。";
 "No successful sync in this session" = "此会话中没有成功同步";
 "No tools advertised by this server." = "此服务器未提供任何工具。";
 "No voice selected." = "未选择语音。";
@@ -1363,9 +1393,11 @@
 "Paradee (neural)" = "Paradee（神经）";
 "Paradee — Tiny Neural" = "Paradee — 小神经";
 "Parental PIN" = "家长密码";
+"Parse" = "解析";
 "Partial downloads" = "部分下载";
 "Past conversations" = "历史对话";
 "Paste" = "粘贴";
+"Paste QR" = "粘贴二维码";
 "Paste a personal access token to download gated models like Gemma source weights, Llama 3, and Ministral. Generate one at huggingface.co/settings/tokens (read access is enough)." = "粘贴个人访问令牌以下载门控模型，例如 Gemma 源权重、Llama 3 和 Ministral。在 Huggingface.co/settings/tokens 生成一个（读取权限就足够了）。";
 "Paste bearer token" = "粘贴 Bearer 令牌";
 "Paste text" = "粘贴文本";
@@ -1389,6 +1421,7 @@
 "Pick models again" = "重新选择模型";
 "Pick two different models to compare." = "选择两个不同的模型进行对比。";
 "Pick your client format" = "选择客户端格式";
+"Ping" = "Ping";
 "Plain HTTP is unencrypted on your local network. Anyone on it can read your API key, prompts, and replies. The server stops when the app backgrounds." = "明文 HTTP 在本地网络上不加密。网络上的任何人都可以读取您的 API 密钥、提示词和回复。当应用程序后台时，服务器停止。";
 "Plain LAN HTTP: {{0}}" = "局域网明文 HTTP：{{0}}";
 "Plan a feature" = "规划一个功能";
@@ -1397,12 +1430,15 @@
 "Playing" = "演奏";
 "Please select a visual model first." = "请先选择视觉模型。";
 "Point at something and tap the shutter." = "指向某物并点击快门。";
+"Point at the QR code in vzrmcp → Connect" = "对准 vzrmcp → Connect 中的二维码";
 "Point at the QR code on your Mac" = "指向 Mac 上的二维码";
 "Point the camera at a terminal or code editor." = "将相机对准终端或代码编辑器。";
 "Point the camera at code, screens, whiteboards, or everyday objects using built-in OCR or a local vision model." = "使用内置 OCR 或本地视觉模型，将相机对准代码、屏幕、白板或日常物品。";
+"Pong · {{0}} ms" = "Pong · {{0}} ms";
 "Port" = "港口";
 "Ports 1024–65535. Applying a change restarts an enabled server." = "端口 1024–65535。应用更改会重新启动已启用的服务器。";
 "Português" = "葡萄牙语";
+"Potential prompt-injection markers were neutralized." = "已中和潜在的提示注入标记。";
 "Pre-fetching FastVLM in the background" = "正在后台预取 FastVLM";
 "Precise" = "精确";
 "Prefix a message with /mac when paired with a Mac to run approved desktop agent tools." = "与 Mac 配对后，在消息前加上 /mac，即可运行已批准的桌面代理工具。";
@@ -1447,7 +1483,9 @@
 "Q4_K_M · 32.9 GB · hybrid MoE · Mac only" = "Q4_K_M · 32.9 GB · 混合 MoE · 仅限 Mac";
 "Q4_K_M · 8.5 GB · SSD MoE · 12 GB RAM" = "Q4_K_M · 8.5 GB · SSD MoE · 12 GB 内存";
 "Q8_0 · 49 GB · hybrid MoE · Mac only" = "Q8_0 · 49 GB · hybrid MoE · Mac only";
+"QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0" = "QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0";
 "QAD 4-bit · 1.05 GB · LFM Open License v1.0" = "QAD 4-bit · 1.05 GB · LFM Open License v1.0";
+"QR Pairing" = "二维码配对";
 "QUALITY" = "质量";
 "QUANT" = "量化";
 "QUICK GUIDE" = "快速指南";
@@ -1471,7 +1509,10 @@
 "Read" = "朗读";
 "Read provider privacy policy" = "阅读提供商隐私政策";
 "Read-aloud needs a vision model to describe the scene." = "朗读需要一个视觉模型来描述场景。";
+"Read-only" = "只读";
+"Reading resource…" = "正在读取资源…";
 "Reading the frame…" = "正在阅读框架...";
+"Reading…" = "读取中…";
 "Ready" = "就绪";
 "Ready for requests" = "准备好请求";
 "Ready to use · %@" = "可以使用·%1$@";
@@ -1529,6 +1570,7 @@
 "Required for gated repos (google/gemma-*, meta-llama/*, mistralai/Ministral-*). Stored in Keychain." = "门控存储库所需（google/gemma-*、meta-llama/*、mistralai/Ministral-*）。存储在钥匙串中。";
 "Requires a high-memory iPhone or iPad; Apple silicon Macs are also supported. Exact fit depends on live memory." = "需要高内存的 iPhone 或 iPad； Apple Silicon Mac 也受支持。精确的配合取决于实时记忆。";
 "Requires iOS 27" = "需要 iOS 27";
+"Rescan" = "重新扫描";
 "Reset" = "重置";
 "Reset %@ standings?" = "重置 %1$@ 排名？";
 "Reset %@ to default" = "将 %1$@ 重置为默认值";
@@ -1539,6 +1581,7 @@
 "Reset {{0}} standings?" = "重置 {{0}} 排名？";
 "Reset {{0}} to default" = "将 {{0}} 重置为默认值";
 "Resource read" = "资源读取";
+"Resource template" = "资源模板";
 "Resources" = "资源";
 "Response length" = "回复长度";
 "Response style" = "回复风格";
@@ -1572,6 +1615,7 @@
 "Route: %@" = "路线：%1$@";
 "Route: {{0}}" = "路线：{{0}}";
 "Routes through argent.run on the Mac (approval required). Covers the ~49 long-tail tools." = "通过 Mac 上的 argent.run 进行路由（需要批准）。涵盖约 49 个长尾工具。";
+"Run" = "运行";
 "Run a lens capture first." = "首先运行镜头捕捉。";
 "Run local model?" = "运行本地模型？";
 "Run macro" = "运行宏";
@@ -1580,7 +1624,9 @@
 "Run open language models on your phone." = "在手机上运行开放语言模型。";
 "Running on CPU" = "正在 CPU 上运行";
 "Running on {{0}}:{{1}}" = "运行于 {{0}}:{{1}}";
+"Running tool…" = "正在运行工具…";
 "Running {{0}}" = "正在运行 {{0}}";
+"Running…" = "运行中…";
 "Runs all steps of the selected macro" = "运行所选宏的所有步骤";
 "Runs on" = "支持设备";
 "Runs on supported iPhone, iPad, and Apple silicon Mac devices." = "在支持的 iPhone、iPad 和 Apple Silicon Mac 设备上运行。";
@@ -1613,7 +1659,11 @@
 "Say something — I'm listening." = "说点什么 — 我在听。";
 "Scan" = "扫描";
 "Scan Mac QR" = "扫描 Mac 二维码";
+"Scan QR" = "扫描二维码";
+"Scan QR / Pair local hub" = "扫描二维码 / 配对本地中心";
+"Scan QR code" = "扫描二维码";
 "Scan code with the camera or talk hands-free." = "用相机扫描代码，或免提对话。";
+"Scan vzrmcp QR" = "扫描 vzrmcp 二维码";
 "Scan your Mac's QR code" = "扫描你的 Mac 二维码";
 "Scan your Mac's QR code, confirm the fingerprint, and keep a model loaded here for desktop inference." = "扫描你的 Mac 二维码，确认指纹，并在此保持加载一个模型，以进行桌面推理。";
 "Scanner failed" = "扫描仪失败";
@@ -1638,6 +1688,7 @@
 "Search voice models" = "搜索语音模型";
 "Search voices" = "搜索声音";
 "Searching" = "搜寻中";
+"Searching for local MCP hubs…" = "正在搜索本地 MCP 中心…";
 "Section" = "分区";
 "See all" = "查看全部";
 "See the preview and follow launch updates." = "查看预览并关注发布更新。";
@@ -1651,6 +1702,7 @@
 "Select an installed model to serve requests on this device." = "选择已安装的型号来处理该设备上的请求。";
 "Select the models you want to keep. Required and currently active models start selected; everything else can be removed in one step." = "选择您要保留的模型。开始选择所需的和当前活动的模型；其他一切都可以一步删除。";
 "Selected" = "已选择";
+"Selected {{0}}. Probing capabilities…" = "已选择 {{0}}。正在探测能力…";
 "Send" = "发送";
 "Send commands to a paired Mac" = "向已配对的 Mac 发送命令";
 "Send message" = "发送消息";
@@ -1666,6 +1718,7 @@
 "Server couldn't start" = "服务器无法启动";
 "Server couldn’t start" = "服务器无法启动";
 "Server enabled" = "服务器已启用";
+"Server instructions (untrusted)" = "服务器说明（不受信任）";
 "Server log" = "服务器日志";
 "Server log level" = "服务器日志级别";
 "Server name" = "服务器名称";
@@ -1854,6 +1907,7 @@
 "Test" = "测试";
 "Test actions" = "测试动作";
 "Test connection" = "测试连接";
+"Test tool" = "测试工具";
 "Test voice restore toast" = "测试语音恢复吐司";
 "Testing…" = "正在测试…";
 "Text & code" = "文字及代码";
@@ -1926,6 +1980,7 @@
 "This model needs {{0}} and you're on a cellular or hotspot connection, which may use your data plan. You can also wait for Wi-Fi." = "此模型需要 {{0}}，而你正在使用蜂窝网络或个人热点，可能会消耗你的数据流量。你也可以等待连接 Wi-Fi。";
 "This one-time attempt gives %@ a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress." = "这一一次性尝试为 %1$@ 提供了较小的内存余量。如果模型超出可用内存、设备太热或正在进行内存恢复，应用程序仍会拒绝加载。";
 "This one-time attempt gives {{0}} a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress." = "这一一次性尝试为 {{0}} 提供了较小的内存余量。如果模型超出可用内存、设备太热或正在进行内存恢复，应用程序仍会拒绝加载。";
+"This prompt takes no arguments." = "此提示无需参数。";
 "This removes leftover files from downloads that were cancelled or failed partway. Installed and in-progress models are not affected." = "这会删除中途取消或失败的下载中剩余的文件。已安装和正在进行的模型不受影响。";
 "This removes the server configuration and deletes its stored credentials from the Keychain." = "这将移除服务器配置并从 Keychain 中删除其已保存的凭据。";
 "This repo is stored locally, but iOS Local LLM can only switch between Apple System Voice, KittenTTS, and Kokoro right now." = "该存储库存储在本地，但 iOS Local LLM 目前只能在 Apple System Voice、KittenTTS 和 Kokoro 之间切换。";
@@ -1949,6 +2004,7 @@
 "Token saved · {{0}}" = "令牌已保存 · {{0}}";
 "Tokenizer not loaded: {{0}}" = "未加载分词器：{{0}}";
 "Tokenizer produced invalid token id {{0}}" = "Tokenizer 生成了无效的令牌 ID {{0}}";
+"Tokens, custom headers, and OAuth sessions stay in device-only Keychain. Sessions close when the app backgrounds." = "令牌、自定义请求头和 OAuth 会话仅保存在本机钥匙串中。应用进入后台时会话会关闭。";
 "Too many attempts. Try again after five minutes." = "尝试次数太多。五分钟后重试。";
 "Tool approval" = "工具审批";
 "Tool call" = "工具调用";
@@ -2000,6 +2056,8 @@
 "Unload model (free RAM)" = "卸载模型（免费RAM）";
 "Unlock image generation" = "解锁图像生成";
 "Unlock image generation with the parental PIN to download models." = "使用家长 PIN 码解锁图像生成以下载模型。";
+"Unrecognised QR code. Scan the QR code shown in vzrmcp → Connect." = "无法识别的二维码。请扫描 vzrmcp → Connect 中显示的二维码。";
+"Unrecognised pairing link or QR code. Scan the QR code shown in vzrmcp → Connect." = "无法识别的配对链接或二维码。请扫描 vzrmcp → 连接 中的二维码。";
 "Unsubscribe" = "取消订阅";
 "Unsupported architecture: {{0}}" = "不支持的架构：{{0}}";
 "Unsupported content type" = "不支持的内容类型";
@@ -2007,6 +2065,7 @@
 "Unsupported voice catalog schema {{0}}." = "不支持的语音目录架构 {{0}}。";
 "Untitled chat" = "无标题聊天";
 "Update" = "更新";
+"Update credentials" = "更新凭据";
 "Update your clients with the new key." = "使用新密钥更新您的客户端。";
 "Updated" = "已更新";
 "Usage history cleared" = "使用历史记录已清除";
@@ -2160,6 +2219,7 @@
 "accepted v{{0}} on {{1}}" = "在 {{1}} 上接受 v{{0}}";
 "active" = "已激活";
 "activity" = "活动";
+"add & pair" = "添加与配对";
 "agree and continue" = "同意并继续";
 "ai can be wrong — always verify" = "人工智能可能是错误的——始终验证";
 "ai output disclaimer" = "ai输出免责声明";
@@ -2191,6 +2251,7 @@
 "argent not installed" = "银色未安装";
 "argent · not responding" = "银色 · 没有反应";
 "argent · ready" = "银色·准备好";
+"arguments (json)" = "参数 (json)";
 "arrow.down.circle" = "arrow.down.circle";
 "ask" = "问";
 "ask about this image…" = "询问此图像...";
@@ -2251,6 +2312,7 @@
 "compute" = "计算";
 "configured servers" = "已配置的服务器";
 "connection" = "联系";
+"content (untrusted)" = "内容（不受信任）";
 "contestants" = "参赛者";
 "copied" = "已复制";
 "copy" = "复制";
@@ -2450,6 +2512,7 @@
 "multi-step prompts · output of step N feeds step N+1" = "多步提示·第N步的输出馈入第N+1步";
 "name" = "姓名";
 "native tree" = "本土树";
+"nearby on wi-fi" = "wi-fi 附近设备";
 "network" = "网络";
 "neural TTS" = "神经语音合成";
 "new persona" = "新角色";
@@ -2495,6 +2558,7 @@
 "output" = "输出";
 "override (default %@)" = "覆盖（默认 %1$@）";
 "override (default {{0}})" = "覆盖（默认 {{0}}）";
+"pair via link or qr" = "通过链接或二维码配对";
 "paper" = "纸";
 "paste" = "粘贴";
 "paste API key" = "粘贴 API 密钥";
@@ -2550,6 +2614,7 @@
 "reasoning" = "推理";
 "reasoning…" = "推理…";
 "recent" = "最近的";
+"recent activity" = "最近活动";
 "recommended" = "推荐";
 "recorded" = "记录的";
 "red" = "红色的";
@@ -2576,6 +2641,7 @@
 "right →" = "右→";
 "rightM" = "右M";
 "robots.txt disallows fetching {{0}}." = "robots.txt 不允许提取 {{0}}。";
+"roots" = "根目录";
 "run" = "跑步";
 "run benchmark" = "运行基准测试";
 "run both" = "运行两者";
@@ -2721,6 +2787,7 @@
 "upM" = "上M";
 "updated · {{0}}" = "已更新 · {{0}}";
 "upside down" = "倒挂";
+"uri" = "uri";
 "url / scheme" = "网址/方案";
 "usage_history" = "使用历史记录";
 "verdict" = "判决";
@@ -2736,6 +2803,8 @@
 "voice on" = "语音开启";
 "voice settings" = "语音设置";
 "volume" = "体积";
+"vzrmcp QR Pairing" = "vzrmcp 二维码配对";
+"vzrmcp://pair?… or QR JSON" = "vzrmcp://pair?… 或 QR JSON";
 "v{{0}}" = "v{{0}}";
 "waiting for first token…" = "等待第一个令牌...";
 "want more models?" = "想要更多模型？";
@@ -2757,13 +2826,18 @@
 "{{0}} / {{1}} completed" = "{{0}} / {{1}} 已完成";
 "{{0}} Code" = "{{0}} 代码";
 "{{0}} GiB" = "{{0}} GiB";
+"{{0}} MCP" = "{{0}} MCP";
+"{{0}} MCP · {{1}} tools" = "{{0}} MCP · {{1}} 个工具";
+"{{0}} added" = "已添加 {{0}}";
 "{{0}} app icon" = "{{0}} 应用程序图标";
 "{{0}} chunks" = "{{0}} 块";
 "{{0}} chunks · {{1}}" = "{{0}} 块 · {{1}}";
+"{{0}} connected · {{1}} active tools" = "已连接 {{0}} 个 · {{1}} 个可用工具";
 "{{0}} connected · {{1}} active tools · ~{{2}} prompt tokens" = "{{0}} 已连接 · {{1}} 个启用工具 · 约 {{2}} 个提示词令牌";
 "{{0}} copied" = "{{0}} 已复制";
 "{{0}} failed to load" = "{{0}} 加载失败";
 "{{0}} from cancelled or failed downloads" = "下载取消或失败导致 {{0}}";
+"{{0}} hub(s) found" = "找到 {{0}} 个中心";
 "{{0}} image{{1}} attached" = "{{0}} 图片{{1}} 已附";
 "{{0}} installed · {{1}}" = "已安装 {{0}} · {{1}}";
 "{{0}} is available in Files." = "{{0}} 在文件中可用。";
@@ -2779,6 +2853,7 @@
 "{{0}} needs more storage" = "{{0}} 需要更多存储空间";
 "{{0}} pages scanned" = "{{0}} 已扫描页面";
 "{{0}} paired" = "{{0}} 配对";
+"{{0}} paused" = "{{0}} 个已暂停";
 "{{0}} produced audio" = "{{0}} 制作音频";
 "{{0}} requires a Hugging Face token. Add one in Settings → API Settings, then retry." = "{{0}} 需要 Hugging Face 令牌。在“设置”→“API 设置”中添加一项，然后重试。";
 "{{0}} runs entirely on-device via {{1}}. No servers. No keys. No telemetry." = "{{0}} 通过 {{1}} 完全在设备上运行。没有服务器。没有钥匙。没有遥测。";

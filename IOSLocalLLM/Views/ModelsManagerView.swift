@@ -45,6 +45,7 @@ struct ModelsManagerView: View {
     @ObservedObject private var coreAIDownloads = CoreAIDownloadCenter.shared
     @ObservedObject private var assistant = CodingAssistantService.shared
     @ObservedObject private var vision    = MLXVisionService.shared
+    @ObservedObject private var llamaVision = LlamaCppVLMService.shared
     @ObservedObject private var fastVLM   = FastVLMService.shared
     @ObservedObject private var voiceSvc  = VoiceService.shared
     @ObservedObject private var voiceCatalog = VoiceCatalogStore.shared
@@ -562,11 +563,17 @@ struct ModelsManagerView: View {
         let active = isActiveModel(model, as: role)
         let size = ModelsCompactRow.localizedNumbers(model.sizeLabel)
         let compatible = model.platformCompatibility?.supportsCurrentPlatform ?? true
+        let detailSubtitleParts: [String?] = [
+            loc.t(section.rawValue),
+            model.isDFlash2 ? "DFlash2" : nil,
+            runtime?.label,
+            size,
+        ]
         detailHeader(
             glyph: section.glyph,
             vendor: model.vendor,
             name: model.displayName,
-            subtitle: [loc.t(section.rawValue), runtime?.label, size].compactMap { $0 }.joined(separator: " · "),
+            subtitle: detailSubtitleParts.compactMap { $0 }.joined(separator: " · "),
             description: model.longDescription ?? model.subtitle,
             features: model.capabilities.sorted { $0.rawValue < $1.rawValue }
                 .map { loc.t($0.label) }.joined(separator: " · ")
@@ -1361,6 +1368,37 @@ struct ModelsManagerView: View {
         }
     }
 
+    private func cardDisplayName(for model: DownloadableModel) -> String {
+        guard model.isDFlash2 else { return model.displayName }
+        return model.displayName
+            .replacingOccurrences(of: " · DFlash2", with: "")
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    private func cardBadge(for model: DownloadableModel) -> WSSpecBadge? {
+        model.isDFlash2 ? WSSpecBadge(code: "DFLASH2", systemImage: "bolt.fill") : nil
+    }
+
+    private func cardSubtitle(
+        for model: DownloadableModel,
+        role: DownloadableModel.Category,
+        trailing: String?
+    ) -> String {
+        var parts = [loc.t(sectionFor(role).rawValue)]
+        if model.isDFlash2 {
+            parts.append(loc.t("Fast"))
+        } else if model.sourceRepoID.localizedCaseInsensitiveContains("lfm3-omni") {
+            parts.append(loc.t("Vision"))
+            parts.append(loc.t("Voice"))
+        } else if model.sourceRepoID.localizedCaseInsensitiveContains("lfm3-audio") {
+            parts.append(loc.t("Voice"))
+        }
+        if let trailing, !trailing.isEmpty {
+            parts.append(trailing)
+        }
+        return parts.joined(separator: " · ")
+    }
+
     /// One installed model as a bordered spec card. Loaded models show
     /// "Loaded" (tap = unload); active-but-idle and inactive show "Load"
     /// (tap = role load / set-active). Swipe to delete is preserved.
@@ -1372,12 +1410,12 @@ struct ModelsManagerView: View {
         let loaded = isLoaded(model, role: role)
         let loading = isLoading(model, role: role)
         let active = isActiveModel(model, as: role)
-        let subtitle = loc.t(sectionFor(role).rawValue)
-            + (active ? " · " + loc.t("in use") : "")
+        let subtitle = cardSubtitle(for: model, role: role, trailing: active ? loc.t("in use") : nil)
         let card = WSSpecCard(
-            name: model.displayName,
+            name: cardDisplayName(for: model),
             subtitle: subtitle,
             vendor: model.vendor,
+            badge: cardBadge(for: model),
             specs: WorkspaceModelSpec.cells(model: model),
             onTap: { details = .model(model, role) },
             trailing: {
@@ -1567,10 +1605,10 @@ struct ModelsManagerView: View {
         let role = activationCategory ?? model.category
         let status = catalogStatus(model)
         return WSSpecCard(
-            name: model.displayName,
-            subtitle: loc.t(sectionFor(role).rawValue) + " · "
-                + ModelsCompactRow.localizedNumbers(model.sizeLabel),
+            name: cardDisplayName(for: model),
+            subtitle: cardSubtitle(for: model, role: role, trailing: ModelsCompactRow.localizedNumbers(model.sizeLabel)),
             vendor: model.vendor,
+            badge: cardBadge(for: model),
             specs: WorkspaceModelSpec.cells(model: model),
             onTap: { details = .model(model, role) },
             trailing: {
@@ -2006,9 +2044,8 @@ struct ModelsManagerView: View {
         // FastVLM uses its own componentStatus rather than the MLXVision
         // state machine — branch on which one the user has selected as
         // active so we display the right pipeline's progress.
-        if LocalModelRegistry.isDefaultVisionSelection(
-            LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-        ) {
+        let selectionID = LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
+        if LocalModelRegistry.isDefaultVisionSelection(selectionID) {
             if fastVLM.componentStatus.canGenerate { return .ready }
             if fastVLM.componentStatus.isLoading {
                 let msg = fastVLM.loadStatusMessage.isEmpty
@@ -2034,6 +2071,20 @@ struct ModelsManagerView: View {
             return visionLoadStarting
                 ? .loading(nil, loc.t("Starting…"))
                 : .unloaded
+        }
+        if selectedVisionUsesGGUF(selectionID) {
+            switch llamaVision.state {
+            case .unloaded:
+                return visionLoadStarting
+                    ? .loading(nil, loc.t("Starting…"))
+                    : .unloaded
+            case .loading(let msg):
+                return .loading(Self.percentage(in: msg), msg)
+            case .ready, .generating:
+                return llamaVision.activeRepoID == selectionID ? .ready : .unloaded
+            case .failed(let msg):
+                return .failed(msg)
+            }
         }
         switch vision.state {
         case .unloaded:
@@ -2112,15 +2163,21 @@ struct ModelsManagerView: View {
         assistant.unload()
         ToastCenter.shared.info("Stopped loading \(assistant.activeModel.displayName)")
     }
+    private func selectedVisionUsesGGUF(_ selectionID: String) -> Bool {
+        LocalModelRegistry.visionRuntime(
+            forStoredSelectionID: selectionID,
+            catalog: center.models
+        ) == .llamaCpp
+    }
+
     private func loadVision() {
         HapticManager.impact(.medium)
         visionLoadTask?.cancel()
         visionWatchdog?.cancel()
         visionWatchdog = nil
         visionLoadStarting = true
-        if LocalModelRegistry.isDefaultVisionSelection(
-            LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-        ) {
+        let repoID = LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
+        if LocalModelRegistry.isDefaultVisionSelection(repoID) {
             visionLoadTask = Task {
                 await fastVLM.load()
                 await MainActor.run {
@@ -2129,8 +2186,16 @@ struct ModelsManagerView: View {
                     visionWatchdog?.cancel(); visionWatchdog = nil
                 }
             }
+        } else if selectedVisionUsesGGUF(repoID) {
+            visionLoadTask = Task {
+                await llamaVision.switchTo(repoID: repoID)
+                await MainActor.run {
+                    visionLoadStarting = false
+                    visionLoadTask = nil
+                    visionWatchdog?.cancel(); visionWatchdog = nil
+                }
+            }
         } else {
-            let repoID = LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
             visionLoadTask = Task {
                 await vision.switchTo(repoID: repoID)
                 await MainActor.run {
@@ -2148,10 +2213,11 @@ struct ModelsManagerView: View {
     }
     private func unloadVision() {
         HapticManager.impact(.light)
-        if LocalModelRegistry.isDefaultVisionSelection(
-            LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-        ) {
+        let repoID = LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
+        if LocalModelRegistry.isDefaultVisionSelection(repoID) {
             fastVLM.unload()
+        } else if selectedVisionUsesGGUF(repoID) {
+            llamaVision.unload()
         } else {
             vision.unload()
         }
@@ -2162,10 +2228,11 @@ struct ModelsManagerView: View {
         visionLoadTask = nil
         visionWatchdog?.cancel(); visionWatchdog = nil
         visionLoadStarting = false
-        if LocalModelRegistry.isDefaultVisionSelection(
-            LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-        ) {
+        let repoID = LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
+        if LocalModelRegistry.isDefaultVisionSelection(repoID) {
             fastVLM.unload()
+        } else if selectedVisionUsesGGUF(repoID) {
+            llamaVision.unload()
         } else {
             vision.unload()
         }

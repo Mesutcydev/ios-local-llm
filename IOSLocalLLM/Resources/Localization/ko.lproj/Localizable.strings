@@ -6,10 +6,12 @@
 "%.0f%% win · %d games" = "%.0f%% 승리 · %d 게임";
 "%.1f%%" = "%.1f%%";
 "%@ Code" = "%1$@ 코드";
+"%@ added" = "%@ 추가됨";
 "%@ app icon" = "%1$@ 앱 아이콘";
 "%@ from cancelled or failed downloads" = "취소되거나 실패한 다운로드에서 %1$@";
 "%@ mode" = "%1$@ 모드";
 "%@ runs entirely on-device via %@. No servers. No keys. No telemetry." = "%1$@은 %2$@을 통해 완전히 기기 내에서 실행됩니다. 서버가 없습니다. 열쇠가 없습니다. 원격 측정이 없습니다.";
+"%lld MCP" = "%lld MCP";
 "%lld chunks" = "%1$lld 청크";
 "%lld chunks · %@" = "%1$lld 청크 · %2$@";
 "%lld installed · %@" = "%1$lld 설치됨 · %2$@";
@@ -87,6 +89,7 @@
 "APPLE PRIVATE CLOUD" = "애플 프라이빗 클라우드";
 "ASSISTANT" = "어시스턴트";
 "About" = "에 대한";
+"Accepts vzrmcp://pair, mcp://pair, vzrmcp://connect, QR JSON, or a direct HTTP(S) URL. Selecting a hub only pre-fills this form." = "vzrmcp://pair, mcp://pair, vzrmcp://connect, QR JSON 또는 직접 HTTP(S) URL을 지원합니다. 허브를 선택하면 이 양식만 미리 채워집니다.";
 "Access Token" = "액세스 토큰";
 "Access required" = "액세스 필요";
 "Acknowledge" = "확인";
@@ -100,9 +103,12 @@
 "Add MCP Server" = "MCP 서버 추가";
 "Add MCP server" = "MCP 서버 추가";
 "Add a prompt or attachment" = "프롬프트 또는 첨부 파일 추가";
+"Add an HTTPS or local-network MCP endpoint to inspect its tools, resources, and prompts." = "HTTPS 또는 로컬 네트워크 MCP 엔드포인트를 추가하여 도구, 리소스 및 프롬프트를 확인하세요.";
 "Add an MLX folder with `config.json` and weights, then surface it in Installed immediately." = "`config.json` 및 가중치가 포함된 MLX 폴더를 추가한 다음 즉시 설치됨에 표시합니다.";
 "Add files" = "파일 추가";
 "Add files or paste text to chat with your own content." = "파일을 추가하거나 텍스트를 붙여넣어 나만의 콘텐츠로 채팅하세요.";
+"Add root" = "루트 추가";
+"Add vzrmcp server?" = "vzrmcp 서버를 추가할까요?";
 "Added to Knowledge Base" = "기술 자료에 추가됨";
 "Advanced" = "고급의";
 "Advanced & Diagnostics" = "고급 및 진단";
@@ -170,6 +176,7 @@
 "Apple's on-device model requires iOS 26 or later." = "Apple의 온디바이스 모델에는 iOS 26 이상이 필요합니다.";
 "Apple's system model is still downloading — try again shortly." = "Apple의 시스템 모델이 아직 다운로드 중입니다. 잠시 후 다시 시도하세요.";
 "Apply" = "적용하다";
+"Approval" = "승인 필요";
 "Approval policy: {{0}}" = "승인 정책: {{0}}";
 "Approved on Mac → focused %@" = "Mac에서 승인 → 집중된 %1$@";
 "Approved on Mac → focused {{0}}" = "Mac에서 승인 → 집중된 {{0}}";
@@ -204,6 +211,7 @@
 "Assistant, %@" = "어시스턴트, %1$@";
 "Assistant, API keys, models" = "어시스턴트, API 키, 모델";
 "Assistant, {{0}}" = "어시스턴트, {{0}}";
+"Attach" = "첨부";
 "Attach Resource" = "리소스 첨부";
 "Attach photos or documents directly in the composer, or index local folders in Knowledge Base for grounded answers." = "입력창에서 사진이나 문서를 바로 첨부하거나, 기술 자료에 로컬 폴더를 색인해 근거 있는 답변을 받으세요.";
 "Attach photos, files, or docs" = "사진, 파일 또는 문서 첨부";
@@ -368,8 +376,10 @@
 "Clears Elo ratings and win/loss records for {{0}} models on this device." = "이 기기에서 {{0}} 모델의 Elo 평가 및 승/패 기록을 삭제합니다.";
 "Client ID (optional with dynamic registration)" = "클라이언트 ID (동적 등록 시 선택 사항)";
 "Client format" = "클라이언트 형식";
+"Clipboard is empty." = "클립보드가 비어 있습니다.";
 "Close" = "닫기";
 "Close Lens" = "렌즈 닫기";
+"Close QR scanner" = "QR 스캐너 닫기";
 "Closing connections and stopping API work." = "연결을 닫고 API 작업을 중지합니다.";
 "Cloud models cannot be served by the local API." = "클라우드 모델은 로컬 API로 제공될 수 없습니다.";
 "Cloud sync, parental controls, reset and legal notices" = "클라우드 동기화, 자녀 보호, 재설정 및 법적 고지";
@@ -401,6 +411,7 @@
 "Confirm parental PIN" = "부모 PIN 확인";
 "Connect" = "연결";
 "Connect a server in MCP Settings to attach resources or insert server prompts." = "리소스를 첨부하거나 프롬프트를 삽입하려면 MCP 설정에서 서버에 연결하세요.";
+"Connect an MCP server or scan a vzrmcp QR code" = "MCP 서버를 연결하거나 vzrmcp QR 코드를 스캔하세요";
 "Connect both devices to the same network. Replace IPHONE_IP with this device’s address." = "두 장치를 동일한 네트워크에 연결하십시오. IPHONE_IP를 이 장치의 주소로 바꾸세요.";
 "Connect desktop editors, scripts, or agent frameworks to your device over your local Wi-Fi." = "로컬 Wi-Fi를 통해 데스크톱 편집기, 스크립트 또는 에이전트 프레임워크를 기기에 연결하세요.";
 "Connect external Streamable HTTP or legacy SSE servers to extend your assistant with tools, resources, and prompts." = "외부 Streamable HTTP 또는 레거시 SSE 서버를 연결해 도구, 리소스 및 프롬프트로 어시스턴트를 확장하세요.";
@@ -409,7 +420,12 @@
 "Connect your tools to a model running on this device." = "이 장치에서 실행되는 모델에 도구를 연결하세요.";
 "Connected" = "연결됨";
 "Connected to {{0}} ({{1}} · {{2}}): {{3}} tools, {{4}} resources, {{5}} prompts." = "{{0}}({{1}} · {{2}})에 연결됨: 도구 {{3}}개, 리소스 {{4}}개, 프롬프트 {{5}}개.";
+"Connected · {{0}} tools" = "연결됨 · 도구 {{0}}개";
+"Connected · {{0}} tools · {{1}} resources · {{2}} prompts" = "연결됨 · 도구 {{0}} · 리소스 {{1}} · 프롬프트 {{2}}";
+"Connected · {{0}} · {{1}}" = "연결됨 · {{0}} · {{1}}";
 "Connected · {{0}} · {{1}} · {{2}}" = "연결됨 · {{0}} · {{1}} · {{2}}";
+"Connecting MCP…" = "MCP 연결 중…";
+"Connecting in MCP Servers." = "MCP 서버에서 연결 중입니다.";
 "Connecting…" = "연결 중…";
 "Connection error" = "연결 오류";
 "Connection, tool, resource, prompt, and security events appear here. Secrets and payloads are never logged." = "연결, 도구, 리소스, 프롬프트 및 보안 이벤트가 여기에 표시됩니다. 비밀 정보와 내용은 기록되지 않습니다.";
@@ -538,6 +554,7 @@
 "Describes what the camera sees — useful for diagrams, whiteboards, UI screenshots, or any non-code scene." = "카메라가 보는 내용을 설명합니다. 다이어그램, 화이트보드, UI 스크린샷 또는 코드가 아닌 장면에 유용합니다.";
 "Description-guided expressive speech." = "설명에 기반한 표현적 연설.";
 "Desktop Coupling" = "데스크탑 커플링";
+"Destructive" = "주의 작업";
 "Destructive hint: this tool may modify or delete external data." = "파괴적 작업 힌트: 이 도구는 외부 데이터를 수정하거나 삭제할 수 있습니다.";
 "Detailed" = "상세";
 "Details" = "세부";
@@ -625,6 +642,7 @@
 "Edit" = "편집";
 "Edit & resend" = "편집 후 재전송";
 "Edit MCP Server" = "MCP 서버 편집";
+"Edit Server" = "서버 편집";
 "Edit your Lens question" = "렌즈 질문 수정";
 "Effective settings" = "효과적인 설정";
 "Efficient on-device speech recognition." = "효율적인 기기 내 음성 인식.";
@@ -652,9 +670,11 @@
 "English Whisper Small." = "영어 속삭임 작은.";
 "English Whisper Tiny." = "영어 속삭임 타이니.";
 "Enhanced" = "향상된";
+"Enter a Bearer token or scan a pairing QR code before saving." = "저장하기 전에 Bearer 토큰을 입력하거나 페어링 QR 코드를 스캔하세요.";
 "Enter a prompt first" = "먼저 프롬프트를 입력하세요.";
 "Enter a question about the camera view" = "카메라 뷰에 대한 질문을 입력하세요";
 "Enter a server name." = "서버 이름을 입력하세요.";
+"Enter a valid JSON arguments object." = "유효한 JSON 인수 개체를 입력하세요.";
 "Enter a valid server URL." = "유효한 서버 URL을 입력하세요.";
 "Enter both a header name and value." = "헤더 이름과 값을 모두 입력하세요.";
 "Enter input text first" = "입력 텍스트를 먼저 입력하세요.";
@@ -762,6 +782,8 @@
 "Format" = "체재";
 "Format: author/repo-name" = "형식: 작성자/저장소 이름";
 "Format: sha256: followed by 64 lowercase hex characters of the server's leaf DER certificate." = "형식: sha256: 뒤에 서버 리프 DER 인증서의 소문자 16진수 64자.";
+"Found {{0}} tools ({{1}}). Bearer token required — scan the pairing QR code or paste the token before saving." = "도구 {{0}}개({{1}})를 찾았습니다. Bearer 토큰이 필요합니다 — 저장 전에 페어링 QR 코드를 스캔하거나 토큰을 붙여넣으세요.";
+"Found {{0}} tools ({{1}}). No token required." = "도구 {{0}}개({{1}})를 찾았습니다. 토큰이 필요하지 않습니다.";
 "Four short points. Tap one to read it in full." = "네 가지 핵심 내용입니다. 탭하면 전문을 읽을 수 있습니다.";
 "Frame avg/max: %.1f / %.1f ms · drops: %d" = "프레임 평균/최대: %.1f / %.1f ms · 삭제: %d";
 "Frame captured" = "캡처된 프레임";
@@ -895,6 +917,7 @@
 "Info" = "정보";
 "Input request" = "입력 요청";
 "Input schema" = "입력 스키마";
+"Insert" = "삽입";
 "Insert Prompt" = "프롬프트 삽입";
 "Inserts this prompt so you can edit it" = "편집할 수 있도록 이 프롬프트를 삽입합니다.";
 "Install LocalCoderBridge on your Mac to share Xcode context, run builds, and use Argent to drive the iOS simulator from this device." = "LocalCoderBridge를 Mac에 설치하여 Xcode 컨텍스트 공유, 빌드 실행, Argent로 이 기기에서 iOS 시뮬레이터 구동.";
@@ -1005,7 +1028,9 @@
 "Load your model to start" = "시작하려면 모델을 로드하세요.";
 "Loaded" = "짐을 실은";
 "Loaded model does not support vision (mmproj mismatch?)" = "로드된 모델이 비전을 지원하지 않습니다(mmproj 불일치?)";
+"Loaded pairing payload with Bearer token for {{0}}. Tap Save." = "{{0}}의 Bearer 토큰 포함 페어링 데이터를 불러왔습니다. 저장을 탭하세요.";
 "Loaded {{0}} instead" = "대신 {{0}}을 로드했습니다.";
+"Loaded {{0}} without a token. Enter a Bearer token if your hub requires authentication." = "토큰 없이 {{0}}을(를) 불러왔습니다. 허브에 인증이 필요하면 Bearer 토큰을 입력하세요.";
 "Loading" = "로딩 중";
 "Loading FastVLM…" = "FastVLM 로딩 중…";
 "Loading VLM..." = "VLM 로드 중...";
@@ -1048,6 +1073,8 @@
 "MCP Server" = "MCP 서버";
 "MCP Servers" = "MCP 서버";
 "MCP Servers ({{0}})" = "MCP 서버 ({{0}})";
+"MCP off · {{0}} configured" = "MCP 꺼짐 · {{0}}개 구성됨";
+"MCP ready · {{0}} disconnected" = "MCP 준비됨 · {{0}}개 연결 끊김";
 "MCP resource or prompt" = "MCP 리소스 또는 프롬프트";
 "MCP servers" = "MCP 서버";
 "MCP servers are external endpoints you configure explicitly. Tool calls and resource reads send data to that server and require your approval by default. Server sessions close when the app moves to the background." = "MCP 서버는 사용자가 명시적으로 설정한 외부 엔드포인트입니다. 도구 호출 및 리소스 읽기는 해당 서버로 데이터를 전송하며 기본적으로 승인이 필요합니다. 앱이 백그라운드로 이동하면 세션이 종료됩니다.";
@@ -1080,6 +1107,7 @@
 "Macro stopped" = "매크로가 중지되었습니다.";
 "Magenta" = "마젠타";
 "Manage" = "관리하다";
+"Manage MCP Servers" = "MCP 서버 관리";
 "Manage on-device AI models" = "기기 내 AI 모델 관리";
 "Max tokens" = "최대 토큰";
 "Max tokens: {{0}} · Local model only" = "최대 토큰: {{0}} · 로컬 모델 전용";
@@ -1209,6 +1237,7 @@
 "No model loaded" = "로드된 모델 없음";
 "No models downloaded yet" = "아직 다운로드된 모델이 없습니다.";
 "No models installed yet" = "아직 설치된 모델 없음";
+"No nearby MCP hubs found." = "근처에서 MCP 허브를 찾을 수 없습니다.";
 "No network activity" = "네트워크 활동 없음";
 "No paired Mac with agent support. Pair (or re-pair) from the Mac tab first." = "상담원 지원이 가능한 페어링된 Mac이 없습니다. 먼저 Mac 탭에서 페어링(또는 다시 페어링)하세요.";
 "No paired Mac. Open the Mac tab to pair." = "페어링된 Mac이 없습니다. Mac 탭을 열어 페어링하세요.";
@@ -1221,6 +1250,7 @@
 "No results in this category. Choose All to see more models." = "이 카테고리에는 결과가 없습니다. 더 많은 모델을 보려면 모두를 선택하세요.";
 "No review available." = "리뷰가 없습니다.";
 "No review available. Ask a question below to analyse this capture further." = "리뷰가 없습니다. 이 캡처를 더 자세히 분석하려면 아래 질문을 해보세요.";
+"No roots configured." = "구성된 루트가 없습니다.";
 "No successful sync in this session" = "이 세션에서는 성공적인 동기화가 없습니다.";
 "No tools advertised by this server." = "이 서버는 도구를 제공하지 않습니다.";
 "No voice selected." = "선택한 음성이 없습니다.";
@@ -1363,9 +1393,11 @@
 "Paradee (neural)" = "Paradee(신경)";
 "Paradee — Tiny Neural" = "Paradee — 작은 신경망";
 "Parental PIN" = "부모 PIN";
+"Parse" = "파싱";
 "Partial downloads" = "부분 다운로드";
 "Past conversations" = "이전 대화";
 "Paste" = "반죽";
+"Paste QR" = "QR 붙여넣기";
 "Paste a personal access token to download gated models like Gemma source weights, Llama 3, and Ministral. Generate one at huggingface.co/settings/tokens (read access is enough)." = "Gemma 소스 가중치, Llama 3, Ministral과 같은 게이트 모델을 다운로드하려면 개인 액세스 토큰을 붙여넣으세요. Huggingface.co/settings/tokens에서 토큰을 생성하세요(읽기 권한이면 충분합니다).";
 "Paste bearer token" = "Bearer 토큰 붙여넣기";
 "Paste text" = "텍스트 붙여넣기";
@@ -1389,6 +1421,7 @@
 "Pick models again" = "모델 다시 선택";
 "Pick two different models to compare." = "비교할 두 개의 다른 모델 선택.";
 "Pick your client format" = "클라이언트 형식 선택";
+"Ping" = "Ping";
 "Plain HTTP is unencrypted on your local network. Anyone on it can read your API key, prompts, and replies. The server stops when the app backgrounds." = "평문 HTTP는 로컬 네트워크에서 암호화되지 않습니다. 네트워크의 누구나 API 키, 프롬프트, 응답을 읽을 수 있습니다. 앱이 백그라운드로 실행되면 서버가 중지됩니다.";
 "Plain LAN HTTP: {{0}}" = "일반 LAN HTTP: {{0}}";
 "Plan a feature" = "기능 계획";
@@ -1397,12 +1430,15 @@
 "Playing" = "재생";
 "Please select a visual model first." = "먼저 시각적 모델을 선택하세요.";
 "Point at something and tap the shutter." = "무언가를 가리키고 셔터를 탭하세요.";
+"Point at the QR code in vzrmcp → Connect" = "vzrmcp → Connect의 QR 코드에 맞추세요";
 "Point at the QR code on your Mac" = "Mac에서 QR 코드를 가리키세요.";
 "Point the camera at a terminal or code editor." = "카메라를 터미널이나 코드 편집기로 향하게 하세요.";
 "Point the camera at code, screens, whiteboards, or everyday objects using built-in OCR or a local vision model." = "내장 OCR 또는 로컬 비전 모델을 사용해 카메라를 코드, 화면, 화이트보드 또는 일상 물체에 향하세요.";
+"Pong · {{0}} ms" = "Pong · {{0}} ms";
 "Port" = "포트";
 "Ports 1024–65535. Applying a change restarts an enabled server." = "포트 1024~65535. 변경 사항을 적용하면 활성화된 서버가 다시 시작됩니다.";
 "Português" = "포르투갈어";
+"Potential prompt-injection markers were neutralized." = "잠재적 프롬프트 주입 마커가 무력화되었습니다.";
 "Pre-fetching FastVLM in the background" = "백그라운드에서 FastVLM 미리 가져오는 중";
 "Precise" = "정밀";
 "Prefix a message with /mac when paired with a Mac to run approved desktop agent tools." = "Mac과 페어링한 상태에서 메시지 앞에 /mac을 붙이면 승인된 데스크톱 에이전트 도구를 실행합니다.";
@@ -1447,7 +1483,9 @@
 "Q4_K_M · 32.9 GB · hybrid MoE · Mac only" = "Q4_K_M · 32.9GB · 하이브리드 MoE · Mac 전용";
 "Q4_K_M · 8.5 GB · SSD MoE · 12 GB RAM" = "Q4_K_M · 8.5GB · SSD MoE · 12GB RAM";
 "Q8_0 · 49 GB · hybrid MoE · Mac only" = "Q8_0 · 49 GB · hybrid MoE · Mac only";
+"QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0" = "QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0";
 "QAD 4-bit · 1.05 GB · LFM Open License v1.0" = "QAD 4-bit · 1.05 GB · LFM Open License v1.0";
+"QR Pairing" = "QR 페어링";
 "QUALITY" = "품질";
 "QUANT" = "양자화";
 "QUICK GUIDE" = "빠른 가이드";
@@ -1471,7 +1509,10 @@
 "Read" = "읽기";
 "Read provider privacy policy" = "공급자 개인 정보 보호 정책 읽기";
 "Read-aloud needs a vision model to describe the scene." = "소리내어 읽기에는 장면을 설명하는 비전 모델이 필요합니다.";
+"Read-only" = "읽기 전용";
+"Reading resource…" = "리소스 읽는 중…";
 "Reading the frame…" = "프레임을 읽는 중…";
+"Reading…" = "읽는 중…";
 "Ready" = "준비 완료";
 "Ready for requests" = "요청 준비 완료";
 "Ready to use · %@" = "사용 준비 완료 · %1$@";
@@ -1529,6 +1570,7 @@
 "Required for gated repos (google/gemma-*, meta-llama/*, mistralai/Ministral-*). Stored in Keychain." = "제한 저장소(google/gemma-*, metal-llama/*, mistralai/Ministral-*)에 필요합니다. 키체인에 저장됩니다.";
 "Requires a high-memory iPhone or iPad; Apple silicon Macs are also supported. Exact fit depends on live memory." = "고용량 메모리 iPhone 또는 iPad가 필요합니다. Apple Silicon Mac도 지원됩니다. 정확한 핏은 라이브 메모리에 따라 달라집니다.";
 "Requires iOS 27" = "iOS 27 필요";
+"Rescan" = "다시 스캔";
 "Reset" = "재설정";
 "Reset %@ standings?" = "%1$@ 순위를 재설정하시겠습니까?";
 "Reset %@ to default" = "%1$@을(를) 기본값으로 재설정";
@@ -1539,6 +1581,7 @@
 "Reset {{0}} standings?" = "{{0}} 순위를 재설정하시겠습니까?";
 "Reset {{0}} to default" = "{{0}}을(를) 기본값으로 재설정";
 "Resource read" = "리소스 읽기";
+"Resource template" = "리소스 템플릿";
 "Resources" = "리소스";
 "Response length" = "응답 길이";
 "Response style" = "응답 스타일";
@@ -1572,6 +1615,7 @@
 "Route: %@" = "경로: %1$@";
 "Route: {{0}}" = "경로: {{0}}";
 "Routes through argent.run on the Mac (approval required). Covers the ~49 long-tail tools." = "Mac에서 argent.run을 통해 라우팅합니다(승인 필요). ~49개의 롱테일 도구를 다룹니다.";
+"Run" = "실행";
 "Run a lens capture first." = "먼저 렌즈 캡처를 실행하세요.";
 "Run local model?" = "로컬 모델을 실행할까요?";
 "Run macro" = "매크로 실행";
@@ -1580,7 +1624,9 @@
 "Run open language models on your phone." = "휴대폰에서 개방형 언어 모델을 실행하세요.";
 "Running on CPU" = "CPU에서 실행 중";
 "Running on {{0}}:{{1}}" = "{{0}}:{{1}}에서 실행 중";
+"Running tool…" = "도구 실행 중…";
 "Running {{0}}" = "{{0}} 실행 중";
+"Running…" = "실행 중…";
 "Runs all steps of the selected macro" = "선택한 매크로의 모든 단계를 실행합니다.";
 "Runs on" = "지원 기기";
 "Runs on supported iPhone, iPad, and Apple silicon Mac devices." = "지원되는 iPhone, iPad 및 Apple 실리콘 Mac 장치에서 실행됩니다.";
@@ -1613,7 +1659,11 @@
 "Say something — I'm listening." = "무언가 말하세요 — 듣고 있습니다.";
 "Scan" = "스캔";
 "Scan Mac QR" = "Mac QR 스캔";
+"Scan QR" = "QR 스캔";
+"Scan QR / Pair local hub" = "QR 스캔 / 로컬 허브 페어링";
+"Scan QR code" = "QR 코드 스캔";
 "Scan code with the camera or talk hands-free." = "카메라로 코드를 스캔하거나 핸즈프리로 대화하세요.";
+"Scan vzrmcp QR" = "vzrmcp QR 스캔";
 "Scan your Mac's QR code" = "Mac의 QR 코드 스캔";
 "Scan your Mac's QR code, confirm the fingerprint, and keep a model loaded here for desktop inference." = "Mac의 QR 코드를 스캔하고 지문을 확인한 뒤, 데스크톱 추론을 위해 여기에 모델을 로드해 두세요.";
 "Scanner failed" = "스캐너 실패";
@@ -1638,6 +1688,7 @@
 "Search voice models" = "음성 모델 검색";
 "Search voices" = "음성 검색";
 "Searching" = "수색";
+"Searching for local MCP hubs…" = "로컬 MCP 허브 검색 중…";
 "Section" = "섹션";
 "See all" = "모두 보기";
 "See the preview and follow launch updates." = "미리보기를 확인하고 출시 업데이트를 따르세요.";
@@ -1651,6 +1702,7 @@
 "Select an installed model to serve requests on this device." = "이 기기에 요청을 처리하려면 설치된 모델을 선택하세요.";
 "Select the models you want to keep. Required and currently active models start selected; everything else can be removed in one step." = "유지하려는 모델을 선택하세요. 필수 및 현재 활성 모델이 선택되어 시작됩니다. 다른 모든 것은 한 단계로 제거할 수 있습니다.";
 "Selected" = "선택된";
+"Selected {{0}}. Probing capabilities…" = "{{0}} 선택됨. 기능 확인 중…";
 "Send" = "보내다";
 "Send commands to a paired Mac" = "페어링된 Mac으로 명령 보내기";
 "Send message" = "메시지 보내기";
@@ -1666,6 +1718,7 @@
 "Server couldn't start" = "서버를 시작하지 못했습니다";
 "Server couldn’t start" = "서버를 시작할 수 없습니다";
 "Server enabled" = "서버 활성화됨";
+"Server instructions (untrusted)" = "서버 지침 (신뢰할 수 없음)";
 "Server log" = "서버 로그";
 "Server log level" = "서버 로그 수준";
 "Server name" = "서버 이름";
@@ -1854,6 +1907,7 @@
 "Test" = "시험";
 "Test actions" = "테스트 작업";
 "Test connection" = "연결 테스트";
+"Test tool" = "도구 테스트";
 "Test voice restore toast" = "음성 복원 토스트 테스트";
 "Testing…" = "테스트 중…";
 "Text & code" = "텍스트 및 코드";
@@ -1926,6 +1980,7 @@
 "This model needs {{0}} and you're on a cellular or hotspot connection, which may use your data plan. You can also wait for Wi-Fi." = "이 모델은 {{0}}이(가) 필요하며 현재 셀룰러 또는 핫스팟에 연결되어 있어 데이터 요금제가 사용될 수 있습니다. Wi-Fi를 기다릴 수도 있습니다.";
 "This one-time attempt gives %@ a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress." = "이 일회성 시도는 %1$@에 더 작은 메모리 마진을 제공합니다. 모델이 사용 가능한 메모리를 초과하거나, 기기가 너무 뜨겁거나, 메모리 복구가 진행 중인 경우에도 앱은 로드를 거부합니다.";
 "This one-time attempt gives {{0}} a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress." = "이 일회성 시도는 {{0}}에 더 작은 메모리 마진을 제공합니다. 모델이 사용 가능한 메모리를 초과하거나, 기기가 너무 뜨겁거나, 메모리 복구가 진행 중인 경우에도 앱은 로드를 거부합니다.";
+"This prompt takes no arguments." = "이 프롬프트에는 인수가 없습니다.";
 "This removes leftover files from downloads that were cancelled or failed partway. Installed and in-progress models are not affected." = "이렇게 하면 다운로드가 취소되거나 도중에 실패한 남은 파일이 제거됩니다. 설치된 모델과 진행 중인 모델은 영향을 받지 않습니다.";
 "This removes the server configuration and deletes its stored credentials from the Keychain." = "이 작업은 서버 구성을 제거하고 Keychain에 저장된 자격 증명을 삭제합니다.";
 "This repo is stored locally, but iOS Local LLM can only switch between Apple System Voice, KittenTTS, and Kokoro right now." = "이 저장소는 로컬에 저장되지만 iOS Local LLM은 현재 Apple System Voice, KittenTTS 및 Kokoro 간에만 전환할 수 있습니다.";
@@ -1949,6 +2004,7 @@
 "Token saved · {{0}}" = "토큰이 저장되었습니다 · {{0}}";
 "Tokenizer not loaded: {{0}}" = "토크나이저가 로드되지 않았습니다: {{0}}";
 "Tokenizer produced invalid token id {{0}}" = "토크나이저가 잘못된 토큰 ID {{0}}을(를) 생성했습니다.";
+"Tokens, custom headers, and OAuth sessions stay in device-only Keychain. Sessions close when the app backgrounds." = "토큰, 사용자 정의 헤더 및 OAuth 세션은 기기 전용 키체인에만 저장됩니다. 앱이 백그라운드로 이동하면 세션이 종료됩니다.";
 "Too many attempts. Try again after five minutes." = "시도 횟수가 너무 많습니다. 5분 후에 다시 시도하세요.";
 "Tool approval" = "도구 승인";
 "Tool call" = "도구 호출";
@@ -2000,6 +2056,8 @@
 "Unload model (free RAM)" = "모델 언로드(여유 RAM)";
 "Unlock image generation" = "이미지 생성 잠금 해제";
 "Unlock image generation with the parental PIN to download models." = "모델을 다운로드하려면 부모 PIN으로 이미지 생성을 잠금 해제하세요.";
+"Unrecognised QR code. Scan the QR code shown in vzrmcp → Connect." = "인식할 수 없는 QR 코드입니다. vzrmcp → Connect에 표시된 QR 코드를 스캔하세요.";
+"Unrecognised pairing link or QR code. Scan the QR code shown in vzrmcp → Connect." = "인식할 수 없는 페어링 링크 또는 QR 코드입니다. vzrmcp → 연결의 QR 코드를 스캔하세요.";
 "Unsubscribe" = "구독 취소";
 "Unsupported architecture: {{0}}" = "지원되지 않는 아키텍처: {{0}}";
 "Unsupported content type" = "지원되지 않는 콘텐츠 유형";
@@ -2007,6 +2065,7 @@
 "Unsupported voice catalog schema {{0}}." = "지원되지 않는 음성 카탈로그 스키마 {{0}}.";
 "Untitled chat" = "제목 없는 채팅";
 "Update" = "업데이트";
+"Update credentials" = "자격 증명 업데이트";
 "Update your clients with the new key." = "클라이언트를 새 키로 업데이트하세요.";
 "Updated" = "업데이트됨";
 "Usage history cleared" = "사용 내역이 삭제되었습니다.";
@@ -2160,6 +2219,7 @@
 "accepted v{{0}} on {{1}}" = "{{1}}에서 v{{0}}을 수락했습니다.";
 "active" = "활성";
 "activity" = "활동";
+"add & pair" = "추가 및 페어링";
 "agree and continue" = "동의하고 계속하세요";
 "ai can be wrong — always verify" = "AI는 틀릴 수 있습니다. 항상 확인하세요.";
 "ai output disclaimer" = "AI 출력 면책조항";
@@ -2191,6 +2251,7 @@
 "argent not installed" = "에이전트가 설치되지 않았습니다";
 "argent · not responding" = "argent · 응답하지 않음";
 "argent · ready" = "은빛 · 준비";
+"arguments (json)" = "인수 (json)";
 "arrow.down.circle" = "arrow.down.circle";
 "ask" = "묻다";
 "ask about this image…" = "이 이미지에 대해 물어보세요…";
@@ -2251,6 +2312,7 @@
 "compute" = "계산하다";
 "configured servers" = "구성된 서버";
 "connection" = "연결";
+"content (untrusted)" = "콘텐츠 (신뢰할 수 없음)";
 "contestants" = "참가자";
 "copied" = "복사됨";
 "copy" = "복사";
@@ -2450,6 +2512,7 @@
 "multi-step prompts · output of step N feeds step N+1" = "다단계 프롬프트 · N단계의 출력은 N+1단계를 제공합니다.";
 "name" = "이름";
 "native tree" = "토종 나무";
+"nearby on wi-fi" = "wi-fi 근처 허브";
 "network" = "회로망";
 "neural TTS" = "신경 TTS";
 "new persona" = "새로운 페르소나";
@@ -2495,6 +2558,7 @@
 "output" = "산출";
 "override (default %@)" = "재정의(기본값 %1$@)";
 "override (default {{0}})" = "재정의(기본값 {{0}})";
+"pair via link or qr" = "링크 또는 qr로 페어링";
 "paper" = "종이";
 "paste" = "반죽";
 "paste API key" = "API 키 붙여넣기";
@@ -2550,6 +2614,7 @@
 "reasoning" = "추리";
 "reasoning…" = "추리…";
 "recent" = "최근의";
+"recent activity" = "최근 활동";
 "recommended" = "권장";
 "recorded" = "녹음된";
 "red" = "빨간색";
@@ -2576,6 +2641,7 @@
 "right →" = "오른쪽 →";
 "rightM" = "오른쪽M";
 "robots.txt disallows fetching {{0}}." = "robots.txt는 {{0}} 가져오기를 허용하지 않습니다.";
+"roots" = "루트";
 "run" = "달리다";
 "run benchmark" = "벤치마크 실행";
 "run both" = "둘 다 실행";
@@ -2721,6 +2787,7 @@
 "upM" = "위로M";
 "updated · {{0}}" = "업데이트됨 · {{0}}";
 "upside down" = "거꾸로";
+"uri" = "uri";
 "url / scheme" = "URL / 구성표";
 "usage_history" = "사용량_이력";
 "verdict" = "평결";
@@ -2736,6 +2803,8 @@
 "voice on" = "음성 켜짐";
 "voice settings" = "음성 설정";
 "volume" = "용량";
+"vzrmcp QR Pairing" = "vzrmcp QR 페어링";
+"vzrmcp://pair?… or QR JSON" = "vzrmcp://pair?… 또는 QR JSON";
 "v{{0}}" = "v{{0}}";
 "waiting for first token…" = "첫 번째 토큰을 기다리는 중…";
 "want more models?" = "더 많은 모델이 필요하세요?";
@@ -2757,13 +2826,18 @@
 "{{0}} / {{1}} completed" = "{{0}} / {{1}} 완료됨";
 "{{0}} Code" = "{{0}} 코드";
 "{{0}} GiB" = "{{0}} GiB";
+"{{0}} MCP" = "{{0}} MCP";
+"{{0}} MCP · {{1}} tools" = "MCP {{0}} · 도구 {{1}}";
+"{{0}} added" = "{{0}} 추가됨";
 "{{0}} app icon" = "{{0}} 앱 아이콘";
 "{{0}} chunks" = "{{0}} 청크";
 "{{0}} chunks · {{1}}" = "{{0}} 청크 · {{1}}";
+"{{0}} connected · {{1}} active tools" = "{{0}}개 연결됨 · 활성 도구 {{1}}개";
 "{{0}} connected · {{1}} active tools · ~{{2}} prompt tokens" = "{{0}}개 연결됨 · {{1}}개 활성 도구 · 약 {{2}}개 프롬프트 토큰";
 "{{0}} copied" = "{{0}} 복사됨";
 "{{0}} failed to load" = "{{0}}을 로드하지 못했습니다.";
 "{{0}} from cancelled or failed downloads" = "취소되거나 실패한 다운로드에서 {{0}}";
+"{{0}} hub(s) found" = "허브 {{0}}개 발견";
 "{{0}} image{{1}} attached" = "{{0}} 이미지{{1}} 첨부";
 "{{0}} installed · {{1}}" = "{{0}} 설치됨 · {{1}}";
 "{{0}} is available in Files." = "{{0}}은(는) 파일에서 사용할 수 있습니다.";
@@ -2779,6 +2853,7 @@
 "{{0}} needs more storage" = "{{0}}에는 더 많은 저장용량이 필요합니다.";
 "{{0}} pages scanned" = "{{0}} 페이지 스캔됨";
 "{{0}} paired" = "{{0}} 페어링됨";
+"{{0}} paused" = "{{0}}개 일시정지";
 "{{0}} produced audio" = "{{0}} 오디오 제작";
 "{{0}} requires a Hugging Face token. Add one in Settings → API Settings, then retry." = "{{0}}에는 Hugging Face 토큰이 필요합니다. 설정 → API 설정에서 추가한 후 다시 시도하세요.";
 "{{0}} runs entirely on-device via {{1}}. No servers. No keys. No telemetry." = "{{0}}은 {{1}}을 통해 완전히 기기 내에서 실행됩니다. 서버가 없습니다. 열쇠가 없습니다. 원격 측정이 없습니다.";
