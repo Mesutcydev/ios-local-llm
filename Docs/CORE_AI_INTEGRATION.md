@@ -18,7 +18,7 @@ back to a remote service.
 ## Build
 
 ```sh
-cd /Users/m/Desktop/OnDeviceLAS
+cd <LOCAL_ONDEVICELAS_REPO>
 xcodegen generate
 DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer \
   open OnDeviceLAS.xcworkspace
