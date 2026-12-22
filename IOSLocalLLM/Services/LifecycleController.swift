@@ -158,6 +158,7 @@ final class LifecycleController: Sendable {
             case .imageGeneration:
                 CodingAssistantService.shared.noteLifecycleInterruption()
                 CodingAssistantService.shared.stopGeneration()
+                Metal4LFM3Coordinator.shared.stopGeneration()
             }
             RecoveryManager.shared.markCleanShutdown(phase: "background_gpu_lease")
             RecoveryManager.shared.flush()
@@ -175,6 +176,7 @@ final class LifecycleController: Sendable {
         // so the next token-iteration sees it and unwinds.
         VoiceConversationService.shared.suspend()
         CodingAssistantService.shared.stopGeneration()
+        Metal4LFM3Coordinator.shared.stopGeneration()
         FastVLMService.shared.stopGeneration()
         ImageGenerationService.shared.cancel()
         MLXVisionService.shared.cancelCurrentInference()
@@ -221,9 +223,10 @@ final class LifecycleController: Sendable {
     private func performBackgroundCleanup(epoch: UInt64) async {
         Diagnostics.shared.breadcrumb("background cleanup begin · epoch=\(epoch)", category: "lifecycle")
 
-        // 1. Cancel any in-flight MLX inference cooperatively.
+        // 1. Cancel any in-flight MLX / GGUF / Metal 4 inference cooperatively.
         //    stopGeneration() was called above; now wait for the task to unwind.
         await CodingAssistantService.shared.cancelAndDrainInference()
+        await Metal4LFM3Coordinator.shared.cancelAndDrainInference()
 
         guard epoch == lifecycleEpoch else { return }
         guard !bgTaskExpired else {
@@ -231,9 +234,10 @@ final class LifecycleController: Sendable {
             return
         }
 
-        // 2. Unload heavy MLX/GGUF/Voice runtimes. Single-heavy-runtime policy enforced
+        // 2. Unload heavy MLX/GGUF/Metal 4/Voice runtimes. Single-heavy-runtime policy enforced
         //    by CodingAssistantService.unload() and LensInferenceLoop.unload().
         await CodingAssistantService.shared.unloadAndWaitForCleanup()
+        await Metal4LFM3Coordinator.shared.unloadAndWaitForCleanup()
         await LensInferenceLoop.shared.unloadAndWaitForCleanup()
         await FastVLMService.shared.unloadAndWaitForCleanup()
         await LlamaCppVLMService.shared.unloadAndWaitForCleanup()

@@ -572,6 +572,7 @@ final class MemoryPressureCoordinator {
     /// cancels any in-flight inference.
     private func unloadAllHeavyModels() {
         CodingAssistantService.shared.unload()
+        Metal4LFM3Coordinator.shared.unload()
         MLXVisionService.shared.unload()
         LlamaCppVLMService.shared.unload()
         FastVLMService.shared.unload()

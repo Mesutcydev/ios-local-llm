@@ -885,7 +885,7 @@ final class CodingAssistantService: ObservableObject {
         // GGUF followed by Qwen briefly exceeds the iOS process limit and is
         // terminated by Jetsam. `switchTo` already drains explicitly; this
         // closes the direct retry/load path as well.
-        if ggufModel != nil || container != nil || generateTask != nil || CoreAIInferenceService.shared.isReady {
+        if ggufModel != nil || container != nil || generateTask != nil || CoreAIInferenceService.shared.isReady || Metal4LFM3Coordinator.shared.hasActiveWork {
             Diagnostics.shared.breadcrumb(
                 "assistant reload draining resident runtime · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
                 category: "assistant"
@@ -3465,6 +3465,9 @@ final class CodingAssistantService: ObservableObject {
     func stopGeneration() {
         CoreAIInferenceService.shared.cancel()
         coreAIGenerateTask?.cancel()
+        if Metal4LFM3Coordinator.shared.hasActiveWork {
+            Metal4LFM3Coordinator.shared.stopGeneration()
+        }
         if let activePCCRequestID {
             ApplePrivateCloud.cancel(activePCCRequestID)
         }
@@ -3508,6 +3511,7 @@ final class CodingAssistantService: ObservableObject {
             _ = await pccInflight.value
         }
         if let coreAIInflight { _ = await coreAIInflight.value }
+        await Metal4LFM3Coordinator.shared.cancelAndDrainInference()
         Diagnostics.shared.breadcrumb(
             "assistant inference drained · slot=assistant · model=\(activeModel.id)",
             category: "lifecycle"
@@ -3583,6 +3587,9 @@ final class CodingAssistantService: ObservableObject {
         coreAIInflight?.cancel()
         if let coreAIInflight { _ = await coreAIInflight.value }
         await CoreAIInferenceService.shared.unload()
+        if Metal4LFM3Coordinator.shared.hasActiveWork {
+            await Metal4LFM3Coordinator.shared.unloadAndWaitForCleanup()
+        }
         let footprintBefore = MemoryAdvisor.physFootprint
         let headroomBefore = MemoryAdvisor.availableMemoryForModel
         // A runtime the Lens still holds frees nothing; skip the settle wait.
