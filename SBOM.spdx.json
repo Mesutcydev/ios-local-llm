@@ -2,10 +2,10 @@
   "spdxVersion": "SPDX-2.3",
   "dataLicense": "CC0-1.0",
   "SPDXID": "SPDXRef-DOCUMENT",
-  "name": "ios-local-llm-3.11.0-source",
-  "documentNamespace": "https://github.com/Mesutcydev/ios-local-llm/sbom/3.11.0/2026-12-21",
+  "name": "ios-local-llm-3.11.1-source",
+  "documentNamespace": "https://github.com/Mesutcydev/ios-local-llm/sbom/3.11.1/2026-12-22",
   "creationInfo": {
-    "created": "2026-12-21T00:00:00Z",
+    "created": "2026-12-22T00:00:00Z",
     "creators": [
       "Tool: manual-lockfile-inventory",
       "Organization: iOS Local LLM contributors"
@@ -19,7 +19,7 @@
     {
       "name": "ios-local-llm",
       "SPDXID": "SPDXRef-Package-ios-local-llm",
-      "versionInfo": "3.11.0",
+      "versionInfo": "3.11.1",
       "downloadLocation": "git+https://github.com/Mesutcydev/ios-local-llm.git",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT AND OFL-1.1 AND LicenseRef-Apple-Sample-Code AND LicenseRef-CMUdict",

@@ -3,7 +3,7 @@
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and intends to use semantic version tags for source releases.
 
-## [3.11.0] - Builds 222–227 (LFM3 DFlash2 speculative decoding, Metal 4 integration layer, MCP upgrades)
+## [3.11.1] - Build 228 (Clean-room Metal 4 LFM3 integration layer)
 
 - **Clean-room Metal 4 LFM3 integration layer.** Adds MIT-licensed
   `Metal4AcceleratorCapability` (`MTLGPUFamily.apple10` + iOS/macOS 27.0+
@@ -14,6 +14,8 @@ and intends to use semantic version tags for source releases.
   `MemoryAdvisor`, `ModelResidency`, and `LifecycleController` wiring;
   `ChatTemplate` + `LFM3ToolCodec` support; multi-turn KV/ShortConv prefix
   reuse; cooperative cancellation; and background teardown).
+
+## [3.11.0] - Builds 222–226 (LFM3 DFlash2 speculative decoding, MCP credential persistence, and QR stability)
 
 - **LFM3 DFlash2 speculative decoding & Model Library.** Adds official
   Liquid AI DFlash2 Q4_0 speculative drafter presets (**LFM3 1.7B · DFlash2**
