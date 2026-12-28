@@ -49,10 +49,26 @@ common_cmake_args=(
   -DGGML_OPENMP=${GGML_OPENMP}
 )
 
-# shellcheck disable=SC1091
-source <(sed -n \
-  '/^setup_framework_structure()/,/^}/p; /^combine_static_libraries()/,/^}/p' \
-  build-xcframework.sh)
+# Copy the two upstream packaging helpers to a file before sourcing them.
+# macOS's bash 3.2 can't reliably source a process substitution, and the
+# helpers contain a here-document whose own `}` ends the function early for sed.
+helper_file="$(mktemp "${TMPDIR:-/tmp}/ios-local-llm-whisper-helpers.XXXXXX")"
+trap 'unlink "$helper_file" 2>/dev/null || true' EXIT
+awk '
+  /^setup_framework_structure\(\)/ { copying = 1 }
+  /^# Create dynamic libraries/ && copying { copying = 0 }
+  /^combine_static_libraries\(\)/ { copying = 1 }
+  /^echo "Building for iOS simulator/ && copying { copying = 0 }
+  copying { print }
+' build-xcframework.sh >"$helper_file"
+
+# shellcheck disable=SC1090
+source "$helper_file"
+if ! declare -F setup_framework_structure >/dev/null ||
+  ! declare -F combine_static_libraries >/dev/null; then
+  echo "error: could not load XCFramework packaging helpers from whisper.cpp" >&2
+  exit 1
+fi
 
 echo "==> Building whisper.cpp for iOS Simulator"
 cmake -B build-ios-sim -G Xcode \
