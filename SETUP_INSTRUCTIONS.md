@@ -87,6 +87,14 @@ Both workspaces include SwiftPM mirrors that route transitive upstream
 Keep these mappings and `Package.resolved` together when upgrading MLX packages;
 see [Docs/XCODE_SECURITY_SETTINGS.md](Docs/XCODE_SECURITY_SETTINGS.md).
 
+The pinned PrismML fork names an `mlx-c` repository that is no longer public, so
+package resolution stops with "Couldn't update repository submodules". Upstream
+has the same commit. Point Git there once, before opening the workspace:
+
+```bash
+git config --global url."https://github.com/ml-explore/mlx-c.git".insteadOf "https://github.com/PrismML-Eng/mlx-c.git"
+```
+
 ## Run in Simulator
 
 When several Xcode versions are installed, select Xcode 27.1 or newer in

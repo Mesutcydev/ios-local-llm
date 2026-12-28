@@ -20,7 +20,8 @@ concurrency:
 jobs:
   swift:
     name: Swift security analysis
-    runs-on: macos-26
+    # The app needs the iOS 27.1 SDK, which the macos-26 image does not have.
+    runs-on: xcode-27
     timeout-minutes: 120
     env:
       ALLOW_MISSING_IMAGE_SAFETY_MODEL_FOR_CI: "1"
@@ -53,6 +54,13 @@ jobs:
         run: |
           brew install xcodegen cmake
           sudo gem install cocoapods --version 1.17.0 --no-document
+
+      - name: Fetch mlx-c from its upstream
+        run: |
+          # The pinned MLX fork names an mlx-c repository that is no longer
+          # public. Upstream has the same commit.
+          git config --global url."https://github.com/ml-explore/mlx-c.git".insteadOf \
+            "https://github.com/PrismML-Eng/mlx-c.git"
 
       - name: Derive the native framework cache key
         id: native-cache-key

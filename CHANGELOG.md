@@ -25,6 +25,8 @@ and intends to use semantic version tags for source releases.
 - Pasting a Hugging Face model link into model search finds that model.
 - `scripts/native/build_whisper_ios.sh` loads whisper.cpp's packaging helpers in
   full, so a clean checkout builds the whisper framework again.
+- The setup guide and CI fetch `mlx-c` from its upstream, because the repository
+  the pinned MLX fork names is no longer public.
 
 ## [3.11.5] - Build 258 (LFM3 · DFlash2 cards, black screen fix)
 
