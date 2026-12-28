@@ -25,6 +25,15 @@ final class Metal4LFM3IntegrationTests: XCTestCase {
         XCTAssertEqual(sent.withLock { $0 }, ["a", "b", "c"], "callers that count pieces get every one")
     }
 
+    // MARK: - Bundled drafter vocabulary
+
+    /// Without this file the drafter can't be converted, and nothing fails until
+    /// a user downloads LFM3. A regenerated project once left it out.
+    func test_draftVocabularyIsBundled() throws {
+        let url = try XCTUnwrap(LFM3MetalPackingLayout().draftVocabulary)
+        XCTAssertEqual(try Data(contentsOf: url).count, 49_152 * MemoryLayout<Int32>.size)
+    }
+
     // MARK: - 1. Capability Detection & llama.cpp Fallback Routing
 
     /// The system prompt is read before the first message. That only helps if
