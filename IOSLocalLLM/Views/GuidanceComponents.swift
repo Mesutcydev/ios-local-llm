@@ -31,6 +31,7 @@ struct InlineGuidanceBanner: View {
             HStack(alignment: .top, spacing: Space.s) {
                 Image(systemName: content.systemImage)
                     .font(.system(.caption, weight: .semibold))
+                    .tileIcon()
                     .foregroundStyle(iconForeground)
                     .frame(width: Size.tile, height: Size.tile)
                     .background(
@@ -78,6 +79,7 @@ struct InlineGuidanceBanner: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(.caption, weight: .semibold))
+                        .tileIcon()
                         .foregroundStyle(dismissColor)
                         .frame(width: Size.control, height: Size.control)
                         .contentShape(Rectangle())

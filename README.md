@@ -31,8 +31,7 @@ Repository slug remains `ios-local-llm` for stable links. Product name is
 
 The app is available on the
 [App Store](https://apps.apple.com/app/ondevice-local-ai-studio/id6770114399).
-This repository is its open-source source distribution; sideload builds may
-also appear under Releases.
+This repository is its open-source source distribution.
 
 [![OnDevice LLM specification chart](Docs/Images/ios-local-llm-spec-chart.png)](Docs/Images/ios-local-llm-spec-chart.svg)
 
@@ -59,6 +58,7 @@ performance evidence; see [validation policy](Docs/VALIDATION.md).
 - LFM3 Audio/Omni voice input and native speech, with native function calls
 - Local OpenAI-compatible API server and Mac bridge
 - Opt-in Model Context Protocol (MCP) client (`Packages/MCPCore`) with Streamable HTTP, legacy HTTP+SSE fallback, OAuth 2.1 + PKCE, and user-gated tools/resources/prompts/sampling/elicitation
+- Live preview in chat while a model works in the Linux VM of a connected MCP server
 - Model discovery and downloads from Hugging Face
 - iPhone and Apple-silicon Mac Catalyst targets
 - Adaptive iPhone Duo navigation, responsive cards, and fold-aware controls;
@@ -190,9 +190,9 @@ provenance attestation. See
 [release verification](Docs/RELEASE_VERIFICATION.md) for the exact download
 and verification commands.
 
-Sideload builds are also listed in the [AltStore Classic source](altstore/source.json).
-See [AltStore publishing instructions](altstore/README.md) for the source URL
-and update workflow.
+Install the app from the App Store. Public sideload builds ended in October
+2026; the [retired AltStore source](altstore/README.md) remains empty for
+existing subscribers.
 
 ## Models and large files
 
@@ -225,14 +225,12 @@ reports should follow [SECURITY.md](SECURITY.md).
 
 Original project code and documentation are available under the
 [MIT License](LICENSE). Third-party code, data, models, and dependencies remain
-under their respective terms; see
+under their respective terms. In particular, `ThirdParty/lfm3-metal` is under
+Liquid AI's LFM Open License v1.0, which limits commercial use to entities with
+less than $10 million in annual revenue; see
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Names and compatibility
 references are explained in [TRADEMARKS.md](TRADEMARKS.md).
 
 Project decisions and contribution roles are documented in
 [GOVERNANCE.md](GOVERNANCE.md), [ROADMAP.md](ROADMAP.md), and
 [MAINTAINERS.md](MAINTAINERS.md).
-
-### Sideload build
-
-[Download OnDevice LLM 3.2.7 (111)](https://github.com/Mesutcydev/ios-local-llm/releases/tag/sideload-3.2.7-111). The device IPA is ad-hoc signed with the app and share-extension entitlements preserved; your sideloading installer must re-sign it. No model weights are bundled. See [verification and signing requirements](Docs/RELEASE_VERIFICATION.md).

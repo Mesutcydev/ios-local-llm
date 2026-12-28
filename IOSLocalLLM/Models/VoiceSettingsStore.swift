@@ -67,11 +67,18 @@ final class VoiceSettingsStore: ObservableObject {
     }
 
     func selectEngine(_ engine: VoiceEngineKind) {
+        let engineChanged = (selectedEngine != engine)
         selectedEngine = engine
-        if let engineVoice = defaults.string(forKey: Self.voiceKey(for: engine)) {
+        if let engineVoice = defaults.string(forKey: Self.voiceKey(for: engine)), !engineVoice.isEmpty {
             selectedVoiceID = engineVoice
             defaults.set(engineVoice, forKey: Self.selectedVoiceKey)
             defaults.set(engineVoice, forKey: Self.legacyVoiceKey)
+        } else if engineChanged {
+            // Clear any stale voice ID from the previous engine so callers
+            // resolve the new engine's default voice cleanly.
+            selectedVoiceID = ""
+            defaults.set("", forKey: Self.selectedVoiceKey)
+            defaults.set("", forKey: Self.legacyVoiceKey)
         }
         defaults.set(engine.rawValue, forKey: Self.selectedEngineKey)
         defaults.set(engine.rawValue, forKey: Self.legacyEngineKey)
@@ -114,6 +121,33 @@ final class VoiceSettingsStore: ObservableObject {
     func markAvailabilityCheckFailed() {
         availabilityState = .failed
         print("[VoiceSettings] availability failed; preserving engine=\(selectedEngine.rawValue)")
+    }
+
+    /// Resets persisted and in-memory voice preferences during a full data wipe.
+    func resetForWipe() {
+        let keys = [
+            Self.selectedEngineKey,
+            Self.selectedVoiceKey,
+            Self.selectedKokoroVoiceKey,
+            Self.selectedParadeeVoiceKey,
+            Self.selectedSupertonicVoiceKey,
+            Self.selectedKittenVoiceKey,
+            Self.selectedKittenVariantKey,
+            Self.selectedAppleVoiceKey,
+            Self.renderingModeKey,
+            Self.legacyEngineKey,
+            Self.legacyVoiceKey,
+        ]
+        for key in keys {
+            defaults.removeObject(forKey: key)
+        }
+        selectedEngine = .appleSystem
+        selectedVoiceID = ""
+        selectedKittenVariant = .nano08Int8
+        renderingMode = .automatic
+        availabilityState = .ready
+        SpeechPlaybackCoordinator.shared.orb.renderingMode = .automatic
+        VoicePerformanceMonitor.shared.setRenderingMode(.automatic)
     }
 
     private static func voiceKey(for engine: VoiceEngineKind) -> String {

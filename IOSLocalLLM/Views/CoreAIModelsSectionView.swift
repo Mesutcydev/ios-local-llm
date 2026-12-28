@@ -2,7 +2,12 @@ import SwiftUI
 
 /// Core AI has its own pack format; it never enters the MLX/GGUF downloader.
 struct CoreAIModelsSectionView: View {
+    /// Newest first, like the lists around it.
+    private static let packs = CoreAIZooCatalog.downloadableTextModels
+        .sorted { ModelReleaseCatalog.isNewer($0.id, than: $1.id) }
+
     var showsCatalog = true
+    /// Filters the installed packs.
     var query = ""
     @ObservedObject private var store = CoreAIModelStore.shared
     @ObservedObject private var downloads = CoreAIDownloadCenter.shared
@@ -30,14 +35,6 @@ struct CoreAIModelsSectionView: View {
 
     private var catalogCard: some View {
         VStack(alignment: .leading, spacing: Space.m) {
-            Label("Core AI · Optional local runtime", systemImage: "cpu")
-                .font(.headline)
-            // On a device that can't run Core AI the reason sits inside the
-            // disclosure below, so the card stays two lines tall.
-            if CoreAIInferenceService.availabilityReason == nil {
-                Text("Text chat runs on this device. Download a complete pack before loading. One heavy runtime is kept in memory at a time.")
-                    .font(.subheadline).foregroundStyle(.secondary)
-            }
             if !installedPacks.isEmpty {
                 ModelsListCard {
                     ForEach(installedPacks) { installed in
@@ -45,26 +42,35 @@ struct CoreAIModelsSectionView: View {
                     }
                 }
             }
-            DisclosureGroup("Core AI model downloads") {
+            DisclosureGroup {
                 LazyVStack(alignment: .leading, spacing: Space.m) {
                     if let reason = CoreAIInferenceService.availabilityReason {
                         Text(reason).font(.subheadline).foregroundStyle(.secondary)
+                    } else {
+                        Text("Text chat runs on this device. Download a complete pack before loading. One heavy runtime is kept in memory at a time.")
+                            .font(.subheadline).foregroundStyle(.secondary)
                     }
-                    ForEach(CoreAIZooCatalog.downloadableTextModels.filter {
-                        query.isEmpty || $0.displayName.localizedCaseInsensitiveContains(query)
-                    }) { pack in
+                    ForEach(Self.packs) { pack in
                         if store.installedModel(id: pack.id) == nil {
                             CoreAICatalogPackRow(pack: pack) { pendingDownload = pack }
                         }
                     }
                 }
                 .padding(.top, Space.s)
+            } label: {
+                Label("Core AI · Optional local runtime", systemImage: "cpu")
+                    .font(.headline)
+                    .foregroundStyle(WS.ink)
             }
+            .tint(WS.secondary)
             .accessibilityIdentifier("coreai.catalog")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(Space.m)
-        .background(theme.surface, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+        .background(WS.surface, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
+                .strokeBorder(WS.cardBorder, lineWidth: WS.border))
         .onAppear { store.refresh() }
         .confirmationDialog("Download Core AI pack?", isPresented: Binding(get: { pendingDownload != nil }, set: { if !$0 { pendingDownload = nil } }), presenting: pendingDownload) { pack in
             Button("Download \(pack.approxDownloadBytes.formattedBytes)") {

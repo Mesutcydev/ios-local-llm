@@ -21,6 +21,8 @@ final class ToastCenter: ObservableObject {
     /// whereas NavigationStack screens need room for the navigation bar.
     @Published private(set) var topPadding: CGFloat = 52
 
+    private var queue: [Toast] = []
+    private static let maxQueuedToasts = 5
     private var dismissTask: Task<Void, Never>?
 
     private init() {}
@@ -42,7 +44,12 @@ final class ToastCenter: ObservableObject {
     func dismiss() {
         dismissTask?.cancel()
         dismissTask = nil
-        withAnimation(.easeOut(duration: 0.18)) { current = nil }
+        if !queue.isEmpty {
+            let next = queue.removeFirst()
+            present(next)
+        } else {
+            withAnimation(.easeOut(duration: 0.18)) { current = nil }
+        }
     }
 
     func setTopPadding(_ padding: CGFloat) {
@@ -52,6 +59,45 @@ final class ToastCenter: ObservableObject {
     // MARK: - Private
 
     private func show(_ toast: Toast) {
+        guard let active = current else {
+            present(toast)
+            return
+        }
+        // Never allow a lower-priority `.info`/`.success` toast to wipe out
+        // an in-flight `.error`, and queue concurrent `.error` toasts instead
+        // of dropping them.
+        if active.kind == .error {
+            enqueue(toast)
+            return
+        }
+        if toast.kind == .error {
+            present(toast)
+            return
+        }
+        // Replacing a non-error toast with a newer non-error toast keeps
+        // transient feedback responsive without piling up status chimes.
+        present(toast)
+    }
+
+    private func enqueue(_ toast: Toast) {
+        if let active = current,
+           active.kind == toast.kind, active.title == toast.title, active.detail == toast.detail {
+            return
+        }
+        if queue.contains(where: { $0.kind == toast.kind && $0.title == toast.title && $0.detail == toast.detail }) {
+            return
+        }
+        if queue.count >= Self.maxQueuedToasts {
+            if toast.kind == .error, let dropIndex = queue.firstIndex(where: { $0.kind != .error }) {
+                queue.remove(at: dropIndex)
+            } else {
+                queue.removeFirst()
+            }
+        }
+        queue.append(toast)
+    }
+
+    private func present(_ toast: Toast) {
         dismissTask?.cancel()
         // Kind-specific haptic. Errors get the system error notification
         // (double-tap), successes get the success cadence, info uses a
@@ -73,7 +119,10 @@ final class ToastCenter: ObservableObject {
             .map { LocalizationService.shared.t($0) }
             .joined(separator: ". ")
         UIAccessibility.post(notification: .announcement, argument: announcement)
-        dismissTask = Task { [duration = toast.duration] in
+        let effectiveDuration = UIAccessibility.isVoiceOverRunning
+            ? max(toast.duration * 2.0, 8.0)
+            : toast.duration
+        dismissTask = Task { [duration = effectiveDuration] in
             try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
             if !Task.isCancelled {
                 await MainActor.run { self.dismiss() }
@@ -188,6 +237,9 @@ struct ToastBanner: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: Radius.control))
         .contentShape(RoundedRectangle(cornerRadius: Radius.control))
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint(localization.t("Double tap to dismiss"))
     }
 
     private var symbolName: String {
@@ -314,12 +366,38 @@ private struct ConfettiBurstView: View {
 
     private let particles: [Particle]
 
+    private struct SeededGenerator: RandomNumberGenerator {
+        private var state: UInt64
+
+        init(seed: UUID) {
+            let b = seed.uuid
+            let hi = (UInt64(b.0) << 56) | (UInt64(b.1) << 48)
+                | (UInt64(b.2) << 40) | (UInt64(b.3) << 32)
+                | (UInt64(b.4) << 24) | (UInt64(b.5) << 16)
+                | (UInt64(b.6) << 8)  | UInt64(b.7)
+            let lo = (UInt64(b.8) << 56) | (UInt64(b.9) << 48)
+                | (UInt64(b.10) << 40) | (UInt64(b.11) << 32)
+                | (UInt64(b.12) << 24) | (UInt64(b.13) << 16)
+                | (UInt64(b.14) << 8)  | UInt64(b.15)
+            let combined = hi ^ lo
+            self.state = combined == 0 ? 0x9E37_79B9_7F4A_7C15 : combined
+        }
+
+        mutating func next() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+    }
+
     init(seed: UUID) {
         self.seed = seed
         // Deterministic RNG seeded by the burst id so the layout is
         // consistent within one burst (a re-render mid-flight produces
         // the same particles), but different across bursts.
-        var rng = SystemRandomNumberGenerator()
+        var rng = SeededGenerator(seed: seed)
         var arr: [Particle] = []
         arr.reserveCapacity(36)
         for _ in 0..<36 {

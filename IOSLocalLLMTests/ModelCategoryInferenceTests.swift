@@ -304,6 +304,59 @@ final class ModelCategoryInferenceTests: XCTestCase {
         )
     }
 
+    /// Build 240 installed the Q8_0 Qwen 4 drafter; later builds download Q4_K_M.
+    @MainActor
+    func test_olderCompanionDrafterStillCountsAsInstalled() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dflash2-alt-test-\(UUID().uuidString)", isDirectory: true)
+        let draftDir = root.appendingPathComponent("DFlash2", isDirectory: true)
+        try FileManager.default.createDirectory(at: draftDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let spec = Qwen4DFlash2Catalog.spec
+        let manager = HFModelDownloadManager(
+            repoID: "test/alternate-drafter-\(UUID().uuidString)",
+            destination: root,
+            branch: "main",
+            fileAllowlist: ["base.gguf"],
+            companionSources: [.init(
+                repoID: spec.repoID,
+                branch: spec.revision,
+                fileAllowlist: spec.files,
+                subdirectory: spec.subdirectory,
+                alternatePaths: spec.alternateGGUFRelativePaths
+            )]
+        )
+        let base = root.appendingPathComponent("base.gguf")
+        let old = root.appendingPathComponent(try XCTUnwrap(spec.alternateGGUFRelativePaths.first))
+        let current = root.appendingPathComponent(spec.primaryGGUFRelativePath)
+
+        try Data("GGUF".utf8).write(to: old)
+        manager.checkIfReady()
+        XCTAssertEqual(manager.state, .idle, "the drafter alone is not an install")
+
+        try Data("GGUF".utf8).write(to: base)
+        manager.checkIfReady()
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.path))
+
+        // Only a complete new drafter replaces the old one.
+        try Data("GGUF".utf8).write(to: current)
+        manager.checkIfReady()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.path))
+        try Data("card".utf8).write(to: draftDir.appendingPathComponent("README.md"))
+        manager.checkIfReady()
+        XCTAssertEqual(manager.state, .ready)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: current.path))
+
+        // Deleting the preset takes the old drafter with it, not the shared base.
+        try Data("GGUF".utf8).write(to: old)
+        try await manager.delete(preservingSharedPaths: ["base.gguf"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: draftDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: base.path))
+    }
+
     @MainActor
     func test_hfDownloaderCompanionReadinessAndSharedDeletion() async throws {
         let root = FileManager.default.temporaryDirectory
@@ -1247,6 +1300,12 @@ final class HFSearchReleaseTests: XCTestCase {
         XCTAssertEqual(nvfp4.platformCompatibility, .highMemoryMobileAndMac)
         XCTAssertEqual(nvfp4.runtime, .llamaCpp)
 
+        let nvfp4DFlash = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-dflash2-gguf"))
+        XCTAssertEqual(nvfp4DFlash.repoID, nvfp4.repoID)
+        XCTAssertEqual(nvfp4DFlash.downloadRevision, nvfp4.downloadRevision)
+        XCTAssertEqual(nvfp4DFlash.downloadFiles, nvfp4.downloadFiles)
+        XCTAssertEqual(nvfp4DFlash.companionDrafter?.primaryGGUFRelativePath, Qwen4DFlash2Catalog.spec.primaryGGUFRelativePath)
+
         let fast = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-fast-gguf"))
         XCTAssertEqual(fast.repoID, "Hugme06/Qwen4-35B-A3B-NVFP4-GGUF")
         XCTAssertEqual(fast.downloadRevision, "eb38b555e86eac8b0f30cee5c716397e21029f15")
@@ -1264,6 +1323,13 @@ final class HFSearchReleaseTests: XCTestCase {
         XCTAssertEqual(pups.runtime, .llamaCpp)
         // A Qwen4-35B-A3B fine-tune with Qwen 4's chat template, though "qwen4" is not in its repo id.
         XCTAssertEqual(pups.chatTemplate.format, "qwen4")
+
+        let pupsDFlash = try XCTUnwrap(AssistantModelCatalog.model(forID: "pack-of-pups-q2k-dflash2-gguf"))
+        XCTAssertEqual(pupsDFlash.repoID, pups.repoID)
+        XCTAssertEqual(pupsDFlash.downloadRevision, pups.downloadRevision)
+        XCTAssertEqual(pupsDFlash.downloadFiles, pups.downloadFiles)
+        XCTAssertEqual(pupsDFlash.chatTemplate.format, "qwen4")
+        XCTAssertEqual(pupsDFlash.companionDrafter?.primaryGGUFRelativePath, Qwen4DFlash2Catalog.spec.primaryGGUFRelativePath)
     }
 
     func test_assistantOutputSanitizer_cutsLeakedTurnWithoutTruncatingProse() {
@@ -1609,5 +1675,195 @@ final class HFSearchReleaseTests: XCTestCase {
         XCTAssertEqual(prompt.components(separatedBy: "<__media__>").count - 1, 2)
         XCTAssertTrue(prompt.hasPrefix("<|startoftext|>"))
         XCTAssertTrue(prompt.contains("<__media__>\n<__media__>\nCompare these two images ."))
+    }
+
+    @MainActor
+    func test_installedPresetsRecognizesAlternateLegacyDFlash2Drafter() throws {
+        let fastDFlash = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-fast-dflash2-gguf"))
+        let drafter = try XCTUnwrap(fastDFlash.companionDrafter)
+        let alternatePath = try XCTUnwrap(drafter.alternateGGUFRelativePaths.first)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dflash2-alt-installed-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: tempDir.appendingPathComponent(drafter.subdirectory, isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let ggufMagic = Data([0x47, 0x47, 0x55, 0x46])
+        for file in try XCTUnwrap(fastDFlash.downloadFiles) {
+            try ggufMagic.write(to: tempDir.appendingPathComponent(file))
+        }
+        try ggufMagic.write(to: tempDir.appendingPathComponent(alternatePath))
+
+        let installed = AssistantModelCatalog.installedPresets(
+            forRepoID: fastDFlash.repoID,
+            in: tempDir
+        )
+        XCTAssertTrue(installed.contains { $0.id == fastDFlash.id })
+    }
+
+    func test_dflash2UpgradeAndResolvedConversationModel() throws {
+        let fastPlain = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-fast-gguf"))
+        let fastDFlash = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-fast-dflash2-gguf"))
+        let q8tPlain = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-gguf"))
+        let iq1Plain = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-iq1-gguf"))
+        let iq1DFlash = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-iq1-dflash2-gguf"))
+
+        XCTAssertTrue(AssistantModelCatalog.isDFlash2Upgrade(of: fastPlain, to: fastDFlash))
+        XCTAssertFalse(AssistantModelCatalog.isDFlash2Upgrade(of: fastDFlash, to: fastPlain))
+        XCTAssertTrue(AssistantModelCatalog.isDFlash2Upgrade(of: iq1Plain, to: iq1DFlash))
+        XCTAssertFalse(AssistantModelCatalog.isDFlash2Upgrade(of: q8tPlain, to: fastDFlash))
+
+        let upgraded = AssistantModelCatalog.resolvedConversationModel(
+            storedModel: fastPlain,
+            defaultModel: fastDFlash
+        )
+        XCTAssertEqual(upgraded.model.id, fastDFlash.id)
+        XCTAssertFalse(upgraded.isConversationScoped)
+
+        let unrelated = AssistantModelCatalog.resolvedConversationModel(
+            storedModel: q8tPlain,
+            defaultModel: fastDFlash
+        )
+        XCTAssertEqual(unrelated.model.id, q8tPlain.id)
+        XCTAssertTrue(unrelated.isConversationScoped)
+
+        let missing = AssistantModelCatalog.resolvedConversationModel(
+            storedModel: nil,
+            defaultModel: fastDFlash
+        )
+        XCTAssertEqual(missing.model.id, fastDFlash.id)
+        XCTAssertFalse(missing.isConversationScoped)
+    }
+
+    @MainActor
+    func test_modelsManagerVisibleAndSortedInstalledModelsSuppressesShadowedPlainCard() throws {
+        let fastPlainPreset = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-fast-gguf"))
+        let fastDFlashPreset = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-fast-dflash2-gguf"))
+        let q8tPlainPreset = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-gguf"))
+        let drafter = try XCTUnwrap(fastDFlashPreset.companionDrafter)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("installed-shadow-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: tempDir.appendingPathComponent(drafter.subdirectory, isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let ggufMagic = Data([0x47, 0x47, 0x55, 0x46])
+        for file in try XCTUnwrap(fastPlainPreset.downloadFiles) + (try XCTUnwrap(q8tPlainPreset.downloadFiles)) {
+            try ggufMagic.write(to: tempDir.appendingPathComponent(file))
+        }
+        for file in drafter.files {
+            try ggufMagic.write(to: tempDir.appendingPathComponent(drafter.subdirectory).appendingPathComponent(file))
+        }
+
+        func makeReadyModel(_ preset: AssistantModel) -> DownloadableModel {
+            let mgr = HFModelDownloadManager(
+                repoID: preset.repoID,
+                destination: tempDir,
+                branch: preset.downloadRevision ?? "main",
+                fileAllowlist: preset.downloadFiles,
+                companionSources: preset.companionDrafter.map { d in
+                    [.init(
+                        repoID: d.repoID,
+                        branch: d.revision,
+                        fileAllowlist: d.files,
+                        subdirectory: d.subdirectory,
+                        alternatePaths: d.alternateGGUFRelativePaths
+                    )]
+                } ?? []
+            )
+            mgr.checkIfReady()
+            XCTAssertEqual(mgr.state, .ready, "\(preset.id) should be ready")
+            return DownloadableModel(
+                id: preset.id,
+                displayName: preset.displayName,
+                subtitle: preset.subtitle,
+                sizeLabel: "~36 GB",
+                category: .assistant,
+                isRequired: false,
+                docURL: nil,
+                downloader: mgr,
+                repoID: preset.repoID,
+                capabilities: preset.capabilities,
+                runtime: preset.runtime
+            )
+        }
+
+        let fastPlain = makeReadyModel(fastPlainPreset)
+        let fastDFlash = makeReadyModel(fastDFlashPreset)
+        let q8tPlain = makeReadyModel(q8tPlainPreset)
+
+        // When neither Fast entry is active/loaded, plain Fast is hidden while Q8T remains.
+        let hidden = ModelsManagerView.visibleInstalledModels(
+            from: [fastPlain, q8tPlain, fastDFlash],
+            isActiveOrLoaded: { _ in false }
+        )
+        XCTAssertEqual(Set(hidden.map(\.id)), Set([fastDFlashPreset.id, q8tPlainPreset.id]))
+
+        // When plain Fast IS active/loaded, both remain visible and DFlash2 sorts above plain among equal rank.
+        let kept = ModelsManagerView.visibleInstalledModels(
+            from: [fastPlain, q8tPlain, fastDFlash],
+            isActiveOrLoaded: { $0.id == fastPlainPreset.id }
+        )
+        XCTAssertEqual(Set(kept.map(\.id)), Set([fastPlainPreset.id, fastDFlashPreset.id, q8tPlainPreset.id]))
+
+        let sortedEqualRank = ModelsManagerView.sortInstalledModels([fastPlain, fastDFlash], rank: { _ in 2 })
+        XCTAssertEqual(sortedEqualRank.map(\.id), [fastDFlashPreset.id, fastPlainPreset.id])
+    }
+
+    @MainActor
+    func test_assistantPickerSortsDFlash2BeforePlainSibling() throws {
+        let fastPlain = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-fast-gguf"))
+        let fastDFlash = try XCTUnwrap(AssistantModelCatalog.model(forID: "qwen4-35b-a3b-nvfp4-fast-dflash2-gguf"))
+        let drafter = try XCTUnwrap(fastDFlash.companionDrafter)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("picker-dflash2-sort-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: tempDir.appendingPathComponent(drafter.subdirectory, isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let ggufMagic = Data([0x47, 0x47, 0x55, 0x46])
+        for file in try XCTUnwrap(fastPlain.downloadFiles) {
+            try ggufMagic.write(to: tempDir.appendingPathComponent(file))
+        }
+        for file in drafter.files {
+            try ggufMagic.write(to: tempDir.appendingPathComponent(drafter.subdirectory).appendingPathComponent(file))
+        }
+
+        let record = try XCTUnwrap(InstalledModelRegistry.validateDirectory(tempDir, repoID: fastPlain.repoID))
+        let resolved = AssistantModelPickerView.resolveDownloadedAssistantModels(
+            records: [record],
+            catalogModels: [],
+            activeModelID: ""
+        )
+        XCTAssertEqual(resolved.map(\.id), [fastDFlash.id, fastPlain.id])
+    }
+
+    @MainActor
+    func test_syncDefaultSelectionFromSettingsUpdatesUnloadedActiveModel() {
+        let settings = AppSettings.shared
+        let previous = settings.assistantModelID
+        let service = CodingAssistantService.shared
+        defer {
+            settings.assistantModelID = previous
+            service.syncDefaultSelectionFromSettings()
+        }
+        guard service.state == .unloaded else { return }
+
+        settings.assistantModelID = "qwen4-35b-a3b-nvfp4-fast-gguf"
+        service.syncDefaultSelectionFromSettings()
+        XCTAssertEqual(service.activeModel.id, "qwen4-35b-a3b-nvfp4-fast-gguf")
+
+        settings.assistantModelID = "qwen4-35b-a3b-nvfp4-fast-dflash2-gguf"
+        service.syncDefaultSelectionFromSettings()
+        XCTAssertEqual(service.activeModel.id, "qwen4-35b-a3b-nvfp4-fast-dflash2-gguf")
     }
 }

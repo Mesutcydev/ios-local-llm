@@ -31,19 +31,36 @@ jobs:
         run: swift test --package-path Packages/VoiceAgentOrb
       - name: Test MCPCore
         run: swift test --package-path Packages/MCPCore
+      - name: Build and test CoreAITextRuntime
+        run: |
+          if [[ -d Packages/CoreAITextRuntime/Tests ]]; then
+            swift test --package-path Packages/CoreAITextRuntime
+          else
+            swift build --package-path Packages/CoreAITextRuntime
+          fi
 
   app-release:
     runs-on: macos-26
     timeout-minutes: 120
     env:
-      # Prefer Xcode 27.1+ when installed on the runner (required for iOS 27 SDK APIs).
-      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
       ALLOW_MISSING_IMAGE_SAFETY_MODEL_FOR_CI: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: recursive
           persist-credentials: false
+      - name: Select Xcode toolchain
+        run: |
+          # Prefer Xcode 27.1+ when installed on the runner (required for iOS 27 SDK APIs),
+          # falling back to the newest available Xcode if that exact path is absent.
+          if [[ -d /Applications/Xcode_27.1.app/Contents/Developer ]]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer" >> "$GITHUB_ENV"
+          else
+            fallback="$(ls -d /Applications/Xcode*.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "$fallback" ]]; then
+              echo "DEVELOPER_DIR=$fallback" >> "$GITHUB_ENV"
+            fi
+          fi
       - name: Check toolchain
         run: xcodebuild -version
       - name: Install build tools

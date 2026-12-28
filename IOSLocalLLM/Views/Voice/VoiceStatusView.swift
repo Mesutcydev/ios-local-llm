@@ -19,6 +19,12 @@ struct VoiceStatusView: View {
             Rectangle().fill(T.rule).frame(height: 1)
             engineRow("kokoro (experimental)", state: voiceService.kokoroState,
                       note: kokoroNote)
+            Rectangle().fill(T.rule).frame(height: 1)
+            engineRow("paradee (on-device)", state: voiceService.paradeeState,
+                      note: paradeeNote)
+            Rectangle().fill(T.rule).frame(height: 1)
+            engineRow("supertonic (on-device)", state: voiceService.supertonicState,
+                      note: supertonicNote)
         }
         .padding(.vertical, Space.xs)
     }
@@ -44,14 +50,26 @@ struct VoiceStatusView: View {
 
     private var kittenNote: String {
         VoiceModelBundleValidator.isKittenTTSAvailable()
-            ? "model found — tap load to activate"
-            : "run scripts/download_voice_models.sh"
+            ? "model found — ready to load"
+            : "not installed — download in models or voice library"
     }
 
     private var kokoroNote: String {
         VoiceModelBundleValidator.isKokoroAvailable()
-            ? "model found — tap load to activate (experimental)"
-            : "run scripts/download_voice_models.sh"
+            ? "model found — ready to load (experimental)"
+            : "not installed — download in models or voice library"
+    }
+
+    private var paradeeNote: String {
+        ParadeeTTSService.isAvailable
+            ? "model found — ready to load"
+            : "not installed — download in models or voice library"
+    }
+
+    private var supertonicNote: String {
+        SupertonicTTSService.isAvailable
+            ? "model found — ready to load"
+            : "not installed — download in models or voice library"
     }
 
     private func stateGlyph(_ state: VoiceModelState) -> String {

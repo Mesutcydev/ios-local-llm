@@ -1,4 +1,5 @@
 import XCTest
+import CloudKit
 import UIKit
 @testable import IOSLocalLLM
 
@@ -334,6 +335,7 @@ final class StoredConversationTests: XCTestCase {
 
     // MARK: - ConversationStore auto-title
 
+    @MainActor
     func test_conversationStore_update_autoTitlesFromFirstUserMessage() {
         let store = ConversationStore()
         let conv = store.create(title: "New Chat")
@@ -354,6 +356,7 @@ final class StoredConversationTests: XCTestCase {
         )
     }
 
+    @MainActor
     func test_conversationStore_update_preservesManualTitle() {
         let store = ConversationStore()
         let conv = store.create(title: "Custom Title")
@@ -367,6 +370,7 @@ final class StoredConversationTests: XCTestCase {
                        "Manual title should not be overwritten")
     }
 
+    @MainActor
     func test_conversationStore_savesConversationModel() {
         let store = ConversationStore()
         let id = UUID()
@@ -387,6 +391,7 @@ final class StoredConversationTests: XCTestCase {
 
     /// A directory at the file's path fails to read without being corrupt
     /// data, like a protected file while the device is locked.
+    @MainActor
     private func blockedStore() throws -> (store: ConversationStore, file: URL, dir: URL) {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("conv-\(UUID().uuidString)")
@@ -395,6 +400,7 @@ final class StoredConversationTests: XCTestCase {
         return (ConversationStore(fileURL: file), file, dir)
     }
 
+    @MainActor
     func test_unreadableFile_isKeptAndNeverSavedOver() throws {
         let (store, file, dir) = try blockedStore()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -409,6 +415,7 @@ final class StoredConversationTests: XCTestCase {
                        ["conversations.json"], "An unreadable file is not corrupt: no quarantine")
     }
 
+    @MainActor
     func test_blockedLoad_retriesAndKeepsChatsStartedMeanwhile() throws {
         let (store, file, dir) = try blockedStore()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -426,6 +433,21 @@ final class StoredConversationTests: XCTestCase {
         XCTAssertEqual(Set(store.conversations.map(\.id)), [fresh.id, old.id])
     }
 
+    @MainActor
+    func test_clearAllForWipe_resetsLoadBlockedSoFutureSavesPersist() throws {
+        let (store, file, dir) = try blockedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.removeItem(at: file)
+
+        store.clearAllForWipe()
+        let created = store.create(title: "after wipe")
+        store.flush()
+
+        let reloaded = ConversationStore(fileURL: file)
+        XCTAssertEqual(reloaded.conversations.map(\.id), [created.id])
+    }
+
+    @MainActor
     func test_corruptFile_isStillQuarantined() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("conv-\(UUID().uuidString)")
@@ -439,6 +461,79 @@ final class StoredConversationTests: XCTestCase {
         let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
         XCTAssertEqual(names.count, 1)
         XCTAssertTrue(names[0].hasPrefix("conversations-corrupt-"))
+    }
+
+    // MARK: - CloudSync asset & fractional-second codec
+
+    @MainActor
+    func test_cloudSync_preservesFractionalSecondsAndDecodesAssetAndLegacyBlob() throws {
+        var conv = StoredConversation(title: "Fractional Test")
+        conv.updatedAt = Date(timeIntervalSince1970: 1_700_000_000.456)
+
+        // Asset payload round-trip with sub-second precision.
+        let assetURL = try CloudSyncService.writeConversationAssetFile(conv)
+        defer { try? FileManager.default.removeItem(at: assetURL) }
+        let assetRecord = CKRecord(recordType: "Conversation")
+        assetRecord["jsonPayload"] = CKAsset(fileURL: assetURL)
+
+        let decodedAsset = try XCTUnwrap(CloudSyncService.decodeConversation(from: assetRecord))
+        XCTAssertEqual(decodedAsset.id, conv.id)
+        XCTAssertEqual(decodedAsset.updatedAt.timeIntervalSince1970, conv.updatedAt.timeIntervalSince1970, accuracy: 0.002)
+
+        // Legacy whole-second String jsonBlob fallback.
+        let legacyEncoder = JSONEncoder()
+        legacyEncoder.dateEncodingStrategy = .iso8601
+        let legacyString = try XCTUnwrap(String(data: legacyEncoder.encode(conv), encoding: .utf8))
+        let legacyRecord = CKRecord(recordType: "Conversation")
+        legacyRecord["jsonBlob"] = legacyString as CKRecordValue
+
+        let decodedLegacy = try XCTUnwrap(CloudSyncService.decodeConversation(from: legacyRecord))
+        XCTAssertEqual(decodedLegacy.id, conv.id)
+        XCTAssertEqual(decodedLegacy.title, "Fractional Test")
+    }
+
+    // MARK: - KnowledgeBase persistence guards
+
+    @MainActor
+    func test_knowledgeBase_blockedLoadRetriesAndCorruptFileQuarantined() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kb-\(UUID().uuidString)")
+        let file = dir.appendingPathComponent("index.json")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "kb-tests-\(UUID().uuidString)"
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+
+        // Directory at index.json simulates locked-boot unreadable file.
+        let blocked = KnowledgeBaseService(indexURL: file, preferences: prefs, embedding: { _ in [1, 0] })
+        await blocked.addDocument(name: "in-memory", text: "Unsaved while blocked")
+        var isDir: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path, isDirectory: &isDir))
+        XCTAssertTrue(isDir.boolValue, "Blocked index.json must not be overwritten")
+
+        // Replace with a valid persisted index and simulate unlock notification.
+        try FileManager.default.removeItem(at: file)
+        let seed = KnowledgeBaseService(indexURL: file, preferences: prefs, embedding: { _ in [1, 0] })
+        await seed.addDocument(name: "on-disk", text: "Previously indexed doc")
+        let values = try file.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(values.isExcludedFromBackup, true)
+
+        NotificationCenter.default.post(
+            name: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil
+        )
+        XCTAssertEqual(Set(blocked.documents.map(\.name)), ["in-memory", "on-disk"])
+
+        // Corrupt JSON is quarantined instead of silently discarded.
+        let corruptDir = FileManager.default.temporaryDirectory.appendingPathComponent("kb-corrupt-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: corruptDir) }
+        let corruptFile = corruptDir.appendingPathComponent("index.json")
+        try Data("{corrupt".utf8).write(to: corruptFile)
+        _ = KnowledgeBaseService(indexURL: corruptFile, preferences: prefs, embedding: { _ in [1, 0] })
+        let names = try FileManager.default.contentsOfDirectory(atPath: corruptDir.path)
+        XCTAssertEqual(names.count, 1)
+        XCTAssertTrue(names[0].hasPrefix("index-corrupt-"))
     }
 
     // MARK: - Stopped replies

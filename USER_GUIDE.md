@@ -24,7 +24,7 @@ iOS Local LLM is designed to maximize local hardware capabilities while maintain
 
 ### Technology Blueprint
 * **Inference Engine**: Employs the Apple MLX Swift wrapper for native Apple Silicon optimization, allowing LLMs (like Qwen 2.5 Coder or Llama 3.2) and VLMs (like SmolVLM 2.2B) to execute at maximum tokens-per-second on-device.
-* **Unified Model Residency**: Uses an automatic unload/load cycle during tab changes. Large language models and vision models are loaded on-demand and unloaded when leaving tabs (e.g., swapping to Lens unloads the Chat LLM) to prevent memory allocation overruns (exceeding iOS's 6 GB jetsam ceiling).
+* **Unified Model Residency**: Uses an automatic unload/load cycle during tab changes. Large language models and vision models are loaded on-demand and unloaded when leaving tabs (e.g., swapping to Lens unloads the Chat LLM) to prevent memory allocation overruns (exceeding the memory limit iOS sets for each app).
 * **Metal/GPU Safety**: Listens to app lifecycle states (`willResignActive` & backgrounding) to immediately suspend active GPU queue submissions, preventing background execution violations that trigger system termination.
 
 ---
@@ -77,6 +77,14 @@ Click the ellipsis icon (`...`) in the top right to access advanced power tools:
 8. **A/B Model Comparison**: Test two models side-by-side.
 9. **Macros Runner**: Execute multi-prompt chains sequentially (e.g., `Review Code` ➔ `Write Tests` ➔ `Format`).
 
+### Live Preview of a Linux VM
+When a connected MCP server gives models a Linux VM (such as vzrmcp), a card above the message field shows what the model is doing there:
+
+* **Screen or terminal**: the card follows the running tool. Use the button in its corner to switch.
+* **Collapse or close**: collapse it to one row, or close it until your next message.
+* **Full screen**: tap the picture. **Take control** lets you tap and type in the VM's browser for two minutes. Don't enter passwords or payment details there.
+* **Turn it off**: open the server in **MCP Servers** and switch off **Live VM preview**.
+
 ### On-Device Image Generation
 iOS Local LLM features a fully local image generation engine that fits within iOS memory budgets, avoiding heavy, server-only engines like FLUX in favor of highly optimized SD 1.5, SDXL Turbo, and Stable Diffusion models.
 
@@ -100,7 +108,7 @@ The **Lens Tab** utilizes the device camera to read, OCR, and analyze documents,
 ### Camera Controls & Views
 * **Viewfinder & Focus**: Full-screen preview with tap-to-focus and pinch-to-zoom gestures.
 * **HUD Top Strip**: Shows model status color indicators, selected VLM model label, current pipeline FPS, and current background status details (e.g., *Analyzing...*).
-* **Model Switcher Menu**: Tap the top strip to quickly toggle between built-in FastVLM and downloaded VLMs (like SmolVLM2), or navigate to the visual catalog.
+* **Model Switcher Menu**: Tap the top strip to switch between the vision models you downloaded (like FastVLM or SmolVLM2), or navigate to the visual catalog.
 * **Describe Interval Controls**: Set the follow-up refresh frequency for visual descriptions (from `6 seconds` to `30 seconds`) using `-` and `+` buttons. Tap the refresh icon for an on-demand description.
 * **Camera Settings**: Quick toggles for flash/torch, access to history, and document scanning.
 
@@ -112,7 +120,7 @@ The **Lens Tab** utilizes the device camera to read, OCR, and analyze documents,
    * Renders the code in a clean text block and passes it to the reasoning LLM for structural analysis, linting, or explanation.
 2. **Visual Mode (Multimodal)**:
    * Point the camera at any scene.
-   * The active VLM model (built-in FastVLM or SmolVLM) streams a text description of the environment, screen, layout, or objects directly onto the viewport card.
+   * The vision model you downloaded and selected (such as FastVLM or SmolVLM) streams a text description of the environment, screen, layout, or objects directly onto the viewport card.
 
 > [!NOTE]
 > **VLM Preprocessing & Aspect Ratios**: To avoid model errors and hallucinations, the image pipeline uses four distinct scaling strategies based on model architecture: `.fixed` (for Moondream2/PaliGemma), `.dynamicPatchAligned` (for Qwen2-VL), `.anyresTiling` (for LLaVA 1.6), and `.fixedTiling` (for SmolVLM).
@@ -138,8 +146,16 @@ The **Voice Tab** enables conversational interaction with your active local mode
 
 The **Models Tab** serves as the central manager for downloading, updating, configuring, and deleting models.
 
-### Role-Segmented Hub
-Instead of listing everything in one flat list, models are organized by their specific application categories:
+### Installed and Catalog
+**Installed** shows what is on this device. **Catalog** shows what you can download:
+
+* **New models**: models released in the last three months that fit this device.
+* **One list per type**, newest first. **See all** opens the complete list.
+* **Versions**: other sizes and formats of the same model share one row. Tap the row below it to see them.
+* **Earlier models**: models older than a year, folded at the end of each list.
+* **Show** and **Sort by**: filter by type, and sort by newest, best for this device, smallest or name.
+
+The types are:
 1. **Assistant**: Models optimized for reasoning, chat, and programming (Qwen, Llama, Phi, Gemma).
 2. **Lens**: Multi-modal models capable of image analysis (SmolVLM, FastVLM).
 3. **Voice**: Text-to-speech voice models (KittenTTS, Kokoro).
@@ -151,7 +167,7 @@ Instead of listing everything in one flat list, models are organized by their sp
 * **Hugging Face Search**: An inline search bar allows searching the Hugging Face repository, enabling you to download any custom model file structure directly.
 * **Swap / Load Actions**: Easily swap models, load them into active memory, or unload them to free system RAM.
 * **Import Local Model**: Import custom MLX files or GGUF weights directly from the iOS Files application.
-* **Clean Up Space**: Reclaims disk space by removing orphaned, partial, or failed downloads.
+* **Clean up**: Reclaims disk space by removing partial or failed downloads. Paused downloads are kept.
 
 ---
 

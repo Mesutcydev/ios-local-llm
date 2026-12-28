@@ -2,7 +2,9 @@ import MCPCore
 import SwiftUI
 
 struct MCPResourcePromptPickerView: View {
-    var initialTab: PickerTab? = nil
+    /// A binding, so the first presentation doesn't read the value from before
+    /// it was set (it opened Resources when the status bar asked for Servers).
+    @Binding var initialTab: PickerTab?
     let onAttachResource: (String, String) -> Void
     let onInsertPrompt: (String) -> Void
     let onOpenSettings: () -> Void
@@ -173,6 +175,8 @@ struct MCPResourcePromptPickerView: View {
                 .padding(Space.m)
             }
 
+            ForEach(connectedServers) { MCPPausedToolsSection(serverID: $0.id) }
+
             KSection(title: "configured servers") {
                 if manager.servers.isEmpty {
                     VStack(spacing: Space.s) {
@@ -213,6 +217,8 @@ struct MCPResourcePromptPickerView: View {
                 .padding(.horizontal, Space.m)
                 .padding(.top, Space.m)
             }
+
+            VzrmcpLinkSection()
         }
     }
 

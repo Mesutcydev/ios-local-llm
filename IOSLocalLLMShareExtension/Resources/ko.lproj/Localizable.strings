@@ -13,6 +13,7 @@
 "Done" = "완료";
 "Empty text" = "빈 텍스트";
 "No content to share" = "공유할 콘텐츠가 없습니다.";
+"Only http and https links can be shared." = "http 및 https 링크만 공유할 수 있습니다.";
 "Open OnDevice LLM to use your shared content. It is saved on this device." = "OnDevice LLM을 열어 공유 콘텐츠를 사용하세요. 이 기기에 저장되어 있습니다.";
 "Saved to OnDevice LLM" = "OnDevice LLM에 저장됨";
 "Shared storage is unavailable. Try opening OnDevice LLM first." = "공유 저장장치를 사용할 수 없습니다. 먼저 OnDevice LLM을 열어보세요.";

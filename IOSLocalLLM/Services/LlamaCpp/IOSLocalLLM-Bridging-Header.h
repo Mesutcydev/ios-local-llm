@@ -54,6 +54,11 @@
 // whisper_free.
 #import "whisper.h"
 
+// Liquid AI's lfm3-metal engine (ThirdParty/lfm3-metal, LFM Open License v1.0): the Metal 4 runtime
+// for LFM3-1.7B with its DFlash2 drafter. Used from ThirdParty/lfm3-metal/App/LFM3MetalBackend.swift.
+#import "lfm.h"
+#import "lfm_convert.h"
+
 // ONNX Runtime Objective-C API used by the official KittenTTS 0.8 models.
 // It has no Mac Catalyst build; OnnxTTSEngines.swift stands in on Mac.
 #include <TargetConditionals.h>

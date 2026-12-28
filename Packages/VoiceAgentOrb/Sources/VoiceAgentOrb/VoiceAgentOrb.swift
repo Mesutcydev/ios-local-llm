@@ -34,6 +34,9 @@ public struct VoiceAgentOrb: View {
     /// Forces a render quality (previews/tests). `nil` = automatic policy.
     public let qualityOverride: VoiceOrbRenderQuality?
     public let accessibilityLabelOverride: String?
+    /// Hosts inside persistent containers (such as `TabView`) can set this to
+    /// `false` while hidden so the display link stops ticking offscreen.
+    public let isActive: Bool
     /// Optional per-frame level sampler. When set, the orb's single render
     /// clock reads levels here — hosts must not wrap another clock.
     public let levelSampler: (() -> (microphone: CGFloat, output: CGFloat, speechActivity: CGFloat))?
@@ -59,6 +62,7 @@ public struct VoiceAgentOrb: View {
         showsStatusLabel: Bool = true,
         qualityOverride: VoiceOrbRenderQuality? = nil,
         accessibilityLabel: String? = nil,
+        isActive: Bool = true,
         levelSampler: (() -> (microphone: CGFloat, output: CGFloat, speechActivity: CGFloat))? = nil
     ) {
         self.state = state
@@ -70,6 +74,7 @@ public struct VoiceAgentOrb: View {
         self.showsStatusLabel = showsStatusLabel
         self.qualityOverride = qualityOverride
         self.accessibilityLabelOverride = accessibilityLabel
+        self.isActive = isActive
         self.levelSampler = levelSampler
     }
 
@@ -119,7 +124,11 @@ public struct VoiceAgentOrb: View {
             coordinator.setReducedMotion(flag, now: Self.clockNow())
         }
         .onChange(of: scenePhase) { _, phase in
-            performancePolicy.sceneIsActive = (phase == .active)
+            performancePolicy.sceneIsActive = isActive && (phase == .active)
+            updateRenderClock()
+        }
+        .onChange(of: isActive) { _, active in
+            performancePolicy.sceneIsActive = active && (scenePhase == .active)
             updateRenderClock()
         }
         .onChange(of: effectiveQuality) { _, _ in
@@ -204,7 +213,7 @@ public struct VoiceAgentOrb: View {
     private func updateRenderClock() {
         renderClock.configure(
             interval: effectiveQuality.minimumFrameInterval ?? (1.0 / 30.0),
-            active: scenePhase == .active
+            active: isActive && scenePhase == .active
         )
     }
 }
@@ -233,12 +242,33 @@ private final class VoiceOrbPaletteCacheReference {
     }
 }
 
+#if !os(macOS)
+/// Weak-target trampoline breaking the `CADisplayLink` → target strong retain cycle.
+@MainActor
+private final class VoiceOrbDisplayLinkProxy: NSObject {
+    private weak var target: VoiceAgentOrbRenderClock?
+
+    init(target: VoiceAgentOrbRenderClock) {
+        self.target = target
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        guard let target else {
+            link.invalidate()
+            return
+        }
+        target.tick(link)
+    }
+}
+#endif
+
 /// Exact display-rate divisor for smooth motion on 120 Hz ProMotion panels.
 /// `TimelineView.minimumInterval` may produce uneven frame spacing because it
 /// is a lower bound rather than a requested presentation cadence.
 @MainActor
-private final class VoiceAgentOrbRenderClock: ObservableObject {
+final class VoiceAgentOrbRenderClock: ObservableObject {
     @Published private(set) var date = Date()
+    private(set) var isActive = false
 
     #if os(macOS)
     nonisolated(unsafe) private var timer: Timer?
@@ -246,7 +276,6 @@ private final class VoiceAgentOrbRenderClock: ObservableObject {
     nonisolated(unsafe) private var displayLink: CADisplayLink?
     #endif
     private var interval = 1.0 / 30.0
-    private var isActive = false
     private var referenceTimeOffset = Date().timeIntervalSinceReferenceDate - CACurrentMediaTime()
 
     func configure(interval: Double, active: Bool) {
@@ -263,9 +292,13 @@ private final class VoiceAgentOrbRenderClock: ObservableObject {
             stopLink()
         }
         if timer == nil {
-            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self, self.isActive else { return }
+            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                MainActor.assumeIsolated {
+                    guard self.isActive else { return }
                     self.date = Date()
                 }
             }
@@ -275,7 +308,8 @@ private final class VoiceAgentOrbRenderClock: ObservableObject {
         #else
         referenceTimeOffset = Date().timeIntervalSinceReferenceDate - CACurrentMediaTime()
         if displayLink == nil {
-            let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+            let proxy = VoiceOrbDisplayLinkProxy(target: self)
+            let link = CADisplayLink(target: proxy, selector: #selector(VoiceOrbDisplayLinkProxy.tick(_:)))
             link.add(to: .main, forMode: .common)
             displayLink = link
         }
@@ -310,18 +344,12 @@ private final class VoiceAgentOrbRenderClock: ObservableObject {
     }
 
     #if !os(macOS)
-    @objc private func tick(_ link: CADisplayLink) {
+    fileprivate func tick(_ link: CADisplayLink) {
         guard isActive else { return }
         let frameDate = Date(
             timeIntervalSinceReferenceDate: link.targetTimestamp + referenceTimeOffset
         )
-        // Display-link callbacks can arrive inside SwiftUI's update pass.
-        // Yield once so publishing the next frame starts a fresh transaction.
-        Task { @MainActor [weak self] in
-            await Task.yield()
-            guard let self, self.isActive else { return }
-            self.date = frameDate
-        }
+        date = frameDate
     }
     #endif
 

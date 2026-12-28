@@ -83,6 +83,7 @@ final class Diagnostics: @unchecked Sendable {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Diagnostics", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        FileManager.excludeFromBackup(dir)
         return dir
     }
     static var logFileURL: URL { directory.appendingPathComponent("diagnostics.log") }
@@ -164,10 +165,10 @@ final class Diagnostics: @unchecked Sendable {
         Simulator results do not validate physical-device thermals or Metal residency.
         """
         if let c = CrashReporter.shared.lastCrash {
-            out += "\n\n=== LAST CRASH ===\n\(c.kind): \(c.detail)"
+            out += "\n\n=== LAST CRASH ===\n\(c.kind): \(PIIRedactor.redact(c.detail))"
             if !c.trail.isEmpty {
                 out += "\n\n=== PREVIOUS SESSION TRAIL (\(c.trail.count) entries) ===\n"
-                out += c.trail.joined(separator: "\n") + "\n"
+                out += c.trail.map { PIIRedactor.redact($0) }.joined(separator: "\n") + "\n"
             }
         }
         let entries = recentEntries()
@@ -183,9 +184,9 @@ final class Diagnostics: @unchecked Sendable {
     func analysisContext() -> String {
         var out = SystemSnapshot.header()
         if let c = CrashReporter.shared.lastCrash {
-            out += "\n\n=== LAST CRASH ===\n\(c.kind): \(c.detail)"
+            out += "\n\n=== LAST CRASH ===\n\(c.kind): \(PIIRedactor.redact(c.detail))"
             if !c.trail.isEmpty {
-                out += "\nBreadcrumbs:\n" + c.trail.suffix(20).joined(separator: "\n")
+                out += "\nBreadcrumbs:\n" + c.trail.suffix(20).map { PIIRedactor.redact($0) }.joined(separator: "\n")
             }
         }
         let errs = recentEntries(minLevel: .warning).suffix(40)
@@ -204,8 +205,10 @@ final class Diagnostics: @unchecked Sendable {
             let attrs = try? fm.attributesOfItem(atPath: url.path)
             let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
             if size > Int64(self.maxFileBytes) {
-                try? fm.removeItem(at: url.deletingPathExtension().appendingPathExtension("1.log"))
-                try? fm.moveItem(at: url, to: url.deletingPathExtension().appendingPathExtension("1.log"))
+                let rotated = url.deletingPathExtension().appendingPathExtension("1.log")
+                try? fm.removeItem(at: rotated)
+                try? fm.moveItem(at: url, to: rotated)
+                FileManager.excludeFromBackup(rotated)
             }
             guard let data = (line + "\n").data(using: .utf8) else { return }
             if let handle = try? FileHandle(forWritingTo: url) {
@@ -214,6 +217,7 @@ final class Diagnostics: @unchecked Sendable {
                 try? handle.write(contentsOf: data)
             } else {
                 try? data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+                FileManager.excludeFromBackup(url)
             }
         }
     }

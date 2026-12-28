@@ -9,6 +9,7 @@ struct WebPermissionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
     @ObservedObject private var webTool = WebToolService.shared
+    @State private var didChoose = false
 
     let reason: String
     let payload: QueryOrURL
@@ -30,7 +31,13 @@ struct WebPermissionSheet: View {
         .background(LiquidPinkBackdrop())
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-        .interactiveDismissDisabled(false)
+        .interactiveDismissDisabled(true)
+        .onDisappear {
+            if !didChoose {
+                didChoose = true
+                onCancel()
+            }
+        }
     }
 
     private var header: some View {
@@ -115,6 +122,8 @@ struct WebPermissionSheet: View {
     private var buttons: some View {
         VStack(spacing: Space.s) {
             Button {
+                guard !didChoose else { return }
+                didChoose = true
                 HapticManager.impact(.medium)
                 webTool.settings.acceptPrivacyDisclosure()
                 onAllowOnce()
@@ -129,6 +138,8 @@ struct WebPermissionSheet: View {
             .accessibilityLabel("Allow this web request once")
 
             Button {
+                guard !didChoose else { return }
+                didChoose = true
                 HapticManager.impact(.light)
                 webTool.settings.acceptPrivacyDisclosure()
                 onAlwaysAllow()
@@ -145,6 +156,8 @@ struct WebPermissionSheet: View {
             .accessibilityLabel("Always allow web requests")
 
             Button {
+                guard !didChoose else { return }
+                didChoose = true
                 HapticManager.impact(.light)
                 onCancel()
                 dismiss()

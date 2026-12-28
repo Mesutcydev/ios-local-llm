@@ -11,6 +11,7 @@ struct VisualModelPickerView: View {
 
     @ObservedObject private var center = ModelDownloadCenter.shared
     @ObservedObject private var loc = LocalizationService.shared
+    @ObservedObject private var settings = AppSettings.shared
     // NB: deliberately NOT observing MLXVisionService.shared. While the
     // picker is open the live caption auto-loop in the lens behind it
     // keeps ticking vision.state between .ready and .generating, which
@@ -60,7 +61,7 @@ struct VisualModelPickerView: View {
     /// so the user understands why the radio appears parked on FastVLM.
     private var hasStaleMLXSelection: Bool {
         !LocalModelRegistry.isDefaultVisionSelection(selectedID) &&
-        !downloadedVLMs.contains(where: { $0.id == selectedID })
+        !downloadedVLMs.contains(where: { $0.id == selectedID || $0.sourceRepoID == selectedID })
     }
 
     /// Catalog VLMs not yet on disk — listed so the user can download them
@@ -74,6 +75,7 @@ struct VisualModelPickerView: View {
             guard !VisualModelInstallStatus.runStatus(for: m).isReady else { return false }
             return seen.insert(m.sourceRepoID).inserted
         }
+        .sorted { ModelReleaseCatalog.isNewer($0.id, than: $1.id) }
     }
 
     var body: some View {
@@ -136,6 +138,7 @@ struct VisualModelPickerView: View {
             }
             .sheet(isPresented: $showComparison) {
                 VisualModelComparisonView()
+                    .preferredColorScheme(settings.resolvedColorScheme)
             }
         }
     }
@@ -200,8 +203,8 @@ struct VisualModelPickerView: View {
                     radio(selected: LocalModelRegistry.isDefaultVisionSelection(selectedID))
                     Image(systemName: "text.viewfinder")
                     VStack(alignment: .leading, spacing: Space.xxs) {
-                        Text("Text recognition (OCR)").font(T.mono(13, .semibold))
-                        Text("No download. Choose a vision model below for image descriptions.")
+                        Text(loc.t("Text recognition (OCR)")).font(T.mono(13, .semibold))
+                        Text(loc.t("No download. Choose a vision model below for image descriptions."))
                             .font(T.mono(10)).foregroundStyle(T.ink3)
                     }
                     Spacer()
@@ -398,67 +401,31 @@ struct VisualModelPickerView: View {
         let vendor = ModelVendor.infer(from: m.sourceRepoID)
         let ram = VisualModelInstallStatus.ramEstimate(for: m)
         let verdict = VisualModelInstallStatus.memoryVerdict(for: m)
-        let downloading = m.state == .downloading || m.state == .enumerating
-
-        Button {
-            guard !downloading else { return }
-            pendingDownloadID = m.sourceRepoID
-            m.start()
-            HapticManager.impact(.medium)
-        } label: {
-            HStack(alignment: .top, spacing: Space.s) {
-                // Download glyph in the radio's slot — nothing to select until
-                // the files are on disk.
-                Image(systemName: downloading ? "arrow.down.circle.fill" : "arrow.down.circle")
-                    .font(.system(.callout))
-                    .foregroundColor(T.accent)
-                    .frame(width: Size.glyph, height: Size.glyph)
-                    .padding(.top, Space.hair)
-                KVendorThumb(vendor: vendor, size: .row)
-                VStack(alignment: .leading, spacing: Space.xxs) {
-                    HStack(alignment: .center, spacing: Space.xs) {
-                        KModelName(m.displayName,
-                                   font: T.mono(13, .semibold),
-                                   color: T.ink)
-                        if m.isDFlash2 {
-                            KDFlash2Pill()
-                        }
-                    }
+        if let downloader = m.downloader {
+            VisualAvailableModelRow(
+                model: m,
+                downloader: downloader,
+                vendor: vendor,
+                badgeContent: {
                     badgeRow(
                         formatLabel: VisualModelInstallStatus.formatLabel(for: m),
                         ramBytes: ram,
                         verdict: verdict,
                         tokensPerSecond: nil
                     )
-                    KMono(text: m.sourceRepoID, size: 9, color: T.ink3)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if downloading {
-                        HStack(spacing: Space.xs) {
-                            ProgressView().tint(T.accent).scaleEffect(0.6)
-                            KMono(text: m.state == .enumerating
-                                    ? loc.t("preparing…")
-                                    : "\(loc.t("downloading")) \(Int(m.progress * 100))%",
-                                  size: 10, color: T.ink2)
-                        }
-                    } else {
-                        KMono(text: "\(m.sizeLabel) · \(loc.t("tap to download & use"))",
-                              size: 10, color: T.accent)
-                    }
+                },
+                onStart: {
+                    pendingDownloadID = m.sourceRepoID
+                    m.start()
+                    HapticManager.impact(.medium)
                 }
-                Spacer()
-            }
-            .padding(.horizontal, Space.m)
-            .padding(.vertical, Space.s)
-            .contentShape(Rectangle())
+            )
         }
-        .buttonStyle(.plain)
-        .disabled(downloading)
     }
 
     @ViewBuilder
     private func row(for m: DownloadableModel) -> some View {
-        let isSelected = selectedID == m.sourceRepoID
+        let isSelected = selectedID == m.id || selectedID == m.sourceRepoID
         let vendor = ModelVendor.infer(from: m.sourceRepoID)
         let format = VisualModelInstallStatus.formatLabel(for: m)
         let ram = VisualModelInstallStatus.ramEstimate(for: m)
@@ -587,6 +554,10 @@ struct VisualModelPickerView: View {
         isApplyingSelection = false
         if didApply {
             dismiss()
+        } else {
+            selectedID = LocalModelRegistry.storedVisionSelectionID(
+                AppSettings.shared.cameraVisualModelID
+            )
         }
     }
 
@@ -693,5 +664,84 @@ struct VisualModelPickerView: View {
                 return true
             }
         }
+    }
+}
+
+/// Child row observing `HFModelDownloadManager` directly so download progress
+/// ticks live in the Vision picker (`ModelDownloadCenter` only forwards `$state`).
+private struct VisualAvailableModelRow<BadgeContent: View>: View {
+    let model: DownloadableModel
+    @ObservedObject var downloader: HFModelDownloadManager
+    let vendor: ModelVendor
+    @ViewBuilder let badgeContent: () -> BadgeContent
+    let onStart: () -> Void
+
+    @ObservedObject private var loc = LocalizationService.shared
+    @Environment(\.koduTheme) private var T
+
+    private var isDownloading: Bool {
+        downloader.state == .downloading || downloader.state == .enumerating
+    }
+
+    var body: some View {
+        Button {
+            guard !isDownloading else { return }
+            onStart()
+        } label: {
+            HStack(alignment: .top, spacing: Space.s) {
+                Image(systemName: isDownloading ? "arrow.down.circle.fill" : "arrow.down.circle")
+                    .font(.system(.callout))
+                    .foregroundColor(T.accent)
+                    .frame(width: Size.glyph, height: Size.glyph)
+                    .padding(.top, Space.hair)
+                KVendorThumb(vendor: vendor, size: .row)
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    HStack(alignment: .center, spacing: Space.xs) {
+                        KModelName(model.displayName,
+                                   font: T.mono(13, .semibold),
+                                   color: T.ink)
+                        if model.isDFlash2 {
+                            KDFlash2Pill()
+                        }
+                    }
+                    badgeContent()
+                    KMono(text: model.sourceRepoID, size: 9, color: T.ink3)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if isDownloading {
+                        VStack(alignment: .leading, spacing: Space.xxs) {
+                            if downloader.state == .enumerating || downloader.totalBytes <= 0 {
+                                ProgressView()
+                                    .tint(T.accent)
+                                    .progressViewStyle(.linear)
+                            } else {
+                                ProgressView(value: downloader.progress)
+                                    .tint(T.accent)
+                                    .progressViewStyle(.linear)
+                            }
+                            KMono(
+                                text: downloader.state == .enumerating
+                                    ? loc.t("preparing…")
+                                    : "\(loc.t("downloading")) \(Int(downloader.progress * 100))%",
+                                size: 10,
+                                color: T.ink2
+                            )
+                        }
+                    } else if downloader.isPaused {
+                        KMono(text: "\(loc.t("Paused")) · \(Int(downloader.progress * 100))%",
+                              size: 10, color: T.accent)
+                    } else {
+                        KMono(text: "\(model.sizeLabel) · \(loc.t("tap to download & use"))",
+                              size: 10, color: T.accent)
+                    }
+                }
+                Spacer()
+            }
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.s)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDownloading)
     }
 }

@@ -50,7 +50,10 @@ final class LifecycleController: Sendable {
     // MARK: - Lifecycle entry points
 
     /// Called from SwiftUI's `.onChange(of: scenePhase)`. Returns immediately;
-    /// all work is dispatched asynchronously.
+    /// critical `.background` protections (background task acquisition,
+    /// cooperative inference/Lens cancellation, and synchronous state flushes)
+    /// execute synchronously BEFORE the first `await` so iOS cannot suspend
+    /// the process before GPU work is cancelled or chat history is flushed.
     func handle(phase: ScenePhase) {
         // Bump the epoch so any in-flight transition work sees it's stale.
         lifecycleEpoch &+= 1
@@ -64,7 +67,14 @@ final class LifecycleController: Sendable {
         case .background:
             ImageGenerationParentalControls.shared.lock()
             ImageGenerationService.shared.clearForParentalLock()
-            Task { await onBackground(epoch: epoch) }
+            let bgContext = beginBackgroundProtectionSynchronously(epoch: epoch)
+            Task {
+                await onBackground(
+                    epoch: epoch,
+                    taskID: bgContext.taskID,
+                    leased: bgContext.leased
+                )
+            }
         @unknown default:
             break
         }
@@ -98,11 +108,12 @@ final class LifecycleController: Sendable {
 
     // MARK: - .background
 
-    /// Bounded cleanup. Must not block the suspension. Uses an iOS background
-    /// task with an expiration handler so the OS can kill us cleanly if
-    /// cleanup takes too long.
-    private func onBackground(epoch: UInt64) async {
-        guard epoch == lifecycleEpoch else { return }
+    /// Synchronous background protection executed inside `handle(phase: .background)`
+    /// BEFORE any `await`. Acquires a UIKit background task, blocks/cancels
+    /// active inference and Lens work cooperatively, and flushes recovery +
+    /// conversation state to disk so suspension during network server shutdown
+    /// cannot leave GPU work running or drop in-flight chat history.
+    private func beginBackgroundProtectionSynchronously(epoch: UInt64) -> (taskID: UIBackgroundTaskIdentifier, leased: Bool) {
         Diagnostics.shared.breadcrumb("scene background · epoch=\(epoch)", category: "lifecycle")
 
         // Clear the crash marker before the first suspension point. iOS may
@@ -112,23 +123,23 @@ final class LifecycleController: Sendable {
         // termination as a jetsam/watchdog crash on the next launch.
         CrashReporter.shared.markCleanShutdown()
 
-        await LocalAPIManager.shared.stop()
-        await BridgeManager.shared.stop()
-
-        // The foreground can return while the stop() await suspends; if it
-        // did, do not keep tearing down the now-foreground session.
-        guard epoch == lifecycleEpoch else { return }
-
         // Cancel any previous background transition.
         backgroundTransitionTask?.cancel()
 
-        // Mark running state BEFORE starting cleanup.
-        // If we get killed mid-cleanup, next launch sees unclean exit.
-        RecoveryManager.shared.markRunning(
-            slot: LensInferenceLoop.shared.activeRepoID != nil ? "lens" : "assistant",
-            modelID: CodingAssistantService.shared.activeModelRepoID,
-            operation: "background_transition"
-        )
+        // Acquire a background task IMMEDIATELY so network server shutdown and
+        // GPU teardown both run under OS-granted background execution time.
+        endBackgroundTaskIfNeeded()
+        bgTaskExpired = false
+        bgTaskID = UIApplication.shared.beginBackgroundTask(
+            withName: "LifecycleCleanup"
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.bgTaskExpired = true
+                self?.backgroundTransitionTask?.cancel()
+                Diagnostics.shared.breadcrumb("background task expired", category: "lifecycle")
+            }
+        }
+        let taskID = bgTaskID
 
         // Block new inference IMMEDIATELY — must not start generation in background.
         LensInferenceLoop.shared.suspendNewRequests()
@@ -163,7 +174,7 @@ final class LifecycleController: Sendable {
             RecoveryManager.shared.markCleanShutdown(phase: "background_gpu_lease")
             RecoveryManager.shared.flush()
             ConversationStore.shared.flush()
-            return
+            return (taskID: taskID, leased: true)
         }
 
         deferredBackgroundCleanupPending = false
@@ -172,8 +183,8 @@ final class LifecycleController: Sendable {
         // changes its state, so returning to the foreground can resume it.
         CodingAssistantService.shared.noteLifecycleInterruption()
 
-        // Cancel active generation cooperatively. This sets the cancel flag
-        // so the next token-iteration sees it and unwinds.
+        // Cancel active generation cooperatively BEFORE any await so the next
+        // token iteration sees the flag and unwinds immediately.
         VoiceConversationService.shared.suspend()
         CodingAssistantService.shared.stopGeneration()
         Metal4LFM3Coordinator.shared.stopGeneration()
@@ -181,34 +192,50 @@ final class LifecycleController: Sendable {
         ImageGenerationService.shared.cancel()
         MLXVisionService.shared.cancelCurrentInference()
         LlamaCppVLMService.shared.cancelCurrentInference()
+        LensInferenceLoop.shared.cancelCurrentInference()
 
-        guard epoch == lifecycleEpoch else { return }
-
-        // Save the minimal recovery record synchronously (small, atomic write).
+        // Save the minimal recovery record and conversation store synchronously
+        // BEFORE any await (small, atomic writes).
         RecoveryManager.shared.markCleanShutdown(phase: "background")
         RecoveryManager.shared.flush()
-
-        // Persist the conversation store. scheduleSave() is async; flush()
-        // writes immediately but is small JSON.
         ConversationStore.shared.flush()
 
-        // Begin a background task for MLX teardown. If the system needs the
-        // CPU/GPU back, the expiration handler fires and we bail.
-        bgTaskExpired = false
-        bgTaskID = UIApplication.shared.beginBackgroundTask(
-            withName: "LifecycleCleanup"
-        ) { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.bgTaskExpired = true
-                self?.backgroundTransitionTask?.cancel()
-                Diagnostics.shared.breadcrumb("background task expired", category: "lifecycle")
-            }
+        return (taskID: taskID, leased: false)
+    }
+
+    /// Bounded async cleanup after synchronous protection is already armed.
+    /// Shuts down LAN servers, disconnects MCP sessions, and drains/unloads
+    /// heavy runtimes under the background task acquired synchronously above.
+    private func onBackground(
+        epoch: UInt64,
+        taskID: UIBackgroundTaskIdentifier,
+        leased: Bool
+    ) async {
+        // Keep the background task alive until both LAN server shutdown and
+        // GPU teardown finish (unless cancelled by a newer lifecycle epoch).
+        guard epoch == lifecycleEpoch else {
+            if bgTaskID == taskID { endBackgroundTaskIfNeeded() }
+            return
         }
 
         backgroundTransitionTask = Task {
-            defer { endBackgroundTaskIfNeeded() }
+            // A cancelled transition can finish after the next one began; it
+            // must not end that one's background time.
+            defer { if bgTaskID == taskID { endBackgroundTaskIfNeeded() } }
+
+            await LocalAPIManager.shared.stop()
+            await BridgeManager.shared.stop()
+
+            // The foreground can return while stop() suspends; if it did,
+            // do not keep tearing down the now-foreground session.
+            guard epoch == lifecycleEpoch, !bgTaskExpired else { return }
+
+            if leased {
+                return
+            }
+
             // Disconnect MCP sessions concurrently with local GPU teardown (bounded)
-            // so unreachable servers never delay stopGeneration(), flush(), or Metal unload.
+            // so unreachable servers never delay Metal unload.
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { @MainActor in
                     await MCPManager.shared.disconnectAllForBackground()
@@ -241,7 +268,7 @@ final class LifecycleController: Sendable {
         await LensInferenceLoop.shared.unloadAndWaitForCleanup()
         await FastVLMService.shared.unloadAndWaitForCleanup()
         await LlamaCppVLMService.shared.unloadAndWaitForCleanup()
-        VoiceService.shared.stop()
+        VoiceService.shared.unloadAll()
         WhisperRuntime.shared.unload()
 
         guard epoch == lifecycleEpoch else { return }
@@ -272,6 +299,10 @@ final class LifecycleController: Sendable {
            BridgeManager.shared.serverState == .stopped {
             await BridgeManager.shared.start()
         }
+
+        // Same for MCP servers that were connected; a slow one must not delay
+        // the rest of the foreground work.
+        Task { await MCPManager.shared.reconnectAfterBackground() }
 
         // Cancel any background cleanup that's still running — we're back.
         deferredBackgroundCleanupPending = false
@@ -316,6 +347,7 @@ final class LifecycleController: Sendable {
         RecoveryManager.shared.flush()
 
         backgroundTransitionTask?.cancel()
+        endBackgroundTaskIfNeeded()
         bgTaskExpired = false
         bgTaskID = UIApplication.shared.beginBackgroundTask(
             withName: "LifecycleDeferredCleanup"
@@ -327,8 +359,11 @@ final class LifecycleController: Sendable {
             }
         }
 
+        let taskID = bgTaskID
         backgroundTransitionTask = Task {
-            defer { endBackgroundTaskIfNeeded() }
+            // A cancelled transition can finish after the next one began; it
+            // must not end that one's background time.
+            defer { if bgTaskID == taskID { endBackgroundTaskIfNeeded() } }
             await performBackgroundCleanup(epoch: epoch)
         }
     }

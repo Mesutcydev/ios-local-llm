@@ -158,6 +158,47 @@ final class AdaptiveLayoutUITests: XCTestCase {
         capture(app, "Assistant-explicit-model-setup")
     }
 
+    /// The real app root, not the fixture: it sets up the window each time the
+    /// scene becomes active. Painting iOS's keyboard window black there hid the
+    /// whole app until it was force-quit (builds 250 to 257).
+    func testReturningToTheAppWithTheKeyboardUpIsNotBlack() throws {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-localAPIEnabled", "NO", "-uiLanguage", "en", "-appearance", "light",
+            "-legalAcceptedVersion", "6", "-aiDisclaimerAccepted", "YES",
+            "-deviceSafetyAccepted", "YES", "-hasSeenOnboarding", "YES"
+        ]
+        app.launch()
+        selectTab("Assistant", in: app)
+        let input = app.descendants(matching: .any)
+            .matching(identifier: "assistant.composer.input").firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 15))
+        input.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10))
+        capture(app, "Before-leaving")
+        XCTAssertGreaterThan(try brightness(of: app), 0.3)
+
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10))
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        Thread.sleep(forTimeInterval: 2) // let the return animation finish
+        capture(app, "After-returning")
+        XCTAssertGreaterThan(try brightness(of: app), 0.3, "The app came back black")
+    }
+
+    /// Mean brightness of the screen, 0 (black) to 1 (white).
+    private func brightness(of app: XCUIApplication) throws -> Double {
+        let image = try XCTUnwrap(app.screenshot().image.cgImage)
+        let side = 40
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        let pixels = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+        return (0..<side * side).reduce(0.0) { $0 + Double(pixels[$1]) } / Double(side * side * 255)
+    }
+
     func testComposerReservesConversationSpaceAboveKeyboard() {
         let app = launch()
         selectTab("Assistant", in: app)
@@ -255,6 +296,9 @@ final class AdaptiveLayoutUITests: XCTestCase {
         selectTab("Models", in: app)
         app.buttons["Catalog"].tap()
         let catalog = app.scrollViews["models.catalog.scroll"]
+        let seeAll = app.buttons["models.seeAll.Assistant"]
+        XCTAssertTrue(seeAll.waitForExistence(timeout: 10))
+        seeAll.tap()
         // The card's id also lands on its Get button; the header comes first.
         let row = catalog.buttons["models.catalog.lfm3-1.7b-gguf"].firstMatch
         for _ in 0..<40 {

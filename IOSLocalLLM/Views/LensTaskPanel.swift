@@ -181,7 +181,7 @@ private struct LensEmptyState: View {
                     .frame(width: Size.control, height: Size.control)
                     .background(.primary.opacity(0.08), in: Circle())
             }
-            .buttonStyle(LensSpringButtonStyle())
+            .buttonStyle(KTactileButtonStyle())
             .accessibilityLabel("Ask Lens")
             .accessibilityHint(prompt.isEmpty ? "Enter a question about the camera view" : "Edit your Lens question")
         }
@@ -204,7 +204,7 @@ private struct LensPromptEditor: View {
                 Button(action: onCollapse) {
                     Image(systemName: "chevron.down").frame(width: Size.control, height: Size.control)
                 }
-                .buttonStyle(LensSpringButtonStyle())
+                .buttonStyle(KTactileButtonStyle())
                 .accessibilityLabel("Collapse prompt")
             }
 
@@ -228,7 +228,7 @@ private struct LensPromptEditor: View {
                     .foregroundStyle(.white)
                     .background(mode.accent, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             }
-            .buttonStyle(LensSpringButtonStyle())
+            .buttonStyle(KTactileButtonStyle())
             .disabled(!canAnalyze)
             .opacity(canAnalyze ? 1 : 0.45)
         }
@@ -351,7 +351,7 @@ private struct LensActionButton: View {
                 .frame(minHeight: 50)
                 .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         }
-        .buttonStyle(LensSpringButtonStyle())
+        .buttonStyle(KTactileButtonStyle())
     }
 }
 
@@ -439,16 +439,6 @@ struct LensModeSelector: View {
     }
 }
 
-private struct LensSpringButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
-            .opacity(configuration.isPressed ? 0.78 : 1)
-            .animation(.spring(response: 0.22, dampingFraction: 0.78), value: configuration.isPressed)
-    }
-}
 
 extension LensMode {
     var promptTitle: String {

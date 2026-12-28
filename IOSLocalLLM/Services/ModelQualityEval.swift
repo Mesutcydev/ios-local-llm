@@ -271,6 +271,14 @@ final class ModelQualityEval: ObservableObject {
         UserDefaults.standard.removeObject(forKey: storageKey)
     }
 
+    /// Resets in-memory eval state and removes persisted history during a wipe.
+    func clearForWipe() {
+        phase = .idle
+        liveOutput = ""
+        history = []
+        UserDefaults.standard.removeObject(forKey: storageKey)
+    }
+
     func delete(_ result: EvalResult) {
         history.removeAll { $0.id == result.id }
         save()

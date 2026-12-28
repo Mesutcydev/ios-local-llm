@@ -79,6 +79,10 @@ enum DFlash2Selector {
         topK: Int,
         temperature: Float,
         pMin: Float = 0.0,
+        minCumulativeProbability: Float = 0.0,
+        topP: Float = 1.0,
+        repetitionPenalty: Float = 1.0,
+        recentTokenCounts: [Int32: Int] = [:],
         rng: inout DFlash2RNG?
     ) -> DFlash2DraftResult {
         guard nBlockTokens >= 2,
@@ -93,39 +97,106 @@ enum DFlash2Selector {
             return DFlash2DraftResult(tokens: [], distributions: nil)
         }
 
+        let applyRepPenalty = repetitionPenalty.isFinite && repetitionPenalty > 1.0
+        let applyTopP = sample && topP.isFinite && topP > 0 && topP < 1.0
+
         var tokens: [Int32] = []
         tokens.reserveCapacity(nBlockTokens - 1)
         var distributions: [[DFlash2Candidate]]? = sample ? [] : nil
         distributions?.reserveCapacity(nBlockTokens - 1)
 
+        var adjScores = [Float](repeating: 0, count: topK)
+        var kept = [Bool](repeating: true, count: topK)
+        var preProbs = [Float](repeating: 0, count: topK)
         var probs = [Float](repeating: 0, count: topK)
         var sortedIdx = Array(0..<topK)
         var predecessor = 0
+        var cumulativeProb: Float = 1.0
+        let needsProbs = pMin > 0 || minCumulativeProbability > 0 || sample
 
         for pos in 1..<nBlockTokens {
             let row = lattice.advanced(by: pos * embedDim)
             let scores = row.advanced(by: topK + predecessor * topK)
 
-            var bestK = 0
-            var bestScore = scores[0]
-            for k in 1..<topK where scores[k] > bestScore {
-                bestScore = scores[k]
-                bestK = k
+            for k in 0..<topK {
+                var s = scores[k]
+                if applyRepPenalty {
+                    let tok = Int32(row[k])
+                    if recentTokenCounts[tok] != nil || tokens.contains(tok) {
+                        s = s <= 0 ? s * repetitionPenalty : s / repetitionPenalty
+                    }
+                }
+                adjScores[k] = s
+                kept[k] = true
             }
 
-            if pMin > 0 || sample {
+            var bestK = 0
+            var bestScore = adjScores[0]
+            for k in 1..<topK {
+                let s = adjScores[k]
+                if s > bestScore || (s == bestScore && row[k] < row[bestK]) {
+                    bestScore = s
+                    bestK = k
+                }
+            }
+
+            // Mirror `llama_sampler_chain` order (`penalties -> top_k -> top_p -> temp -> softmax`)
+            // on the draft proposal `q`. Keeping `q` aligned with `p` reduces TV(p, q)
+            // while Leviathan rejection sampling remains 100% lossless for any `q`.
+            if applyTopP {
+                for k in 0..<topK { sortedIdx[k] = k }
+                sortedIdx.sort { a, b in
+                    if adjScores[a] != adjScores[b] { return adjScores[a] > adjScores[b] }
+                    return row[a] < row[b]
+                }
+                var preSum: Float = 0
+                for idx in 0..<topK {
+                    let k = sortedIdx[idx]
+                    let v = exp(adjScores[k] - bestScore)
+                    if v.isFinite && v > 0 {
+                        preProbs[idx] = v
+                        preSum += v
+                    } else {
+                        preProbs[idx] = 0
+                    }
+                }
+                if preSum > 0 && preSum.isFinite {
+                    let invPre = 1.0 / preSum
+                    var cumSum: Float = 0
+                    var keepPrefix = topK
+                    for idx in 0..<topK {
+                        cumSum += preProbs[idx] * invPre
+                        if cumSum >= topP {
+                            keepPrefix = idx + 1
+                            break
+                        }
+                    }
+                    if keepPrefix < topK {
+                        for idx in keepPrefix..<topK {
+                            kept[sortedIdx[idx]] = false
+                        }
+                    }
+                }
+            }
+
+            if needsProbs {
                 var sum: Float = 0
                 for k in 0..<topK {
-                    let v = exp((scores[k] - bestScore) / effectiveTemp)
-                    probs[k] = v
-                    sum += v
+                    guard kept[k] else {
+                        probs[k] = 0
+                        continue
+                    }
+                    let v = exp((adjScores[k] - bestScore) / effectiveTemp)
+                    if v.isFinite && v > 0 {
+                        probs[k] = v
+                        sum += v
+                    } else {
+                        probs[k] = 0
+                    }
                 }
                 guard sum > 0, sum.isFinite else { break }
-                if pMin > 0, (1.0 / sum) < pMin {
-                    break
-                }
                 let invSum = 1.0 / sum
-                for k in 0..<topK {
+                for k in 0..<topK where probs[k] > 0 {
                     probs[k] *= invSum
                 }
             }
@@ -138,17 +209,31 @@ enum DFlash2Selector {
                 sortedIdx.sort { row[$0] < row[$1] }
 
                 var u = rng!.nextUnitDouble()
-                for k in sortedIdx {
+                for k in sortedIdx where probs[k] > 0 {
                     u -= Double(probs[k])
                     if u < 0 {
                         chosenK = k
                         break
                     }
                 }
+            }
 
+            let stepProb = needsProbs ? probs[chosenK] : 1.0
+            if pMin > 0 && stepProb < pMin {
+                break
+            }
+            if minCumulativeProbability > 0 {
+                let nextCum = cumulativeProb * stepProb
+                if nextCum < minCumulativeProbability {
+                    break
+                }
+                cumulativeProb = nextCum
+            }
+
+            if sample {
                 var dist: [DFlash2Candidate] = []
                 dist.reserveCapacity(topK)
-                for k in 0..<topK {
+                for k in 0..<topK where probs[k] > 0 {
                     dist.append(DFlash2Candidate(token: Int32(row[k]), probability: probs[k]))
                 }
                 distributions?.append(dist)
@@ -177,8 +262,12 @@ enum DFlash2Selector {
         topK: Int,
         temperature: Float,
         pMin: Float = 0.0,
+        minCumulativeProbability: Float = 0.0,
         maxDraftTokens: Int? = nil,
         allowTwoBranch: Bool = false,
+        topP: Float = 1.0,
+        repetitionPenalty: Float = 1.0,
+        recentTokenCounts: [Int32: Int] = [:],
         rng: inout DFlash2RNG?
     ) -> DFlash2VerifyPlan {
         let effectiveBlock = maxDraftTokens.map { min(nBlockTokens, max(1, $0 + 1)) } ?? nBlockTokens
@@ -194,7 +283,10 @@ enum DFlash2Selector {
             return .chain(DFlash2DraftResult(tokens: [], distributions: nil))
         }
 
-        guard allowTwoBranch, !sample, effectiveBlock >= 4, topK >= 2 else {
+        guard allowTwoBranch,
+              effectiveBlock >= 4,
+              topK >= 2,
+              (!sample || temperature <= GGUFLoadPolicy.dflashSampledTwoBranchMaxTemperature) else {
             return .chain(walkLattice(
                 lattice: lattice,
                 nBlockTokens: effectiveBlock,
@@ -202,28 +294,84 @@ enum DFlash2Selector {
                 topK: topK,
                 temperature: temperature,
                 pMin: pMin,
+                minCumulativeProbability: minCumulativeProbability,
+                topP: topP,
+                repetitionPenalty: repetitionPenalty,
+                recentTokenCounts: recentTokenCounts,
                 rng: &rng
             ))
         }
+
+        let applyRepPenalty = repetitionPenalty.isFinite && repetitionPenalty > 1.0
+        let applyTopP = sample && topP.isFinite && topP > 0 && topP < 1.0
 
         func rowPtr(_ pos: Int) -> UnsafePointer<Float> {
             lattice.advanced(by: pos * embedDim)
         }
 
-        func softmaxRow(pos: Int, pred: Int) -> [Float]? {
-            let scores = rowPtr(pos).advanced(by: topK + pred * topK)
-            var best = scores[0]
-            for k in 1..<topK where scores[k] > best { best = scores[k] }
+        func softmaxRow(pos: Int, pred: Int, extraPenalized: [Int32] = []) -> [Float]? {
+            let row = rowPtr(pos)
+            let scores = row.advanced(by: topK + pred * topK)
+            var adjScores = [Float](repeating: 0, count: topK)
+            var kept = [Bool](repeating: true, count: topK)
+            for k in 0..<topK {
+                var s = scores[k]
+                if applyRepPenalty {
+                    let tok = Int32(row[k])
+                    if recentTokenCounts[tok] != nil || extraPenalized.contains(tok) {
+                        s = s <= 0 ? s * repetitionPenalty : s / repetitionPenalty
+                    }
+                }
+                adjScores[k] = s
+            }
+            var best = adjScores[0]
+            for k in 1..<topK where adjScores[k] > best { best = adjScores[k] }
+            if applyTopP {
+                var sortedIdx = Array(0..<topK)
+                sortedIdx.sort { a, b in
+                    if adjScores[a] != adjScores[b] { return adjScores[a] > adjScores[b] }
+                    return row[a] < row[b]
+                }
+                var preProbs = [Float](repeating: 0, count: topK)
+                var preSum: Float = 0
+                for idx in 0..<topK {
+                    let k = sortedIdx[idx]
+                    let v = exp(adjScores[k] - best)
+                    if v.isFinite && v > 0 {
+                        preProbs[idx] = v
+                        preSum += v
+                    }
+                }
+                if preSum > 0 && preSum.isFinite {
+                    let invPre = 1.0 / preSum
+                    var cumSum: Float = 0
+                    var keepPrefix = topK
+                    for idx in 0..<topK {
+                        cumSum += preProbs[idx] * invPre
+                        if cumSum >= topP {
+                            keepPrefix = idx + 1
+                            break
+                        }
+                    }
+                    if keepPrefix < topK {
+                        for idx in keepPrefix..<topK {
+                            kept[sortedIdx[idx]] = false
+                        }
+                    }
+                }
+            }
             var probs = [Float](repeating: 0, count: topK)
             var sum: Float = 0
-            for k in 0..<topK {
-                let v = exp((scores[k] - best) / effectiveTemp)
-                probs[k] = v
-                sum += v
+            for k in 0..<topK where kept[k] {
+                let v = exp((adjScores[k] - best) / effectiveTemp)
+                if v.isFinite && v > 0 {
+                    probs[k] = v
+                    sum += v
+                }
             }
             guard sum > 0, sum.isFinite else { return nil }
             let inv = 1.0 / sum
-            for k in 0..<topK { probs[k] *= inv }
+            for k in 0..<topK where probs[k] > 0 { probs[k] *= inv }
             return probs
         }
 
@@ -294,7 +442,8 @@ enum DFlash2Selector {
             bestForkEV = evFork0
         }
 
-        guard bestForkEV > evChain + 0.05 else {
+        let forkMargin: Float = sample ? 0.15 : 0.05
+        guard bestForkEV > evChain + forkMargin else {
             return .chain(walkLattice(
                 lattice: lattice,
                 nBlockTokens: effectiveBlock,
@@ -302,6 +451,25 @@ enum DFlash2Selector {
                 topK: topK,
                 temperature: temperature,
                 pMin: pMin,
+                minCumulativeProbability: minCumulativeProbability,
+                topP: topP,
+                repetitionPenalty: repetitionPenalty,
+                recentTokenCounts: recentTokenCounts,
+                rng: &rng
+            ))
+        }
+
+        func fallbackChain() -> DFlash2VerifyPlan {
+            .chain(walkLattice(
+                lattice: lattice,
+                nBlockTokens: effectiveBlock,
+                embedDim: embedDim,
+                topK: topK,
+                temperature: temperature,
+                pMin: pMin,
+                topP: topP,
+                repetitionPenalty: repetitionPenalty,
+                recentTokenCounts: recentTokenCounts,
                 rng: &rng
             ))
         }
@@ -320,12 +488,13 @@ enum DFlash2Selector {
                 }
                 guard sum > 1e-6, sum.isFinite else { return nil }
                 let inv = 1.0 / sum
-                for k in 0..<topK { weights[k] *= inv }
+                for k in 0..<topK where weights[k] > 0 { weights[k] *= inv }
             }
             var sortedIdx = Array(0..<topK)
             sortedIdx.sort { row[$0] < row[$1] }
+            guard let fallbackChosen = sortedIdx.first(where: { weights[$0] > 0 }) else { return nil }
             var u = rng.nextUnitDouble()
-            var chosen = sortedIdx.first(where: { weights[$0] > 0 }) ?? 0
+            var chosen = fallbackChosen
             for k in sortedIdx where weights[k] > 0 {
                 u -= Double(weights[k])
                 if u < 0 {
@@ -341,8 +510,8 @@ enum DFlash2Selector {
             return (chosen, dist)
         }
 
-        func pickIndex(pos: Int, pred: Int, rng: inout DFlash2RNG?) -> (idx: Int, token: Int32, dist: [DFlash2Candidate]?)? {
-            guard let probs = softmaxRow(pos: pos, pred: pred) else { return nil }
+        func pickIndex(pos: Int, pred: Int, extraPenalized: [Int32] = [], rng: inout DFlash2RNG?) -> (idx: Int, token: Int32, dist: [DFlash2Candidate]?)? {
+            guard let probs = softmaxRow(pos: pos, pred: pred, extraPenalized: extraPenalized) else { return nil }
             let row = rowPtr(pos)
             if sample {
                 guard let picked = sampleIndex(pos: pos, probs: probs, rng: &rng!) else { return nil }
@@ -364,11 +533,8 @@ enum DFlash2Selector {
         for step in 0..<3 {
             let pos = step + 1
             if step < bestForkDepth {
-                guard let picked = pickIndex(pos: pos, pred: pred0, rng: &rng) else {
-                    return .chain(walkLattice(
-                        lattice: lattice, nBlockTokens: effectiveBlock, embedDim: embedDim,
-                        topK: topK, temperature: temperature, pMin: pMin, rng: &rng
-                    ))
+                guard let picked = pickIndex(pos: pos, pred: pred0, extraPenalized: b0Tokens, rng: &rng) else {
+                    return fallbackChain()
                 }
                 pred0 = picked.idx
                 pred1 = picked.idx
@@ -379,11 +545,8 @@ enum DFlash2Selector {
                     b1Dists?.append(d)
                 }
             } else if step == bestForkDepth {
-                guard let probs = softmaxRow(pos: pos, pred: pred0) else {
-                    return .chain(walkLattice(
-                        lattice: lattice, nBlockTokens: effectiveBlock, embedDim: embedDim,
-                        topK: topK, temperature: temperature, pMin: pMin, rng: &rng
-                    ))
+                guard let probs = softmaxRow(pos: pos, pred: pred0, extraPenalized: b0Tokens) else {
+                    return fallbackChain()
                 }
                 let row = rowPtr(pos)
                 if sample {
@@ -394,10 +557,7 @@ enum DFlash2Selector {
                               excludingToken: Int32(row[firstPick.idx]),
                               rng: &rng!
                           ) else {
-                        return .chain(walkLattice(
-                            lattice: lattice, nBlockTokens: effectiveBlock, embedDim: embedDim,
-                            topK: topK, temperature: temperature, pMin: pMin, rng: &rng
-                        ))
+                        return fallbackChain()
                     }
                     pred0 = firstPick.idx
                     pred1 = secondPick.idx
@@ -409,10 +569,7 @@ enum DFlash2Selector {
                 } else {
                     let pair = topTwoDistinct(pos: pos, probs: probs)
                     guard let second = pair.second else {
-                        return .chain(walkLattice(
-                            lattice: lattice, nBlockTokens: effectiveBlock, embedDim: embedDim,
-                            topK: topK, temperature: temperature, pMin: pMin, rng: &rng
-                        ))
+                        return fallbackChain()
                     }
                     pred0 = pair.first
                     pred1 = second
@@ -420,12 +577,9 @@ enum DFlash2Selector {
                     b1Tokens.append(Int32(row[pred1]))
                 }
             } else {
-                guard let p0 = pickIndex(pos: pos, pred: pred0, rng: &rng),
-                      let p1 = pickIndex(pos: pos, pred: pred1, rng: &rng) else {
-                    return .chain(walkLattice(
-                        lattice: lattice, nBlockTokens: effectiveBlock, embedDim: embedDim,
-                        topK: topK, temperature: temperature, pMin: pMin, rng: &rng
-                    ))
+                guard let p0 = pickIndex(pos: pos, pred: pred0, extraPenalized: b0Tokens, rng: &rng),
+                      let p1 = pickIndex(pos: pos, pred: pred1, extraPenalized: b1Tokens, rng: &rng) else {
+                    return fallbackChain()
                 }
                 pred0 = p0.idx
                 pred1 = p1.idx
@@ -440,10 +594,7 @@ enum DFlash2Selector {
 
         guard b0Tokens.count == 3, b1Tokens.count == 3,
               b0Tokens[bestForkDepth] != b1Tokens[bestForkDepth] else {
-            return .chain(walkLattice(
-                lattice: lattice, nBlockTokens: effectiveBlock, embedDim: embedDim,
-                topK: topK, temperature: temperature, pMin: pMin, rng: &rng
-            ))
+            return fallbackChain()
         }
 
         return .twoBranch(

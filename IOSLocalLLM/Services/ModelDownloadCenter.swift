@@ -136,6 +136,9 @@ final class DownloadableModel: ObservableObject, Identifiable {
         if KnownGatedRepos.isGated(repoID: inferenceSource) {
             caps.insert(.gated)
         }
+        if ModelReleaseCatalog.isNew(id) {
+            caps.insert(.newRelease)
+        }
         self.capabilities = caps
 
         self.longDescription = longDescription
@@ -184,6 +187,7 @@ final class DownloadableModel: ObservableObject, Identifiable {
             && GGUFLoadPolicy.metalBudget < 5_993_834_848)
             || ((sourceRepoID == "unsloth/Qwen4-35B-A3B-GGUF"
                 || sourceRepoID == "Hugme06/Qwen4-35B-A3B-NVFP4-GGUF"
+                || sourceRepoID == "Hugme06/Pack-of-Pups-GGUF"
                 || sourceRepoID == "openbmb/MiniCPM5-15B-A2.5B-GGUF")
                 && ProcessInfo.processInfo.physicalMemory < 11_000_000_000)
         if footprint > 0, case .over = MemoryAdvisor.fit(forFootprint: footprint, runtime: runtime) { wontFit = true }
@@ -199,31 +203,142 @@ final class DownloadableModel: ObservableObject, Identifiable {
     func cancel() { downloader?.cancel() }
     func pause() { downloader?.pause() }
     func delete() async throws {
-        guard let downloader else { return }
+        try await delete(excludingIDs: [])
+    }
+
+    /// Computes relative paths owned by `model` that must be preserved because
+    /// another active, ready, or paused sibling entry (outside `excludingIDs`)
+    /// shares the same destination directory and references those paths.
+    static func sharedPathsToPreserve(
+        for model: DownloadableModel,
+        among catalog: [DownloadableModel],
+        excludingIDs: Set<String> = []
+    ) -> Set<String> {
+        guard let downloader = model.downloader else { return [] }
         let myRules = Set(downloader.allTrackedAllowlistRules ?? [])
+        guard !myRules.isEmpty else { return [] }
         let myDest = downloader.destination.standardizedFileURL.path
         var sharedPaths = Set<String>()
-        if !myRules.isEmpty {
-            for other in ModelDownloadCenter.shared.models where other.id != id {
-                guard let otherDownloader = other.downloader,
-                      otherDownloader.destination.standardizedFileURL.path == myDest,
-                      otherDownloader.state == .ready || otherDownloader.state.isActive || otherDownloader.isPaused,
-                      let otherRules = otherDownloader.allTrackedAllowlistRules.map(Set.init) else {
-                    continue
-                }
-                // Preserve sibling base files when deleting a superset entry
-                // (e.g. removing LFM3 DFlash2 keeps base LFM3 weights). When
-                // deleting a base entry, do not block removal because of a
-                // superset companion entry — refreshAllStates() updates it.
-                if otherRules.isStrictSuperset(of: myRules) {
-                    continue
-                }
-                sharedPaths.formUnion(otherRules.intersection(myRules))
+        for other in catalog where other.id != model.id && !excludingIDs.contains(other.id) {
+            guard let otherDownloader = other.downloader,
+                  otherDownloader.destination.standardizedFileURL.path == myDest,
+                  otherDownloader.state == .ready || otherDownloader.state.isActive || otherDownloader.isPaused,
+                  let otherRules = otherDownloader.allTrackedAllowlistRules.map(Set.init) else {
+                continue
+            }
+            // Preserve sibling base files when deleting a superset entry
+            // (e.g. removing LFM3 DFlash2 keeps base LFM3 weights). When
+            // deleting a base entry, do not block removal because of a
+            // superset companion entry — refreshAllStates() updates it.
+            if otherRules.isStrictSuperset(of: myRules) {
+                continue
+            }
+            sharedPaths.formUnion(otherRules.intersection(myRules))
+        }
+        return sharedPaths
+    }
+
+    func delete(
+        excludingIDs: Set<String>,
+        refreshAfter: Bool = true,
+        catalog: [DownloadableModel]? = nil
+    ) async throws {
+        guard let downloader else { return }
+        let models = catalog ?? ModelDownloadCenter.shared.models
+        let sharedPaths = Self.sharedPathsToPreserve(
+            for: self,
+            among: models,
+            excludingIDs: excludingIDs
+        )
+        try await downloader.delete(preservingSharedPaths: sharedPaths)
+        let myDest = downloader.destination.standardizedFileURL.path
+        // The packed copy of the Metal 4 weights is of no use without them, but
+        // it still belongs to the LFM3 1.7B · DFlash2 entry when that stays
+        // installed in the shared folder.
+        let metal4UserRemains = models.contains { other in
+            other.id == LFM3DFlash2Catalog.metal4ModelID
+                && other.id != id
+                && !excludingIDs.contains(other.id)
+                && other.downloader?.destination.standardizedFileURL.path == myDest
+                && (other.isReady || other.state.isActive || other.isPaused)
+        }
+        if !metal4UserRemains {
+            Metal4PackedWeightCache().purgeConvertedCache(in: downloader.destination)
+        }
+        if downloader.allTrackedAllowlistRules != nil {
+            let otherUsersRemain = models.contains { other in
+                other.id != id
+                    && !excludingIDs.contains(other.id)
+                    && other.downloader?.destination.standardizedFileURL.path == myDest
+                    && (other.isReady || other.state.isActive || other.isPaused)
+            }
+            if !otherUsersRemain {
+                Self.removeDirectoryIfOnlyMetadataRemains(downloader.destination)
             }
         }
-        try await downloader.delete(preservingSharedPaths: sharedPaths)
-        ModelDownloadCenter.shared.refreshAllStates()
+        if refreshAfter {
+            ModelDownloadCenter.shared.refreshAllStates()
+        }
     }
+
+    /// Removes `directory` when all tracked model files are gone and only
+    /// empty space or bookkeeping dotfiles (`.repoID`, `.DS_Store`) remain.
+    private nonisolated static func removeDirectoryIfOnlyMetadataRemains(_ directory: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.path),
+              let entries = try? fm.contentsOfDirectory(atPath: directory.path) else {
+            return
+        }
+        let metadataOnly: Set<String> = [".repoID", ".DS_Store"]
+        if entries.allSatisfy({ metadataOnly.contains($0) }) {
+            try? fm.removeItem(at: directory)
+        }
+    }
+
+    /// Actual on-disk bytes currently occupied by this model's tracked files
+    /// (or its entire destination folder for unallowlisted downloads).
+    nonisolated static func actualDiskBytes(
+        destination: URL,
+        trackedAllowlistRules: [String]?
+    ) -> Int64 {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: destination.path) else { return 0 }
+        guard let rules = trackedAllowlistRules else {
+            return (try? fm.allocatedSizeOfDirectory(at: destination)) ?? 0
+        }
+        var countedFiles = Set<String>()
+        var total: Int64 = 0
+        for rule in rules {
+            let target = destination.appendingPathComponent(rule)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: target.path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                guard let enumerator = fm.enumerator(
+                    at: target,
+                    includingPropertiesForKeys: [.fileSizeKey],
+                    options: .skipsHiddenFiles
+                ) else { continue }
+                for case let fileURL as URL in enumerator {
+                    let stdPath = fileURL.standardizedFileURL.path
+                    guard countedFiles.insert(stdPath).inserted else { continue }
+                    let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    total += Int64(size)
+                }
+            } else {
+                let stdPath = target.standardizedFileURL.path
+                guard countedFiles.insert(stdPath).inserted else { continue }
+                let size = (try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                total += Int64(size)
+            }
+        }
+        // The Metal 4 engine keeps its own copy of LFM3 and its drafter.
+        if rules.contains(LFM3DFlash2Catalog.textSpec.primaryGGUFRelativePath) {
+            let packed = destination.appendingPathComponent(Metal4PackedWeightCache.cacheSubdirectoryName)
+            total += (try? fm.allocatedSizeOfDirectory(at: packed)) ?? 0
+        }
+        return total
+    }
+
     func checkIfReady() { downloader?.checkIfReady() }
 }
 
@@ -309,8 +424,12 @@ final class ModelDownloadCenter: ObservableObject {
                 .sink { [weak self] _ in self?.objectWillChange.send() }
                 .store(in: &downloaderBindings)
             m.downloader?.$isPaused
+                .dropFirst()
                 .removeDuplicates()
-                .sink { [weak self] _ in self?.objectWillChange.send() }
+                .sink { [weak self] _ in
+                    self?.objectWillChange.send()
+                    self?.refreshStorageStats()
+                }
                 .store(in: &downloaderBindings)
         }
     }
@@ -346,16 +465,40 @@ final class ModelDownloadCenter: ObservableObject {
         NotificationCenter.default.publisher(for: .hfModelDownloadCompleted)
             .sink { [weak self] note in
                 Task { @MainActor in
-                    self?.refreshStorageStats()
+                    guard let self else { return }
+                    self.refreshStorageStats()
                     // Reconcile the registry with disk — newly downloaded
                     // models get discovered and published to pickers.
                     InstalledModelRegistry.shared.reconcileWithDisk()
-                    self?.reconcileInstalledRegistry()
+                    self.reconcileInstalledRegistry()
+                    for model in self.models { model.checkIfReady() }
+                    if let completedDownloader = note.object as? HFModelDownloadManager,
+                       let completedModel = self.models.first(where: { $0.downloader === completedDownloader }) {
+                        self.upgradeDefaultSelectionIfPlainSibling(forCompletedModelID: completedModel.id)
+                    }
                     MemoryAdvisor.invalidateFootprintCache()
                 }
             }
             .store(in: &cancellables)
 
+    }
+
+    /// When a DFlash2 companion download finishes while the user's saved
+    /// default is the identical plain base preset, transparently upgrade the
+    /// default to the lossless DFlash2 sibling.
+    func upgradeDefaultSelectionIfPlainSibling(forCompletedModelID completedModelID: String) {
+        guard let completedPreset = AssistantModelCatalog.model(forID: completedModelID) else { return }
+        let currentStored = LocalModelRegistry.unwrapAssistantSelectionID(AppSettings.shared.assistantModelID)
+        guard let currentPreset = AssistantModelCatalog.model(forID: currentStored),
+              AssistantModelCatalog.isDFlash2Upgrade(of: currentPreset, to: completedPreset) else {
+            return
+        }
+        AppSettings.shared.assistantModelID = completedPreset.id
+        Diagnostics.shared.notice(
+            "upgraded assistant default to DFlash2 · from=\(currentPreset.id) · to=\(completedPreset.id)",
+            category: "assistant"
+        )
+        CodingAssistantService.shared.syncDefaultSelectionFromSettings()
     }
 
     /// Restarts downloads that were transferring when the app was last
@@ -642,42 +785,72 @@ final class ModelDownloadCenter: ObservableObject {
         }
     }
 
-    /// Scans `Documents/HFModels/` for previously-downloaded HF repos and
-    /// re-registers them so they survive app restarts.
-    private func scanCustomDownloads() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let root = docs.appendingPathComponent("HFModels", isDirectory: true)
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            atPath: root.path
-        ) else { return }
-
+    /// Scans `Documents/HFModels/`, `Documents/GGUFModels/`, and
+    /// `Documents/LLMModels/` for previously-downloaded HF repos and
+    /// user-copied model folders so they appear in the library and survive
+    /// restarts. Returns names of any folders skipped due to incomplete GGUF
+    /// files when `verifyGGUFCompleteness` is true.
+    @discardableResult
+    func scanCustomDownloads(verifyGGUFCompleteness: Bool = false) -> [String] {
         let fm = FileManager.default
-        for entry in entries {
-            let dest = root.appendingPathComponent(entry)
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: dest.path, isDirectory: &isDir), isDir.boolValue else { continue }
+        let trackedPaths = Set(
+            models.compactMap { $0.downloader?.destination.standardizedFileURL.path }
+        )
+        var incompleteItems: [String] = []
 
-            // Try the folder itself first.
-            if registerIfReady(folderName: entry, directory: dest) { continue }
+        for root in ModelStoragePaths.modelRoots {
+            guard let entries = try? fm.contentsOfDirectory(atPath: root.path) else { continue }
+            for entry in entries.sorted() where !entry.hasPrefix(".") {
+                let dest = root.appendingPathComponent(entry)
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: dest.path, isDirectory: &isDir), isDir.boolValue else { continue }
 
-            // Recursive fallback: a model can sit one level down (e.g. a Files
-            // import that wrapped the real model folder, or a repo stored as
-            // <author>/<name>). Scan immediate subdirectories so those aren't
-            // silently invisible.
-            guard let subs = try? fm.contentsOfDirectory(atPath: dest.path) else { continue }
-            for sub in subs {
-                let subDir = dest.appendingPathComponent(sub)
-                var subIsDir: ObjCBool = false
-                guard fm.fileExists(atPath: subDir.path, isDirectory: &subIsDir), subIsDir.boolValue else { continue }
-                _ = registerIfReady(folderName: sub, directory: subDir)
+                // Leave directories owned by curated or already-registered
+                // catalog entries alone so allowlisted/in-flight presets are
+                // never duplicated as separate custom models.
+                if trackedPaths.contains(dest.standardizedFileURL.path) { continue }
+
+                // Try the folder itself first.
+                let incompleteCountBefore = incompleteItems.count
+                if registerIfReady(
+                    folderName: entry,
+                    directory: dest,
+                    verifyGGUFCompleteness: verifyGGUFCompleteness,
+                    incompleteItems: &incompleteItems
+                ) { continue }
+                if incompleteItems.count > incompleteCountBefore { continue }
+
+                // Recursive fallback: a model can sit one level down (e.g. a Files
+                // import that wrapped the real model folder, or a repo stored as
+                // <author>/<name>). Scan immediate subdirectories so those aren't
+                // silently invisible.
+                guard let subs = try? fm.contentsOfDirectory(atPath: dest.path) else { continue }
+                for sub in subs.sorted() where !sub.hasPrefix(".") {
+                    let subDir = dest.appendingPathComponent(sub)
+                    var subIsDir: ObjCBool = false
+                    guard fm.fileExists(atPath: subDir.path, isDirectory: &subIsDir), subIsDir.boolValue else { continue }
+                    if trackedPaths.contains(subDir.standardizedFileURL.path) { continue }
+                    _ = registerIfReady(
+                        folderName: sub,
+                        directory: subDir,
+                        verifyGGUFCompleteness: verifyGGUFCompleteness,
+                        incompleteItems: &incompleteItems
+                    )
+                }
             }
         }
+        return incompleteItems
     }
 
     /// Registers the model at `directory` if its files are complete. Returns
     /// true when a model was found (already registered or newly added).
     @discardableResult
-    private func registerIfReady(folderName: String, directory: URL) -> Bool {
+    private func registerIfReady(
+        folderName: String,
+        directory: URL,
+        verifyGGUFCompleteness: Bool = false,
+        incompleteItems: inout [String]
+    ) -> Bool {
         // Prefer the lossless sidecar written at download time. Folder name
         // encoding is `author/name → author_name`, which is lossy whenever
         // either side already contains an underscore.
@@ -692,7 +865,33 @@ final class ModelDownloadCenter: ObservableObject {
                 || HFModelDownloadManager.inFlightKeys().contains(downloader.resumeKey)
         else { return false }
 
-        if models.contains(where: { $0.id == repoID }) { return true }
+        if verifyGGUFCompleteness,
+           downloader.state == .ready,
+           !LocalModelImportService.allGGUFFilesComplete(in: directory) {
+            if !incompleteItems.contains(folderName) {
+                incompleteItems.append(folderName)
+            }
+            return false
+        }
+
+        let destPath = directory.standardizedFileURL.path
+        if models.contains(where: {
+            $0.id.caseInsensitiveCompare(repoID) == .orderedSame
+                || $0.downloader?.destination.standardizedFileURL.path == destPath
+        }) {
+            return true
+        }
+
+        // Persist `.repoID` when missing (e.g. a folder copied directly into
+        // HFModels/GGUFModels/LLMModels via the Files app) so
+        // InstalledModelRegistry.reconcileWithDisk() keeps recognizing it.
+        if downloader.state == .ready {
+            let sidecar = directory.appendingPathComponent(".repoID")
+            if !FileManager.default.fileExists(atPath: sidecar.path) {
+                try? repoID.data(using: .utf8)?.write(to: sidecar, options: [.atomic])
+            }
+            FileManager.excludeFromBackup(directory)
+        }
 
         let dirSize = (try? FileManager.default
             .allocatedSizeOfDirectory(at: directory)) ?? 0
@@ -701,10 +900,19 @@ final class ModelDownloadCenter: ObservableObject {
                 || LocalModelFileValidator.hasCompleteGGUFVLMPair(in: directory)
         ) ? .llamaCpp : nil
         let category = LocalModelRegistry.category(in: directory)
+        let isLocalOnly = repoID.hasPrefix("local/")
+        let rawDisplay = repoID.split(separator: "/").last.map(String.init) ?? repoID
+        let displayName: String = {
+            if isLocalOnly, rawDisplay.hasPrefix("local_") {
+                let stripped = String(rawDisplay.dropFirst("local_".count))
+                if !stripped.isEmpty { return stripped }
+            }
+            return rawDisplay
+        }()
         let model = DownloadableModel(
             id: repoID,
-            displayName: repoID.split(separator: "/").last.map(String.init) ?? repoID,
-            subtitle: repoID,
+            displayName: displayName,
+            subtitle: isLocalOnly ? "local · imported from Files" : repoID,
             sizeLabel: dirSize > 0 ? dirSize.formattedBytes : "—",
             // Inspect config.json so a model downloaded via HFSearch keeps its
             // real category across restarts — otherwise every restored entry
@@ -713,7 +921,7 @@ final class ModelDownloadCenter: ObservableObject {
             category: category,
             isRequired: false,
             isCurated: false,
-            docURL: "https://huggingface.co/\(repoID)",
+            docURL: isLocalOnly ? nil : "https://huggingface.co/\(repoID)",
             downloader: downloader,
             capabilities: category == .vlm ? [.vision] : [],
             runtime: runtime
@@ -742,12 +950,17 @@ final class ModelDownloadCenter: ObservableObject {
            !id.isEmpty {
             return id
         }
+        if folderName.hasPrefix("local_") {
+            return "local/\(folderName)"
+        }
         if let firstUnderscore = folderName.firstIndex(of: "_") {
             let author = folderName[..<firstUnderscore]
             let name = folderName[folderName.index(after: firstUnderscore)...]
-            return "\(author)/\(name)"
+            if !author.isEmpty && !name.isEmpty {
+                return "\(author)/\(name)"
+            }
         }
-        return folderName
+        return "local/\(folderName)"
     }
 
     // MARK: - Catalog
@@ -802,7 +1015,8 @@ final class ModelDownloadCenter: ObservableObject {
                             repoID: drafter.repoID,
                             branch: drafter.revision,
                             fileAllowlist: drafter.files,
-                            subdirectory: drafter.subdirectory
+                            subdirectory: drafter.subdirectory,
+                            alternatePaths: drafter.alternateGGUFRelativePaths
                         )]
                     } ?? []
                 ),
@@ -922,7 +1136,7 @@ final class ModelDownloadCenter: ObservableObject {
                 displayName: "LFM3 VL 2B",
                 sizeLabel: "~1.25 GB",
                 approxRAMBytes: 1_800_000_000,
-                capabilities: [.newRelease, .thinking],
+                capabilities: [.thinking],
                 longDescription: "Liquid AI's LFM3 vision model for images and Lens. Uses a bounded 4K context. LFM Open License v1.0; commercial use is subject to its revenue terms.",
                 fileAllowlist: [
                     "LFM3-VL-2B-QAD-Q4_0.gguf",
@@ -938,7 +1152,7 @@ final class ModelDownloadCenter: ObservableObject {
                 displayName: "LFM3 VL 2B · DFlash2",
                 sizeLabel: "~1.48 GB",
                 approxRAMBytes: 2_300_000_000,
-                capabilities: [.newRelease, .fast, .thinking],
+                capabilities: [.fast, .thinking],
                 longDescription: "Liquid AI's LFM3 vision model paired with the official LFM3-VL-2B-DFlash2 speculative drafter (~232 MB). Uses a bounded 4K context. LFM Open License v1.0; commercial use is subject to its revenue terms.",
                 fileAllowlist: LFM3DFlash2Catalog.visionBaseFiles,
                 runtime: .llamaCpp,
@@ -970,7 +1184,7 @@ final class ModelDownloadCenter: ObservableObject {
                     displayName: "Gemma 4 12B IT (4-bit)",
                     sizeLabel: "~7 GB",
                     approxRAMBytes: 16_000_000_000,
-                    capabilities: [.best, .newRelease],
+                    capabilities: [.best],
                     longDescription: "Google's unified, encoder-free multimodal Gemma 4. Vision + text in a single backbone; strong document and scene understanding. Large — best on Max-tier devices with ≥16 GB unified memory."
                 )
             )
@@ -1254,6 +1468,137 @@ final class ModelDownloadCenter: ObservableObject {
         }
     }
 
+    /// Sequentially deletes `modelsToDelete`, passing the entire batch ID set
+    /// into shared-path computation so sibling entries sharing a folder or base
+    /// weights (e.g. Whisper variants, base + DFlash2 pair) are removed cleanly
+    /// together instead of preserving each other's files. Per-model toasts are
+    /// suppressed; actual disk bytes freed are measured across the touched
+    /// directories, and optional orphan cleanup + state refresh run only after
+    /// all deletions have finished.
+    func deleteModelsBatch(
+        _ modelsToDelete: [DownloadableModel],
+        cleanupOrphans: Bool = false
+    ) async -> (deletedCount: Int, freedBytes: Int64, failures: [String]) {
+        await deleteModelsBatch(
+            modelsToDelete,
+            catalog: nil,
+            cleanupOrphans: cleanupOrphans,
+            syncGlobalState: true
+        )
+    }
+
+    /// Internal testable variant that allows injecting an isolated catalog
+    /// without mutating `ModelDownloadCenter.shared` or global registries.
+    func deleteModelsBatch(
+        _ modelsToDelete: [DownloadableModel],
+        catalog: [DownloadableModel]?,
+        cleanupOrphans: Bool,
+        syncGlobalState: Bool
+    ) async -> (deletedCount: Int, freedBytes: Int64, failures: [String]) {
+        var seen = Set<String>()
+        let uniqueModels = modelsToDelete.filter { seen.insert($0.id).inserted }
+        let batchIDs = Set(uniqueModels.map(\.id))
+        let effectiveCatalog = catalog ?? models
+
+        let touchedDirs = Array(Set(uniqueModels.compactMap {
+            $0.downloader?.destination.standardizedFileURL
+        }))
+        let beforeBytes = await Self.measureDirectoriesBytes(touchedDirs)
+
+        var deletedCount = 0
+        var failures: [String] = []
+        var deletedModels: [DownloadableModel] = []
+
+        for model in uniqueModels {
+            if syncGlobalState {
+                resetActiveSelections(for: model)
+            }
+            do {
+                try await model.delete(
+                    excludingIDs: batchIDs,
+                    refreshAfter: false,
+                    catalog: effectiveCatalog
+                )
+                deletedCount += 1
+                deletedModels.append(model)
+                if syncGlobalState, !model.isCurated {
+                    unregisterCustom(repoID: model.id)
+                }
+            } catch {
+                failures.append(model.displayName)
+            }
+        }
+
+        if syncGlobalState {
+            let affectedSourceRepos = Set(deletedModels.map(\.sourceRepoID))
+            for sourceRepo in affectedSourceRepos {
+                let siblings = models.filter {
+                    $0.sourceRepoID.caseInsensitiveCompare(sourceRepo) == .orderedSame
+                }
+                for sibling in siblings { sibling.checkIfReady() }
+                if siblings.contains(where: \.isReady) {
+                    InstalledModelRegistry.shared.reconcileWithDisk()
+                } else {
+                    InstalledModelRegistry.shared.remove(repoID: sourceRepo)
+                }
+            }
+            for model in deletedModels {
+                InstalledModelRegistry.shared.remove(repoID: model.id)
+            }
+        } else {
+            for candidate in effectiveCatalog {
+                candidate.checkIfReady()
+            }
+        }
+
+        let afterBytes = await Self.measureDirectoriesBytes(touchedDirs)
+        var freedBytes = max(0, beforeBytes - afterBytes)
+
+        if cleanupOrphans {
+            freedBytes += cleanupOrphanedDownloads()
+        }
+
+        if syncGlobalState {
+            refreshAllStates()
+        }
+
+        return (deletedCount: deletedCount, freedBytes: freedBytes, failures: failures)
+    }
+
+    /// Computes actual on-disk bytes for each requested model off the main
+    /// actor, scoped to each allowlisted model's tracked files.
+    func diskBytesByModelID(for targetModels: [DownloadableModel]) async -> [String: Int64] {
+        let specs: [(String, URL, [String]?)] = targetModels.compactMap { model in
+            guard let downloader = model.downloader else { return nil }
+            return (model.id, downloader.destination, downloader.allTrackedAllowlistRules)
+        }
+        return await Task.detached(priority: .userInitiated) {
+            var result: [String: Int64] = [:]
+            result.reserveCapacity(specs.count)
+            for (id, dest, rules) in specs {
+                result[id] = DownloadableModel.actualDiskBytes(
+                    destination: dest,
+                    trackedAllowlistRules: rules
+                )
+            }
+            return result
+        }.value
+    }
+
+    private static func measureDirectoriesBytes(_ directories: [URL]) async -> Int64 {
+        guard !directories.isEmpty else { return 0 }
+        return await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            var total: Int64 = 0
+            for dir in directories where fm.fileExists(atPath: dir.path) {
+                // Hidden entries count: removing a model also removes its
+                // `.metal4-packed` copy, and that space is freed too.
+                total += (try? fm.allocatedSizeOfDirectoryIncludingHidden(at: dir)) ?? 0
+            }
+            return total
+        }.value
+    }
+
     /// Clears any active selection pointing at `model` (back to its default)
     /// and unloads the matching service so deleted weights aren't left
     /// mapped in memory.
@@ -1340,6 +1685,7 @@ final class ModelDownloadCenter: ObservableObject {
         let readyDirs: Set<String>
         let hubCache: URL
         let orphans: [URL]
+        let includeResumeSidecars: Bool
     }
 
     private struct StorageTotals: Sendable {
@@ -1356,10 +1702,13 @@ final class ModelDownloadCenter: ObservableObject {
                     at: URL(fileURLWithPath: path, isDirectory: true))) ?? 0
             }
             total += (try? fm.allocatedSizeOfDirectory(at: inputs.hubCache)) ?? 0
-            let orphanBytes = inputs.orphans.reduce(Int64(0)) { sum, url in
+            let orphanDirBytes = inputs.orphans.reduce(Int64(0)) { sum, url in
                 sum + ((try? fm.allocatedSizeOfDirectory(at: url)) ?? 0)
-            } + BackgroundDownloadCoordinator.staleResumeDataBytes()
-            return StorageTotals(total: total, orphanBytes: orphanBytes)
+            }
+            let resumeBytes = inputs.includeResumeSidecars
+                ? BackgroundDownloadCoordinator.staleResumeDataBytes()
+                : 0
+            return StorageTotals(total: total, orphanBytes: orphanDirBytes + resumeBytes)
         },
         publish: { [weak self] totals in
             guard let self else { return }
@@ -1391,8 +1740,17 @@ final class ModelDownloadCenter: ObservableObject {
         // It's disjoint from the Download Center roots, so no dedupe needed.
         let hubCache = docs.appendingPathComponent("huggingface", isDirectory: true)
         let orphans = orphanedDownloadDirectories()
+        // Exclude resume-sidecar bytes while any download is paused so
+        // `orphanedDownloadBytes` matches what `cleanupOrphanedDownloads()`
+        // can actually free.
+        let anyPaused = models.contains { $0.downloader?.isPaused == true }
 
-        storageRefresh.request(StorageInputs(readyDirs: readyDirs, hubCache: hubCache, orphans: orphans))
+        storageRefresh.request(StorageInputs(
+            readyDirs: readyDirs,
+            hubCache: hubCache,
+            orphans: orphans,
+            includeResumeSidecars: !anyPaused
+        ))
     }
 
     // MARK: - Orphaned / partial download cleanup
@@ -1588,10 +1946,21 @@ extension FileManager {
 
 extension FileManager {
     func allocatedSizeOfDirectory(at url: URL) throws -> Int64 {
+        try sizeOfDirectory(at: url, includingHidden: false)
+    }
+
+    /// Same as `allocatedSizeOfDirectory(at:)`, but counts hidden entries too
+    /// (the Metal 4 engine's `.metal4-packed` cache is hidden and is deleted
+    /// with its model folder). Use it for space freed, not for fit estimates.
+    func allocatedSizeOfDirectoryIncludingHidden(at url: URL) throws -> Int64 {
+        try sizeOfDirectory(at: url, includingHidden: true)
+    }
+
+    private func sizeOfDirectory(at url: URL, includingHidden: Bool) throws -> Int64 {
         guard let enumerator = self.enumerator(
             at: url,
             includingPropertiesForKeys: [.fileSizeKey],
-            options: .skipsHiddenFiles
+            options: includingHidden ? [] : .skipsHiddenFiles
         ) else { return 0 }
 
         var total: Int64 = 0

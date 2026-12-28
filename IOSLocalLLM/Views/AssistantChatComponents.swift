@@ -643,6 +643,10 @@ struct SamplingSettingsSheet: View {
     @Binding var topK: Int?
     @Binding var repetitionPenalty: Double?
     let defaults: AssistantModelGenerationSettings
+    /// False while the active model runs on the LFM3 Metal 4 engine, whose
+    /// sampler has no top-p stage: the slider is shown disabled with a note
+    /// instead of silently doing nothing.
+    var topPApplies: Bool = true
 
     @Environment(\.dismiss) private var dismiss
 
@@ -664,6 +668,13 @@ struct SamplingSettingsSheet: View {
                         range: 0.5...1,
                         step: 0.01
                     )
+                    .disabled(!topPApplies)
+                    .opacity(topPApplies ? 1 : 0.45)
+                    if !topPApplies {
+                        Text("Not used by the LFM3 Metal 4 engine.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
 
                     VStack(alignment: .leading, spacing: Space.s) {
                         LabeledContent("Top-k", value: "\(topK ?? defaults.topK)")
@@ -675,6 +686,7 @@ struct SamplingSettingsSheet: View {
                             in: 1...100,
                             step: 1
                         )
+                        .accessibilityLabel("Top-k")
                     }
 
                     optionalSlider(
@@ -727,6 +739,7 @@ struct SamplingSettingsSheet: View {
                 in: range,
                 step: step
             )
+            .accessibilityLabel(Text(LocalizedStringKey(title)))
         }
     }
 }
@@ -990,6 +1003,7 @@ private struct AssistantModelSettingsSliderRow: View {
                 Text(value, format: .number.precision(.fractionLength(2)))
             }
             Slider(value: $value, in: range, step: step)
+                .accessibilityLabel(Text(title))
         }
     }
 }

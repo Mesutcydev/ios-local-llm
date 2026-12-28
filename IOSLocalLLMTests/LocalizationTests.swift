@@ -57,4 +57,40 @@ final class LocalizationTests: XCTestCase {
         XCTAssertEqual(LocalizationService.resolve(preferredLanguages: ["sv-SE", "ar-SA"]), .arabic)
         XCTAssertEqual(LocalizationService.resolve(preferredLanguages: ["sv-SE"]), .english)
     }
+
+    func testNumericUnitTemplatesTranslateNumbersWithoutCorruptingWords() {
+        let localization = LocalizationService.shared
+        // English words ending in "ms", "B", "K", "M" must never match
+        // short numeric unit templates such as "{{0}}ms" -> "{{0}}мс".
+        for word in ["items", "systems", "problems", "terms", "USB", "SDK", "VLM", "LLM", "RAM"] {
+            XCTAssertEqual(
+                localization.t(word, language: .russian),
+                word,
+                "Unexpected corruption for '\(word)' in Russian"
+            )
+        }
+        // Real numeric durations must still translate cleanly.
+        XCTAssertEqual(localization.t("42ms", language: .russian), "42мс")
+        XCTAssertEqual(localization.t("1.5ms", language: .russian), "1.5мс")
+        XCTAssertEqual(localization.t("1,234ms", language: .russian), "1,234мс")
+    }
+
+    func testSinglePassPlaceholderSubstitutionAvoidsCollision() {
+        let rendered = LocalizationService.substitutePlaceholders(
+            in: "{{1}} / {{0}}",
+            values: ["alpha", "{{0}}beta"]
+        )
+        XCTAssertEqual(rendered, "{{0}}beta / alpha")
+    }
+
+    func testSystemLocalePreservesCurrentRegion() {
+        let ukLocale = Locale(identifier: "en_GB")
+        let resolved = LocalizationService.resolvedLocale(
+            for: .system,
+            preferredLanguages: ["en-GB"],
+            currentLocale: ukLocale
+        )
+        XCTAssertEqual(resolved.region, Locale.Region.unitedKingdom)
+        XCTAssertEqual(resolved.language.languageCode?.identifier, "en")
+    }
 }

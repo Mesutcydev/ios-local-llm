@@ -184,11 +184,25 @@ final class MCPBonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetService
         request.timeoutInterval = 5
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
+        let maxDiscoveryBytes = 128 * 1024
         do {
-            let (data, response) = try await session.data(for: request)
+            let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse,
-                  http.statusCode == 200,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                  http.statusCode == 200 else {
+                return nil
+            }
+            if http.expectedContentLength > Int64(maxDiscoveryBytes) {
+                return nil
+            }
+            var data = Data()
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                data.append(byte)
+                if data.count > maxDiscoveryBytes {
+                    return nil
+                }
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return nil
             }
             let name = (json["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -40,6 +40,21 @@ final class BackgroundDownloadCoordinator: NSObject {
     nonisolated static let backgroundStalledCode = -9
     nonisolated static let rangeNotSupportedCode = -10
     nonisolated static let etagChangedCode = -11
+    nonisolated static let cdnExpiryExhaustedCode = -12
+
+    /// Maximum CDN signed-URL expiry retries permitted at the same chunk
+    /// offset before failing cleanly (reset only when `offset` advances).
+    nonisolated static let maxCDNExpiryRetriesPerOffset = 8
+
+    /// Increments `count` for a CDN expiry retry at the current chunk offset
+    /// and returns `true` while within `limit`.
+    nonisolated static func recordCDNExpiryRetry(
+        count: inout Int,
+        limit: Int = maxCDNExpiryRetriesPerOffset
+    ) -> Bool {
+        count += 1
+        return count <= limit
+    }
 
     // Public completion handler hook used by AppDelegate when iOS wakes us up
     // to deliver finished background-session events.
@@ -65,13 +80,14 @@ final class BackgroundDownloadCoordinator: NSObject {
         cfg.timeoutIntervalForRequest = 120
         cfg.timeoutIntervalForResource = 7 * 24 * 60 * 60
         cfg.httpMaximumConnectionsPerHost = 2
-        // "Wi-Fi only downloads" setting (Settings → Models). The config is
-        // frozen at session creation, so download() ALSO enforces it
-        // per-task at enqueue time — this just covers tasks the system
-        // restores across relaunches.
-        let wifiOnly = AppSettings.shared.wifiOnlyDownloads
-        cfg.allowsCellularAccess = !wifiOnly
-        cfg.allowsExpensiveNetworkAccess = !wifiOnly
+        // Keep the long-lived background session cellular-capable because
+        // `URLSessionConfiguration` is immutable after creation and URLSession
+        // intersects session + request policies. Toggling "Wi-Fi only downloads"
+        // OFF in Settings therefore takes effect immediately without relaunch;
+        // Wi-Fi-only restrictions are enforced per URLRequest in `buildRequest`
+        // and via `pathMonitor` at enqueue time.
+        cfg.allowsCellularAccess = true
+        cfg.allowsExpensiveNetworkAccess = true
         cfg.waitsForConnectivity = true
         return URLSession(configuration: cfg, delegate: self, delegateQueue: .main)
     }()
@@ -214,7 +230,7 @@ final class BackgroundDownloadCoordinator: NSObject {
         case chunkAppended(committedOffset: Int64, finalizedSHA256: String?)
     }
 
-    private struct TaskKey: Hashable {
+    private struct TaskKey: Hashable, Sendable {
         let isForeground: Bool
         let taskID: Int
     }
@@ -241,12 +257,16 @@ final class BackgroundDownloadCoordinator: NSObject {
 
     private var pendingByKey: [TaskKey: Pending] = [:]
     private var invalidatedKeys: Set<TaskKey> = []
+    private var resumeHandledKeys: Set<TaskKey> = []
+    private var completedPauseResumeDataKeys: Set<TaskKey> = []
+    private var deferredPauseContinuations: [TaskKey: (CheckedContinuation<SingleTransferOutcome, Error>, Error)] = [:]
     private var isWiping = false
 
     /// Streaming SHA-256 digests computed while appending chunked large files,
     /// keyed by standardized destination path and consumed once by
     /// `HFModelDownloadManager` to avoid a redundant 20–40 second flash scan.
     private var computedSHA256ByPath: [String: String] = [:]
+    private var appendTasks: [UUID: Task<Void, Never>] = [:]
 
     // Background wake coordination so iOS doesn't suspend the app mid-append
     // or before the next chunk/shard has been enqueued.
@@ -293,6 +313,7 @@ final class BackgroundDownloadCoordinator: NSObject {
         from url: URL,
         to destination: URL,
         expectedSize: Int64,
+        onTaskRegistered: (@MainActor () -> Void)? = nil,
         progress: @escaping (Int64, Int64) -> Void
     ) async throws -> URL {
         guard !isWiping else { throw CancellationError() }
@@ -310,6 +331,7 @@ final class BackgroundDownloadCoordinator: NSObject {
                     from: url,
                     to: destination,
                     expectedSize: expectedSize,
+                    onTaskRegistered: onTaskRegistered,
                     progress: progress
                 )
             } catch let error as NSError
@@ -328,6 +350,7 @@ final class BackgroundDownloadCoordinator: NSObject {
                 range: nil,
                 chunkSize: nil,
                 useForeground: false,
+                onTaskRegistered: onTaskRegistered,
                 progress: progress
             )
             switch outcome {
@@ -345,6 +368,7 @@ final class BackgroundDownloadCoordinator: NSObject {
                 range: nil,
                 chunkSize: nil,
                 useForeground: true,
+                onTaskRegistered: onTaskRegistered,
                 progress: progress
             )
             switch outcome {
@@ -362,6 +386,7 @@ final class BackgroundDownloadCoordinator: NSObject {
         from url: URL,
         to destination: URL,
         expectedSize: Int64,
+        onTaskRegistered: (@MainActor () -> Void)? = nil,
         progress: @escaping (Int64, Int64) -> Void
     ) async throws -> URL {
         // Ensure background session is awake and inspect any running task that
@@ -392,6 +417,10 @@ final class BackgroundDownloadCoordinator: NSObject {
             return destination
         }
 
+        // Written before the first byte: deleting the model finds the resume
+        // data of an unfinished first chunk through this file.
+        if state.committedOffset == 0 { try? Self.writePartMetadata(state, for: destination) }
+
         progress(state.committedOffset, expectedSize)
 
         var offset = state.committedOffset
@@ -399,7 +428,15 @@ final class BackgroundDownloadCoordinator: NSObject {
         let maxAttemptsPerChunk = 6
         let maxEtagRestarts = 3
         var etagRestartCount = 0
+        var cdnExpiryCount = 0
         var useForegroundForNextAttempt = false
+        var chunkTransitionToken: UUID?
+        var notifiedInitialRegistration = false
+        defer {
+            if let token = chunkTransitionToken {
+                endBackgroundWork(token)
+            }
+        }
 
         // Adopt an in-flight chunk task matching our current offset if one is
         // already running in `nsurlsessiond` (e.g. enqueued during a background
@@ -455,6 +492,16 @@ final class BackgroundDownloadCoordinator: NSObject {
                         range: chunkRange,
                         chunkSize: chunkSize,
                         useForeground: useForegroundForNextAttempt,
+                        onTaskRegistered: {
+                            if !notifiedInitialRegistration {
+                                notifiedInitialRegistration = true
+                                onTaskRegistered?()
+                            }
+                            if let token = chunkTransitionToken {
+                                chunkTransitionToken = nil
+                                self.endBackgroundWork(token)
+                            }
+                        },
                         progress: { receivedInChunk, _ in
                             let clamped = min(chunkBase + max(0, receivedInChunk), expectedSize)
                             progress(clamped, expectedSize)
@@ -468,10 +515,16 @@ final class BackgroundDownloadCoordinator: NSObject {
                         progress(expectedSize, expectedSize)
                         return finalURL
                     case .chunkAppended(let committedOffset, let finalizedSHA256):
+                        if committedOffset > offset {
+                            cdnExpiryCount = 0
+                        }
                         offset = committedOffset
                         progress(min(offset, expectedSize), expectedSize)
                         if let finalizedSHA256 {
                             computedSHA256ByPath[destination.standardizedFileURL.path] = finalizedSHA256
+                        }
+                        if offset < expectedSize, chunkTransitionToken == nil {
+                            chunkTransitionToken = beginBackgroundWork()
                         }
                     }
                     break
@@ -491,10 +544,22 @@ final class BackgroundDownloadCoordinator: NSObject {
                         guard etagRestartCount <= maxEtagRestarts else { throw error }
                         Self.cleanupPartialFiles(for: destination, sourceURL: url)
                         offset = 0
+                        cdnExpiryCount = 0
                         progress(0, expectedSize)
                         break
                     }
                     if ns.domain == "HFDownload", ns.code == Self.cdnExpiredCode {
+                        // Cap total CDN expiry retries per chunk offset so a
+                        // broken/revoked signed URL or device clock skew fails
+                        // cleanly instead of looping forever every 500 ms.
+                        guard Self.recordCDNExpiryRetry(count: &cdnExpiryCount) else {
+                            throw NSError(
+                                domain: "HFDownload",
+                                code: Self.cdnExpiryExhaustedCode,
+                                userInfo: [NSLocalizedDescriptionKey:
+                                    "Download link kept expiring after repeated retries. Check your device clock and network, then retry."]
+                            )
+                        }
                         // Signed CDN URL expired mid-chunk -> shrink chunk size
                         // so even slower links stay comfortably inside 60 min.
                         let smaller = max(Self.minChunkSize, chunkSize / 2)
@@ -532,11 +597,11 @@ final class BackgroundDownloadCoordinator: NSObject {
                     )
                     if refreshed.committedOffset > offset {
                         offset = refreshed.committedOffset
+                        cdnExpiryCount = 0
                         progress(min(offset, expectedSize), expectedSize)
                         break
                     }
 
-                    progress(offset, expectedSize)
                     let delayNs = Self.chunkRetryDelayNs(attempt: attempt, error: error)
                     try await Task.sleep(nanoseconds: delayNs)
                     // If chunk size shrank after CDN expiry, break out to
@@ -560,6 +625,7 @@ final class BackgroundDownloadCoordinator: NSObject {
         range: ClosedRange<Int64>?,
         chunkSize: Int64?,
         useForeground: Bool,
+        onTaskRegistered: (@MainActor () -> Void)? = nil,
         progress: @escaping (Int64, Int64) -> Void
     ) async throws -> SingleTransferOutcome {
         guard !isWiping else { throw CancellationError() }
@@ -589,6 +655,8 @@ final class BackgroundDownloadCoordinator: NSObject {
             return .wholeFile(destination)
         }
 
+        let wifiOnly = AppSettings.shared.wifiOnlyDownloads
+        let onExpensive = pathMonitor.currentPath.isExpensive
         let adopted: URLSessionDownloadTask? = running
             .compactMap { $0 as? URLSessionDownloadTask }
             .first { task in
@@ -598,6 +666,13 @@ final class BackgroundDownloadCoordinator: NSObject {
                       !invalidatedKeys.contains(key),
                       let desc = TaskDescriptor.decode(from: task.taskDescription),
                       desc.matches(destination: destination) else {
+                    return false
+                }
+                // If the user turned Wi-Fi Only OFF while on cellular, do not
+                // adopt a task created with cellular disabled — let it be
+                // recreated below with cellular access enabled.
+                if !wifiOnly, onExpensive, let origReq = task.originalRequest,
+                   (!origReq.allowsCellularAccess || !origReq.allowsExpensiveNetworkAccess) {
                     return false
                 }
                 if let range {
@@ -640,30 +715,46 @@ final class BackgroundDownloadCoordinator: NSObject {
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                var request = Self.buildRequest(
+                let currentWifiOnly = AppSettings.shared.wifiOnlyDownloads
+                let request = Self.buildRequest(
                     url: url,
                     range: range,
-                    wifiOnly: AppSettings.shared.wifiOnlyDownloads
+                    wifiOnly: currentWifiOnly
                 )
 
-                if AppSettings.shared.wifiOnlyDownloads {
-                    request.allowsCellularAccess = false
-                    request.allowsExpensiveNetworkAccess = false
+                if currentWifiOnly {
                     let adoptedMayUseCellular = adopted.map { task in
                         guard let req = task.originalRequest else { return true }
                         return req.allowsCellularAccess || req.allowsExpensiveNetworkAccess
                     } ?? false
                     if (adopted == nil || adoptedMayUseCellular),
                        self.pathMonitor.currentPath.isExpensive {
-                        let resumeKey = Self.resumeStorageKey(for: url, range: range)
-                        adopted?.cancel(byProducingResumeData: { data in
-                            if let data { Self.storeResumeData(data, forKey: resumeKey) }
-                        })
-                        continuation.resume(throwing: NSError(
+                        let wifiError = NSError(
                             domain: "HFDownload", code: -5,
                             userInfo: [NSLocalizedDescriptionKey:
                                 "Wi-Fi only downloads is on and this connection is cellular. Connect to Wi-Fi or turn the setting off in Settings → Models."]
-                        ))
+                        )
+                        if let adopted {
+                            let adoptedKey = TaskKey(isForeground: false, taskID: adopted.taskIdentifier)
+                            self.invalidatedKeys.insert(adoptedKey)
+                            self.resumeHandledKeys.insert(adoptedKey)
+                            let resumeKey = Self.resumeStorageKey(for: url, range: range)
+                            let token = Self.resumeGenerationToken(forKey: resumeKey)
+                            adopted.cancel(byProducingResumeData: { [weak self] data in
+                                Task { @MainActor [weak self] in
+                                    if let data {
+                                        if self?.isWiping == true {
+                                            Self.removeOrphanedTempFile(forResumeData: data)
+                                        } else {
+                                            Self.storeResumeData(data, forKey: resumeKey, expectedToken: token)
+                                        }
+                                    }
+                                    continuation.resume(throwing: wifiError)
+                                }
+                            })
+                        } else {
+                            continuation.resume(throwing: wifiError)
+                        }
                         return
                     }
                 }
@@ -696,6 +787,7 @@ final class BackgroundDownloadCoordinator: NSObject {
                     if received > 0 {
                         progress(received, expectedTransferLength)
                     }
+                    onTaskRegistered?()
                     self.ensureStallWatchdogRunning()
                     return
                 }
@@ -707,6 +799,10 @@ final class BackgroundDownloadCoordinator: NSObject {
                     task = targetSession.downloadTask(withResumeData: resumeData)
                     usedResumeData = true
                 } else {
+                    // Bump generation so any late cancel(byProducingResumeData:)
+                    // callback from a prior transfer cannot resurrect stale
+                    // resume data after this fresh transfer starts.
+                    Self.invalidateResumeGeneration(forKey: resumeKey)
                     task = targetSession.downloadTask(with: request)
                     usedResumeData = false
                 }
@@ -730,6 +826,7 @@ final class BackgroundDownloadCoordinator: NSObject {
                 )
                 task.resume()
                 cancellation.install(task)
+                onTaskRegistered?()
                 self.ensureStallWatchdogRunning()
             }
         } onCancel: {
@@ -760,10 +857,8 @@ final class BackgroundDownloadCoordinator: NSObject {
            host == "huggingface.co" || host.hasSuffix(".huggingface.co") {
             HFTokenStore.authorize(&request)
         }
-        if wifiOnly {
-            request.allowsCellularAccess = false
-            request.allowsExpensiveNetworkAccess = false
-        }
+        request.allowsCellularAccess = !wifiOnly
+        request.allowsExpensiveNetworkAccess = !wifiOnly
         return request
     }
 
@@ -829,16 +924,27 @@ final class BackgroundDownloadCoordinator: NSObject {
                 pendingByKey[key]?.stalledRestartTriggered = true
                 if let removed = pendingByKey.removeValue(forKey: key) {
                     invalidatedKeys.insert(key)
+                    resumeHandledKeys.insert(key)
                     let resumeKey = Self.resumeStorageKey(
                         for: removed.sourceURL,
                         range: removed.descriptor.rangeStart.flatMap { start in
                             removed.descriptor.rangeEnd.map { start...$0 }
                         }
                     )
-                    removed.task.cancel(byProducingResumeData: { data in
-                        if let data { Self.storeResumeData(data, forKey: resumeKey) }
+                    let token = Self.resumeGenerationToken(forKey: resumeKey)
+                    let continuation = removed.continuation
+                    removed.task.cancel(byProducingResumeData: { [weak self] data in
+                        Task { @MainActor [weak self] in
+                            if let data {
+                                if self?.isWiping == true {
+                                    Self.removeOrphanedTempFile(forResumeData: data)
+                                } else {
+                                    Self.storeResumeData(data, forKey: resumeKey, expectedToken: token)
+                                }
+                            }
+                            continuation.resume(throwing: URLError(.timedOut))
+                        }
                     })
-                    removed.continuation.resume(throwing: URLError(.timedOut))
                 }
             }
         }
@@ -987,9 +1093,10 @@ final class BackgroundDownloadCoordinator: NSObject {
         let part = partURL(for: destination)
         let metaURL = partMetaURL(for: destination)
 
-        guard let existing = readPartMetadata(for: destination),
-              existing.sourceURL == sourceURL.absoluteString,
-              existing.expectedSize == expectedSize,
+        let saved = readPartMetadata(for: destination).flatMap {
+            $0.sourceURL == sourceURL.absoluteString && $0.expectedSize == expectedSize ? $0 : nil
+        }
+        guard let existing = saved,
               fm.fileExists(atPath: part.path),
               let attrs = try? fm.attributesOfItem(atPath: part.path),
               let actualSize = (attrs[.size] as? NSNumber)?.int64Value,
@@ -1001,7 +1108,8 @@ final class BackgroundDownloadCoordinator: NSObject {
                 expectedSize: expectedSize,
                 committedOffset: 0,
                 etag: nil,
-                chunkSize: defaultChunkSize,
+                // The size of the first chunk is part of its resume-data key.
+                chunkSize: saved?.chunkSize ?? defaultChunkSize,
                 sha256State: nil
             )
         }
@@ -1559,18 +1667,126 @@ final class BackgroundDownloadCoordinator: NSObject {
         task.resume()
     }
 
-    nonisolated static func storeResumeData(_ data: Data, for url: URL?) {
-        guard let url else { return }
-        storeResumeData(data, forKey: url.absoluteString)
+    struct ResumeGenerationToken: Equatable, Sendable {
+        let globalEpoch: UInt64
+        let keyGeneration: UInt64
     }
 
-    private nonisolated static func storeResumeData(_ data: Data, forKey key: String) {
+    private final class ResumeStorageCoordinator: @unchecked Sendable {
+        private let lock = NSLock()
+        private var generations: [String: UInt64] = [:]
+        private var globalEpoch: UInt64 = 0
+
+        func token(forKey key: String) -> ResumeGenerationToken {
+            lock.lock()
+            defer { lock.unlock() }
+            return ResumeGenerationToken(globalEpoch: globalEpoch, keyGeneration: generations[key] ?? 0)
+        }
+
+        func invalidate(key: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            generations[key] = (generations[key] ?? 0) &+ 1
+        }
+
+        /// Atomically checks `expectedToken` (when provided) and writes `data`
+        /// to `sidecar`. Returns `false` if the token was invalidated before
+        /// the write could commit.
+        func storeIfValid(
+            _ data: Data,
+            to sidecar: URL,
+            forKey key: String,
+            expectedToken: ResumeGenerationToken?
+        ) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if let expectedToken,
+               (expectedToken.globalEpoch != globalEpoch
+                || expectedToken.keyGeneration != (generations[key] ?? 0)) {
+                return false
+            }
+            try? data.write(to: sidecar, options: [.atomic])
+            return true
+        }
+
+        /// Atomically invalidates `key`, reads existing sidecar data (if any),
+        /// and deletes the sidecar file.
+        func invalidateAndTake(sidecar: URL, forKey key: String) -> Data? {
+            lock.lock()
+            defer { lock.unlock() }
+            generations[key] = (generations[key] ?? 0) &+ 1
+            let data = try? Data(contentsOf: sidecar)
+            try? FileManager.default.removeItem(at: sidecar)
+            return data
+        }
+
+        /// Atomically invalidates all keys and removes every sidecar in `sidecars`,
+        /// returning `(sidecarBytes, tempFileNames)` for post-lock temp cleanup.
+        func invalidateAllAndRemove(sidecars: [URL]) -> (sidecarBytes: Int64, tempFileNames: [String]) {
+            lock.lock()
+            defer { lock.unlock() }
+            globalEpoch &+= 1
+            var sidecarBytes: Int64 = 0
+            var tempNames: [String] = []
+            var seenTemps = Set<String>()
+            for url in sidecars {
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                sidecarBytes += Int64(size)
+                if let data = try? Data(contentsOf: url),
+                   let tempName = BackgroundDownloadCoordinator.extractTempFileName(fromResumeData: data),
+                   seenTemps.insert(tempName).inserted {
+                    tempNames.append(tempName)
+                }
+                try? FileManager.default.removeItem(at: url)
+            }
+            return (sidecarBytes, tempNames)
+        }
+    }
+
+    private nonisolated static let resumeStorage = ResumeStorageCoordinator()
+
+    nonisolated static func resumeGenerationToken(for url: URL) -> ResumeGenerationToken {
+        resumeStorage.token(forKey: url.absoluteString)
+    }
+
+    private nonisolated static func resumeGenerationToken(forKey key: String) -> ResumeGenerationToken {
+        resumeStorage.token(forKey: key)
+    }
+
+    private nonisolated static func invalidateResumeGeneration(forKey key: String) {
+        resumeStorage.invalidate(key: key)
+    }
+
+    nonisolated static func storeResumeData(
+        _ data: Data,
+        for url: URL?,
+        expectedToken: ResumeGenerationToken? = nil
+    ) {
+        guard let url else { return }
+        storeResumeData(data, forKey: url.absoluteString, expectedToken: expectedToken)
+    }
+
+    private nonisolated static func storeResumeData(
+        _ data: Data,
+        forKey key: String,
+        expectedToken: ResumeGenerationToken? = nil
+    ) {
         guard isUsableResumeData(data) else {
             removeOrphanedTempFile(forResumeData: data)
-            clearResumeData(forKey: key)
+            if expectedToken == nil {
+                clearResumeData(forKey: key)
+            }
             return
         }
-        try? data.write(to: resumeDataSidecar(forKey: key), options: [.atomic])
+        let stored = resumeStorage.storeIfValid(
+            data,
+            to: resumeDataSidecar(forKey: key),
+            forKey: key,
+            expectedToken: expectedToken
+        )
+        if !stored {
+            removeOrphanedTempFile(forResumeData: data)
+        }
     }
 
     /// Returns persisted resume data for `url` (deleting the sidecar — it's
@@ -1580,9 +1796,10 @@ final class BackgroundDownloadCoordinator: NSObject {
     }
 
     private nonisolated static func consumeResumeData(forKey key: String) -> Data? {
-        let sidecar = resumeDataSidecar(forKey: key)
-        guard let data = try? Data(contentsOf: sidecar) else { return nil }
-        try? FileManager.default.removeItem(at: sidecar)
+        guard let data = resumeStorage.invalidateAndTake(
+            sidecar: resumeDataSidecar(forKey: key),
+            forKey: key
+        ) else { return nil }
         guard isUsableResumeData(data) else {
             removeOrphanedTempFile(forResumeData: data)
             return nil
@@ -1596,11 +1813,12 @@ final class BackgroundDownloadCoordinator: NSObject {
     }
 
     private nonisolated static func clearResumeData(forKey key: String) {
-        let sidecar = resumeDataSidecar(forKey: key)
-        if let data = try? Data(contentsOf: sidecar) {
+        if let data = resumeStorage.invalidateAndTake(
+            sidecar: resumeDataSidecar(forKey: key),
+            forKey: key
+        ) {
             removeOrphanedTempFile(forResumeData: data)
         }
-        try? FileManager.default.removeItem(at: sidecar)
     }
 
     /// True when the next `download()` of `url` continues an interrupted
@@ -1615,11 +1833,22 @@ final class BackgroundDownloadCoordinator: NSObject {
         return false
     }
 
-    /// Total bytes held by abandoned URLSession resume sidecars.
+    /// Total bytes held by abandoned URLSession resume sidecars and the
+    /// `CFNetworkDownload_*.tmp` scratch files they reference (matching what
+    /// `clearAllResumeData()` removes).
     nonisolated static func staleResumeDataBytes() -> Int64 {
-        resumeDataSidecars().reduce(0) { partial, url in
+        var countedTempFiles = Set<String>()
+        return resumeDataSidecars().reduce(0) { partial, url in
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            return partial + Int64(size)
+            var subtotal = Int64(size)
+            if let data = try? Data(contentsOf: url),
+               let tempName = extractTempFileName(fromResumeData: data),
+               countedTempFiles.insert(tempName).inserted {
+                let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(tempName)
+                let tempSize = (try? tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                subtotal += Int64(tempSize)
+            }
+            return partial + subtotal
         }
     }
 
@@ -1627,20 +1856,16 @@ final class BackgroundDownloadCoordinator: NSObject {
     /// `CFNetworkDownload_*.tmp` file it references) and returns bytes freed.
     @discardableResult
     nonisolated static func clearAllResumeData() -> Int64 {
-        let sidecars = resumeDataSidecars()
-        var bytes: Int64 = 0
-        for url in sidecars {
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            bytes += Int64(size)
-            if let data = try? Data(contentsOf: url),
-               let tempName = extractTempFileName(fromResumeData: data) {
-                let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(tempName)
-                let tempSize = (try? tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                if (try? FileManager.default.removeItem(at: tempURL)) != nil {
-                    bytes += Int64(tempSize)
-                }
+        let (sidecarBytes, tempNames) = resumeStorage.invalidateAllAndRemove(
+            sidecars: resumeDataSidecars()
+        )
+        var bytes = sidecarBytes
+        for tempName in tempNames {
+            let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(tempName)
+            let tempSize = (try? tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if (try? FileManager.default.removeItem(at: tempURL)) != nil {
+                bytes += Int64(tempSize)
             }
-            try? FileManager.default.removeItem(at: url)
         }
         return bytes
     }
@@ -1676,8 +1901,13 @@ final class BackgroundDownloadCoordinator: NSObject {
         invalidatedKeys.formUnion(pendingByKey.keys)
         let pending = pendingByKey.values
         pendingByKey.removeAll()
+        let deferred = deferredPauseContinuations.values
+        deferredPauseContinuations.removeAll()
+        resumeHandledKeys.removeAll()
+        completedPauseResumeDataKeys.removeAll()
         computedSHA256ByPath.removeAll()
         for item in pending { item.continuation.resume(throwing: CancellationError()) }
+        for (continuation, _) in deferred { continuation.resume(throwing: CancellationError()) }
         let bgTasks = await allBackgroundTasks()
         for task in bgTasks {
             invalidatedKeys.insert(TaskKey(isForeground: false, taskID: task.taskIdentifier))
@@ -1691,6 +1921,11 @@ final class BackgroundDownloadCoordinator: NSObject {
             invalidatedKeys.insert(TaskKey(isForeground: true, taskID: task.taskIdentifier))
             task.taskDescription = nil
             task.cancel()
+        }
+        // An append still running would create the deleted folder again.
+        for task in appendTasks.values {
+            task.cancel()
+            await task.value
         }
         _ = Self.clearAllResumeData()
     }
@@ -1708,12 +1943,29 @@ final class BackgroundDownloadCoordinator: NSObject {
             // Suppress a subsequent raw `task.cancel()` from Swift task
             // cancellation so URLSession finishes producing resume data.
             pending.cancellation.suppressRawCancel()
+            let taskKey = pending.key
+            guard resumeHandledKeys.insert(taskKey).inserted else { continue }
             let range = pending.descriptor.rangeStart.flatMap { start in
                 pending.descriptor.rangeEnd.map { start...$0 }
             }
             let resumeKey = Self.resumeStorageKey(for: pending.sourceURL, range: range)
-            pending.task.cancel(byProducingResumeData: { data in
-                if let data { Self.storeResumeData(data, forKey: resumeKey) }
+            let token = Self.resumeGenerationToken(forKey: resumeKey)
+            pending.task.cancel(byProducingResumeData: { [weak self] data in
+                Task { @MainActor [weak self] in
+                    if let data {
+                        if self?.isWiping == true {
+                            Self.removeOrphanedTempFile(forResumeData: data)
+                        } else {
+                            Self.storeResumeData(data, forKey: resumeKey, expectedToken: token)
+                        }
+                    }
+                    guard let self else { return }
+                    if let (continuation, error) = self.deferredPauseContinuations.removeValue(forKey: taskKey) {
+                        continuation.resume(throwing: error)
+                    } else if self.resumeHandledKeys.contains(taskKey) {
+                        self.completedPauseResumeDataKeys.insert(taskKey)
+                    }
+                }
             })
         }
     }
@@ -1740,7 +1992,9 @@ extension BackgroundDownloadCoordinator: URLSessionDownloadDelegate {
         // Both URLSessions use `delegateQueue: .main`, so this method already
         // runs on the main thread.
         let pending: Pending? = MainActor.assumeIsolated {
-            self.pendingByKey.removeValue(forKey: key)
+            self.resumeHandledKeys.remove(key)
+            self.completedPauseResumeDataKeys.remove(key)
+            return self.pendingByKey.removeValue(forKey: key)
         }
         let invalidated = MainActor.assumeIsolated {
             self.isWiping || self.invalidatedKeys.contains(key)
@@ -1933,7 +2187,7 @@ extension BackgroundDownloadCoordinator: URLSessionDownloadDelegate {
 
             MainActor.assumeIsolated {
                 let workToken = self.beginBackgroundWork()
-                Task.detached(priority: .userInitiated) {
+                self.appendTasks[workToken] = Task.detached(priority: .userInitiated) {
                     let result: Result<(committedOffset: Int64, finalizedSHA256: String?), Error>
                     do {
                         let committed = try BackgroundDownloadCoordinator.appendChunk(
@@ -1952,6 +2206,7 @@ extension BackgroundDownloadCoordinator: URLSessionDownloadDelegate {
                     }
 
                     await MainActor.run {
+                        self.appendTasks[workToken] = nil
                         switch result {
                         case .success(let committed):
                             if let hex = committed.finalizedSHA256 {
@@ -1962,7 +2217,10 @@ extension BackgroundDownloadCoordinator: URLSessionDownloadDelegate {
                                     committedOffset: committed.committedOffset,
                                     finalizedSHA256: committed.finalizedSHA256
                                 ))
-                                self.endBackgroundWork(workToken)
+                                Task { @MainActor [weak self] in
+                                    await Task.yield()
+                                    self?.endBackgroundWork(workToken)
+                                }
                             } else if !self.isWiping {
                                 if committed.committedOffset < expectedTotal {
                                     self.enqueueNextBackgroundChunk(
@@ -2022,7 +2280,13 @@ extension BackgroundDownloadCoordinator: URLSessionDownloadDelegate {
         if let pending {
             let workToken = beginBackgroundWork()
             pending.continuation.resume(returning: .wholeFile(destination))
-            endBackgroundWork(workToken)
+            // Keep the background wake open until the awaiting MainActor loop
+            // resumes and acquires its own transition token or enqueues the
+            // next shard, instead of dropping it synchronously before wake.
+            Task { @MainActor [weak self] in
+                await Task.yield()
+                self?.endBackgroundWork(workToken)
+            }
         } else if !isWiping {
             let workToken = beginBackgroundWork()
             Task { @MainActor in
@@ -2103,6 +2367,8 @@ extension BackgroundDownloadCoordinator: URLSessionDownloadDelegate {
 
         MainActor.assumeIsolated {
             let invalidated = self.isWiping || self.invalidatedKeys.remove(key) != nil
+            let wasResumeHandled = self.resumeHandledKeys.remove(key) != nil
+            let pauseResumeDataReady = self.completedPauseResumeDataKeys.remove(key) != nil
             let pending = self.pendingByKey.removeValue(forKey: key)
 
             // Guard against the adoption race where `didFinishDownloadingTo`
@@ -2153,7 +2419,20 @@ extension BackgroundDownloadCoordinator: URLSessionDownloadDelegate {
             }
 
             // Persist valid URLSession resume data so the next attempt for
-            // this chunk/file continues where the transfer broke.
+            // this chunk/file continues where the transfer broke — unless
+            // `cancel(byProducingResumeData:)` already owns storing it (avoiding
+            // double-writes and ensuring pause finishes writing resume data
+            // before resuming the awaiting caller).
+            if !invalidated, wasResumeHandled {
+                if let pending {
+                    if pauseResumeDataReady {
+                        pending.continuation.resume(throwing: error)
+                    } else {
+                        self.deferredPauseContinuations[key] = (pending.continuation, error)
+                    }
+                }
+                return
+            }
             if !invalidated, let resumeKey,
                let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
                 Self.storeResumeData(resumeData, forKey: resumeKey)

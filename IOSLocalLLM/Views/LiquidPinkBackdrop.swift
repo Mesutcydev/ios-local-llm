@@ -98,25 +98,3 @@ struct LiquidGlassIconButton<Content: View>: View {
         .buttonStyle(.plain)
     }
 }
-
-// MARK: - Active badge
-struct KActivePinkBadge: View {
-    @Environment(\.koduTheme) private var T
-    let text: String
-
-    init(_ text: String = "ACTIVE") { self.text = text }
-
-    var body: some View {
-        HStack(spacing: Space.xxs) {
-            Text(text)
-                .font(.system(.caption2, design: .monospaced, weight: .semibold))
-        }
-        .foregroundColor(T.ink)
-        .padding(.horizontal, Space.xs).padding(.vertical, Space.hair)
-        .kClearGlass(
-            in: RoundedRectangle(cornerRadius: 4),
-            fallbackFill: T.surface2,
-            fallbackStroke: T.rule
-        )
-    }
-}

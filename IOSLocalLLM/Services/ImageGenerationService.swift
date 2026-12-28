@@ -203,9 +203,15 @@ final class ImageGenerationService: ObservableObject {
     private let downloadFile: FileDownloader
     private let repositoryRoot: URL?
     private let parentalControls: ImageGenerationParentalControls
+    private let allowsImageGenerationByAge: @MainActor () -> Bool
+
+    var canGenerateInCurrentPolicy: Bool {
+        parentalControls.canGenerate && allowsImageGenerationByAge()
+    }
 
     init(repositoryRoot: URL? = nil,
          parentalControls: ImageGenerationParentalControls = .shared,
+         allowsImageGenerationByAge: @escaping @MainActor () -> Bool = { AgeAssuranceService.shared.allowsImageGeneration },
          downloadFile: @escaping FileDownloader = { url, destination, progress in
              try await BackgroundDownloadCoordinator.shared.download(
                  from: url, to: destination, expectedSize: 0, progress: progress
@@ -213,6 +219,7 @@ final class ImageGenerationService: ObservableObject {
          }) {
         self.repositoryRoot = repositoryRoot
         self.parentalControls = parentalControls
+        self.allowsImageGenerationByAge = allowsImageGenerationByAge
         self.downloadFile = downloadFile
     }
 
@@ -277,6 +284,10 @@ final class ImageGenerationService: ObservableObject {
     /// an image. The Models screen uses this for setup cards, where "Get"
     /// should mean exactly that and should not require a prompt.
     func startDownload(_ model: Model) {
+        guard allowsImageGenerationByAge() else {
+            ToastCenter.shared.info("Unavailable in Local Safe Mode", detail: "Image generation is paused in Local Safe Mode.")
+            return
+        }
         guard parentalControls.canGenerate else {
             ToastCenter.shared.info("Image generation is locked", detail: "Ask a parent or guardian to enter the parental PIN.")
             return
@@ -335,12 +346,32 @@ final class ImageGenerationService: ObservableObject {
 
     // MARK: - Generation
 
+    func enforceAgeRestriction() {
+        guard !allowsImageGenerationByAge() else { return }
+        cancel()
+        for task in directDownloadTasks.values { task.cancel() }
+        image = nil
+    }
+
     func clearForParentalLock() {
         cancel()
         if !parentalControls.canGenerate {
             for task in directDownloadTasks.values { task.cancel() }
         }
         image = nil
+    }
+
+    /// Clears in-memory generated output and cancels any in-flight tasks/downloads
+    /// during a full-data privacy wipe.
+    func clearForWipe() {
+        cancel()
+        for task in directDownloadTasks.values { task.cancel() }
+        directDownloadTasks.removeAll()
+        directDownloadProgress.removeAll()
+        directDownloadErrors.removeAll()
+        image = nil
+        statusMessage = ""
+        state = .idle
     }
 
     func cancel() {
@@ -358,6 +389,11 @@ final class ImageGenerationService: ObservableObject {
                   negativePrompt: String = "",
                   steps: Int? = nil,
                   seed: UInt64? = nil) {
+        guard allowsImageGenerationByAge() else {
+            enforceAgeRestriction()
+            ToastCenter.shared.info("Unavailable in Local Safe Mode", detail: "Image generation is paused in Local Safe Mode.")
+            return
+        }
         guard parentalControls.canGenerate else {
             clearForParentalLock()
             ToastCenter.shared.info("Image generation is locked", detail: "Ask a parent or guardian to enter the parental PIN.")
@@ -503,7 +539,9 @@ final class ImageGenerationService: ObservableObject {
             do {
                 try await downloadViaCoordinator(model) { [weak self] frac in
                     guard let self else { return }
-                    if case .downloading = self.state { self.state = .downloading(frac) }
+                    if case .downloading(let shown) = self.state, Int(frac * 100) != Int(shown * 100) {
+                        self.state = .downloading(frac)
+                    }
                 }
             } catch {
                 if Task.isCancelled || error is CancellationError {

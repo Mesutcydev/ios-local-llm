@@ -28,12 +28,28 @@ final class CameraService: NSObject, ObservableObject {
     /// another app, multitasking). Frames stop, so the last buffer is stale.
     @Published private(set) var interruptionMessage: String?
 
-    weak var delegate: CameraServiceDelegate?
+    private struct WeakDelegateBox {
+        weak var value: CameraServiceDelegate?
+    }
+
+    private let delegateLock = OSAllocatedUnfairLock<WeakDelegateBox>(initialState: WeakDelegateBox())
+    private let pendingStillCaptures = OSAllocatedUnfairLock<[OneShotCapture]>(initialState: [])
+
+    weak var delegate: CameraServiceDelegate? {
+        get { delegateLock.withLock { $0.value } }
+        set { delegateLock.withLock { $0.value = newValue } }
+    }
 
     // Session + I/O
     let captureSession = AVCaptureSession()
     private var videoOutput = AVCaptureVideoDataOutput()
+    /// Accessed on processingQueue only.
     private var videoDevice: AVCaptureDevice?
+    /// Attached preview layer + rotation coordinator (accessed on main thread).
+    private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var previewRotationObservation: NSKeyValueObservation?
+    private var captureRotationObservation: NSKeyValueObservation?
 
     // Frame management
     private let processingQueue = DispatchQueue(label: "com.mesutcydev.ioslocalllm.camera", qos: .userInteractive)
@@ -51,7 +67,11 @@ final class CameraService: NSObject, ObservableObject {
     private var thermalObserver: NSObjectProtocol?
     private var sessionObservers: [NSObjectProtocol] = []
     /// True if we suspended on background and need to resume on foreground.
+    /// Read/written on processingQueue only.
     private var resumeOnForeground = false
+    /// Whether the capture session has been configured with input + output.
+    /// Read/written on processingQueue only.
+    private var isConfigured = false
     /// Whether the Lens wants frames. Read/written on processingQueue only.
     private var wantsRunning = false
 
@@ -65,29 +85,54 @@ final class CameraService: NSObject, ObservableObject {
     // MARK: - Lifecycle passthrough (driven by LifecycleController)
 
     /// Called on `.inactive` and `.background`. Pauses frame submission
-    /// but keeps the capture session alive. Idempotent.
+    /// without clearing `resumeOnForeground` on repeated calls. Idempotent.
     func deactivateForLifecycle() {
-        resumeOnForeground = captureSession.isRunning
-        if captureSession.isRunning {
-            stop()
+        processingQueue.async { [weak self] in
+            guard let self else { return }
+            if self.wantsRunning || self.captureSession.isRunning {
+                self.resumeOnForeground = true
+            }
+            self.wantsRunning = false
+            self.drainPendingStillCaptures(with: nil)
+            DispatchQueue.main.async {
+                self.interruptionMessage = nil
+                self.torchOn = false
+            }
+            if self.captureSession.isRunning {
+                self.captureSession.stopRunning()
+            }
+            let running = self.captureSession.isRunning
+            DispatchQueue.main.async { self.isRunning = running }
         }
     }
 
     /// Called on `.active`. Restarts the camera only if it was running
-    /// before deactivation. Idempotent.
+    /// before deactivation, and re-checks permission if previously denied.
+    /// Idempotent.
     func reactivateForLifecycle() {
-        guard resumeOnForeground else { return }
-        resumeOnForeground = false
-        if !captureSession.isRunning {
-            start()
+        recheckPermissionIfNeededOnForeground()
+        processingQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.resumeOnForeground else { return }
+            self.resumeOnForeground = false
+            self.wantsRunning = true
+            guard self.isConfigured else { return }
+            if !self.captureSession.isRunning {
+                self.captureSession.startRunning()
+            }
+            let running = self.captureSession.isRunning
+            DispatchQueue.main.async { self.isRunning = running }
         }
     }
 
     deinit {
+        previewRotationObservation?.invalidate()
+        captureRotationObservation?.invalidate()
         if let o = bgObserver { NotificationCenter.default.removeObserver(o) }
         if let o = fgObserver { NotificationCenter.default.removeObserver(o) }
         if let o = thermalObserver { NotificationCenter.default.removeObserver(o) }
         sessionObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        drainPendingStillCaptures(with: nil)
         if captureSession.isRunning { captureSession.stopRunning() }
     }
 
@@ -99,19 +144,13 @@ final class CameraService: NSObject, ObservableObject {
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
-            guard let self else { return }
-            if self.captureSession.isRunning {
-                self.resumeOnForeground = true
-                self.stop()
-            }
+            self?.deactivateForLifecycle()
         }
         fgObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
-            guard let self, self.resumeOnForeground else { return }
-            self.resumeOnForeground = false
-            self.start()
+            self?.reactivateForLifecycle()
         }
         // Thermal degradation: halve the frame-rate cap while the device
         // is hot, restore when it cools. Raw ProcessInfo state is fine
@@ -179,34 +218,158 @@ final class CameraService: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Setup
+    // MARK: - Preview layer & rotation coordination
 
-    func configure() {
-        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized ||
-              AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined else {
-            error = .permissionDenied
-            return
-        }
-
-        AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+    /// Registers the live `AVCaptureVideoPreviewLayer` so rotation angles and
+    /// tap-to-focus coordinate conversions use Apple's native geometry APIs.
+    func attachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
+        DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if granted {
-                DispatchQueue.main.async { self.setupSession() }
-            } else {
-                DispatchQueue.main.async { self.error = .permissionDenied }
+            self.previewLayer = layer
+            self.processingQueue.async { [weak self] in
+                guard let self, let device = self.videoDevice else { return }
+                DispatchQueue.main.async { [weak self] in
+                    self?.installRotationCoordinatorOnMain(for: device)
+                }
             }
         }
     }
 
-    private func setupSession() {
-        captureSession.beginConfiguration()
-        defer { captureSession.commitConfiguration() }
+    private func installRotationCoordinatorOnMain(for device: AVCaptureDevice) {
+        guard let layer = previewLayer else { return }
+        previewRotationObservation?.invalidate()
+        captureRotationObservation?.invalidate()
 
-        // Use the best back camera on iPhone 17 Pro Max
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: layer)
+        rotationCoordinator = coordinator
+
+        applyPreviewRotation(coordinator.videoRotationAngleForHorizonLevelPreview)
+        applyCaptureRotation(coordinator.videoRotationAngleForHorizonLevelCapture)
+
+        previewRotationObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelPreview,
+            options: [.new]
+        ) { [weak self] _, change in
+            guard let angle = change.newValue else { return }
+            DispatchQueue.main.async {
+                self?.applyPreviewRotation(angle)
+            }
+        }
+
+        captureRotationObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelCapture,
+            options: [.new]
+        ) { [weak self] _, change in
+            guard let angle = change.newValue else { return }
+            self?.applyCaptureRotation(angle)
+        }
+    }
+
+    private func applyPreviewRotation(_ angle: CGFloat) {
+        guard let connection = previewLayer?.connection,
+              connection.isVideoRotationAngleSupported(angle) else { return }
+        connection.videoRotationAngle = angle
+    }
+
+    private func applyCaptureRotation(_ angle: CGFloat) {
+        processingQueue.async { [weak self] in
+            guard let self,
+                  let connection = self.videoOutput.connection(with: .video),
+                  connection.isVideoRotationAngleSupported(angle) else { return }
+            connection.videoRotationAngle = angle
+        }
+    }
+
+    // MARK: - Setup
+
+    func configure() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.error == .permissionDenied || self.error == .permissionRestricted {
+                    self.error = nil
+                }
+            }
+            processingQueue.async { [weak self] in
+                self?.setupSessionOnProcessingQueue()
+            }
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                guard let self else { return }
+                if granted {
+                    DispatchQueue.main.async { self.error = nil }
+                    self.processingQueue.async { [weak self] in
+                        self?.setupSessionOnProcessingQueue()
+                    }
+                } else {
+                    DispatchQueue.main.async { self.error = .permissionDenied }
+                }
+            }
+        case .restricted:
+            DispatchQueue.main.async { self.error = .permissionRestricted }
+        case .denied:
+            DispatchQueue.main.async { self.error = .permissionDenied }
+        @unknown default:
+            DispatchQueue.main.async { self.error = .permissionDenied }
+        }
+    }
+
+    private func recheckPermissionIfNeededOnForeground() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard self.error == .permissionDenied || self.error == .permissionRestricted else { return }
+            switch AVCaptureDevice.authorizationStatus(for: .video) {
+            case .authorized:
+                self.error = nil
+                self.processingQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.wantsRunning = true
+                    self.setupSessionOnProcessingQueue()
+                }
+            case .restricted:
+                self.error = .permissionRestricted
+            case .denied:
+                self.error = .permissionDenied
+            case .notDetermined:
+                self.error = nil
+                self.configure()
+            @unknown default:
+                break
+            }
+        }
+    }
+
+    private func startIfWantedOnProcessingQueue() {
+        guard isConfigured, wantsRunning else { return }
+        if !captureSession.isRunning {
+            captureSession.startRunning()
+        }
+        let running = captureSession.isRunning
+        DispatchQueue.main.async { self.isRunning = running }
+    }
+
+    private func setupSessionOnProcessingQueue() {
+        guard !isConfigured else {
+            startIfWantedOnProcessingQueue()
+            return
+        }
+
+        captureSession.beginConfiguration()
+        var succeeded = false
+        defer {
+            captureSession.commitConfiguration()
+            if succeeded {
+                isConfigured = true
+                startIfWantedOnProcessingQueue()
+            }
+        }
+
+        // Use the best back camera on iPhone
         videoDevice = bestBackCamera()
         guard let device = videoDevice,
               let input = try? AVCaptureDeviceInput(device: device) else {
-            error = .deviceUnavailable
+            DispatchQueue.main.async { self.error = .deviceUnavailable }
             return
         }
 
@@ -225,9 +388,11 @@ final class CameraService: NSObject, ObservableObject {
         }
         #endif
 
-        if captureSession.canAddInput(input) {
-            captureSession.addInput(input)
+        guard captureSession.canAddInput(input) else {
+            DispatchQueue.main.async { self.error = .configurationFailed }
+            return
         }
+        captureSession.addInput(input)
 
         videoOutput.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
@@ -235,15 +400,19 @@ final class CameraService: NSObject, ObservableObject {
         videoOutput.alwaysDiscardsLateVideoFrames = true
         videoOutput.setSampleBufferDelegate(self, queue: processingQueue)
 
-        if captureSession.canAddOutput(videoOutput) {
-            captureSession.addOutput(videoOutput)
+        guard captureSession.canAddOutput(videoOutput) else {
+            DispatchQueue.main.async { self.error = .configurationFailed }
+            return
         }
+        captureSession.addOutput(videoOutput)
 
-        // Lock to portrait. The Lens is a still-capture/analysis surface, not a
-        // video recorder, so the preview is capped below 30 fps to reduce ISP
-        // work and heat while keeping framing responsive.
+        // Default to 90° portrait when supported until RotationCoordinator
+        // attaches with the live preview layer. The preview is capped below
+        // 30 fps to reduce ISP work and heat while keeping framing responsive.
         if let connection = videoOutput.connection(with: .video) {
-            connection.videoRotationAngle = 90
+            if connection.isVideoRotationAngleSupported(90) {
+                connection.videoRotationAngle = 90
+            }
             if connection.isVideoStabilizationSupported {
                 // ANY stabilisation mode crops the sensor for headroom; on
                 // this hardware that crop renders as a visible centred
@@ -257,15 +426,21 @@ final class CameraService: NSObject, ObservableObject {
         }
 
         configureFrameRate(for: device, targetFPS: 24)
+        succeeded = true
 
-        // Surface camera capabilities for UI
+        // Surface camera capabilities for UI and wire RotationCoordinator.
         let minAvailable = Swift.max(1.0, device.minAvailableVideoZoomFactor)
         let maxAvailable = Swift.min(10.0, device.maxAvailableVideoZoomFactor)
+        let initialZoom = device.videoZoomFactor
+        let hasTorch = device.hasTorch && device.isTorchAvailable
         DispatchQueue.main.async { [weak self] in
-            self?.minZoom = minAvailable
-            self?.maxZoom = maxAvailable
-            self?.zoomFactor = device.videoZoomFactor
-            self?.torchAvailable = device.hasTorch && device.isTorchAvailable
+            guard let self else { return }
+            self.error = nil
+            self.minZoom = minAvailable
+            self.maxZoom = maxAvailable
+            self.zoomFactor = initialZoom
+            self.torchAvailable = hasTorch
+            self.installRotationCoordinatorOnMain(for: device)
         }
     }
 
@@ -351,31 +526,29 @@ final class CameraService: NSObject, ObservableObject {
     /// the device is .serious/.critical, restore 24 fps at .nominal/.fair.
     /// Frame rate only — the session preset and active format are untouched.
     private func applyThermalFrameRate() {
-        guard let device = videoDevice else { return }
-        switch ProcessInfo.processInfo.thermalState {
-        case .serious, .critical:
-            setFrameRateCapOnly(for: device, targetFPS: 12)
-        default:
-            setFrameRateCapOnly(for: device, targetFPS: 24)
+        let thermalState = ProcessInfo.processInfo.thermalState
+        processingQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else { return }
+            switch thermalState {
+            case .serious, .critical:
+                self.setFrameRateCapOnly(for: device, targetFPS: 12)
+            default:
+                self.setFrameRateCapOnly(for: device, targetFPS: 24)
+            }
         }
     }
 
     // MARK: - Start / Stop
 
     func start() {
-        // Check `isRunning` INSIDE the serial queue, not on the caller. A rapid
-        // background→foreground (stop() then start()) evaluated the guard
-        // against the pre-dispatch state on the main thread: stop() could see
-        // "not yet running" and bail while start()'s async startRunning was
-        // still queued, leaving the camera in the wrong final state. Gating on
-        // the serial queue makes the start/stop pair reconcile in dispatch
-        // order against the session's true state.
+        // Check `isConfigured` and `isRunning` INSIDE the serial queue, not on
+        // the caller. A rapid background→foreground (stop() then start()) or
+        // first-time permission grant reconciles in dispatch order against the
+        // session's true state.
         processingQueue.async { [weak self] in
             guard let self else { return }
             self.wantsRunning = true
-            guard !self.captureSession.isRunning else { return }
-            self.captureSession.startRunning()
-            DispatchQueue.main.async { self.isRunning = true }
+            self.startIfWantedOnProcessingQueue()
         }
     }
 
@@ -383,12 +556,20 @@ final class CameraService: NSObject, ObservableObject {
         processingQueue.async { [weak self] in
             guard let self else { return }
             self.wantsRunning = false
+            self.resumeOnForeground = false
+            self.drainPendingStillCaptures(with: nil)
             // A stopped session may never post interruptionEnded; a restart
             // re-posts wasInterrupted if the camera is still unavailable.
-            DispatchQueue.main.async { self.interruptionMessage = nil }
-            guard self.captureSession.isRunning else { return }
-            self.captureSession.stopRunning()
-            DispatchQueue.main.async { self.isRunning = false }
+            // Stopping the session also turns off the hardware torch.
+            DispatchQueue.main.async {
+                self.interruptionMessage = nil
+                self.torchOn = false
+            }
+            if self.captureSession.isRunning {
+                self.captureSession.stopRunning()
+            }
+            let running = self.captureSession.isRunning
+            DispatchQueue.main.async { self.isRunning = running }
         }
     }
 
@@ -396,78 +577,103 @@ final class CameraService: NSObject, ObservableObject {
 
     /// Smoothly ramps the zoom factor. Clamped to [minZoom, maxZoom].
     func setZoom(_ factor: CGFloat, ramped: Bool = false) {
-        guard let device = videoDevice else { return }
         let clamped = max(minZoom, min(maxZoom, factor))
-        do {
-            try device.lockForConfiguration()
-            if ramped {
-                device.ramp(toVideoZoomFactor: clamped, withRate: 2.0)
-            } else {
-                device.videoZoomFactor = clamped
+        processingQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if ramped {
+                    device.ramp(toVideoZoomFactor: clamped, withRate: 2.0)
+                } else {
+                    device.videoZoomFactor = clamped
+                }
+                device.unlockForConfiguration()
+                DispatchQueue.main.async { [weak self] in
+                    self?.zoomFactor = clamped
+                }
+            } catch {
+                print("[CameraService] zoom failed: \(error)")
             }
-            device.unlockForConfiguration()
-            DispatchQueue.main.async { [weak self] in
-                self?.zoomFactor = clamped
-            }
-        } catch {
-            print("[CameraService] zoom failed: \(error)")
         }
     }
 
     /// Focuses + meters at a point in the preview's normalized 0–1 coordinate
-    /// space (top-left origin). Updates `focusIndicator` for the overlay reticle.
+    /// space (top-left origin). Converts through `AVCaptureVideoPreviewLayer`
+    /// so focus points track orientation and aspect-fill cropping accurately.
     func focus(at previewPoint: CGPoint) {
-        guard let device = videoDevice else { return }
-        // AVCaptureDevice expects 0..1 in device coords (landscape).
-        // The connection rotation is 90°, so SwiftUI (x, y) → device (y, 1-x).
-        let devicePoint = CGPoint(x: previewPoint.y, y: 1.0 - previewPoint.x)
-        do {
-            try device.lockForConfiguration()
-            if device.isFocusPointOfInterestSupported {
-                device.focusPointOfInterest = devicePoint
+        let clampedPreview = CGPoint(
+            x: min(max(previewPoint.x, 0), 1),
+            y: min(max(previewPoint.y, 0), 1)
+        )
+        let devicePoint: CGPoint = {
+            if let layer = previewLayer, layer.bounds.width > 0, layer.bounds.height > 0 {
+                let layerPoint = CGPoint(
+                    x: clampedPreview.x * layer.bounds.width,
+                    y: clampedPreview.y * layer.bounds.height
+                )
+                let converted = layer.captureDevicePointConverted(fromLayerPoint: layerPoint)
+                return CGPoint(
+                    x: min(max(converted.x, 0), 1),
+                    y: min(max(converted.y, 0), 1)
+                )
             }
-            if device.isFocusModeSupported(.autoFocus) {
-                device.focusMode = .autoFocus
-            }
-            if device.isExposurePointOfInterestSupported {
-                device.exposurePointOfInterest = devicePoint
-            }
-            if device.isExposureModeSupported(.autoExpose) {
-                device.exposureMode = .autoExpose
-            }
-            device.unlockForConfiguration()
-        } catch {
-            print("[CameraService] focus failed: \(error)")
-            return
-        }
+            // Fallback before preview layer finishes layout.
+            return CGPoint(x: clampedPreview.y, y: 1.0 - clampedPreview.x)
+        }()
 
-        DispatchQueue.main.async { [weak self] in
-            self?.focusIndicator = previewPoint
-        }
-        // Hide the reticle after 1.2s
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            if self?.focusIndicator == previewPoint {
-                self?.focusIndicator = nil
+        processingQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = devicePoint
+                }
+                if device.isFocusModeSupported(.autoFocus) {
+                    device.focusMode = .autoFocus
+                }
+                if device.isExposurePointOfInterestSupported {
+                    device.exposurePointOfInterest = devicePoint
+                }
+                if device.isExposureModeSupported(.autoExpose) {
+                    device.exposureMode = .autoExpose
+                }
+                device.unlockForConfiguration()
+            } catch {
+                print("[CameraService] focus failed: \(error)")
+                return
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                self?.focusIndicator = clampedPreview
+            }
+            // Hide the reticle after 1.2s
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                if self?.focusIndicator == clampedPreview {
+                    self?.focusIndicator = nil
+                }
             }
         }
     }
 
     /// Toggles or sets the torch state. No-op when torch is not available.
     func setTorch(on: Bool) {
-        guard let device = videoDevice, device.hasTorch, device.isTorchAvailable else { return }
-        do {
-            try device.lockForConfiguration()
-            if on {
-                try device.setTorchModeOn(level: 1.0)
-            } else {
-                device.torchMode = .off
+        processingQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice,
+                  device.hasTorch, device.isTorchAvailable else { return }
+            do {
+                try device.lockForConfiguration()
+                if on {
+                    try device.setTorchModeOn(level: 1.0)
+                } else {
+                    device.torchMode = .off
+                }
+                device.unlockForConfiguration()
+                DispatchQueue.main.async { [weak self] in
+                    self?.torchOn = on
+                }
+            } catch {
+                print("[CameraService] torch failed: \(error)")
             }
-            device.unlockForConfiguration()
-            DispatchQueue.main.async { [weak self] in
-                self?.torchOn = on
-            }
-        } catch {
-            print("[CameraService] torch failed: \(error)")
         }
     }
 
@@ -475,28 +681,36 @@ final class CameraService: NSObject, ObservableObject {
 
     // MARK: - Capture still for FastVLM
 
-    /// Grabs the next frame from the live 1080p stream. No reconfiguration
-    /// happens — 1080p comfortably exceeds what any of the VLM consumers
-    /// can ingest, and a one-shot 4K preset flip would glitch the preview
-    /// for no caption-quality gain.
+    /// Grabs the next frame from the live 1080p stream via a synchronized
+    /// one-shot waiter list (no delegate mutation, race-free with concurrent
+    /// callers and live frame delivery).
     func captureHighResFrame() async -> CVPixelBuffer? {
-        // The live output already delivers full-res (1080p) frames; just grab the next one.
-        return await withCheckedContinuation { continuation in
-            let originalDelegate = self.delegate
+        await withCheckedContinuation { continuation in
+            let capture = OneShotCapture(continuation)
+            pendingStillCaptures.withLock { $0.append(capture) }
 
-            let capture = OneShotCapture(continuation, original: originalDelegate)
-            self.delegate = capture
-
-            // Timeout fallback. Using Task.sleep instead of DispatchQueue side-
-            // steps Sendable checks for captured non-Sendable references.
-            Task { @MainActor [weak self] in
+            // Timeout fallback so callers never hang if the session stalls.
+            Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                // Atomic claim — races the capture delegate on processingQueue.
-                if capture.claim() {
-                    self?.delegate = originalDelegate
-                    continuation.resume(returning: nil)
+                if let self {
+                    self.pendingStillCaptures.withLock { pending in
+                        pending.removeAll { $0 === capture }
+                    }
                 }
+                capture.resume(with: nil)
             }
+        }
+    }
+
+    private func drainPendingStillCaptures(with pixelBuffer: CVPixelBuffer?) {
+        let waiters = pendingStillCaptures.withLock { pending -> [OneShotCapture] in
+            guard !pending.isEmpty else { return [] }
+            let drained = pending
+            pending.removeAll()
+            return drained
+        }
+        for waiter in waiters {
+            waiter.resume(with: pixelBuffer)
         }
     }
 }
@@ -531,63 +745,49 @@ extension CameraService: AVCaptureVideoDataOutputSampleBufferDelegate {
         frameIndex += 1
         let currentFrame = frameIndex
 
-        // Deliver the frame to the active delegate (AnalysisService for the
-        // live preview/FPS + tap-to-capture, or OneShotCapture during a
-        // high-res still grab).
-        delegate?.cameraService(self, didOutput: pixelBuffer, frameIndex: currentFrame)
+        // Satisfy any pending one-shot still captures without touching `delegate`.
+        drainPendingStillCaptures(with: pixelBuffer)
+
+        // Deliver the frame to the persistent delegate.
+        let currentDelegate = delegateLock.withLock { $0.value }
+        currentDelegate?.cameraService(self, didOutput: pixelBuffer, frameIndex: currentFrame)
     }
 }
 
 // MARK: - OneShotCapture
-//
-// Lifted from inside captureHighResFrame() ONLY so the streaming
-// hook in captureOutput can type-check `delegate is OneShotCapture`
-// and suppress itself during a high-res still cycle. Body is
-// byte-for-byte identical to the previous in-function declaration —
-// same init, same `resumed` guard, same delegate restoration. Do
-// not refactor; the delegate-swap dance in captureHighResFrame()
-// depends on every line here.
 
-fileprivate final class OneShotCapture: CameraServiceDelegate, @unchecked Sendable {
-    let continuation: CheckedContinuation<CVPixelBuffer?, Never>
-    var originalDelegate: CameraServiceDelegate?
-    // `claim()` runs from BOTH the capture delegate (processingQueue) and the
-    // 2 s timeout Task (MainActor). Without a lock both could read resumed ==
-    // false and resume the SAME continuation twice → "resume continuation
-    // twice" trap (crash). The lock makes the flip-and-claim atomic.
-    private let lock = NSLock()
-    private var resumedFlag = false
+fileprivate final class OneShotCapture: @unchecked Sendable {
+    private let continuation: CheckedContinuation<CVPixelBuffer?, Never>
+    private let resumedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
-    init(_ cont: CheckedContinuation<CVPixelBuffer?, Never>, original: CameraServiceDelegate?) {
+    init(_ cont: CheckedContinuation<CVPixelBuffer?, Never>) {
         continuation = cont
-        originalDelegate = original
     }
 
-    /// Atomically claims the sole right to resume; returns true at most once.
-    func claim() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        if resumedFlag { return false }
-        resumedFlag = true
-        return true
-    }
-
-    func cameraService(_ service: CameraService, didOutput pixelBuffer: CVPixelBuffer, frameIndex: Int) {
-        guard claim() else { return }
-        service.delegate = originalDelegate
-        continuation.resume(returning: pixelBuffer)
+    func resume(with pixelBuffer: CVPixelBuffer?) {
+        let shouldResume = resumedLock.withLock { resumed -> Bool in
+            if resumed { return false }
+            resumed = true
+            return true
+        }
+        if shouldResume {
+            continuation.resume(returning: pixelBuffer)
+        }
     }
 }
 
 // MARK: - Errors
 
-enum CameraError: LocalizedError {
+enum CameraError: LocalizedError, Equatable {
     case permissionDenied
+    case permissionRestricted
     case deviceUnavailable
     case configurationFailed
 
     var errorDescription: String? {
         switch self {
         case .permissionDenied: return "Camera access denied. Enable in Settings."
+        case .permissionRestricted: return "Camera access is restricted on this device."
         case .deviceUnavailable: return "No camera available on this device."
         case .configurationFailed: return "Failed to configure camera session."
         }

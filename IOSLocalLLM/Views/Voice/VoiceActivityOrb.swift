@@ -10,9 +10,20 @@ struct VoiceActivityOrb: View {
     let micLevel: Float
     let reduceMotion: Bool
     var renderingMode: VoiceRenderingMode = .automatic
+    var isInteractive: Bool = true
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+
+    private var hasTapAction: Bool {
+        guard isInteractive else { return false }
+        switch phase {
+        case .idle, .paused, .failed, .speaking, .thinking, .preparingSpeech:
+            return true
+        case .listening, .speechDetected, .interrupted:
+            return false
+        }
+    }
 
     var body: some View {
         ThinkingOrbMetalSurface(
@@ -28,7 +39,7 @@ struct VoiceActivityOrb: View {
         .accessibilityElement(children: .ignore)
         .accessibilityIdentifier("voiceOrb")
         .accessibilityLabel(phase.statusLabel)
-        .accessibilityAddTraits(.isButton)
+        .accessibilityAddTraits(hasTapAction ? .isButton : [])
     }
 }
 
@@ -161,20 +172,26 @@ private final class ThinkingOrbMTKView: MTKView {
         let targetFPS: Int
         if configuration.reduceMotion {
             targetFPS = 15
+        } else if configuration.mode == .working {
+            // Cap idle/paused animation cadence to avoid unnecessary GPU burn.
+            targetFPS = min(30, nativeFPS)
         } else if configuration.reducedQuality {
             targetFPS = 30
         } else {
             targetFPS = nativeFPS
         }
         preferredFramesPerSecond = targetFPS
-        isPaused = !configuration.active
+        isPaused = !configuration.active || window == nil
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        guard let lastConfiguration else { return }
-        // The final UIScreen is known only after attachment. Re-apply the
-        // requested cadence so ProMotion devices use their native 120 Hz.
+        guard let lastConfiguration else {
+            isPaused = (window == nil)
+            return
+        }
+        // The final UIScreen is known only after attachment, and detaching
+        // from the window pauses Metal rendering immediately.
         self.lastConfiguration = nil
         apply(lastConfiguration)
     }

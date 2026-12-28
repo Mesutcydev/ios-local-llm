@@ -837,4 +837,78 @@ final class LocalAPIServerTests: XCTestCase {
         XCTAssertEqual(parsed.count, 1)
         XCTAssertEqual(parsed.first?.name, "get_weather")
     }
+
+    func testOpenAISSEWritesReserveSendFinalForDoneFrameOnly() {
+        let delta = LocalAPIServer.openAIToolAwareDeltaWrite(
+            requestID: "chatcmpl-test",
+            model: "qwen",
+            text: "hello",
+            startsStream: true
+        )
+        XCTAssertFalse(delta.isFinal, "Tool-aware OpenAI SSE text deltas must use send(), not sendFinal()")
+
+        let withoutUsage = LocalAPIServer.openAITerminalWrites(
+            requestID: "chatcmpl-test",
+            model: "qwen",
+            finishReason: "stop",
+            usage: nil
+        )
+        XCTAssertEqual(withoutUsage.count, 2)
+        XCTAssertFalse(withoutUsage[0].isFinal)
+        XCTAssertTrue(withoutUsage[1].isFinal)
+        XCTAssertEqual(String(decoding: withoutUsage[1].data, as: UTF8.self), "data: [DONE]\n\n")
+
+        let withUsage = LocalAPIServer.openAITerminalWrites(
+            requestID: "chatcmpl-test",
+            model: "qwen",
+            finishReason: "stop",
+            usage: (10, 20)
+        )
+        XCTAssertEqual(withUsage.count, 3)
+        XCTAssertFalse(withUsage[0].isFinal, "finish_reason frame must not close stream")
+        XCTAssertFalse(withUsage[1].isFinal, "include_usage frame must not close stream")
+        XCTAssertTrue(withUsage[2].isFinal, "Only data: [DONE] may use sendFinal()")
+        XCTAssertEqual(String(decoding: withUsage[2].data, as: UTF8.self), "data: [DONE]\n\n")
+    }
+
+    func testStreamingStopSequenceFilterHoldsBackSplitSequences() {
+        var filter = LocalAPIStopSequenceFilter(stopSequences: ["END"])
+        let first = filter.append("hello EN")
+        XCTAssertEqual(first.emit, "hello ")
+        XCTAssertFalse(first.stopped)
+
+        let second = filter.append("D world")
+        XCTAssertEqual(second.emit, "")
+        XCTAssertTrue(second.stopped)
+        XCTAssertEqual(filter.finish(), "")
+
+        var nonMatching = LocalAPIStopSequenceFilter(stopSequences: ["STOP"])
+        let a = nonMatching.append("hello ST")
+        let b = nonMatching.append("AR")
+        let tail = nonMatching.finish()
+        XCTAssertFalse(a.stopped)
+        XCTAssertFalse(b.stopped)
+        XCTAssertEqual(a.emit + b.emit + tail, "hello STAR")
+    }
+
+    func testHTTPRequestParseDistinguishesIncompleteMalformedAndChunked() {
+        if case .incomplete = HTTPRequest.parse(Data("GET /v1/models HTTP/1.1\r\nHost: localhost".utf8)) {
+        } else {
+            XCTFail("Expected .incomplete for unterminated headers")
+        }
+
+        if case .unsupportedTransferEncoding = HTTPRequest.parse(
+            Data("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".utf8)
+        ) {
+        } else {
+            XCTFail("Expected .unsupportedTransferEncoding for chunked transfer encoding")
+        }
+
+        if case .malformed = HTTPRequest.parse(
+            Data("POST /v1/chat/completions HTTP/1.1\r\nBadHeaderWithoutColon\r\n\r\n".utf8)
+        ) {
+        } else {
+            XCTFail("Expected .malformed for header line missing colon")
+        }
+    }
 }

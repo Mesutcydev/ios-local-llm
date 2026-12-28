@@ -13,6 +13,7 @@
 "Done" = "完成";
 "Empty text" = "空文本";
 "No content to share" = "没有可分享的内容";
+"Only http and https links can be shared." = "只能共享 http 和 https 链接。";
 "Open OnDevice LLM to use your shared content. It is saved on this device." = "打开 OnDevice LLM 以使用您的共享内容。它保存在此设备上。";
 "Saved to OnDevice LLM" = "保存到 OnDevice LLM";
 "Shared storage is unavailable. Try opening OnDevice LLM first." = "共享存储不可用。首先尝试打开 OnDevice LLM。";

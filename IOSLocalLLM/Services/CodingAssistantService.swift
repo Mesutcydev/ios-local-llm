@@ -123,7 +123,7 @@ final class CodingAssistantService: ObservableObject {
         if activeModel.runtime == .llamaCpp {
             return ggufProfile.inputBudget(
                 requestedOutputTokens: effectiveGenerationSettings.maxTokens,
-                contextTokens: ggufModel?.contextSize ?? ggufProfile.contextTokens
+                contextTokens: ggufContextTokens
             )
         }
         let executionProfile = sizedExecutionProfile()
@@ -237,6 +237,44 @@ final class CodingAssistantService: ObservableObject {
         container ?? LensInferenceLoop.shared.sharedContainer(for: activeModel.repoID)
     }
     private var ggufModel: LlamaCppVLM?
+
+    /// The one model the Metal 4 engine (ThirdParty/lfm3-metal) runs. Every
+    /// other GGUF, and this one wherever that engine can't run, uses llama.cpp.
+    private static let metal4ModelID = "lfm3-1.7b-dflash2-gguf"
+    /// Set when the engine failed on this device, so later loads in this run
+    /// of the app go straight to llama.cpp.
+    private var metal4Failed = false
+
+    /// Set just before the Metal 4 engine is entered (a load or a chat turn)
+    /// and cleared when that call returns. If the app starts with it still set
+    /// the previous run died inside the engine — the one crash the in-process
+    /// self-check and error fallback cannot catch — so the engine is skipped
+    /// for this launch and llama.cpp loads instead.
+    private static let metal4AttemptKey = "assistant.metal4EngineAttemptInFlight"
+
+    /// Consumes a stale attempt flag from a launch that never cleared it.
+    private static func metal4EndedLastLaunch() -> Bool {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: metal4AttemptKey) else { return false }
+        defaults.set(false, forKey: metal4AttemptKey)
+        return true
+    }
+
+    /// The LFM3 Metal 4 engine is loaded and serving the active model.
+    var isMetal4EngineActive: Bool { usesMetal4 }
+
+    private var usesMetal4: Bool {
+        activeModel.id == Self.metal4ModelID
+            && Metal4LFM3Coordinator.shared.activeModelID == Self.metal4ModelID
+    }
+
+    private var hasGGUFRuntime: Bool { ggufModel != nil || usesMetal4 }
+
+    private var ggufContextTokens: Int {
+        ggufModel?.contextSize
+            ?? (usesMetal4 ? Metal4LFM3Coordinator.shared.residentContextSize : nil)
+            ?? ggufProfile.contextTokens
+    }
     private var generateTask: Task<Void, Never>?
     private var coreAIGenerateTask: Task<Void, Never>?
     private var pccGenerateTask: Task<Void, Never>?
@@ -249,6 +287,11 @@ final class CodingAssistantService: ObservableObject {
     /// Kernel-peak probe for the resident model; see MemoryAdvisor.recordPeak.
     private var peakProbe: MemoryAdvisor.PeakProbe?
     private var kvShapeCache: (modelID: String, shape: KVCacheShape?)?
+
+    /// True when the active model was auto-loaded because the user opened an
+    /// archived conversation with a different stored model ID, rather than
+    /// chosen directly in the model picker or loaded as the default.
+    private(set) var isActiveModelConversationScoped: Bool = false
 
     /// Context ceiling. Phones keep the per-tier caps: MLX re-reads the whole
     /// history every turn (fresh KV cache per generation), so prefill time and
@@ -299,6 +342,7 @@ final class CodingAssistantService: ObservableObject {
     private var activeGGUFGenerationID: UUID?
     private var ggufLoadTask: Task<LlamaCppVLM, Error>?
     private var ggufPrewarmTask: Task<Void, Never>?
+    private var metal4WarmedPrefix: String?
     private var isStartingLoad = false
     private var memoryWarningObserver: NSObjectProtocol?
     private var isTransitioning = false
@@ -358,6 +402,12 @@ final class CodingAssistantService: ObservableObject {
     /// Currently active model — exposed so the picker UI can show it.
     @Published private(set) var activeModel: AssistantModel = AssistantModelCatalog.currentSelection()
 
+    /// The exact model ID that owns the currently resident runtime (`ggufModel`,
+    /// `container`, shared Lens container, or Core AI engine). Cleared on unload
+    /// or failure so switching defaults never mistakes a different resident model
+    /// for the newly selected one.
+    @Published private(set) var loadedModelID: String?
+
     var activeSelectionID: String {
         activeExecutionLocation == .applePrivateCloud
             ? ApplePrivateCloud.modelID
@@ -389,7 +439,7 @@ final class CodingAssistantService: ObservableObject {
         if let drafter = model.companionDrafter {
             return LocalModelFileValidator.ggufDFlashDrafter(
                 in: directory,
-                allowedFiles: [drafter.primaryGGUFRelativePath]
+                allowedFiles: drafter.allowedGGUFRelativePaths
             ) != nil
         }
         return true
@@ -397,8 +447,8 @@ final class CodingAssistantService: ObservableObject {
 
     var isSelectedLocalModelResident: Bool {
         if activeModel.runtime == .coreAI { return CoreAIInferenceService.shared.isLoaded(as: activeModel.id) }
-        guard activeExecutionLocation == .localDownloaded else { return false }
-        return activeModel.runtime == .llamaCpp ? ggufModel != nil : resolvedMLXContainer != nil
+        guard activeExecutionLocation == .localDownloaded, loadedModelID == activeModel.id else { return false }
+        return activeModel.runtime == .llamaCpp ? hasGGUFRuntime : resolvedMLXContainer != nil
     }
 
     var canGenerateSelectedTarget: Bool {
@@ -519,6 +569,8 @@ final class CodingAssistantService: ObservableObject {
             docs.appendingPathComponent("HFModels").appendingPathComponent(model.repoID),
             docs.appendingPathComponent("HFModels").appendingPathComponent(flattened),
             docs.appendingPathComponent("HFModels").appendingPathComponent(dirName),
+            docs.appendingPathComponent("GGUFModels").appendingPathComponent(flattened),
+            docs.appendingPathComponent("GGUFModels").appendingPathComponent(dirName),
             // HF Hub-compatible layout — base dir AND each snapshot subdir.
             // ModelCacheProbe recurses, so the base entry catches it; the
             // explicit snapshot enumeration below is belt-and-suspenders
@@ -546,7 +598,7 @@ final class CodingAssistantService: ObservableObject {
                 if let drafter = model.companionDrafter {
                     return LocalModelFileValidator.ggufDFlashDrafter(
                         in: directory,
-                        allowedFiles: [drafter.primaryGGUFRelativePath]
+                        allowedFiles: drafter.allowedGGUFRelativePaths
                     ) != nil
                 }
                 return true
@@ -716,6 +768,9 @@ final class CodingAssistantService: ObservableObject {
         activeLoadID = loadID
         state = .loading("Preparing \(selected.displayName) with Core AI…")
         defer { if activeLoadID == loadID { activeLoadID = nil } }
+        if Metal4LFM3Coordinator.shared.hasActiveWork {
+            await Metal4LFM3Coordinator.shared.unloadAndWaitForCleanup()
+        }
         if ggufModel != nil || container != nil || generateTask != nil {
             let oldGeneration = generateTask
             oldGeneration?.cancel()
@@ -723,6 +778,7 @@ final class CodingAssistantService: ObservableObject {
             if let oldGeneration { _ = await oldGeneration.value }
             ggufModel = nil
             container = nil
+            loadedModelID = nil
             generateTask = nil
         }
         ModelResidency.shared.cancelPrefetch()
@@ -776,6 +832,7 @@ final class CodingAssistantService: ObservableObject {
                 return
             }
             activeLoadID = nil
+            loadedModelID = selected.id
             state = .ready
             isVisionChatCapable = false
             Diagnostics.shared.breadcrumb(
@@ -822,6 +879,7 @@ final class CodingAssistantService: ObservableObject {
         isStartingLoad = true
         defer { isStartingLoad = false }
         if reselectFromSettings {
+            isActiveModelConversationScoped = false
             activeModel = Self.loadTarget(activeModel: activeModel, savedDefault: AssistantModelCatalog.currentSelection(), reselectFromSettings: true)
         }
         if activeModel.runtime == .coreAI {
@@ -865,9 +923,12 @@ final class CodingAssistantService: ObservableObject {
             state = .failed("This research-only model is unavailable in the consumer app.")
             return
         }
-        let runtimeIsResident = activeModel.runtime == .llamaCpp
-            ? ggufModel != nil
-            : resolvedMLXContainer != nil
+        let runtimeIsResident: Bool = {
+            guard loadedModelID == activeModel.id else { return false }
+            return activeModel.runtime == .llamaCpp
+                ? hasGGUFRuntime
+                : resolvedMLXContainer != nil
+        }()
         if case .ready = state, runtimeIsResident { return }
         if case .ready = state { state = .unloaded }
 
@@ -899,6 +960,7 @@ final class CodingAssistantService: ObservableObject {
         if let _ = LensInferenceLoop.shared.sharedContainer(for: activeModel.repoID) {
             FastVLMService.shared.unload()
             await LlamaCppVLMService.shared.unloadAndWaitForCleanup()
+            loadedModelID = activeModel.id
             state = .ready
             refreshVisionChatCapability()
             Diagnostics.shared.breadcrumb(
@@ -1038,7 +1100,35 @@ final class CodingAssistantService: ObservableObject {
             let profile = ggufProfile
             let pagingEnabled = AppSettings.shared.largeModelLowMemoryEnabled
             let cacheOverrideGiB = AppSettings.shared.moeCacheOverrideGiB
+            let moeRoutingBias = GGUFLoadPolicy.moeRoutingBias(forLevel: AppSettings.shared.moeRoutingBiasLevel)
             let contextCap = UInt32(Self.deviceContextCap)
+            if loadingModel.id == Self.metal4ModelID, !metal4Failed, Self.metal4EndedLastLaunch() {
+                // The previous launch died while inside the engine (its attempt
+                // flag was never cleared). llama.cpp carries this launch.
+                metal4Failed = true
+                Diagnostics.shared.warning(
+                    "Metal4 engine off for this launch · the last launch ended inside the engine",
+                    category: "assistant"
+                )
+            }
+            if loadingModel.id == Self.metal4ModelID, !metal4Failed {
+                let loaded = await loadOnMetal4(loadingModel, from: directory, loadID: loadID)
+                guard activeLoadID == loadID else { return }
+                if loaded {
+                    loadedModelID = loadingModel.id
+                    peakProbe = loadPeakProbe
+                    state = .ready
+                    refreshVisionChatCapability()
+                    ModelUsageTracker.shared.recordLoadTime(
+                        modelID: loadingModel.id,
+                        ms: Date().timeIntervalSince(loadStart) * 1_000
+                    )
+                    metal4WarmedPrefix = nil
+                    scheduleGGUFSystemPromptPrewarm(for: nil, template: loadingModel.chatTemplate)
+                    return
+                }
+                loadProgressFraction = 0
+            }
             do {
                 // Keep all shard/header I/O (`ggufLLM`, `inspectWeightLayout`)
                 // and native model loading off `@MainActor` so "Preparing…"
@@ -1075,7 +1165,7 @@ final class CodingAssistantService: ObservableObject {
                         if let drafter = loadingModel.companionDrafter {
                             return LocalModelFileValidator.ggufDFlashDrafter(
                                 in: directory,
-                                allowedFiles: [drafter.primaryGGUFRelativePath]
+                                allowedFiles: drafter.allowedGGUFRelativePaths
                             )
                         }
                         if let visionDrafter = LFM3DFlash2Catalog.visionSpec(for: loadingModel.repoID) {
@@ -1089,6 +1179,12 @@ final class CodingAssistantService: ObservableObject {
                         }
                         return nil
                     }()
+                    if loadingModel.companionDrafter != nil, candidateDraftURL == nil {
+                        Diagnostics.shared.warning(
+                            "GGUF assistant missing expected DFlash2 drafter · id=\(loadingModel.id) · dir=\(directory.lastPathComponent)",
+                            category: "assistant"
+                        )
+                    }
 
                     func resolvePlacement(projector: URL?, draft: URL?) -> (layout: GGUFWeightLayout, policy: GGUFLoadPolicy, minimumNeeded: Int64) {
                         let layout = LlamaCppVLM.inspectWeightLayout(
@@ -1156,24 +1252,46 @@ final class CodingAssistantService: ObservableObject {
                     }
                     let gpuLayers = loadPolicy.gpuLayers
                     let gpuWeightBytes = loadPolicy.gpuResidentWeightBytes(for: weightLayout)
+                    let draftFileBytes: Int64 = {
+                        guard let draftURL = activeDraftURL else { return 0 }
+                        return (((try? FileManager.default.attributesOfItem(atPath: draftURL.path))?[.size] as? NSNumber)?.int64Value) ?? 0
+                    }()
+                    let dflashReserve: Int64 = activeDraftURL != nil
+                        ? GGUFLoadPolicy.dflashMoECacheReserveBytes(draftFileBytes: draftFileBytes) : 0
+                    let dflashMetalReserve: Int64 = activeDraftURL != nil
+                        ? GGUFLoadPolicy.dflashMetalRuntimeReserveBytes(draftFileBytes: draftFileBytes) : 0
                     let spareMetalBeforeCache = loadPolicy.storageBacked && gpuLayers > 0
                         ? max(0, GGUFLoadPolicy.metalBudget - gpuWeightBytes) : 0
                     let liveSpareDirty = max(0, available - minimumNeeded)
-                    let moeCacheBytes: Int64 = {
+                    let fullMoECacheBytes: Int64 = {
                         guard loadPolicy.streamMoEExpertsFromStorage && gpuLayers > 0 else { return 0 }
                         if let overridden = GGUFLoadPolicy.moeCacheOverride(
                             overrideGiB: cacheOverrideGiB,
                             available: available, minimumNeeded: minimumNeeded,
                             gpuWeightBytes: gpuWeightBytes,
-                            metalBudget: GGUFLoadPolicy.metalBudget
+                            metalBudget: GGUFLoadPolicy.metalBudget,
+                            dflashReserve: dflashReserve,
+                            dflashMetalReserve: dflashMetalReserve
                         ) {
                             return overridden
                         }
-                        let metalBound = GGUFLoadPolicy.moeCacheBudget(spareMetal: spareMetalBeforeCache)
-                        let dirtyBound = GGUFLoadPolicy.moeCacheBudget(spareMetal: liveSpareDirty)
+                        let metalBound = GGUFLoadPolicy.moeCacheBudget(
+                            spareMetal: max(0, spareMetalBeforeCache - dflashMetalReserve),
+                            hasDFlashDraft: activeDraftURL != nil
+                        )
+                        let dirtyBound = GGUFLoadPolicy.moeCacheBudget(
+                            spareMetal: max(0, liveSpareDirty - dflashReserve),
+                            hasDFlashDraft: activeDraftURL != nil
+                        )
                         return min(metalBound, dirtyBound)
                     }()
                     let hasProjector = activeProjectorURL != nil
+                    // A cache size the user picked is left as it is.
+                    let moeCacheBytes = GGUFLoadPolicy.mtpDraftingEnabled
+                        && weightLayout.hasMTPDraft && cacheOverrideGiB == 0
+                        && !audioModel && !hasProjector && activeDraftURL == nil
+                        ? GGUFLoadPolicy.moeCacheLeavingRoomForMTP(fullMoECacheBytes, availableBytes: available)
+                        : fullMoECacheBytes
                     let context: UInt32 = {
                         if audioModel {
                             return UInt32(max(profile.contextTokens, 8_192))
@@ -1186,14 +1304,24 @@ final class CodingAssistantService: ObservableObject {
                         }
                         return UInt32(profile.contextTokens)
                     }()
-                    let maxContext: UInt32? = (audioModel || hasProjector || profile == .compact) ? nil : contextCap
+                    let maxContext: UInt32? = {
+                        if audioModel || hasProjector || profile == .compact { return nil }
+                        if loadPolicy.streamMoEExpertsFromStorage, activeDraftURL != nil,
+                           let dflashCap = GGUFLoadPolicy.moeStreamingDFlashContextCap() {
+                            return min(contextCap, dflashCap)
+                        }
+                        return contextCap
+                    }()
                     let kvBudget = GGUFLoadPolicy.kvBudget(
-                        spareMemory: max(0, liveSpareDirty - moeCacheBytes),
+                        spareMemory: max(0, liveSpareDirty - fullMoECacheBytes - dflashReserve),
                         spareMetal: loadPolicy.storageBacked && gpuLayers > 0
-                            ? spareMetalBeforeCache - moeCacheBytes : nil)
+                            ? max(0, spareMetalBeforeCache - fullMoECacheBytes - dflashMetalReserve) : nil)
                     let threads = GGUFLoadPolicy.threadCounts()
+                    let routingBiasSuffix = moeRoutingBias > 0
+                        ? " · rbias=\(String(format: "%.3f", moeRoutingBias))"
+                        : ""
                     Diagnostics.shared.breadcrumb(
-                        "GGUF assistant load · \(modelURL.lastPathComponent) · mmproj=\(activeProjectorURL?.lastPathComponent ?? "none") · draft=\(activeDraftURL?.lastPathComponent ?? "none") · bytes=\(weightLayout.totalFileBytes) · lazy=\(weightLayout.lazyTensorBytes) · moe=\(weightLayout.moeExpertBytes) · dense=\(weightLayout.denseNonExpertBytes) · embdCPU=\(weightLayout.cpuInputEmbeddingBytes) · available=\(available) · gpuLayers=\(gpuLayers) · storageBacked=\(loadPolicy.storageBacked) · moeStream=\(loadPolicy.streamMoEExpertsFromStorage) · moeCache=\(moeCacheBytes) · cacheOverride=\(cacheOverrideGiB)GiB · kvBudget=\(kvBudget) · threads=\(threads.decode)/\(threads.batch)",
+                        "GGUF assistant load · id=\(loadingModel.id) · \(modelURL.lastPathComponent) · mmproj=\(activeProjectorURL?.lastPathComponent ?? "none") · draft=\(activeDraftURL?.lastPathComponent ?? "none") · bytes=\(weightLayout.totalFileBytes) · lazy=\(weightLayout.lazyTensorBytes) · moe=\(weightLayout.moeExpertBytes) · dense=\(weightLayout.denseNonExpertBytes) · embdCPU=\(weightLayout.cpuInputEmbeddingBytes) · available=\(available) · gpuLayers=\(gpuLayers) · storageBacked=\(loadPolicy.storageBacked) · moeStream=\(loadPolicy.streamMoEExpertsFromStorage) · moeCache=\(moeCacheBytes) · cacheOverride=\(cacheOverrideGiB)GiB\(routingBiasSuffix) · kvBudget=\(kvBudget) · threads=\(threads.decode)/\(threads.batch)",
                         category: "assistant")
                     let weakSelf = self
                     let progressCallback: @Sendable (Double) -> Void = { fraction in
@@ -1221,6 +1349,7 @@ final class CodingAssistantService: ObservableObject {
                             streamMoEExpertsFromStorage: loadPolicy.streamMoEExpertsFromStorage,
                             lazyModeOn: loadPolicy.lazyModeOn,
                             moeCacheBytes: moeCacheBytes,
+                            moeRoutingBias: moeRoutingBias,
                             precomputedLayout: weightLayout,
                             onLoadProgress: progressCallback,
                             shouldCancel: { Task.isCancelled }
@@ -1255,6 +1384,7 @@ final class CodingAssistantService: ObservableObject {
                             streamMoEExpertsFromStorage: loadPolicy.streamMoEExpertsFromStorage,
                             lazyModeOn: loadPolicy.lazyModeOn,
                             moeCacheBytes: moeCacheBytes,
+                            moeRoutingBias: moeRoutingBias,
                             precomputedLayout: textLayout,
                             onLoadProgress: progressCallback,
                             shouldCancel: { Task.isCancelled }
@@ -1273,6 +1403,7 @@ final class CodingAssistantService: ObservableObject {
                     return
                 }
                 ggufModel = loadedGGUF
+                loadedModelID = loadingModel.id
                 Diagnostics.shared.breadcrumb(
                     "GGUF assistant loaded · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel) · usesGPU=\(ggufModel?.usesGPU ?? false) · context=\(ggufModel?.contextSize ?? 0) · mtp=\(ggufModel?.usesMTP ?? false) · dflash2=\(ggufModel?.usesDFlash2 ?? false) · q4kv=\(ggufModel?.usesQ4KV ?? false)",
                     category: "assistant"
@@ -1312,6 +1443,7 @@ final class CodingAssistantService: ObservableObject {
                 if activeLoadID == loadID { ggufLoadTask = nil }
                 guard activeLoadID == loadID else { return }
                 ggufModel = nil
+                loadedModelID = nil
                 if error is CancellationError || (error as? LlamaCppError) == .cancelled {
                     state = .unloaded
                     loadProgressFraction = 0
@@ -1389,6 +1521,7 @@ final class CodingAssistantService: ObservableObject {
             if LensInferenceLoop.shared.sharedContainer(for: loadingModel.repoID) != nil {
                 containerSupportsVision = false
                 containerVLMCapabilities = nil
+                loadedModelID = loadingModel.id
                 state = .ready
                 refreshVisionChatCapability()
                 let elapsedMs = Date().timeIntervalSince(loadStart) * 1_000
@@ -1515,6 +1648,7 @@ final class CodingAssistantService: ObservableObject {
             activeLoadID = nil
             container = loadedContainer
             containerSupportsVision = loadedWithVision
+            loadedModelID = loadingModel.id
             if loadedWithVision {
                 let resolvedDir = stagedDirectory
                     ?? Self.preStagedDirectory(for: loadingModel)
@@ -1774,6 +1908,9 @@ final class CodingAssistantService: ObservableObject {
         // Native speech as the codec emits it, so playback can start before
         // the reply finishes. Called off the main actor, in order.
         onAudioChunk: (@Sendable ([Float], Double) -> Void)? = nil,
+        // The chat screen: LFM3's Metal 4 engine then sends text about 30
+        // times a second. Leave it off where one call is counted as one token.
+        batchesText: Bool = false,
         onToken: @escaping @Sendable (String) -> Void,
         // Optional logprob stream sits before onComplete so call sites that
         // pass it (the chat view) match declaration order; callers that omit
@@ -1797,6 +1934,8 @@ final class CodingAssistantService: ObservableObject {
            AppSettings.shared.answerCardsEnabled,
            !jsonMode,
            activeModel.runtime != .coreAI,
+           // LFM3's prompt already offers the card functions (LFM3ToolCodec.cardTools).
+           !activeModel.chatTemplate.format.hasPrefix("lfm3"),
            let userText = messages.last(where: { $0.role == .user })?.contentForModel,
            AnswerComponents.wantsCards(userText) {
             let hosted = activeExecutionLocation == .applePrivateCloud
@@ -1870,8 +2009,10 @@ final class CodingAssistantService: ObservableObject {
                     collectLogprobs: collectLogprobs,
                     forceNoThinking: forceNoThinking,
                     resumeTruncatedReply: resumeTruncatedReply,
+                    allowAnswerCards: false, // `messages` already has them
                     audioInput: audioInput, generateSpeech: generateSpeech,
                     letModelChooseAudio: letModelChooseAudio, onAudio: onAudio, onAudioChunk: onAudioChunk,
+                    batchesText: batchesText,
                     onToken: onToken,
                     onLogprobToken: onLogprobToken,
                     onComplete: onComplete,
@@ -1888,7 +2029,7 @@ final class CodingAssistantService: ObservableObject {
         // the container is ready. onComplete still fires on failure so
         // the UI placeholder unfreezes either way.
         let hasRuntimeModel = activeModel.runtime == .llamaCpp
-            ? ggufModel != nil
+            ? hasGGUFRuntime
             : resolvedMLXContainer != nil
         if state != .ready || !hasRuntimeModel {
             Task { [weak self] in
@@ -1917,7 +2058,7 @@ final class CodingAssistantService: ObservableObject {
                     await self.load(reselectFromSettings: false)
                 }
                 let isLoaded = self.activeModel.runtime == .llamaCpp
-                    ? self.ggufModel != nil
+                    ? self.hasGGUFRuntime
                     : self.resolvedMLXContainer != nil
                 if case .ready = self.state, isLoaded {
                     self.generate(
@@ -1930,8 +2071,10 @@ final class CodingAssistantService: ObservableObject {
                         collectLogprobs: collectLogprobs,
                         forceNoThinking: forceNoThinking,
                         resumeTruncatedReply: resumeTruncatedReply,
+                        allowAnswerCards: false, // `messages` already has them
                         audioInput: audioInput, generateSpeech: generateSpeech,
                         letModelChooseAudio: letModelChooseAudio, onAudio: onAudio, onAudioChunk: onAudioChunk,
+                        batchesText: batchesText,
                         onToken: onToken,
                         onLogprobToken: onLogprobToken,
                         onComplete: onComplete,
@@ -2111,7 +2254,7 @@ final class CodingAssistantService: ObservableObject {
         let inputBudget = isImportedGGUF
             ? ggufProfile.inputBudget(
                 requestedOutputTokens: safeMaxTokens,
-                contextTokens: ggufModel?.contextSize ?? ggufProfile.contextTokens)
+                contextTokens: ggufContextTokens)
             : executionProfile.inputBudget(
                 modelContextWindowTokens: activeModel.contextWindowTokens,
                 deviceContextCap: deviceContextCap,
@@ -2173,6 +2316,32 @@ final class CodingAssistantService: ObservableObject {
             && trimmedMessages.contains {
                 $0.role == .user && (!$0.imageThumbnails.isEmpty || $0.imageThumbnailData != nil)
             }
+
+        if usesMetal4 {
+            generateOnMetal4(
+                Metal4LFM3Coordinator.ChatTurnRequest(
+                    messages: trimmedMessages,
+                    template: template,
+                    enableThinking: enableThinking,
+                    leaveLastAssistantOpen: resumeTruncatedReply,
+                    inputBudgetTokens: currentInputBudget,
+                    sampler: Metal4SamplingConfig(
+                        temperature: Float(temp),
+                        topK: topK,
+                        topP: Float(topP),
+                        repetitionPenalty: Float(repPenalty),
+                        seed: seed.map { UInt32(truncatingIfNeeded: $0) },
+                        maxTokens: ggufProfile.clampedOutputTokens(safeMaxTokens)
+                    ),
+                    parseLFM3ToolCalls: true
+                ),
+                batchesText: batchesText,
+                onToken: onToken,
+                onComplete: onComplete,
+                onError: onError
+            )
+            return
+        }
 
         if let ggufModel, activeModel.runtime == .llamaCpp {
             let service = self
@@ -2255,11 +2424,13 @@ final class CodingAssistantService: ObservableObject {
             ggufPrewarmTask = nil
             inflightPrewarm?.cancel()
             ggufModel.cancelPrewarm()
+            let currentMoERoutingBias = GGUFLoadPolicy.moeRoutingBias(forLevel: AppSettings.shared.moeRoutingBiasLevel)
             generateTask = Task.detached(priority: .userInitiated) {
                 defer { ggufThermalTask.cancel() }
                 if let inflightPrewarm {
                     await inflightPrewarm.value
                 }
+                ggufModel.setMoERoutingBias(currentMoERoutingBias)
                 do {
                     let emitToken: (String) -> Void = { token in
                         let isFirst = loggedFirstToken.withLock { logged -> Bool in
@@ -2391,6 +2562,7 @@ final class CodingAssistantService: ObservableObject {
         }
 
         guard let container = resolvedMLXContainer else {
+            loadedModelID = nil
             state = .unloaded
             onError?("The active model is not loaded")
             onComplete(0)
@@ -2932,7 +3104,8 @@ final class CodingAssistantService: ObservableObject {
     /// sent here; the picker must collect versioned privacy consent first.
     @discardableResult
     func selectApplePrivateCloud(
-        persistAsDefault: Bool = true
+        persistAsDefault: Bool = true,
+        scopedToConversation: Bool = false
     ) async -> Bool {
         guard ApplePrivateCloud.isSupportedOnCurrentOS else {
             ToastCenter.shared.error(
@@ -2962,6 +3135,7 @@ final class CodingAssistantService: ObservableObject {
             AppSettings.shared.hasPickedAssistantModel = true
             AppSettings.shared.assistantModelID = ApplePrivateCloud.modelID
         }
+        isActiveModelConversationScoped = !persistAsDefault && scopedToConversation
         await refreshApplePrivateCloudStatus()
         return true
     }
@@ -3346,7 +3520,9 @@ final class CodingAssistantService: ObservableObject {
     /// set to …" on Qwen 4), so a toggle after load wasted every warmed token
     /// (build 214). Warm the new variant while the user is still typing.
     func rewarmGGUFSystemPrompt() {
-        guard state == .ready, let model = ggufModel, activeModel.runtime == .llamaCpp,
+        guard state == .ready else { return }
+        if usesMetal4 { return scheduleGGUFSystemPromptPrewarm(for: nil, template: activeModel.chatTemplate) }
+        guard let model = ggufModel, activeModel.runtime == .llamaCpp,
               GGUFLoadPolicy.shouldPrewarmGGUFSystemPrompt(
                   isAudioModel: activeModel.supportsNativeAudio,
                   profile: ggufProfile
@@ -3355,9 +3531,13 @@ final class CodingAssistantService: ObservableObject {
         scheduleGGUFSystemPromptPrewarm(for: model, template: activeModel.chatTemplate)
     }
 
-    private func scheduleGGUFSystemPromptPrewarm(for model: LlamaCppVLM, template: ChatTemplate) {
-        ggufPrewarmTask?.cancel()
-        ggufPrewarmTask = nil
+    /// `model` nil: LFM3 on the Metal 4 engine.
+    private func scheduleGGUFSystemPromptPrewarm(for model: LlamaCppVLM?, template: ChatTemplate) {
+        let previous = ggufPrewarmTask
+        if model != nil {
+            previous?.cancel()
+            ggufPrewarmTask = nil
+        }
         func skipped(_ reason: String) {
             Diagnostics.shared.breadcrumb("GGUF prewarm skipped · \(reason)", category: "assistant")
         }
@@ -3390,6 +3570,40 @@ final class CodingAssistantService: ObservableObject {
             inputBudgetTokens: currentInputBudget
         ) ?? ""
         if prefix.isEmpty { return skipped("template has no system prefix") }
+        guard let model else {
+            // Reading the same prefix again would drop the chat that follows it.
+            guard prefix != metal4WarmedPrefix, generateTask == nil else { return }
+            metal4WarmedPrefix = prefix
+            let request = Metal4LFM3Coordinator.ChatTurnRequest(
+                messages: systemMessages,
+                template: template,
+                inputBudgetTokens: currentInputBudget,
+                sampler: Metal4SamplingConfig(temperature: 0, topK: 1, repetitionPenalty: 1, maxTokens: 1),
+                parseLFM3ToolCalls: false
+            )
+            if let previous {
+                previous.cancel()
+                Metal4LFM3Coordinator.shared.stopGeneration()
+            }
+            ggufPrewarmTask = Task {
+                await previous?.value
+                guard !Task.isCancelled else { return }
+                UserDefaults.standard.set(true, forKey: Self.metal4AttemptKey)
+                defer { UserDefaults.standard.set(false, forKey: Self.metal4AttemptKey) }
+                do {
+                    // The rows it reads stay in the engine, also when a message interrupts it.
+                    let result = try await Metal4LFM3Coordinator.shared.generateChatTurn(request: request) { _ in }
+                    Diagnostics.shared.breadcrumb(
+                        "Metal4 prewarm \(result.wasCancelled ? "interrupted" : "complete") · tokens=\(result.stats.promptTokens) · reused=\(result.stats.reusedPrefixTokens) · ms=\(Int(result.stats.prefillMilliseconds))",
+                        category: "assistant"
+                    )
+                } catch {
+                    // The next message meets the same error and handles it.
+                    Diagnostics.shared.warning("Metal4 prewarm failed · \(error.localizedDescription)", category: "assistant")
+                }
+            }
+            return
+        }
         model.armPrewarm()
         let scheduledAt = DispatchTime.now().uptimeNanoseconds
         Diagnostics.shared.breadcrumb("GGUF prewarm scheduled · characters=\(prefix.count)", category: "assistant")
@@ -3446,7 +3660,7 @@ final class CodingAssistantService: ObservableObject {
 
         #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst)
         let kernelHeadroom = MemoryAdvisor.processAvailableMemory
-        if (ggufModel != nil || container != nil),
+        if (hasGGUFRuntime || container != nil),
            Self.shouldUnloadModelForCamera(
                processAvailableBytes: kernelHeadroom,
                isGenerating: generateTask != nil
@@ -3475,7 +3689,10 @@ final class CodingAssistantService: ObservableObject {
         ggufPrewarmTask?.cancel()
         ggufPrewarmTask = nil
         ggufModel?.cancelCurrent()
-        ggufModel?.invalidateTokenCache()
+        // Only Continue is off the table. The decoded tokens stay cached: the
+        // chat also stops here after every tool call, and dropping them made
+        // the follow-up read the whole prompt again.
+        ggufModel?.disallowContinue()
         canResumeFromCache = false
         generateTask?.cancel()
         // Do not expose `.ready` until the native decode has observed the
@@ -3518,6 +3735,138 @@ final class CodingAssistantService: ObservableObject {
         )
     }
 
+    // MARK: - LFM3 on the Metal 4 engine
+
+    /// Loads LFM3-1.7B with its drafter on the Metal 4 engine. False means the
+    /// device, the files or the engine rule it out and llama.cpp should load.
+    private func loadOnMetal4(_ model: AssistantModel, from directory: URL, loadID: UUID) async -> Bool {
+        guard let drafter = model.companionDrafter,
+              let target = LocalModelFileValidator.ggufLLM(in: directory, allowedFiles: model.downloadFiles),
+              let draft = LocalModelFileValidator.ggufDFlashDrafter(
+                  in: directory,
+                  allowedFiles: drafter.allowedGGUFRelativePaths
+              ) else { return false }
+        let context = Self.deviceContextCap
+        // Cleared right after the engine returns; a process that dies in here
+        // leaves the flag set for metal4EndedLastLaunch() on the next launch.
+        UserDefaults.standard.set(true, forKey: Self.metal4AttemptKey)
+        let outcome = await Metal4LFM3Coordinator.shared.prepareOrFallback(
+            request: Metal4SessionOpenRequest(
+                modelID: model.id,
+                repoID: model.repoID,
+                modelDirectory: directory,
+                targetGGUF: target,
+                draftGGUF: draft,
+                visionGGUF: nil,
+                contextSize: context,
+                maxPromptTokens: context,
+                speculativeNodes: 15
+            ),
+            onProgress: { [weak self] fraction in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeLoadID == loadID, case .loading = self.state,
+                          fraction >= self.loadProgressFraction else { return }
+                    self.loadProgressFraction = fraction
+                    self.state = .loading("Preparing \(Int((fraction * 100).rounded()))%")
+                }
+            }
+        )
+        UserDefaults.standard.set(false, forKey: Self.metal4AttemptKey)
+        if case .fallbackToLlamaCpp(.backendLoadFailed(let detail)) = outcome, detail != "cancelled" {
+            metal4Failed = true
+            Diagnostics.shared.warning("Metal4 engine off for this launch · \(detail)", category: "assistant")
+        }
+        return outcome.usesMetal4
+    }
+
+    private func generateOnMetal4(
+        _ request: Metal4LFM3Coordinator.ChatTurnRequest,
+        batchesText: Bool,
+        onToken: @escaping @Sendable (String) -> Void,
+        onComplete: @escaping @Sendable (Double) -> Void,
+        onError: (@Sendable (String) -> Void)?
+    ) {
+        let generationID = UUID()
+        activeGGUFGenerationID = generationID
+        let modelID = activeModel.id
+        let inflightPrewarm = ggufPrewarmTask
+        ggufPrewarmTask = nil
+        if let inflightPrewarm {
+            inflightPrewarm.cancel()
+            Metal4LFM3Coordinator.shared.stopGeneration()
+        }
+        generateTask = Task { [self] in
+            await inflightPrewarm?.value
+            var result: Metal4LFM3Coordinator.ChatTurnResult?
+            var failure: String?
+            // A crash inside the engine leaves the flag set for
+            // metal4EndedLastLaunch() on the next launch; every path out of
+            // this task, including an error, clears it first.
+            UserDefaults.standard.set(true, forKey: Self.metal4AttemptKey)
+            defer { UserDefaults.standard.set(false, forKey: Self.metal4AttemptKey) }
+            let stream = Metal4StreamBatcher(interval: batchesText ? .milliseconds(33) : .zero, send: onToken)
+            do {
+                try Task.checkCancellation()
+                result = try await Metal4LFM3Coordinator.shared.generateChatTurn(request: request, onToken: stream.add)
+            } catch is CancellationError {
+            } catch let error as Metal4LFM3Coordinator.CoordinatorError {
+                if error.disablesEngineForLaunch {
+                    metal4Failed = true
+                    Diagnostics.shared.warning(
+                        "Metal4 engine off for this launch · \(error.diagnosticText())",
+                        category: "assistant"
+                    )
+                }
+                failure = error.diagnosticText()
+            } catch {
+                // The engine itself failed. The retry loads llama.cpp.
+                metal4Failed = true
+                failure = error.localizedDescription
+            }
+            stream.flush()
+            let finished = result.flatMap { $0.wasCancelled ? nil : $0 }
+            let rate = finished?.stats.tokensPerSecond ?? 0
+            if activeGGUFGenerationID == generationID {
+                activeGGUFGenerationID = nil
+                generateTask = nil
+                if let failure {
+                    state = .failed(failure)
+                } else if case .generating = state {
+                    state = .ready
+                }
+                if let stats = finished?.stats {
+                    recordResidentPeak()
+                    tokenRate = rate
+                    lastGenerationHitTokenLimit = stats.hitTokenLimit
+                    canResumeFromCache = false
+                    lastPromptTokens = stats.promptTokens
+                    lastOutputTokens = stats.outputTokens
+                    estimatedInputTokens = stats.promptTokens
+                    ModelUsageTracker.shared.recordGeneration(
+                        modelID: modelID,
+                        tokens: stats.outputTokens,
+                        tokensPerSecond: rate
+                    )
+                    Diagnostics.shared.breadcrumb(
+                        "Metal4 generation complete · rate=\(String(format: "%.2f", rate)) · tokens=\(stats.outputTokens) · prompt=\(stats.promptTokens) · reused=\(stats.reusedPrefixTokens) · prefillMs=\(Int(stats.prefillMilliseconds)) · cycles=\(stats.speculativeCycles) · decodeMs=\(Int(stats.decodeMilliseconds)) · gpuMs=\(Int(stats.gpuMilliseconds)) · footprint=\(MemoryAdvisor.physFootprint) · temp=\(String(format: "%.2f", request.sampler.temperature)) · topK=\(request.sampler.topK) · penalty=\(String(format: "%.2f", request.sampler.repetitionPenalty))",
+                        category: "assistant"
+                    )
+                }
+                if result?.stoppedForThermalCritical == true {
+                    ToastCenter.shared.error(
+                        "Stopped — device too hot",
+                        detail: "Set the device down to cool, then continue."
+                    )
+                }
+            }
+            if let failure {
+                Diagnostics.shared.error("Metal4 generation failed · \(failure)", category: "assistant")
+                onError?(failure)
+            }
+            onComplete(rate)
+        }
+    }
+
     // MARK: - Shared LFM3 Omni runtime
 
     /// The resident GGUF when it is `repoID` and idle, for the Lens to borrow.
@@ -3534,7 +3883,7 @@ final class CodingAssistantService: ObservableObject {
         let target = AssistantModelCatalog.currentSelection()
         guard activeExecutionLocation == .localDownloaded,
               target.runtime == .llamaCpp,
-              ggufModel == nil, container == nil, generateTask == nil,
+              !hasGGUFRuntime, container == nil, generateTask == nil,
               !CoreAIInferenceService.shared.isReady,
               DualRoleModelPolicy.sharesGGUFRuntime(repoID: target.repoID),
               let shared = LlamaCppVLMService.shared.residentModel(for: target.repoID) else { return }
@@ -3548,6 +3897,7 @@ final class CodingAssistantService: ObservableObject {
 
     private func attachSharedGGUF(_ model: LlamaCppVLM) {
         ggufModel = model
+        loadedModelID = activeModel.id
         state = .ready
         refreshVisionChatCapability()
         Diagnostics.shared.breadcrumb(
@@ -3572,6 +3922,7 @@ final class CodingAssistantService: ObservableObject {
         // `mlx::core::gpu::check_error` and SIGABRTed. Wait for the
         // in-flight task to actually end, THEN flush the buffer pool.
         activeLoadID = nil
+        loadedModelID = nil
         state = .unloaded
         refreshVisionChatCapability()
         Task { @MainActor in
@@ -3624,6 +3975,7 @@ final class CodingAssistantService: ObservableObject {
         // command buffers and llama.cpp's native decode context.
         ggufModel = nil
         container = nil
+        loadedModelID = nil
         containerSupportsVision = false
         containerVLMCapabilities = nil
         await MLXGenerationGate.shared.clearCacheWhenIdle()
@@ -3656,6 +4008,31 @@ final class CodingAssistantService: ObservableObject {
         refreshVisionChatCapability()
     }
 
+    /// Syncs `activeModel` with `AppSettings.shared.assistantModelID` when no
+    /// model is actively loading, resident, or generating — so changing the
+    /// default in Models takes effect immediately on the next Chat load.
+    func syncDefaultSelectionFromSettings() {
+        if ApplePrivateCloud.isSupportedOnCurrentOS,
+           AppSettings.shared.assistantModelID == ApplePrivateCloud.modelID {
+            return
+        }
+        let defaultModel = AssistantModelCatalog.currentSelection()
+        isActiveModelConversationScoped = false
+        if activeExecutionLocation == .applePrivateCloud {
+            activeExecutionLocation = .localDownloaded
+        }
+        guard activeModel.id != defaultModel.id else { return }
+        switch state {
+        case .unloaded:
+            activeModel = defaultModel
+        case .failed:
+            activeModel = defaultModel
+            state = .unloaded
+        case .loading, .ready, .generating:
+            break
+        }
+    }
+
     // MARK: - Switch model
 
     /// Hot-swap the active model. Conversation-level switches leave the
@@ -3664,7 +4041,8 @@ final class CodingAssistantService: ObservableObject {
     func switchTo(
         _ model: AssistantModel,
         persistAsDefault: Bool = true,
-        allowDownload: Bool = true
+        allowDownload: Bool = true,
+        scopedToConversation: Bool = false
     ) async {
         // MLX package loading is intentionally non-interruptible: invalidating
         // activeLoadID only prevents a late result from publishing; it does
@@ -3700,13 +4078,16 @@ final class CodingAssistantService: ObservableObject {
         }
         let hasLoadedModel = model.runtime == .coreAI
             ? CoreAIInferenceService.shared.isLoaded(as: model.id)
-            : model.runtime == .llamaCpp
-            ? ggufModel != nil
-            : resolvedMLXContainer != nil
+            : (loadedModelID == model.id && (model.runtime == .llamaCpp
+                ? hasGGUFRuntime
+                : resolvedMLXContainer != nil))
         if model.id == activeModel.id, hasLoadedModel {
             if persistAsDefault {
                 AppSettings.shared.hasPickedAssistantModel = true
                 AppSettings.shared.assistantModelID = model.id
+            }
+            if !scopedToConversation || persistAsDefault {
+                isActiveModelConversationScoped = false
             }
             return
         }
@@ -3723,6 +4104,7 @@ final class CodingAssistantService: ObservableObject {
             AppSettings.shared.hasPickedAssistantModel = true
             AppSettings.shared.assistantModelID = model.id
         }
+        isActiveModelConversationScoped = !persistAsDefault && scopedToConversation
         activeModel = model
 
         // Unload any active LoRA adapter when switching models.

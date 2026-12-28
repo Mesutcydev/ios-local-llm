@@ -10,16 +10,29 @@ public actor StreamableHTTPTransport: MCPTransport {
     private let session: URLSession
     private let securityDelegate: MCPURLSessionDelegate
     private let authHeaderProvider: MCPAuthHeaderProvider
+    private let onInboundUnauthorized: (@Sendable (MCPWWWAuthenticateChallenge?) async throws -> Bool)?
     private let requestTimeout: TimeInterval
 
     private var sessionID: String?
     private var protocolVersion: String?
-    private var lastEventID: String?
+    private var inboundLastEventID: String?
     private var serverRetryDelayMs: Int?
     private var currentStreamSawEvent = false
     private var inboundTask: Task<Void, Never>?
     private var closed = false
     private var inboundUnsupported = false
+
+    private final class PostSSEResponseTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ids = Set<JSONRPCID>()
+        func record(_ newIDs: [JSONRPCID]) {
+            guard !newIDs.isEmpty else { return }
+            lock.withLock { ids.formUnion(newIDs) }
+        }
+        func snapshot() -> Set<JSONRPCID> {
+            lock.withLock { ids }
+        }
+    }
 
     public init(
         endpointURL: URL,
@@ -27,12 +40,14 @@ public actor StreamableHTTPTransport: MCPTransport {
         pinnedFingerprint: String? = nil,
         requestTimeout: TimeInterval = 60,
         sessionConfiguration: URLSessionConfiguration = .ephemeral,
-        authHeaderProvider: @escaping MCPAuthHeaderProvider = { [:] }
+        authHeaderProvider: @escaping MCPAuthHeaderProvider = { [:] },
+        onInboundUnauthorized: (@Sendable (MCPWWWAuthenticateChallenge?) async throws -> Bool)? = nil
     ) {
         self.endpointURL = endpointURL
         self.allowInsecureLANHTTP = allowInsecureLANHTTP
         self.requestTimeout = requestTimeout
         self.authHeaderProvider = authHeaderProvider
+        self.onInboundUnauthorized = onInboundUnauthorized
 
         let delegate = MCPURLSessionDelegate(
             pinnedFingerprint: pinnedFingerprint,
@@ -74,6 +89,15 @@ public actor StreamableHTTPTransport: MCPTransport {
         guard !closed else { throw MCPTransportError.disconnected }
 
         let hadSession = sessionID != nil
+        let expectedResponseIDs: Set<JSONRPCID>
+        if let outgoing = try? JSONRPCMessage.decodePayload(payload) {
+            expectedResponseIDs = Set(outgoing.compactMap { msg in
+                if case .request(let req) = msg { return req.id }
+                return nil
+            })
+        } else {
+            expectedResponseIDs = []
+        }
         var request = URLRequest(url: endpointURL, timeoutInterval: requestTimeout)
         request.httpMethod = "POST"
         request.httpBody = payload
@@ -112,16 +136,22 @@ public actor StreamableHTTPTransport: MCPTransport {
         case 200:
             let contentType = MCPHTTPHelpers.contentTypeBase(in: http)
             if contentType.contains("text/event-stream") {
+                let responseTracker = PostSSEResponseTracker()
                 try await MCPHTTPHelpers.consumeSSEStream(
                     from: asyncBytes,
-                    onMetadata: { [weak self] id, retry in
-                        await self?.updateStreamMetadata(id: id, retry: retry)
-                    },
+                    onMetadata: nil,
                     onEvent: { [weak self] event in
                         guard let self else { return }
-                        await self.handleSSEEvent(event)
+                        let deliveredIDs = await self.handlePostSSEEvent(event)
+                        responseTracker.record(deliveredIDs)
                     }
                 )
+                if !expectedResponseIDs.isEmpty {
+                    let received = responseTracker.snapshot()
+                    if !expectedResponseIDs.isSubset(of: received) {
+                        throw MCPTransportError.disconnected
+                    }
+                }
             } else if contentType.contains("application/json") || contentType.isEmpty {
                 let data = try await MCPHTTPHelpers.readBody(
                     from: asyncBytes,
@@ -184,9 +214,9 @@ public actor StreamableHTTPTransport: MCPTransport {
 
     // MARK: - Private SSE helpers
 
-    private func updateStreamMetadata(id: String?, retry: Int?) {
+    private func updateInboundStreamMetadata(id: String?, retry: Int?) {
         if let id {
-            lastEventID = id.isEmpty ? nil : id
+            inboundLastEventID = id.isEmpty ? nil : id
         }
         if let retry {
             serverRetryDelayMs = max(500, min(retry, 60_000))
@@ -197,33 +227,46 @@ public actor StreamableHTTPTransport: MCPTransport {
         if !event.data.isEmpty {
             currentStreamSawEvent = true
         }
-        handleSSEEvent(event)
-    }
-
-    private func handleSSEEvent(_ event: SSEEvent) {
         if let id = event.id {
-            lastEventID = id.isEmpty ? nil : id
+            inboundLastEventID = id.isEmpty ? nil : id
         }
         if let retry = event.retry {
             serverRetryDelayMs = max(500, min(retry, 60_000))
         }
+        _ = yieldSSEPayload(event)
+    }
+
+    private func handlePostSSEEvent(_ event: SSEEvent) -> [JSONRPCID] {
+        // POST SSE streams have independent event IDs and must not overwrite GET Last-Event-ID.
+        yieldSSEPayload(event)
+    }
+
+    private func yieldSSEPayload(_ event: SSEEvent) -> [JSONRPCID] {
         guard !event.data.isEmpty,
               event.event == "message" || event.event.isEmpty else {
-            return
+            return []
         }
         let data = Data(event.data.utf8)
         guard let decoded = try? JSONRPCMessage.decodePayload(data) else {
-            return
+            return []
         }
+        var responseIDs: [JSONRPCID] = []
         for message in decoded {
+            if case .response(let resp) = message, let id = resp.id {
+                responseIDs.append(id)
+            }
             continuation.yield(message)
         }
+        return responseIDs
     }
 
     private func runInboundSSELoop() async {
+        defer { inboundTask = nil }
         var backoffSeconds: Double = 1.0
+        var retriedAuthOn401 = false
         while !closed && !Task.isCancelled && !inboundUnsupported {
             do {
+                let hadSession = sessionID != nil
                 var request = URLRequest(url: endpointURL, timeoutInterval: 86_400)
                 request.httpMethod = "GET"
                 let authHeaders = try await authHeaderProvider()
@@ -235,19 +278,36 @@ public actor StreamableHTTPTransport: MCPTransport {
                 if let protocolVersion {
                     request.setValue(protocolVersion, forHTTPHeaderField: "MCP-Protocol-Version")
                 }
-                if let lastEventID {
-                    request.setValue(lastEventID, forHTTPHeaderField: "Last-Event-ID")
+                if let inboundLastEventID {
+                    request.setValue(inboundLastEventID, forHTTPHeaderField: "Last-Event-ID")
                 }
 
                 let (bytes, response) = try await session.bytes(for: request)
                 guard let http = response as? HTTPURLResponse else {
                     break
                 }
-                if http.statusCode == 405 || http.statusCode == 404 || http.statusCode == 501 {
+                if http.statusCode == 405 || http.statusCode == 501 {
                     inboundUnsupported = true
                     break
                 }
+                if http.statusCode == 404 {
+                    if hadSession {
+                        sessionID = nil
+                        continuation.finish(throwing: MCPTransportError.sessionExpired)
+                    } else {
+                        inboundUnsupported = true
+                    }
+                    break
+                }
                 if http.statusCode == 401 {
+                    let header = MCPHTTPHelpers.headerValue("WWW-Authenticate", in: http)
+                    let challenge = header.flatMap(MCPWWWAuthenticateChallenge.parse)
+                    if !retriedAuthOn401,
+                       let onInboundUnauthorized,
+                       (try? await onInboundUnauthorized(challenge)) == true {
+                        retriedAuthOn401 = true
+                        continue
+                    }
                     break
                 }
                 guard http.statusCode == 200 else {
@@ -255,6 +315,7 @@ public actor StreamableHTTPTransport: MCPTransport {
                     backoffSeconds = min(backoffSeconds * 2, 30)
                     continue
                 }
+                retriedAuthOn401 = false
                 let contentType = MCPHTTPHelpers.contentTypeBase(in: http)
                 guard contentType.contains("text/event-stream") else {
                     inboundUnsupported = true
@@ -264,7 +325,7 @@ public actor StreamableHTTPTransport: MCPTransport {
                 try await MCPHTTPHelpers.consumeSSEStream(
                     from: bytes,
                     onMetadata: { [weak self] id, retry in
-                        await self?.updateStreamMetadata(id: id, retry: retry)
+                        await self?.updateInboundStreamMetadata(id: id, retry: retry)
                     },
                     onEvent: { [weak self] event in
                         guard let self else { return }

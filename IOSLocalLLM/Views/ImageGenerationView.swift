@@ -10,6 +10,8 @@ struct ImageGenerationView: View {
 
     @ObservedObject private var svc = ImageGenerationService.shared
     @State private var parentalControls = ImageGenerationParentalControls.shared
+    @State private var ageAssurance = AgeAssuranceService.shared
+    @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.koduTheme) private var T
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -29,7 +31,13 @@ struct ImageGenerationView: View {
                 LiquidPinkBackdrop()
                 ScrollView {
                     VStack(alignment: .leading, spacing: Space.cardGap) {
-                        if parentalControls.canGenerate {
+                        if !ageAssurance.allowsImageGeneration {
+                            ContentUnavailableView(
+                                loc.t("Unavailable in Local Safe Mode"),
+                                systemImage: "shield.lefthalf.filled",
+                                description: Text(loc.t("Image generation is paused in Local Safe Mode. Offline chat, OCR, and voice remain available."))
+                            )
+                        } else if parentalControls.canGenerate, !parentalControls.isChangingPIN {
                             InlineGuidanceBanner(screen: .imageGeneration) {
                                 showQuickHelp = true
                             }
@@ -47,8 +55,10 @@ struct ImageGenerationView: View {
                             ImageParentalControlsView()
                         } else {
                             ImageParentalControlsView()
-                            ContentUnavailableView("Image generation is locked", systemImage: "lock.shield",
-                                                   description: Text("A parent or guardian must enter the parental PIN to continue."))
+                            if !parentalControls.canGenerate {
+                                ContentUnavailableView("Image generation is locked", systemImage: "lock.shield",
+                                                       description: Text("A parent or guardian must enter the parental PIN to continue."))
+                            }
                         }
                     }
                     .padding(Space.m)
@@ -77,7 +87,18 @@ struct ImageGenerationView: View {
                         }
                         .accessibilityLabel("Image Generation guide")
                         .accessibilityIdentifier("imageGeneration.help")
-                        if parentalControls.canGenerate, let img = svc.image {
+                        if ageAssurance.allowsImageGeneration, parentalControls.canGenerate, let img = svc.image {
+                            Button {
+                                // Guideline 1.2: a way to report objectionable generated images.
+                                // Sends nothing; it opens Support.
+                                if let url = URL(string: LegalDocuments.supportURL) {
+                                    UIApplication.shared.open(url)
+                                }
+                            } label: {
+                                Image(systemName: "flag")
+                            }
+                            .accessibilityLabel(loc.t("Report"))
+                            .accessibilityIdentifier("imageGeneration.report")
                             ShareLink(item: Image(uiImage: img),
                                       preview: SharePreview("Generated image",
                                                             image: Image(uiImage: img))) {
@@ -94,6 +115,12 @@ struct ImageGenerationView: View {
         }
         .sheet(isPresented: $showQuickHelp) {
             QuickHelpSheet(screen: .imageGeneration)
+        }
+        .onDisappear {
+            parentalControls.isChangingPIN = false
+            if svc.isRunning || svc.isBusy {
+                svc.cancel()
+            }
         }
     }
 
@@ -136,7 +163,7 @@ struct ImageGenerationView: View {
                     } else {
                         ProgressView().tint(T.accent)
                     }
-                    Text(overlay.label)
+                    Text(LocalizationService.shared.t(overlay.label))
                         .font(T.mono(10))
                         .foregroundColor(T.ink2)
                 }
@@ -214,6 +241,8 @@ struct ImageGenerationView: View {
                         .font(T.mono(10, .semibold)).foregroundColor(T.ink2)
                 }
                 Slider(value: $steps, in: 0...50, step: 1).tint(T.accent)
+                    .accessibilityLabel("Steps")
+                    .accessibilityValue(steps < 1 ? "default (\(model.defaultSteps))" : "\(Int(steps))")
                 Text("More steps = more detail but slower. Turbo models need only 1–4.")
                     .font(T.mono(8.5)).foregroundColor(T.ink3)
             }
@@ -462,6 +491,7 @@ struct ImageModelDownloadControl: View {
     let model: ImageGenerationService.Model
     @ObservedObject private var service = ImageGenerationService.shared
     @State private var parentalControls = ImageGenerationParentalControls.shared
+    @State private var ageAssurance = AgeAssuranceService.shared
     @Environment(\.koduTheme) private var T
 
     var body: some View {
@@ -517,11 +547,15 @@ struct ImageModelDownloadControl: View {
                 .glassButton()
                 .controlSize(.large)
                 .tint(T.accent)
-                .disabled(!parentalControls.canGenerate || service.isBusy)
+                .disabled(!ageAssurance.allowsImageGeneration || !parentalControls.canGenerate || service.isBusy)
                 .accessibilityLabel("Download \(model.displayName), \(model.sizeLabel)")
                 .accessibilityHint("Downloads the model without generating an image or requiring a prompt.")
                 .accessibilityIdentifier("imageModelDownload-\(model.id)")
-                if !parentalControls.canGenerate {
+                if !ageAssurance.allowsImageGeneration {
+                    Text("Image generation is paused in Local Safe Mode.")
+                        .font(.footnote)
+                        .foregroundStyle(T.ink3)
+                } else if !parentalControls.canGenerate {
                     Text("Unlock image generation with the parental PIN to download models.")
                         .font(.footnote)
                         .foregroundStyle(T.ink3)

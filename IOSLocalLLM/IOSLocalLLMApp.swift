@@ -102,26 +102,48 @@ struct IOSLocalLLMApp: App {
             // compositing frames that elapse on camera ↔ assistant tab switch.
             // SwiftUI's Color.black.ignoresSafeArea() covers this in steady
             // state; the explicit backgroundColor ensures there is no gap.
-            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-               let window = scene.windows.first {
-                window.backgroundColor = .black
-                window.rootViewController?.view.backgroundColor = .black
-
-                #if targetEnvironment(macCatalyst)
-                // Give the Mac workbench a freely resizable window with a
-                // usable minimum for its navigation and controls. Hide the title bar so
-                // the app's own chrome owns the full window.
-                scene.sizeRestrictions?.minimumSize = CGSize(width: 480, height: 720)
-                scene.sizeRestrictions?.maximumSize = CGSize(width: 2200, height: 3000)
-                scene.titlebar?.titleVisibility = .hidden
-                scene.titlebar?.toolbar = nil
-                #endif
+            configureAllWindowScenes()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { notification in
+            if let scene = notification.object as? UIWindowScene {
+                configureWindowScene(scene)
+            } else {
+                configureAllWindowScenes()
             }
         }
         .appearanceTheme()
         .environment(\.locale, localization.resolvedLocale)
         .environment(\.layoutDirection, localization.resolvedLayoutDirection)
         .koduScaledType()
+    }
+
+    @MainActor
+    private func configureAllWindowScenes() {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            configureWindowScene(windowScene)
+        }
+    }
+
+    @MainActor
+    private func configureWindowScene(_ scene: UIWindowScene) {
+        // Only the app's own window, the lowest one. The scene also lists iOS's
+        // transparent keyboard windows, which cover the whole screen: painting
+        // those black hid the app until it was force-quit.
+        if let window = scene.windows.first {
+            window.backgroundColor = .black
+            window.rootViewController?.view.backgroundColor = .black
+        }
+
+        #if targetEnvironment(macCatalyst)
+        // Give the Mac workbench a freely resizable window with a
+        // usable minimum for its navigation and controls. Hide the title bar so
+        // the app's own chrome owns the full window.
+        scene.sizeRestrictions?.minimumSize = CGSize(width: 480, height: 720)
+        scene.sizeRestrictions?.maximumSize = CGSize(width: 2200, height: 3000)
+        scene.titlebar?.titleVisibility = .hidden
+        scene.titlebar?.toolbar = nil
+        #endif
     }
 }
 
@@ -151,6 +173,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         UINavigationBar.appearance().standardAppearance   = clear
         UINavigationBar.appearance().compactAppearance    = clear
         UINavigationBar.appearance().scrollEdgeAppearance = clear
+
+        // LFM3 with DFlash2 runs on Liquid AI's engine where the GPU and iOS
+        // version allow it (ThirdParty/lfm3-metal), else on llama.cpp.
+        Metal4LFM3BackendRegistry.shared.register(LFM3MetalBackend())
 
         // Override the broken upstream SmolVLMProcessor with our
         // rescue implementation. Has to run before any VLM load

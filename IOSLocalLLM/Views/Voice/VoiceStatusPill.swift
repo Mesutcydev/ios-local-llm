@@ -37,17 +37,19 @@ struct VoiceStatusPill: View {
     @State private var showVoiceSettings = false
 
     var body: some View {
-        // Visibility is controlled by `isSpeaking` — the pill is a
-        // signal that the pipeline is live RIGHT NOW. Hide entirely
-        // when idle so it doesn't add visual noise to surfaces that
-        // share its slot with other content.
-        if audioQueue.isSpeaking {
-            content
-                .transition(.scale.combined(with: .opacity))
-                .animation(.easeInOut(duration: 0.18), value: audioQueue.isSpeaking)
-                .sheet(isPresented: $showVoiceSettings) {
-                    VoiceSettingsView()
-                }
+        // Keep the sheet attached to a persistent container so finishing an
+        // utterance (`isSpeaking == false`) never dismisses Voice Settings.
+        ZStack {
+            if audioQueue.isSpeaking {
+                content
+                    .transition(.scale.combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.18), value: audioQueue.isSpeaking)
+        .sheet(isPresented: $showVoiceSettings) {
+            NavigationStack {
+                VoiceSettingsView()
+            }
         }
     }
 

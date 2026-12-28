@@ -159,6 +159,19 @@ final class Metal4LFM3Coordinator: ObservableObject {
                 return "Generation was cancelled."
             }
         }
+
+        /// True when the engine itself is unusable for the rest of this launch.
+        /// Transient conditions (another turn in flight, a refused safety gate,
+        /// an over-long prompt, a cancel) leave the engine enabled so the next
+        /// message can retry it; a lost session means the worker is gone.
+        var disablesEngineForLaunch: Bool {
+            switch self {
+            case .noResidentSession:
+                return true
+            case .cancelled, .generationInProgress, .refusedForSafety, .promptTooLong:
+                return false
+            }
+        }
     }
 
     // MARK: - State
@@ -187,6 +200,7 @@ final class Metal4LFM3Coordinator: ObservableObject {
     private var activeGenerateTask: Task<ChatTurnResult, Error>?
 
     var hasResidentSession: Bool { session != nil }
+    var residentContextSize: Int? { session?.contextSize }
     var hasActiveWork: Bool { session != nil || activeLoadTask != nil || activeGenerateTask != nil }
     var cachedPrefixTokenCount: Int { prefixCache.cachedSequence.count }
     var savedCheckpointCount: Int { prefixCache.checkpoints.count }
@@ -499,7 +513,10 @@ final class Metal4LFM3Coordinator: ObservableObject {
             rawBytes = overflow ? Int64.max : sum
         }
         guard rawBytes > 0 else { return nil }
-        return Int64(min(Double(Int64.max), Double(rawBytes) * MemoryAdvisor.workingSetOverhead))
+        // Attention caches: 32 KB per token over LFM3-1.7B's 11 attention layers
+        // and the drafter's 5 (4 key/value heads of 128, fp16).
+        let caches = Double(request.contextSize) * 32_768
+        return Int64(min(Double(Int64.max), Double(rawBytes) * MemoryAdvisor.workingSetOverhead + caches))
     }
 
     // MARK: - Multi-Turn Chat Generation (Templates, Tools, Prefix Reuse, Thermal Guard)

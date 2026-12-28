@@ -88,6 +88,7 @@ struct UserGuideView: View {
                 .foregroundColor(T.accent)
                 .frame(width: Size.tile, height: Size.tile)
                 .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.accentSoft))
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: Space.hair) {
                 Text(loc.t("100% On-Device & Private"))
                     .font(T.sans(14, .semibold))
@@ -175,6 +176,7 @@ struct UserGuideView: View {
             .clipShape(.rect(cornerRadius: Radius.control))
             .overlay(RoundedRectangle(cornerRadius: Radius.control).stroke(T.glassBorder, lineWidth: AppStroke.hairline))
             .shadow(color: .black.opacity(0.08), radius: 14, y: 3)
+            .accessibilityHidden(true)
     }
 
     @ViewBuilder
@@ -182,6 +184,7 @@ struct UserGuideView: View {
         VStack(alignment: .leading, spacing: Space.hair) {
             HStack(spacing: Space.xs) {
                 Circle().fill(T.accent).frame(width: 4, height: 4)
+                    .accessibilityHidden(true)
                 KMono(text: loc.t(title).uppercased(), size: 10, weight: .semibold, color: T.accent)
             }
             Text(loc.t(desc))

@@ -87,6 +87,8 @@ def check_distribution(bundle, team, is_extension=False):
         for capability in ("increased-memory-limit", "extended-virtual-addressing"):
             require(entitlements.get("com.apple.developer.kernel." + capability) is True,
                     f"signed memory capability missing: {capability}")
+        require(entitlements.get("com.apple.developer.declared-age-range") is True,
+                "signed Declared Age Range capability missing")
 
     profile_path = bundle / "embedded.mobileprovision"
     require(profile_path.is_file(), f"missing distribution profile: {bundle.name}")
@@ -110,6 +112,8 @@ def check_distribution(bundle, team, is_extension=False):
         for capability in ("increased-memory-limit", "extended-virtual-addressing"):
             require(granted.get("com.apple.developer.kernel." + capability) is True,
                     f"profile does not grant memory capability: {capability}")
+        require(granted.get("com.apple.developer.declared-age-range") is True,
+                "profile does not grant Declared Age Range capability")
     with tempfile.TemporaryDirectory(prefix="ondevice-signature-") as directory:
         prefix = Path(directory) / "signer"
         extracted = subprocess.run(["codesign", "-d", f"--extract-certificates={prefix}", str(bundle)],
@@ -153,6 +157,7 @@ def main():
         entitlement = plist(ROOT / "IOSLocalLLM" / name)
         require(entitlement["com.apple.security.application-groups"] == [GROUP_ID], f"{name}: App Group changed")
         require(entitlement["com.apple.developer.icloud-container-identifiers"] == [CLOUD_ID], f"{name}: CloudKit identity changed")
+        require(entitlement.get("com.apple.developer.declared-age-range") is True, f"{name}: Declared Age Range capability missing")
     standard = plist(ROOT / "IOSLocalLLM/IOSLocalLLM.entitlements")
     require("com.apple.developer.private-cloud-compute" not in standard, "managed PCC capability enabled in standard build")
     require("com.apple.developer.kernel.increased-debugging-memory-limit" not in standard,

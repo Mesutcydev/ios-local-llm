@@ -164,26 +164,6 @@ private struct ShapeGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
 
 // MARK: - Container
 
-/// Wraps a group of glass elements so iOS can morph them as one shape during
-/// transitions. No-op pre-iOS 26.
-struct KGlassContainer<Content: View>: View {
-    let spacing: CGFloat
-    @ViewBuilder let content: () -> Content
-
-    init(spacing: CGFloat = 0, @ViewBuilder content: @escaping () -> Content) {
-        self.spacing = spacing
-        self.content = content
-    }
-
-    var body: some View {
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: spacing) { content() }
-        } else {
-            content()
-        }
-    }
-}
-
 // MARK: - Shimmer
 //
 // Gradient sweep that animates across a view to indicate "loading" or

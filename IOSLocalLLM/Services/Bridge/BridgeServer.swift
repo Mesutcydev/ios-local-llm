@@ -15,6 +15,12 @@ actor BridgeServer {
 
     private var listener: NWListener?
     private var connections: [UUID: NWConnection] = [:]
+    private struct ActiveInference {
+        let id: UUID
+        let signal: BridgeInferenceSignal
+        let connection: NWConnection
+    }
+    private var activeInference: ActiveInference?
 
     /// Brute-force guard on `/v1/pair` — counts failed nonce attempts per
     /// remote endpoint, so an unauthenticated prober cannot lock pairing out
@@ -27,6 +33,8 @@ actor BridgeServer {
     private static let pairLockoutDuration: TimeInterval = 60
     private static let maxConcurrentConnections = 32
     private static let maxTrackedSources = 256
+    private static let writeTimeout: TimeInterval = 15
+    private static let streamBudgetLimit = 4096
 
     static let port: NWEndpoint.Port = 8443
 
@@ -82,6 +90,10 @@ actor BridgeServer {
         do {
             let req = try await readRequest(conn)
             await route(req, conn: conn)
+        } catch BridgeServerError.unsupportedTransferEncoding {
+            await respond(conn, status: 501, body: "Transfer-Encoding not supported")
+        } catch BridgeServerError.malformedRequest {
+            await respond(conn, status: 400, body: "Bad Request")
         } catch {
             conn.cancel()
         }
@@ -110,6 +122,7 @@ actor BridgeServer {
 
     private func readRequest(_ conn: NWConnection) async throws -> HTTPRequest {
         var buffer = Data()
+        var bearerChecked = false
         let deadline = Date().addingTimeInterval(Self.requestReadTimeout)
         while true {
             let remaining = deadline.timeIntervalSinceNow
@@ -117,49 +130,55 @@ actor BridgeServer {
             let chunk = try await recv(conn, timeout: remaining)
             guard !chunk.isEmpty else { throw BridgeServerError.connectionClosed }
             buffer.append(chunk)
-            if buffer.count > Self.maxUnauthenticatedRequestBytes && !Self.requestPresentsValidBearer(buffer) {
-                throw BridgeServerError.requestTooLarge
+            if !bearerChecked, buffer.count > Self.maxUnauthenticatedRequestBytes {
+                guard Self.requestPresentsValidBearer(buffer) else {
+                    throw BridgeServerError.requestTooLarge
+                }
+                bearerChecked = true
             }
             guard buffer.count <= Self.maxRequestBytes else {
                 throw BridgeServerError.requestTooLarge
             }
-            if let req = HTTPRequest(data: buffer) { return req }
+            switch HTTPRequest.parse(buffer) {
+            case .complete(let req):
+                return req
+            case .incomplete:
+                continue
+            case .unsupportedTransferEncoding:
+                throw BridgeServerError.unsupportedTransferEncoding
+            case .malformed:
+                throw BridgeServerError.malformedRequest
+            }
         }
     }
 
     private static func requestPresentsValidBearer(_ buffer: Data) -> Bool {
-        let sep = Data("\r\n\r\n".utf8)
-        guard let range = buffer.range(of: sep),
-              let headerSection = String(data: buffer[..<range.lowerBound], encoding: .utf8) else {
+        guard let headers = HTTPRequest.parseHeaders(buffer),
+              let val = headers["authorization"],
+              val.hasPrefix("Bearer ") else {
             return false
         }
-        for line in headerSection.components(separatedBy: "\r\n").dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-            guard name == "authorization" else { continue }
-            let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            guard val.hasPrefix("Bearer ") else { return false }
-            return BridgePairingStore.shared.isValid(token: String(val.dropFirst(7)))
-        }
-        return false
+        return BridgePairingStore.shared.isValid(token: String(val.dropFirst(7)))
     }
 
     private func recv(_ conn: NWConnection, timeout: TimeInterval) async throws -> Data {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
             // Resume exactly once — whichever fires first, the receive callback
-            // or the timeout below.
+            // or the timeout below. Create the timeout task first so the receive
+            // callback cancels it immediately on completion.
             let box = ThrowingResumeOnce(cont)
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, error in
-                if let error { box.resume(throwing: error) }
-                else         { box.resume(returning: data ?? Data()) }
-            }
-            Task {
+            let timeoutTask = Task {
                 try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
                 if box.resume(throwing: BridgeServerError.requestTimedOut) {
                     // Cancel so the still-pending receive callback fires and
                     // its (now no-op) resume doesn't leak the connection.
                     conn.cancel()
                 }
+            }
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, error in
+                timeoutTask.cancel()
+                if let error { box.resume(throwing: error) }
+                else         { box.resume(returning: data ?? Data()) }
             }
         }
     }
@@ -197,9 +216,7 @@ actor BridgeServer {
         failedPairAttempts[sourceKey] = nil
         pairLockedUntil[sourceKey] = nil
         let token    = UUID().uuidString + UUID().uuidString
-        let deviceId = await MainActor.run {
-            UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
-        }
+        let deviceId = await MainActor.run { BridgeManager.shared.bridgeDeviceID }
         // A token the Keychain rejected must not be handed out as if it
         // paired — the Mac would get 401s with no explanation.
         do {
@@ -251,8 +268,43 @@ actor BridgeServer {
         catch { conn.cancel(); return }
 
         let messages = ir.toChatMessages()
-        let errorBox = BridgeStringBox()
-        for await token in inferStream(messages: messages, errorBox: errorBox) {
+        let inferenceID = UUID()
+        let signal = BridgeInferenceSignal()
+        let streamBudget = LocalAPIStreamBudget(limit: Self.streamBudgetLimit)
+        activeInference = ActiveInference(id: inferenceID, signal: signal, connection: conn)
+
+        let disconnectTask = Task { [weak self] in
+            await self?.monitorDisconnect(conn, inferenceID: inferenceID)
+        }
+        let deadlineTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: LocalAPIInferencePolicy.responseDeadline)
+                await self?.cancelInference(
+                    inferenceID: inferenceID,
+                    reason: "response deadline",
+                    timedOut: true
+                )
+            } catch {
+                // Normal completion cancels this deadline task.
+            }
+        }
+        defer {
+            if activeInference?.id == inferenceID {
+                activeInference = nil
+            }
+            disconnectTask.cancel()
+            deadlineTask.cancel()
+        }
+
+        let stream = inferStream(
+            messages: messages,
+            signal: signal,
+            inferenceID: inferenceID,
+            budget: streamBudget,
+            connection: conn
+        )
+        for await token in stream {
+            streamBudget.noteConsume()
             // JSONSerialization escapes every control character; the old
             // hand-rolled escaping emitted raw tabs/backspaces and produced
             // invalid JSON frames.
@@ -261,60 +313,103 @@ actor BridgeServer {
                 object: ["type": "token", "text": token]
             )
             do { try await sendRaw(conn, frame) }
-            catch { break }
+            catch {
+                await cancelInference(inferenceID: inferenceID, reason: "write failed")
+                conn.cancel()
+                return
+            }
         }
-        if let message = errorBox.value {
+        if let message = signal.failure {
             try? await sendRaw(conn, BridgeSSE.frame(
                 event: "error",
                 object: ["type": "error", "message": message]
             ))
-            // Still terminate the stream so legacy Mac clients that only
-            // wait for `done` don't hang until their timeout.
-            try? await sendRaw(conn, Data("event: done\n\n".utf8))
-        } else {
-            try? await sendRaw(conn, Data("event: done\n\n".utf8))
         }
+        // Always terminate with a graceful final write so legacy Mac clients
+        // waiting for `done` or clean EOF never hang until their timeout.
+        try? await sendRaw(conn, Data("event: done\n\n".utf8), final: true)
         conn.cancel()
     }
 
     // Wraps CodingAssistantService.generate() in an AsyncStream. Failures are
-    // surfaced through `errorBox` so handleInfer can emit an `event: error`
+    // surfaced through `signal` so handleInfer can emit an `event: error`
     // frame instead of ending the turn as a silent success.
     private func inferStream(
         messages: [ChatMessage],
-        errorBox: BridgeStringBox
+        signal: BridgeInferenceSignal,
+        inferenceID: UUID,
+        budget: LocalAPIStreamBudget,
+        connection: NWConnection
     ) -> AsyncStream<String> {
         AsyncStream { continuation in
-            let finished = BridgeFlag()
+            signal.attach(continuation)
             Task { @MainActor in
                 CodingAssistantService.shared.generate(
                     messages: messages,
-                    onToken:    { continuation.yield($0) },
+                    onToken: { token in
+                        if budget.isOverflowed { return }
+                        if budget.noteYield() {
+                            signal.fail("The client stopped reading; streaming was cancelled.")
+                            connection.cancel()
+                            Task { @MainActor in
+                                CodingAssistantService.shared.stopGeneration()
+                            }
+                            return
+                        }
+                        continuation.yield(token)
+                    },
                     onComplete: { _ in
-                        finished.set()
-                        continuation.finish()
+                        signal.finish()
                     },
                     onError: { message in
-                        errorBox.set(message)
-                        finished.set()
-                        continuation.finish()
+                        signal.fail(message)
                     }
                 )
             }
-            // When the SSE peer disconnects mid-stream, handleInfer's send
-            // throws and breaks the consuming loop — but generate() keeps
-            // producing tokens into a now-unconsumed stream and pins the
-            // single-flight slot until it finishes on its own. Terminating
-            // the stream (consumer stops iterating, or finish() on natural
-            // completion) now cancels the underlying generation so the model
-            // stops immediately and isGenerating is released promptly. The
-            // `finished` flag keeps a natural completion from cancelling a
-            // generation that started after this stream ended.
-            continuation.onTermination = { _ in
-                guard !finished.value else { return }
-                Task { @MainActor in
+            continuation.onTermination = { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    guard await self.activeInference?.id == inferenceID else { return }
                     CodingAssistantService.shared.stopGeneration()
                 }
+            }
+        }
+    }
+
+    private func cancelInference(
+        inferenceID: UUID,
+        reason: String,
+        timedOut: Bool = false
+    ) async {
+        guard activeInference?.id == inferenceID else { return }
+        print("[BridgeServer] Cancelling inference: \(reason)")
+        if timedOut {
+            activeInference?.signal.fail("Inference timed out.")
+        } else {
+            activeInference?.signal.finish()
+            activeInference?.connection.cancel()
+        }
+        await MainActor.run {
+            CodingAssistantService.shared.stopGeneration()
+        }
+    }
+
+    private func monitorDisconnect(_ conn: NWConnection, inferenceID: UUID) async {
+        while !Task.isCancelled {
+            let disconnected = await withCheckedContinuation {
+                (continuation: CheckedContinuation<Bool, Never>) in
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 1_024) {
+                    data, _, isComplete, error in
+                    continuation.resume(
+                        returning: error != nil
+                            || isComplete
+                            || (data?.isEmpty == true)
+                    )
+                }
+            }
+            if disconnected {
+                await cancelInference(inferenceID: inferenceID, reason: "client disconnected")
+                return
             }
         }
     }
@@ -333,16 +428,30 @@ actor BridgeServer {
             "Connection: close\r\n\r\n"
         var payload = Data(header.utf8)
         payload.append(bodyData)
-        try? await sendRaw(conn, payload)
+        try? await sendRaw(conn, payload, final: true)
         conn.cancel()
     }
 
-    private func sendRaw(_ conn: NWConnection, _ data: Data) async throws {
+    private func sendRaw(_ conn: NWConnection, _ data: Data, final: Bool = false) async throws {
+        let timeout = Self.writeTimeout
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            conn.send(content: data, completion: .contentProcessed { error in
-                if let error { cont.resume(throwing: error) }
-                else         { cont.resume(returning: ()) }
-            })
+            let box = ThrowingResumeOnce(cont)
+            let timeoutTask = Task {
+                try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
+                if box.resume(throwing: BridgeServerError.writeTimedOut) {
+                    conn.cancel()
+                }
+            }
+            conn.send(
+                content: data,
+                contentContext: final ? .finalMessage : .defaultMessage,
+                isComplete: true,
+                completion: .contentProcessed { error in
+                    timeoutTask.cancel()
+                    if let error { box.resume(throwing: error) }
+                    else         { box.resume(returning: ()) }
+                }
+            )
         }
     }
 
@@ -365,7 +474,10 @@ actor BridgeServer {
             return fresh.isEmpty ? nil : fresh
         }
         if failedPairAttempts.count > Self.maxTrackedSources {
-            failedPairAttempts.removeAll(keepingCapacity: true)
+            let recent = failedPairAttempts
+                .sorted { ($0.value.last ?? .distantPast) > ($1.value.last ?? .distantPast) }
+                .prefix(Self.maxTrackedSources)
+            failedPairAttempts = Dictionary(uniqueKeysWithValues: recent.map { ($0.key, $0.value) })
         }
         pairLockedUntil = pairLockedUntil.filter { $0.value > now }
     }
@@ -392,7 +504,9 @@ actor BridgeServer {
         case 401: return "401 Unauthorized"
         case 404: return "404 Not Found"
         case 429: return "429 Too Many Requests"
+        case 501: return "501 Not Implemented"
         case 503: return "503 Service Unavailable"
+        case 504: return "504 Gateway Timeout"
         default:  return "500 Internal Server Error"
         }
     }
@@ -411,22 +525,25 @@ actor BridgeServer {
         case connectionClosed
         case requestTooLarge
         case requestTimedOut
+        case writeTimedOut
+        case malformedRequest
+        case unsupportedTransferEncoding
         case tlsIdentityUnavailable
     }
 }
 
 // MARK: - Throwing continuation resume-once guard
-/// Resumes a throwing `CheckedContinuation<Data, Error>` exactly once, no
-/// matter how many callers race (the receive callback vs. the read timeout).
+/// Resumes a throwing `CheckedContinuation<Value, Error>` exactly once, no
+/// matter how many callers race (the I/O callback vs. the timeout).
 /// `resume` returns `true` only for the call that actually performed it.
-private final class ThrowingResumeOnce: @unchecked Sendable {
+private final class ThrowingResumeOnce<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
-    private var cont: CheckedContinuation<Data, Error>?
+    private var cont: CheckedContinuation<Value, Error>?
 
-    init(_ cont: CheckedContinuation<Data, Error>) { self.cont = cont }
+    init(_ cont: CheckedContinuation<Value, Error>) { self.cont = cont }
 
     @discardableResult
-    func resume(returning value: Data) -> Bool {
+    func resume(returning value: Value) -> Bool {
         lock.lock(); let c = cont; cont = nil; lock.unlock()
         c?.resume(returning: value); return c != nil
     }
@@ -435,6 +552,46 @@ private final class ThrowingResumeOnce: @unchecked Sendable {
     func resume(throwing error: Error) -> Bool {
         lock.lock(); let c = cont; cont = nil; lock.unlock()
         c?.resume(throwing: error); return c != nil
+    }
+}
+
+private final class BridgeInferenceSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: AsyncStream<String>.Continuation?
+    private var finished = false
+    private var failureMessage: String?
+
+    func attach(_ continuation: AsyncStream<String>.Continuation) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            continuation.finish()
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func fail(_ message: String) {
+        lock.lock()
+        if failureMessage == nil { failureMessage = message }
+        lock.unlock()
+        finish()
+    }
+
+    var failure: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return failureMessage
+    }
+
+    func finish() {
+        lock.lock()
+        finished = true
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.finish()
     }
 }
 
@@ -479,53 +636,124 @@ final class BridgeFlag: @unchecked Sendable {
 // MARK: - Minimal HTTP/1.1 Request Parser
 
 struct HTTPRequest {
+    enum ParseResult {
+        case complete(HTTPRequest)
+        case incomplete
+        case malformed(String)
+        case unsupportedTransferEncoding
+    }
+
     let method: String
     let path: String
     let headers: [String: String]
     let body: Data?
 
     init?(data: Data) {
+        guard case .complete(let request) = Self.parse(data) else { return nil }
+        self = request
+    }
+
+    /// Parses only the header block (everything before `\r\n\r\n`) into
+    /// lowercased header-name -> trimmed-value pairs. Returns `nil` when the
+    /// header terminator has not arrived or any header is malformed.
+    static func parseHeaders(_ data: Data) -> [String: String]? {
         let separator = Data("\r\n\r\n".utf8)
-        guard let sepRange = data.range(of: separator) else { return nil }
-        guard let headerSection = String(data: data[data.startIndex..<sepRange.lowerBound], encoding: .utf8) else {
+        guard let sepRange = data.range(of: separator),
+              let headerSection = String(data: data[data.startIndex..<sepRange.lowerBound], encoding: .utf8) else {
             return nil
         }
         var lines = headerSection.components(separatedBy: "\r\n")
         guard !lines.isEmpty else { return nil }
+        lines.removeFirst()
+        guard case .success(let hdrs) = parseHeaderLines(lines) else { return nil }
+        return hdrs
+    }
+
+    static func parse(_ data: Data) -> ParseResult {
+        let separator = Data("\r\n\r\n".utf8)
+        guard let sepRange = data.range(of: separator) else { return .incomplete }
+        guard let headerSection = String(data: data[data.startIndex..<sepRange.lowerBound], encoding: .utf8) else {
+            return .malformed("Invalid UTF-8 in HTTP headers")
+        }
+        var lines = headerSection.components(separatedBy: "\r\n")
+        guard !lines.isEmpty else { return .malformed("Empty HTTP request") }
 
         let requestLine = lines.removeFirst()
         let parts = requestLine.components(separatedBy: " ")
-        guard parts.count >= 2 else { return nil }
-        method = parts[0]
-        path   = String(parts[1].split(separator: "?", maxSplits: 1).first ?? Substring(parts[1]))
-
-        var hdrs: [String: String] = [:]
-        for line in lines {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-            let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            // Reject conflicting duplicate Content-Length headers (request smuggling).
-            if key == "content-length", let existing = hdrs[key], existing != val {
-                return nil
-            }
-            hdrs[key] = val
+        guard parts.count >= 2, !parts[0].isEmpty, !parts[1].isEmpty else {
+            return .malformed("Malformed HTTP request line")
         }
-        headers = hdrs
+        let method = parts[0]
+        let path   = String(parts[1].split(separator: "?", maxSplits: 1).first ?? Substring(parts[1]))
+
+        let hdrs: [String: String]
+        switch parseHeaderLines(lines) {
+        case .success(let parsed):
+            hdrs = parsed
+        case .failure(let err):
+            switch err {
+            case .unsupportedTransferEncoding:
+                return .unsupportedTransferEncoding
+            case .malformed(let reason):
+                return .malformed(reason)
+            }
+        }
 
         let contentLength: Int
         if let rawCL = hdrs["content-length"] {
-            guard let parsed = Int(rawCL), parsed >= 0 else { return nil }
+            guard !rawCL.isEmpty,
+                  rawCL.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let parsed = Int(rawCL), parsed >= 0 else {
+                return .malformed("Invalid Content-Length")
+            }
             contentLength = parsed
         } else {
             contentLength = 0
         }
         let bodyStart = sepRange.upperBound
+        let body: Data?
         if contentLength > 0 {
-            guard contentLength <= data.endIndex - bodyStart else { return nil }
+            guard contentLength <= data.endIndex - bodyStart else { return .incomplete }
             body = data[bodyStart..<(bodyStart + contentLength)]
         } else {
             body = nil
         }
+        return .complete(HTTPRequest(method: method, path: path, headers: hdrs, body: body))
+    }
+
+    private enum HeaderParseError: Error {
+        case malformed(String)
+        case unsupportedTransferEncoding
+    }
+
+    private static func parseHeaderLines(_ lines: [String]) -> Result<[String: String], HeaderParseError> {
+        var hdrs: [String: String] = [:]
+        for line in lines {
+            guard let colon = line.firstIndex(of: ":") else {
+                return .failure(.malformed("Header line missing colon"))
+            }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty else {
+                return .failure(.malformed("Empty header name"))
+            }
+            if key == "transfer-encoding" {
+                return .failure(.unsupportedTransferEncoding)
+            }
+            // Reject conflicting duplicate Content-Length headers (request smuggling).
+            if key == "content-length", let existing = hdrs[key], existing != val {
+                return .failure(.malformed("Conflicting Content-Length headers"))
+            }
+            hdrs[key] = val
+        }
+        return .success(hdrs)
+    }
+
+    private init(method: String, path: String, headers: [String: String], body: Data?) {
+        self.method = method
+        self.path = path
+        self.headers = headers
+        self.body = body
     }
 }
 

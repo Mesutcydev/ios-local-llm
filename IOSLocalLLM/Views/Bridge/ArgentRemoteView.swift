@@ -517,7 +517,7 @@ struct ArgentRemoteView: View {
                 gridButton(label: "native tree",
                            systemImage: "rectangle.stack",
                            commandID: "native-tree") {
-                    await callTool("argent.run", risk: .safeRead,
+                    await callTool("argent.run", risk: .mediumRisk,
                                    args: .object([
                                         "tool": .string("native-full-hierarchy"),
                                         "args": .string("--json")

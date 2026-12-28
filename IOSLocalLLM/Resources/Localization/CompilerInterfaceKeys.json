@@ -4606,5 +4606,21 @@
     "canonical": "Pause",
     "formats": [],
     "source": "IOSLocalLLM/Views/CoreAIDownloadControlsView.swift"
+  },
+  {
+    "native": "%@ added",
+    "canonical": "{{0}} added",
+    "formats": [
+      "@"
+    ],
+    "source": "IOSLocalLLM/Views/AssistantChatComponents.swift"
+  },
+  {
+    "native": "%lld MCP",
+    "canonical": "{{0}} MCP",
+    "formats": [
+      "lld"
+    ],
+    "source": "IOSLocalLLM/Views/AssistantChatComponents.swift"
   }
 ]

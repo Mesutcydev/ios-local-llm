@@ -111,22 +111,23 @@ final class HFTokenStore: ObservableObject {
         return false
     }
 
+    /// Removes the stored token from Keychain. Returns `true` only when a
+    /// token actually existed and was deleted.
     @discardableResult
     func clear() -> Bool {
-        let ok = deleteRaw()
+        let deleted = deleteRaw() == errSecSuccess
         lastValidatedUsername = nil
         refresh()
-        return ok
+        return deleted
     }
 
-    private func deleteRaw() -> Bool {
+    private func deleteRaw() -> OSStatus {
         let query: [String: Any] = [
             kSecClass as String:       kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        return SecItemDelete(query as CFDictionary)
     }
 
     // MARK: - Refresh + mask

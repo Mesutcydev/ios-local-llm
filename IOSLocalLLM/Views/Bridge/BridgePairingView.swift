@@ -37,11 +37,11 @@ struct BridgePairingView: View {
     private var bannerCopy: String {
         switch assistant.state {
         case .unloaded:
-            return "Load a model first — the Mac needs a model resident in memory to run inference."
-        case .loading(let msg):
-            return "Model loading… \(msg). The Mac can pair now but inference will queue until ready."
-        case .failed(let err):
-            return "Model failed to load: \(err). Open the Assistant tab to retry."
+            return LocalizationService.shared.t("Load a model first. The Mac runs its prompts on it.")
+        case .loading:
+            return LocalizationService.shared.t("The model is loading. The Mac can pair now; its prompts wait until the model is ready.")
+        case .failed:
+            return LocalizationService.shared.t("The model didn't load. Load it again in the assistant.")
         case .ready, .generating:
             // Should never display in these states — isModelLoaded
             // guards the banner — but kept for exhaustiveness so a
@@ -206,7 +206,14 @@ struct BridgePairingView: View {
 
     private func pairingConfirmationMessage(_ pending: BridgeManager.PendingPairing) -> String {
         if let fp = pending.fingerprint {
-            return "\(pending.macName)\nCertificate \(fp.prefix(16))…\nOnly continue if this is the Mac you are pairing with."
+            let display: String
+            if fp.lowercased().hasPrefix("sha256:") {
+                let hex = fp.dropFirst(7)
+                display = "sha256:\(hex.prefix(24))\(hex.count > 24 ? "…" : "")"
+            } else {
+                display = "\(fp.prefix(24))\(fp.count > 24 ? "…" : "")"
+            }
+            return "\(pending.macName)\nCertificate \(display)\nOnly continue if this is the Mac you are pairing with."
         }
         return "\(pending.macName)\nThis Mac has no certificate. Update the Mac app to support encrypted pairing."
     }
@@ -227,14 +234,7 @@ struct BridgePairingView: View {
             HStack(spacing: Space.s) {
                 ZStack {
                     RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [T.accent.opacity(0.22),
-                                         T.accent.opacity(0.08)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
+                        .fill(T.accentSofter)
                     Image(systemName: "book.closed.fill")
                         .font(.system(.title2, weight: .semibold))
                         .foregroundColor(T.accent)
@@ -244,10 +244,10 @@ struct BridgePairingView: View {
                 VStack(alignment: .leading, spacing: Space.xxs) {
                     HStack(spacing: Space.xs) {
                         Text("Mac bridge integration")
-                            .font(T.mono(13, .semibold))
+                            .font(T.sans(13, .semibold))
                             .foregroundColor(T.ink)
                         Text("OPEN GUIDE")
-                            .font(T.mono(9, .semibold))
+                            .font(T.sans(9, .semibold))
                             .foregroundColor(T.ink3)
                             .padding(.horizontal, Space.xs)
                             .padding(.vertical, Space.hair)
@@ -256,7 +256,7 @@ struct BridgePairingView: View {
                             )
                     }
                     Text("Review the public pairing protocol, security boundaries, and client implementation notes.")
-                        .font(T.mono(10.5))
+                        .font(T.sans(10.5))
                         .foregroundColor(T.ink3)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
@@ -297,10 +297,10 @@ struct BridgePairingView: View {
                     .frame(width: 28)
                 VStack(alignment: .leading, spacing: Space.xxs) {
                     Text("Argent Remote")
-                        .font(T.mono(13, .semibold))
+                        .font(T.sans(13, .semibold))
                         .foregroundColor(T.ink)
                     Text("One-tap simulator control — screenshot, tap, swipe, launch app, …")
-                        .font(T.mono(10.5))
+                        .font(T.sans(10.5))
                         .foregroundColor(T.ink3)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
@@ -319,48 +319,18 @@ struct BridgePairingView: View {
 
     // MARK: - Header
 
-    // Design-language hero (matches Home / the local LLM foundation handoff). The
-    // Mac tab isn't in the design files, so this is built from the same
-    // primitives: pink gradient, white type, a live status dot, soft bloom.
     private var header: some View {
-        let running: Bool = { if case .running = manager.serverState { return true } else { return false } }()
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: Space.s) {
-                Circle()
-                    .fill(running ? T.good : Color.white.opacity(0.7))
-                    .frame(width: 7, height: 7)
-                    .shadow(color: running ? T.good.opacity(0.9) : .clear, radius: 4)
-                Text("MAC BRIDGE")
-                    .font(T.sans(12, .bold)).tracking(TextScale.capsTracking)
-                    .foregroundColor(.white)
-                Spacer()
-                Image(systemName: "desktopcomputer")
-                    .font(.system(.subheadline, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.92))
-            }
+        VStack(alignment: .leading, spacing: Space.xxs) {
             Text("Control from your Mac")
                 .font(T.display(23, .bold))
-                .foregroundColor(.white)
-                .padding(.top, Space.s)
+                .foregroundStyle(T.ink)
+                .accessibilityAddTraits(.isHeader)
             Text("Pair a Mac to run its prompts on this iPhone — nothing leaves your devices.")
                 .font(T.sans(14))
-                .foregroundColor(.white.opacity(0.92))
-                .padding(.top, Space.xxs)
+                .foregroundStyle(T.ink2)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(Space.m)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
-                    .fill(LinearGradient(colors: [T.roseHi, T.accent, T.accentStrong],
-                                         startPoint: .topLeading, endPoint: .bottomTrailing))
-                Circle().fill(Color.white.opacity(0.16))
-                    .frame(width: 150, height: 150).blur(radius: 6)
-                    .offset(x: 120, y: -70)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous))
-        )
     }
 
     // MARK: - Server status row
@@ -371,7 +341,7 @@ struct BridgePairingView: View {
                 .fill(statusColor)
                 .frame(width: 8, height: 8)
             Text(statusLabel)
-                .font(T.mono(13, .regular))
+                .font(T.sans(13, .regular))
                 .foregroundColor(T.ink2)
                 .lineLimit(1)
             Spacer()
@@ -437,10 +407,10 @@ struct BridgePairingView: View {
 
             VStack(spacing: Space.xs) {
                 Text("Pair with Mac")
-                    .font(T.mono(15, .semibold))
+                    .font(T.sans(15, .semibold))
                     .foregroundColor(T.ink)
                 Text("Open iOS Local LLM Bridge on your Mac, click \"Show QR\", then scan it here.")
-                    .font(T.mono(12, .regular))
+                    .font(T.sans(12, .regular))
                     .foregroundColor(T.ink3)
                     .multilineTextAlignment(.center)
             }
@@ -457,7 +427,7 @@ struct BridgePairingView: View {
             if !assistant.isModelLoaded {
                 Label(bannerCopy,
                       systemImage: "exclamationmark.triangle")
-                    .font(T.mono(11, .regular))
+                    .font(T.sans(11, .regular))
                     .foregroundColor(.orange)
                     .multilineTextAlignment(.center)
             }
@@ -472,7 +442,7 @@ struct BridgePairingView: View {
                     Image(systemName: "camera")
                     Text("Scan Mac QR")
                 }
-                .font(T.mono(13, .semibold))
+                .font(T.sans(13, .semibold))
                 .frame(maxWidth: .infinity)
             }
             .glassButton(prominent: true)
@@ -489,7 +459,7 @@ struct BridgePairingView: View {
                 .progressViewStyle(.circular)
                 .tint(T.accent)
             Text("Pairing with Mac…")
-                .font(T.mono(13, .regular))
+                .font(T.sans(13, .regular))
                 .foregroundColor(T.ink2)
         }
         .padding(.vertical, Space.l)
@@ -505,10 +475,10 @@ struct BridgePairingView: View {
 
             VStack(spacing: Space.xxs) {
                 Text("Paired with \(macName)")
-                    .font(T.mono(14, .semibold))
+                    .font(T.sans(14, .semibold))
                     .foregroundColor(T.ink)
                 Text("The Mac can now send inference requests to this iPhone.")
-                    .font(T.mono(11, .regular))
+                    .font(T.sans(11, .regular))
                     .foregroundColor(T.ink3)
                     .multilineTextAlignment(.center)
             }
@@ -516,7 +486,7 @@ struct BridgePairingView: View {
             Button("Pair Another Mac") {
                 manager.pairingPhase = .idle
             }
-            .font(T.mono(12, .regular))
+            .font(T.sans(12, .regular))
             .foregroundColor(T.accent)
         }
         .padding(.vertical, Space.s)
@@ -531,14 +501,14 @@ struct BridgePairingView: View {
                 .foregroundColor(T.bad)
 
             Text(msg)
-                .font(T.mono(12, .regular))
+                .font(T.sans(12, .regular))
                 .foregroundColor(T.ink3)
                 .multilineTextAlignment(.center)
 
             Button("Try Again") {
                 manager.pairingPhase = .idle
             }
-            .font(T.mono(13, .medium))
+            .font(T.sans(13, .medium))
             .foregroundColor(T.accent)
         }
         .padding(.vertical, Space.s)
@@ -551,19 +521,19 @@ struct BridgePairingView: View {
         VStack(alignment: .leading, spacing: Space.s) {
             HStack {
                 Text("PAIRED MACS")
-                    .font(T.mono(11, .semibold))
+                    .font(T.sans(11, .semibold))
                     .foregroundColor(T.ink4)
                 Spacer()
                 if !manager.pairedClients.isEmpty {
                     Button("Forget All") { showForgetAllConfirm = true }
-                        .font(T.mono(12, .regular))
+                        .font(T.sans(12, .regular))
                         .foregroundColor(.red)
                 }
             }
 
             if manager.pairedClients.isEmpty {
                 Text("No Macs paired yet. Scan a Mac QR above.")
-                    .font(T.mono(12, .regular))
+                    .font(T.sans(12, .regular))
                     .foregroundColor(T.ink3)
             } else {
                 ForEach(manager.pairedClients, id: \.token) { client in
@@ -572,10 +542,10 @@ struct BridgePairingView: View {
                             .foregroundColor(T.accent)
                         VStack(alignment: .leading, spacing: Space.hair) {
                             Text(client.clientName)
-                                .font(T.mono(13, .medium))
+                                .font(T.sans(13, .medium))
                                 .foregroundColor(T.ink)
                             Text("Paired \(client.pairedAt.formatted(date: .abbreviated, time: .omitted))")
-                                .font(T.mono(11, .regular))
+                                .font(T.sans(11, .regular))
                                 .foregroundColor(T.ink3)
                         }
                         Spacer(minLength: 0)
@@ -585,6 +555,8 @@ struct BridgePairingView: View {
                             Image(systemName: "trash")
                                 .font(.system(.footnote))
                                 .foregroundColor(T.bad)
+                                .minimumInteractiveSize()
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Forget \(client.clientName)")
@@ -629,7 +601,7 @@ private struct LocalAPIServerCard: View {
                 }
                 HStack(spacing: Space.xs) {
                     Circle().fill(statusColor).frame(width: 6, height: 6)
-                    Text(status).font(theme.sans(12)).foregroundStyle(theme.ink2)
+                    Text(LocalizationService.shared.t(status)).font(theme.sans(12)).foregroundStyle(theme.ink2)
                 }
                 Text("Serve a local model over HTTPS. Manage the server, keys, and client setup.")
                     .font(theme.sans(13)).foregroundStyle(theme.ink2)
@@ -678,14 +650,14 @@ private struct ScannerSheet: View {
             if !BridgeQRScannerView.isAvailable {
                 LiquidPinkBackdrop()
                 Text("Camera scanner not available on this device.")
-                    .font(T.mono(14, .regular))
+                    .font(T.sans(14, .regular))
                     .foregroundColor(T.ink2)
                     .multilineTextAlignment(.center)
                     .padding(Space.m)
             } else if let status = scannerStatusMessage {
                 LiquidPinkBackdrop()
                 Text(verbatim: status)
-                    .font(T.mono(14, .regular))
+                    .font(T.sans(14, .regular))
                     .foregroundColor(T.ink2)
                     .multilineTextAlignment(.center)
                     .padding(Space.m)
@@ -709,7 +681,7 @@ private struct ScannerSheet: View {
                         ProgressView()
                             .tint(.white)
                         Text(loc.t("Preparing…"))
-                            .font(T.mono(13))
+                            .font(T.sans(13))
                             .foregroundColor(.white.opacity(0.85))
                         Spacer()
                     }
@@ -727,16 +699,19 @@ private struct ScannerSheet: View {
                         .font(.system(.title))
                         .foregroundColor(.white.opacity(0.85))
                         .shadow(radius: 4)
+                        .frame(width: Size.control, height: Size.control)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(Space.m)
+                .accessibilityLabel(LocalizationService.shared.t("Close"))
+                .padding(Space.xs)
             }
 
             // Instruction overlay
             VStack {
                 Spacer()
                 Text("Point at the QR code on your Mac")
-                    .font(T.mono(13, .semibold))
+                    .font(T.sans(13, .semibold))
                     .foregroundColor(.white)
                     .padding(.horizontal, Space.m)
                     .padding(.vertical, Space.s)

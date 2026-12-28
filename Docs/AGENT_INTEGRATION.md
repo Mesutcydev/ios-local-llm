@@ -222,4 +222,27 @@ without bundling a runtime or spawning child processes.
   a conversation contains private local context or a schema changed).
   `sampling/createMessage` requires explicit approval, uses only a local
   downloaded model via `RemoteInferenceGate`, and never uses Apple Private
-  Cloud. Active MCP sessions close when the app backgrounds.
+  Cloud. Active MCP sessions close when the app backgrounds; the servers that
+  were connected reconnect when it returns.
+- **Timeouts:** `tools/call` may stay silent for 5 minutes. Each
+  `notifications/progress` for the call restarts that limit, up to 30 minutes in
+  total. On a timeout the client sends `notifications/cancelled`. Other requests
+  time out after 60 seconds.
+
+### Live preview of a Linux VM
+
+If a connected server offers the VM tools (`vm_exec`, `vm_read_file`,
+`browser_open`, …) and the companion routes below, the chat shows a live card
+while a model uses them. The routes sit next to the MCP endpoint
+(`https://host/mcp` → `https://host/api/v1/vm`) and use the server's own
+credentials, TLS pin and LAN rules.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/v1/vm` | `{"machine": {"state", "browser_url", "browser_title", "screen_available", "screen_rev", "history": […]}}` |
+| `GET /api/v1/vm/screen?w=<px>&format=jpeg` | Current frame, with `ETag`; answers `304` when nothing changed |
+| `POST /api/v1/vm/control` | `{"token", "expires_in"}`, requested only after the person confirms **Take control** |
+| `POST /api/v1/vm/input` | `{"token", "action": "tap" \| "scroll" \| "type" \| "key" \| "back" \| "reload", …}`; tap coordinates run from 0 to 1000 |
+
+A `404` turns the card off for that server. Frames, commands and typed text stay
+in memory and are never logged. The person can turn the preview off per server.

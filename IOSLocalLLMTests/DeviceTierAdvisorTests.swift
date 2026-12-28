@@ -831,12 +831,23 @@ final class DeviceTierAdvisorTests: XCTestCase {
         XCTAssertEqual(iPhone12GB.minimumAvailableBytes, GGUFLoadPolicy.storageBackedHeadroom)
         XCTAssertEqual(iPhone12GB.gpuResidentWeightBytes(for: layout), layout.denseNonExpertBytes)
         let spareMetal = 7_301_444_403 - layout.denseNonExpertBytes
-        let moeCache = GGUFLoadPolicy.moeCacheBudget(spareMetal: spareMetal)
-        // Build 197 envelope: 3/4 of spare Metal, capped at 4 GiB, zero below a 1e9-byte floor.
-        XCTAssertEqual(moeCache, min(spareMetal * 3 / 4, 4_294_967_296))
-        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 999_999_999), 0)
-        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 1_000_000_000), 750_000_000)
-        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 8_000_000_000), 4_294_967_296)
+        let moeCache = GGUFLoadPolicy.moeCacheBudget(
+            spareMetal: spareMetal,
+            physicalMemoryBytes: 12_000_000_000
+        )
+        // 3/4 of spare Metal plain (4/5 DFlash2), capped at 3,584 MiB plain /
+        // 3,328 MiB DFlash2 on 12 GB iOS, 4,096 MiB on 16 GB+ devices, zero
+        // below a 1e9-byte floor.
+        XCTAssertEqual(moeCache, min(spareMetal * 3 / 4, 3_758_096_384))
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 999_999_999, physicalMemoryBytes: 12_000_000_000), 0)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 1_000_000_000, physicalMemoryBytes: 12_000_000_000), 750_000_000)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 4_000_000_000, physicalMemoryBytes: 12_000_000_000), 3_000_000_000)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 4_000_000_000, hasDFlashDraft: true, physicalMemoryBytes: 12_000_000_000), 3_200_000_000)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 8_000_000_000, physicalMemoryBytes: 12_000_000_000), 3_758_096_384)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 8_000_000_000, hasDFlashDraft: true, physicalMemoryBytes: 12_000_000_000), 3_489_660_928)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 8_000_000_000, physicalMemoryBytes: 16_000_000_000), 4_294_967_296)
+        XCTAssertEqual(GGUFLoadPolicy.moeStreamingDFlashContextCap(physicalMemoryBytes: 12_000_000_000), 8_192)
+        XCTAssertNil(GGUFLoadPolicy.moeStreamingDFlashContextCap(physicalMemoryBytes: 16_000_000_000))
 
         // 16 GB+ Mac (~10.5 GiB Metal budget): entire 9.75 GB trunk fits Metal
         // without expert offload; PLE still stays lazy on SSD.
@@ -1057,11 +1068,61 @@ final class ModelLimitSizingTests: XCTestCase {
             ),
             1_250_000_000
         )
+        // 5 GiB override fits when headroom allows, and clamps cleanly otherwise.
+        let fiveGiB: Int64 = 5 * 1_073_741_824
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 5, available: 8_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 1_500_000_000, metalBudget: 7_300_000_000
+            ),
+            fiveGiB
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 5, available: 5_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 1_500_000_000, metalBudget: 7_300_000_000
+            ),
+            3_250_000_000
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 5, available: 9_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 3_000_000_000, metalBudget: 7_300_000_000
+            ),
+            4_050_000_000
+        )
         // Exhausted headroom returns nil instead of negative/zero.
         XCTAssertNil(GGUFLoadPolicy.moeCacheOverride(
             overrideGiB: 2, available: 1_600_000_000, minimumNeeded: 1_500_000_000,
             gpuWeightBytes: 3_000_000_000, metalBudget: 7_300_000_000
         ))
+        // DFlash2 reserve is preserved on manual overrides too.
+        let dflashReserve: Int64 = 640 * 1_024 * 1_024
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 4, available: 5_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 2_000_000_000, metalBudget: 7_300_000_000,
+                dflashReserve: dflashReserve
+            ),
+            5_000_000_000 - 1_500_000_000 - 250_000_000 - dflashReserve
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 4, available: 9_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 4_000_000_000, metalBudget: 7_000_000_000,
+                dflashReserve: dflashReserve
+            ),
+            7_000_000_000 - 4_000_000_000 - 250_000_000 - dflashReserve
+        )
+        XCTAssertNil(GGUFLoadPolicy.moeCacheOverride(
+            overrideGiB: 2, available: 2_300_000_000, minimumNeeded: 1_500_000_000,
+            gpuWeightBytes: 2_000_000_000, metalBudget: 7_300_000_000,
+            dflashReserve: dflashReserve
+        ))
+        // Picker options cap at 2–4 GiB on <16 GB iOS while preserving saved overrides.
+        XCTAssertEqual(GGUFLoadPolicy.expertCacheOverrideOptionsGiB(physicalMemoryBytes: 12_000_000_000), [2, 3, 4])
+        XCTAssertEqual(GGUFLoadPolicy.expertCacheOverrideOptionsGiB(physicalMemoryBytes: 12_000_000_000, selectedGiB: 5), [2, 3, 4, 5])
+        XCTAssertEqual(GGUFLoadPolicy.expertCacheOverrideOptionsGiB(physicalMemoryBytes: 16_000_000_000), [2, 3, 4, 5])
     }
 
     // MARK: - Vision routing policy
@@ -1275,5 +1336,226 @@ final class ModelLimitSizingTests: XCTestCase {
             ),
             LocalModelRegistry.defaultVisionSelectionID
         )
+    }
+
+    func test_greedyTopTokenProbability_matchesNaiveDoubleSoftmax() {
+        func naive(_ vals: [Float], pMin: Float) -> (token: Int32, probability: Float)? {
+            guard !vals.isEmpty else { return nil }
+            var bestIdx = 0
+            var bestVal = vals[0]
+            for i in 1..<vals.count where vals[i] > bestVal {
+                bestVal = vals[i]
+                bestIdx = i
+            }
+            guard bestVal.isFinite else { return nil }
+            var sum = 0.0
+            for v in vals { sum += exp(Double(v) - Double(bestVal)) }
+            guard sum > 0 && sum.isFinite else { return nil }
+            let p = Float(1.0 / sum)
+            return p >= pMin ? (Int32(bestIdx), p) : nil
+        }
+
+        let cases: [[Float]] = [
+            [1.0, 2.5, 0.2, -1.0, 1.3],                  // normal
+            [-5.0, -4.0, -3.5, -10.0],                   // all negative
+            [10.0, 1.0, 0.0, -2.0],                      // strongly peaked
+            [1.0, 1.0, 1.0, 1.0],                        // flat tie
+            [0.9, 0.85, 0.1, 0.0],                       // close top-2
+            [42.0],                                      // single element
+            [1.0, .nan, 2.0],                            // NaN in non-max
+            [.infinity, 1.0, 2.0],                       // Inf max
+        ]
+        for vals in cases {
+            for pMin: Float in [0.0, 0.55, 0.75] {
+                let got = vals.withUnsafeBufferPointer { buf in
+                    LlamaCppVLM.greedyTopTokenProbability(logits: buf.baseAddress!, count: buf.count, pMin: pMin)
+                }
+                let expResult = naive(vals, pMin: pMin)
+                if vals.contains(where: { !$0.isFinite }) {
+                    // Any non-finite max yields nil; NaN non-max yields nil when sum is non-finite.
+                    if let g = got {
+                        XCTAssertTrue(g.probability.isFinite && g.probability >= pMin)
+                    }
+                    continue
+                }
+                XCTAssertEqual(got?.token, expResult?.token, "token mismatch for \(vals) pMin=\(pMin)")
+                if let g = got, let e = expResult {
+                    XCTAssertEqual(g.probability, e.probability, accuracy: 1e-5, "prob mismatch for \(vals) pMin=\(pMin)")
+                } else {
+                    XCTAssertNil(got)
+                    XCTAssertNil(expResult)
+                }
+            }
+        }
+        // Empty input returns nil.
+        var dummy: Float = 0
+        XCTAssertNil(LlamaCppVLM.greedyTopTokenProbability(logits: &dummy, count: 0, pMin: 0.55))
+    }
+
+    func test_dflashDraftMaxTokens_matchesMMATileForSSDStreamedMoE() {
+        let spare: Int64 = 3_000_000_000
+        let draftBytes: Int64 = 431_124_960
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 8,
+                nRsSeq: 0,
+                usesGPU: true,
+                spareMemoryBytes: spare,
+                draftFileBytes: draftBytes,
+                streamMoEExpertsFromStorage: false
+            ),
+            7
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 8,
+                nRsSeq: 0,
+                usesGPU: true,
+                spareMemoryBytes: spare,
+                draftFileBytes: draftBytes,
+                streamMoEExpertsFromStorage: true
+            ),
+            5
+        )
+        // Coverage-aware cap: NVFP4 Fast (29.7% coverage) keeps 5; 44 GB Q8T (17.9%) uses 4.
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashMoEStreamingMaxDraftTokens(
+                moeCacheBytes: 3_391_600_557,
+                moeExpertBytes: 11_425_529_856
+            ),
+            5
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashMoEStreamingMaxDraftTokens(
+                moeCacheBytes: 3_391_600_557,
+                moeExpertBytes: 18_975_277_056
+            ),
+            4
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 8,
+                nRsSeq: 0,
+                usesGPU: true,
+                spareMemoryBytes: spare,
+                draftFileBytes: draftBytes,
+                streamMoEExpertsFromStorage: true,
+                moeCacheBytes: 3_391_600_557,
+                moeExpertBytes: 11_425_529_856
+            ),
+            5
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 8,
+                nRsSeq: 0,
+                usesGPU: true,
+                spareMemoryBytes: spare,
+                draftFileBytes: draftBytes,
+                streamMoEExpertsFromStorage: true,
+                moeCacheBytes: 3_391_600_557,
+                moeExpertBytes: 18_975_277_056
+            ),
+            4
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 8,
+                nRsSeq: 0,
+                usesGPU: true,
+                spareMemoryBytes: draftBytes + 400_000_000,
+                draftFileBytes: draftBytes,
+                streamMoEExpertsFromStorage: true
+            ),
+            0
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 7,
+                frontier: 1024,
+                isSampled: true,
+                lastAcceptedDrafts: 0,
+                ewmaAcceptedDrafts: 0.2,
+                preferFullBlock: false
+            ),
+            GGUFLoadPolicy.dflashBaseDraftTokens
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 7,
+                frontier: 1024,
+                isSampled: true,
+                lastAcceptedDrafts: 4,
+                ewmaAcceptedDrafts: 2.5,
+                preferFullBlock: false
+            ),
+            7
+        )
+    }
+
+    func test_qwen4DFlash2CatalogPresets() {
+        let expected: [(id: String, baseID: String)] = [
+            ("qwen4-35b-a3b-nvfp4-dflash2-gguf", "qwen4-35b-a3b-nvfp4-gguf"),
+            ("qwen4-35b-a3b-nvfp4-fast-dflash2-gguf", "qwen4-35b-a3b-nvfp4-fast-gguf"),
+            ("pack-of-pups-q2k-dflash2-gguf", "pack-of-pups-q2k-gguf"),
+            ("qwen4-35b-a3b-iq2-dflash2-gguf", "qwen4-35b-a3b-iq2-gguf"),
+            ("qwen4-35b-a3b-iq1-dflash2-gguf", "qwen4-35b-a3b-iq1-gguf"),
+            ("qwen4-35b-a3b-dflash2-gguf", "qwen4-35b-a3b-gguf"),
+        ]
+        for pair in expected {
+            guard let dflash = AssistantModelCatalog.model(forID: pair.id),
+                  let base = AssistantModelCatalog.model(forID: pair.baseID) else {
+                XCTFail("Missing catalog preset pair \(pair.id) / \(pair.baseID)")
+                continue
+            }
+            XCTAssertTrue(dflash.isDFlash2)
+            XCTAssertEqual(dflash.repoID, base.repoID)
+            XCTAssertEqual(dflash.downloadRevision, base.downloadRevision)
+            XCTAssertEqual(dflash.platformCompatibility, base.platformCompatibility)
+            XCTAssertEqual(
+                dflash.companionDrafter?.primaryGGUFRelativePath,
+                "DFlash2/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
+            )
+            XCTAssertTrue(
+                dflash.companionDrafter?.allowedGGUFRelativePaths.contains("DFlash2/Qwen4-35B-A3B-DFlash2-Q8_0.gguf") == true
+            )
+            XCTAssertEqual(dflash.companionDrafter?.repoID, Qwen4DFlash2Catalog.repoID)
+        }
+
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashMoECacheReserveBytes(draftFileBytes: 240_358_912),
+            512 * 1_024 * 1_024
+        )
+        XCTAssertGreaterThan(
+            GGUFLoadPolicy.dflashMoECacheReserveBytes(draftFileBytes: 431_124_960),
+            512 * 1_024 * 1_024
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashMoECacheReserveBytes(draftFileBytes: 0),
+            512 * 1_024 * 1_024
+        )
+        let metalReserve = GGUFLoadPolicy.dflashMetalRuntimeReserveBytes(draftFileBytes: 240_358_912)
+        XCTAssertEqual(metalReserve, 224 * 1_024 * 1_024)
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 4,
+                available: 6_500_000_000,
+                minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 3_367_420_928,
+                metalBudget: 7_301_444_403,
+                dflashReserve: 512 * 1_024 * 1_024,
+                dflashMetalReserve: metalReserve
+            ),
+            7_301_444_403 - 3_367_420_928 - 250_000_000 - metalReserve
+        )
+    }
+
+    func test_moeRoutingBiasLevels() {
+        XCTAssertEqual(GGUFLoadPolicy.moeRoutingBias(forLevel: 0), 0.0)
+        XCTAssertEqual(GGUFLoadPolicy.moeRoutingBias(forLevel: 1), 0.015)
+        XCTAssertEqual(GGUFLoadPolicy.moeRoutingBias(forLevel: 2), 0.030)
+        XCTAssertEqual(GGUFLoadPolicy.moeRoutingBias(forLevel: 3), 0.060)
+        XCTAssertEqual(GGUFLoadPolicy.moeRoutingBias(forLevel: -1), 0.0)
+        XCTAssertEqual(GGUFLoadPolicy.moeRoutingBias(forLevel: 99), 0.0)
     }
 }

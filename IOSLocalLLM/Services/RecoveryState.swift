@@ -38,6 +38,7 @@ final class RecoveryManager: Sendable {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Recovery", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        FileManager.excludeFromBackup(dir)
         return dir.appendingPathComponent("recovery.json")
     }()
 
@@ -64,7 +65,11 @@ final class RecoveryManager: Sendable {
     func flush() {
         let snapshot = state
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        let dir = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        FileManager.excludeFromBackup(dir)
         try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUnlessOpen])
+        FileManager.excludeFromBackup(fileURL)
     }
 
     // MARK: - Lifecycle hooks (called by LifecycleController)

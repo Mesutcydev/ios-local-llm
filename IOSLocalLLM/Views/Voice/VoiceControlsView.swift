@@ -30,10 +30,13 @@ struct VoiceControlsView: View {
                     .font(T.mono(12))
             }
             .foregroundColor(T.ink2)
-            .padding(.horizontal, Space.s).padding(.vertical, Space.s)
+            .padding(.horizontal, Space.s)
+            .frame(minHeight: Size.control)
             .kGlass(cornerRadius: Radius.inner, fallbackFill: T.surface)
+            .contentShape(RoundedRectangle(cornerRadius: Radius.inner))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("Read aloud")
     }
 
     private var stopButton: some View {
@@ -48,10 +51,13 @@ struct VoiceControlsView: View {
                     .font(T.mono(12, .semibold))
             }
             .foregroundColor(T.warn)
-            .padding(.horizontal, Space.s).padding(.vertical, Space.s)
+            .padding(.horizontal, Space.s)
+            .frame(minHeight: Size.control)
             .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.warn.opacity(0.12)))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.inner))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("Stop reading aloud")
     }
 }
 

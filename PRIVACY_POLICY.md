@@ -1,6 +1,6 @@
 # OnDevice LLM Privacy Policy
 
-_Last updated: 2026-12-20_
+_Last updated: 2026-12-25_
 
 OnDevice LLM (the iOS Local LLM project) runs downloaded AI models locally by
 default. We do not operate an account system, advertising service, analytics
@@ -49,8 +49,8 @@ URLs and is rotated at 500 entries or approximately 1 MB.
 - **iCloud sync:** Off by default. When enabled, Apple stores entire saved
   conversations, including attached thumbnails and model context, in your
   private CloudKit database. Disabling sync stops future synchronization but
-  does not delete existing cloud copies. Use the separate cloud deletion
-  control to remove them.
+  does not delete existing cloud copies. Use **Delete iCloud Copies** under
+  **Settings → iCloud Sync** to remove them at any time.
 - **Private Cloud Compute:** Available only in builds configured with Apple's
   approved capability. Choosing this model requires a separate disclosure and
   explicit consent before prompts are sent to Apple's cloud service. Standard
@@ -92,12 +92,12 @@ off Calendar or Reminders access in system Settings stops access.
 ## External MCP servers
 
 If you explicitly add and connect a Model Context Protocol (MCP) server under
-**Settings → Models & Assistant → MCP Servers**, the app sends only the
-approved tool arguments, resource URIs, or prompt requests to that server over
-HTTPS (or opt-in plain HTTP on your local network only). Credentials and OAuth
-tokens are kept in a dedicated device-only Keychain namespace and are removed by
-"Wipe all on-device data". Connection metadata is logged locally without secrets
-or payloads, and active sessions close when the app backgrounds.
+**Settings → Models & AI → MCP servers**, the app sends only the approved
+tool arguments, resource URIs, or prompt requests to that server over HTTPS
+(or opt-in plain HTTP on your local network only). Credentials and OAuth
+tokens are kept in a dedicated device-only Keychain namespace and are removed
+by "Wipe all on-device data". Connection metadata is logged locally without
+secrets or payloads, and active sessions close when the app backgrounds.
 
 ## Deletion and retention
 
@@ -105,9 +105,12 @@ Local content remains until you delete it, wipe it, or a documented cache or
 history limit rotates it. "Wipe all on-device data" clears local conversations,
 snippets, memories, custom prompts, web activity, MCP server configurations,
 MCP activity logs, MCP credentials and OAuth tokens, downloaded models, cached
-resources, app preferences and saved API credentials. It also disables iCloud
-sync and stops local servers. Existing cloud copies and third-party records
-are not deleted. A parental PIN is retained so resetting content cannot bypass
+resources, temporary exports, app preferences and saved API credentials. It
+also disables iCloud sync, stops local servers, and attempts to delete synced
+conversation copies from your private iCloud database (preserving local
+deletion tombstones if iCloud is temporarily unreachable so wiped chats do not
+resurrect). Third-party records outside your private iCloud container are not
+deleted. A parental PIN is retained so resetting content cannot bypass
 a parent's restriction; unlock and remove it in Parental Controls when desired.
 Restart after a wipe before using model features again.
 
@@ -127,9 +130,22 @@ that arbitrary downloaded models will always produce appropriate content.
 
 A parent or guardian can set a separate PIN to restrict image generation. The
 PIN verifier and retry limits are kept in the device-only Keychain; the PIN is
-not sent to us. Access relocks when the app backgrounds. This feature lock does
+not sent to us. Access relocks when the app backgrounds. A forgotten PIN can be
+replaced after Face ID, Touch ID or the device passcode confirms the device
+owner, unless that was turned off when the PIN was set. iOS performs that check;
+the app only learns whether it succeeded. This feature lock does
 not verify age or replace content safeguards. Screen Time can restrict access
 to the entire app. The app is not designed as a children's educational app.
+
+## Age assurance
+
+In regulated regions (including California) on supported OS versions, the app
+requests an age-range bracket from Apple's Declared Age Range service to apply
+age-appropriate defaults (Local Safe Mode). The app never receives an exact
+birthdate, keeps the bracket in memory only on this device, and never logs it
+or sends it to any server. If the bracket is under 16 or sharing is declined,
+offline chat, OCR, and voice remain available while external web access,
+external MCP servers, and image generation are paused.
 
 ## Contact and changes
 

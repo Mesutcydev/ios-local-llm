@@ -301,7 +301,8 @@ private struct OnboardingScene: View {
         .shadow(color: AppShadow.panelColor, radius: AppShadow.panelRadius, y: AppShadow.panelY)
     }
 
-    /// Pops in after the outline is drawn, then bobs slowly.
+    /// Pops in after the outline is drawn, then bobs slowly when active and
+    /// Reduce Motion is off.
     private func tile(_ symbol: String, order: Int, x: CGFloat, y: CGFloat) -> some View {
         Image(systemName: symbol)
             .font(.title3)
@@ -310,15 +311,29 @@ private struct OnboardingScene: View {
             .background(Circle().fill(T.surface))
             .overlay(Circle().stroke(T.rule, lineWidth: AppStroke.hairline))
             .shadow(color: AppShadow.panelColor, radius: AppShadow.panelRadius, y: AppShadow.panelY)
-            .phaseAnimator([false, true]) { content, up in
-                content.offset(y: up && !reduceMotion ? -Space.xs : 0)
-            } animation: { _ in
-                .easeInOut(duration: 2.0 + Double(order) * 0.4)
-            }
+            .modifier(OnboardingBobbingModifier(active: isActive && !reduceMotion, order: order))
             .scaleEffect(drawn ? 1 : 0.3)
             .opacity(drawn ? 1 : 0)
             .animation(reduceMotion ? nil : .spring(duration: 0.6, bounce: 0.45).delay(0.45 + Double(order) * 0.12), value: drawn)
             .offset(x: x, y: y)
+    }
+}
+
+private struct OnboardingBobbingModifier: ViewModifier {
+    let active: Bool
+    let order: Int
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if active {
+            content.phaseAnimator([false, true]) { view, up in
+                view.offset(y: up ? -Space.xs : 0)
+            } animation: { _ in
+                .easeInOut(duration: 2.0 + Double(order) * 0.4)
+            }
+        } else {
+            content
+        }
     }
 }
 
@@ -408,6 +423,7 @@ private struct TypingDots: View {
 private struct LockedScreen: View {
     let isActive: Bool
     @Environment(\.koduTheme) private var T
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var snaps = 0
 
     var body: some View {
@@ -428,12 +444,13 @@ private struct LockedScreen: View {
             Image(systemName: "lock.shield.fill")
                 .font(.largeTitle)
                 .foregroundStyle(T.good)
-                .symbolEffect(.bounce.down, value: snaps)
+                .symbolEffect(.bounce.down, options: .default, value: reduceMotion ? 0 : snaps)
         }
         // After the screen has faded in, so the bounce is seen.
         .task(id: isActive) {
-            guard isActive else { return }
+            guard isActive, !reduceMotion else { return }
             try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled, !reduceMotion else { return }
             snaps += 1
         }
     }

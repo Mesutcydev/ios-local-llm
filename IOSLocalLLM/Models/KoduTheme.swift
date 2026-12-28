@@ -52,6 +52,8 @@ struct KoduTheme {
     /// LiquidPinkBackdrop blooms/orbs) suppress themselves when this is set so
     /// the page stays true #000000.
     var isOLED: Bool = false
+    /// True when iOS Increase Contrast (`colorSchemeContrast == .increased`) is active.
+    var isHighContrast: Bool = false
 
     // Brand-accent anchors. Stored (not computed) so `KoduTheme.make(appearance:accent:)`
     // can swap the whole brand-accent family per selected palette while leaving
@@ -297,13 +299,66 @@ struct KoduTheme {
     /// parity). Use this from the root scene modifier, never `make` with
     /// the raw string — "system" would fall through to light there.
     static func make(resolved appearance: String, accent: KoduAccent,
-                     colorScheme: ColorScheme) -> KoduTheme {
+                     colorScheme: ColorScheme,
+                     increasedContrast: Bool = false) -> KoduTheme {
+        let base: KoduTheme
         switch appearance {
-        case "oled":  return make(appearance: "oled", accent: accent)
-        case "dark":  return make(appearance: "dark", accent: accent)
-        case "light": return make(appearance: "light", accent: accent)
-        default:      return make(appearance: colorScheme == .dark ? "dark" : "light",
+        case "oled":  base = make(appearance: "oled", accent: accent)
+        case "dark":  base = make(appearance: "dark", accent: accent)
+        case "light": base = make(appearance: "light", accent: accent)
+        default:      base = make(appearance: colorScheme == .dark ? "dark" : "light",
                                   accent: accent)
+        }
+        return increasedContrast ? base.withIncreasedContrast() : base
+    }
+
+    /// Returns a high-contrast variant that deepens ink hierarchy and borders
+    /// when iOS "Increase Contrast" is enabled.
+    func withIncreasedContrast() -> KoduTheme {
+        if isDark {
+            return KoduTheme(
+                bg: isOLED ? Color.black : Color(white: 0.04),
+                surface: Color(white: 0.14),
+                surface2: Color(white: 0.19),
+                surface3: Color(white: 0.24),
+                ink: Color.white,
+                ink2: Color(red: 0.86, green: 0.86, blue: 0.89),
+                ink3: Color(white: 0.78),
+                ink4: Color(white: 0.62),
+                rule: Color.white.opacity(0.32),
+                rule2: Color.white.opacity(0.50),
+                accent: accent,
+                accentSoft: accent.opacity(0.26),
+                accentSofter: accent.opacity(0.15),
+                good: good, warn: warn, bad: bad,
+                pad: pad, gap: gap,
+                isDark: isDark,
+                isOLED: isOLED,
+                isHighContrast: true,
+                roseHi: roseHi, roseDeep: roseDeep, accentStrong: accentStrong
+            )
+        } else {
+            return KoduTheme(
+                bg: Color(red: 0.975, green: 0.980, blue: 0.992),
+                surface: Color.white.opacity(0.92),
+                surface2: Color.white.opacity(0.84),
+                surface3: Color.white.opacity(0.76),
+                ink: Color.black,
+                ink2: Color(red: 0.18, green: 0.18, blue: 0.20),
+                ink3: Color(red: 0.24, green: 0.24, blue: 0.27),
+                ink4: Color(red: 0.36, green: 0.36, blue: 0.40),
+                rule: Color.black.opacity(0.28),
+                rule2: Color.black.opacity(0.45),
+                accent: accent,
+                accentSoft: accent.opacity(0.18),
+                accentSofter: accent.opacity(0.10),
+                good: good, warn: warn, bad: bad,
+                pad: pad, gap: gap,
+                isDark: isDark,
+                isOLED: isOLED,
+                isHighContrast: true,
+                roseHi: roseHi, roseDeep: roseDeep, accentStrong: accentStrong
+            )
         }
     }
 
@@ -352,7 +407,10 @@ struct KoduTheme {
     var imageTintSoft: Color { imageTint.opacity(isDark ? 0.20 : 0.14) }
     /// Subtle border used by legacy glass call sites.
     var glassBorder: Color {
-        isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
+        if isHighContrast {
+            return isDark ? Color.white.opacity(0.32) : Color.black.opacity(0.28)
+        }
+        return isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
     }
     /// Legacy inset color retained for compatibility with existing modifiers.
     var glassShadowInset: Color {
@@ -379,11 +437,34 @@ struct KoduTheme {
         Self.openMono(size, weight) ?? .system(TextScale.style(for: size), design: .monospaced, weight: weight)
     }
 
+    /// Cached set of bundled OpenMono faces confirmed available at launch so
+    /// we never probe `UIFont(name:size:)` on every SwiftUI render pass.
+    private static let availableOpenMonoFaces: Set<String> = {
+        let faces = ["OpenMono-Regular", "OpenMono-Medium", "OpenMono-SemiBold", "OpenMono-Bold"]
+        return Set(faces.filter { UIFont(name: $0, size: 12) != nil })
+    }()
+
+    private static func defaultPointSize(for style: Font.TextStyle) -> CGFloat {
+        switch style {
+        case .caption2:    return 11
+        case .caption:     return 12
+        case .footnote:    return 13
+        case .subheadline: return 15
+        case .callout:     return 16
+        case .body:        return 17
+        case .title3:      return 20
+        case .title2:      return 22
+        case .title:       return 28
+        case .largeTitle:  return 34
+        default:           return 17
+        }
+    }
+
     /// OpenMono (SIL OFL 1.1, anomalyco/openmono) — the app's bundled
     /// monospace family for data/technical surfaces. Registered via
     /// UIAppFonts; returns nil when registration failed so callers fall
-    /// back to the system monospaced design. Weights map to the shipped
-    /// static faces; SwiftUI's Font.custom scales with Dynamic Type.
+    /// back to the system monospaced design. Sizes snap through `TextScale`
+    /// and scale with Dynamic Type via `relativeTo:`.
     private static func openMono(_ size: CGFloat, _ weight: Font.Weight) -> Font? {
         let face: String
         switch weight {
@@ -392,8 +473,9 @@ struct KoduTheme {
         case .bold, .heavy, .black:   face = "OpenMono-Bold"
         default:                      face = "OpenMono-Regular"
         }
-        guard UIFont(name: face, size: size) != nil else { return nil }
-        return .custom(face, size: size)
+        guard availableOpenMonoFaces.contains(face) else { return nil }
+        let style = TextScale.style(for: size)
+        return .custom(face, size: defaultPointSize(for: style), relativeTo: style)
     }
 }
 
@@ -406,13 +488,15 @@ struct KoduTheme {
 struct AppearanceThemeModifier: ViewModifier {
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     func body(content: Content) -> some View {
         content
             .environment(\.koduTheme, KoduTheme.make(
                 resolved: settings.appearance,
                 accent: KoduTheme.appAccent,
-                colorScheme: colorScheme))
+                colorScheme: colorScheme,
+                increasedContrast: colorSchemeContrast == .increased))
             .preferredColorScheme(settings.resolvedColorScheme)
     }
 }

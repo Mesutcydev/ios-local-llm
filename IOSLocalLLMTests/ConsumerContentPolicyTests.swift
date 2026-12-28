@@ -22,6 +22,7 @@ final class ConsumerContentPolicyTests: XCTestCase {
         let result = ConsumerContentPolicy.messagesWithSafetyInstructions([user])
         XCTAssertEqual(result.first?.role, .system)
         XCTAssertTrue(result.first?.content.contains(ConsumerContentPolicy.safetyInstructions) == true)
+        XCTAssertTrue(ConsumerContentPolicy.safetyInstructions.contains("romantic or sexual virtual companion"))
         XCTAssertEqual(result.last?.content, user.content)
         let custom = ChatMessage(role: .system, content: "Answer concisely")
         let existing = ConsumerContentPolicy.messagesWithSafetyInstructions([custom, user])

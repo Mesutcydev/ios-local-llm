@@ -20,17 +20,67 @@ final class GGUFPrewarmReuseTests: XCTestCase {
         XCTAssertFalse(log.contains { $0.hasPrefix("GGUF prefix miss") }, log.joined(separator: "\n"))
     }
 
-    /// Warms the system prefix once per entry, sends a first turn with
-    /// thinking on, and returns the bridge log after the last warm.
-    private func firstTurnLog(warmedWithThinking warms: [Bool]) throws -> ArraySlice<String> {
+    /// The chat stops the model after every tool call. The next prompt repeats
+    /// what was read so far, so none of it should be read again.
+    func test_stoppedReplyStaysCached() throws {
+        let model = try loadModel()
+        let prompt = "<|im_start|>user\nCount from one to fifty in words.<|im_end|>\n<|im_start|>assistant\n"
+        var reply = ""
+        var pieces = 0
+        XCTAssertThrowsError(try model.generateText(
+            prompt: prompt, maxTokens: 64, sampler: .init(temperature: 0), reuseContext: true
+        ) { piece in
+            reply += piece
+            pieces += 1
+            if pieces == 8 { model.cancelCurrent(); model.disallowContinue() }
+        }) { error in
+            guard case LlamaCppError.cancelled = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertFalse(model.hasContinuableCache)
+
+        _ = try model.generateText(
+            prompt: prompt + reply + "<|im_end|>\n<|im_start|>user\nGo on.<|im_end|>\n",
+            maxTokens: 2, reuseContext: true) { _ in }
+        let reused = try XCTUnwrap(lastLog("GGUF prefix"))
+        XCTAssertTrue(reused.hasPrefix("GGUF prefix reuse"), reused)
+    }
+
+    /// Continue has to pick up exactly where a reply hit its token limit.
+    func test_continueAfterTokenLimitMatchesOneLongReply() throws {
+        let model = try loadModel()
+        let prompt = "<|im_start|>user\nCount from one to fifty in words.<|im_end|>\n<|im_start|>assistant\n"
+        let greedy = LlamaCppVLM.GGUFSamplerSpec(temperature: 0, repetitionPenalty: 1.0)
+        var whole = ""
+        _ = try model.generateText(prompt: prompt, maxTokens: 24, sampler: greedy, reuseContext: true) { whole += $0 }
+        for limit in 9...12 {
+            var split = ""
+            model.invalidateTokenCache()
+            _ = try model.generateText(prompt: prompt, maxTokens: limit, sampler: greedy, reuseContext: true) { split += $0 }
+            XCTAssertTrue(model.hasContinuableCache, "limit \(limit)")
+            _ = try model.continueText(maxTokens: 24 - limit, sampler: greedy) { split += $0 }
+            XCTAssertEqual(split, whole, "limit \(limit)")
+        }
+    }
+
+    private func lastLog(_ prefix: String) -> String? {
+        Diagnostics.shared.recentEntries(category: "assistant").map(\.message).last { $0.hasPrefix(prefix) }
+    }
+
+    private func loadModel() throws -> LlamaCppVLM {
         let path = ProcessInfo.processInfo.environment["GGUF_PREWARM_TEST_MODEL"] ?? ""
         guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
             throw XCTSkip("Set GGUF_PREWARM_TEST_MODEL to a local GGUF to run this test.")
         }
-        let model = try LlamaCppVLM(
+        return try LlamaCppVLM(
             llmPath: path, nThreads: 4, contextSize: 2048, gpuLayers: 0,
             maxContextSize: 2048, kvBudgetBytes: 0
         )
+    }
+
+    /// Warms the system prefix once per entry, sends a first turn with
+    /// thinking on, and returns the bridge log after the last warm.
+    private func firstTurnLog(warmedWithThinking warms: [Bool]) throws -> ArraySlice<String> {
+        let model = try loadModel()
         let template = ChatTemplate.qwen4
         let system = ConsumerContentPolicy.messagesWithSafetyInstructions([
             ChatMessage(role: .system, content: String(

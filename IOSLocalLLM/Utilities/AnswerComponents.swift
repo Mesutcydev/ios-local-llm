@@ -323,7 +323,7 @@ enum AnswerComponent: Equatable, Sendable {
     /// A pair written as ["label", value] or {"label": …, "value": …}.
     private static func pair(_ value: Any?) -> (label: Any?, value: Any?)? {
         if let list = value as? [Any], list.count >= 2 { return (list[0], list[1]) }
-        if let object = value as? [String: Any] { return (object["label"] ?? object["name"], object["value"]) }
+        if let object = value as? [String: Any] { return (object["label"] ?? object["name"], object["value"] ?? object["number"]) }
         return nil
     }
 
@@ -381,7 +381,16 @@ enum AnswerComponent: Equatable, Sendable {
         case "table":
             let columns = (object["columns"] as? [Any] ?? []).prefix(maximumColumns).map { text($0, limit: 40) ?? "" }
             let width = columns.isEmpty ? maximumColumns : columns.count
-            let rows = (object["rows"] as? [[Any]] ?? []).prefix(maximumRows).map { row in
+            let names = (object["columns"] as? [Any] ?? []).map { (text($0) ?? "").lowercased() }
+            // A row is a list of cells, or an object keyed by column name.
+            let cells = (object["rows"] as? [Any] ?? []).compactMap { row -> [Any]? in
+                if let keyed = row as? [String: Any] {
+                    let values = Dictionary(keyed.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { first, _ in first })
+                    return names.map { values[$0] ?? "" }
+                }
+                return row as? [Any]
+            }
+            let rows = cells.prefix(maximumRows).map { row in
                 (0..<min(width, max(row.count, columns.count))).map { $0 < row.count ? text(row[$0], limit: 240) ?? "" : "" }
             }.filter { $0.contains { !$0.isEmpty } }
             guard !rows.isEmpty, (rows.map(\.count).max() ?? 0) >= 2 else { return nil }
@@ -472,9 +481,11 @@ enum AnswerComponent: Equatable, Sendable {
         default: kind = .flow
         }
         let nodes: [Diagram.Node] = (object["nodes"] as? [Any] ?? []).prefix(maximumNodes).compactMap { item in
-            if let name = item as? String { return Diagram.Node(id: name, label: text(item, limit: 60) ?? name, shape: .box) }
+            // Small models name nodes by their label, so ids and edge ends are
+            // cut at the label's length: a shorter cut broke every such edge.
+            if let name = item as? String { return Diagram.Node(id: text(item, limit: 60) ?? name, label: text(item, limit: 60) ?? name, shape: .box) }
             guard let entry = item as? [String: Any],
-                  let id = text(entry["id"] ?? entry["name"], limit: 24),
+                  let id = text(entry["id"] ?? entry["name"], limit: 60),
                   let label = text(entry["label"] ?? entry["name"] ?? entry["id"], limit: 60) else { return nil }
             let rawShape = (entry["shape"] as? String ?? "box").lowercased()
             let shape: Diagram.Node.Shape
@@ -492,12 +503,12 @@ enum AnswerComponent: Equatable, Sendable {
         guard originalIDs.count == nodes.count else { return nil }
         let edgesRaw: [Diagram.Edge] = (object["edges"] as? [Any] ?? []).prefix(maximumEdges).compactMap { item in
             if let list = item as? [Any], list.count >= 2,
-               let from = text(list[0], limit: 24), let to = text(list[1], limit: 24) {
+               let from = text(list[0], limit: 60), let to = text(list[1], limit: 60) {
                 return Diagram.Edge(from: from, to: to, label: list.count > 2 ? text(list[2], limit: 16) : nil)
             }
             guard let entry = item as? [String: Any],
-                  let from = text(entry["from"] ?? entry["source"], limit: 24),
-                  let to = text(entry["to"] ?? entry["target"], limit: 24) else { return nil }
+                  let from = text(entry["from"] ?? entry["source"], limit: 60),
+                  let to = text(entry["to"] ?? entry["target"], limit: 60) else { return nil }
             return Diagram.Edge(from: from, to: to, label: text(entry["label"], limit: 16))
         }
         // Small models reference nodes they never defined ("edges":[["a","b"]]
@@ -734,8 +745,86 @@ enum AnswerComponents {
     /// bare component JSON and non-JSON-mode `json` component fences rendered as
     /// cards) become their Markdown form. Unfinished or unreadable fences stay as-is.
     static func markdown(_ reply: String, isJSONMode: Bool = false) -> String {
-        let normalized = isJSONMode ? reply : fencingBareComponents(reply)
+        let normalized = isJSONMode ? reply : fencingBareComponents(fencingNativeCalls(reply))
         return replacing(in: normalized, keepUnfinished: true, acceptJSONFence: !isJSONMode) { $0.markdown }
+    }
+
+    /// The card functions LFM3 may call instead of writing a fenced card.
+    static let cardFunctions = ["table", "chart", "checklist", "timeline", "diagram"]
+
+    /// Whether a reply calls one of the card functions.
+    static func containsCardCall(_ text: String) -> Bool {
+        text.contains("<function=") && cardFunctions.contains { text.contains("<function=\($0)>") }
+    }
+
+    /// Turns complete native calls to a card function into ```cards blocks.
+    /// LFM3 is trained to call functions, so it answers a request for a table
+    /// with a `<function=table>` call rather than a fenced block. A call inside
+    /// a code fence stays as written; a call that doesn't make a readable card
+    /// is dropped from the shown text, never shown as markup.
+    static func fencingNativeCalls(_ reply: String) -> String {
+        guard containsCardCall(reply),
+              let calls = try? NSRegularExpression(
+                  pattern: #"<tool_call>\s*<function=([A-Za-z_]+)>([\s\S]*?)</function>\s*</tool_call>"#)
+        else { return reply }
+        // Reasoning is never shown as an answer, so calls inside it are left alone.
+        let answer: String.Index
+        if let end = reply.range(of: "</think>", options: .backwards) {
+            answer = end.upperBound
+        } else if reply.contains("<think>") {
+            return reply
+        } else {
+            answer = reply.startIndex
+        }
+        var result = String(reply[..<answer])
+        var cursor = answer
+        var insideFence = false
+        for match in calls.matches(in: reply, range: NSRange(answer..., in: reply)) {
+            guard let whole = Range(match.range, in: reply),
+                  let name = Range(match.range(at: 1), in: reply),
+                  let body = Range(match.range(at: 2), in: reply) else { continue }
+            let before = reply[cursor..<whole.lowerBound]
+            for line in before.split(separator: "\n", omittingEmptySubsequences: false) where Fence(String(line)) != nil {
+                insideFence.toggle()
+            }
+            result += before
+            if insideFence {
+                result += reply[whole]
+            } else if let json = cardJSON(function: String(reply[name]), body: String(reply[body])) {
+                if let last = result.last, last != "\n" { result += "\n" }
+                result += "```\(AnswerComponent.tag)\n\(json)\n```\n"
+            }
+            // Otherwise an unreadable card call is dropped: its markup is never shown.
+            cursor = whole.upperBound
+        }
+        return result + reply[cursor...]
+    }
+
+    /// A card call's parameters as one component object, if it is readable.
+    private static func cardJSON(function: String, body: String) -> String? {
+        guard let parameters = try? NSRegularExpression(pattern: #"<parameter=([^>\s]+)>\s*([\s\S]*?)\s*</parameter>"#) else { return nil }
+        var object: [String: Any] = [:]
+        for match in parameters.matches(in: body, range: NSRange(body.startIndex..., in: body)).prefix(16) {
+            guard let key = Range(match.range(at: 1), in: body), let value = Range(match.range(at: 2), in: body) else { continue }
+            object[String(body[key])] = parameter(String(body[value]))
+        }
+        object["type"] = function
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]) else { return nil }
+        let json = String(decoding: data, as: UTF8.self)
+        return AnswerComponent.parse(json).isEmpty ? nil : json
+    }
+
+    /// A list as written, or the words themselves. Small models write 17,280,000
+    /// for a number, which isn't JSON, and wrap a whole list in a second one.
+    private static func parameter(_ raw: String) -> Any {
+        guard raw.hasPrefix("[") else { return raw }
+        let grouped = raw.replacingOccurrences(of: #"(:\s*)(\d{1,3}(?:,\d{3})+)(?=\s*[,}])"#, with: "$1\"$2\"", options: .regularExpression)
+        for text in [raw, grouped] {
+            guard var list = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [Any] else { continue }
+            while list.count == 1, let inner = list[0] as? [[Any]] { list = inner }
+            return list
+        }
+        return raw
     }
 
     /// Wraps bare component JSON into proper fences. Small on-device models

@@ -9,6 +9,7 @@ enum EntitlementsProbe {
     static let backgroundGPUKey = "com.apple.developer.background-tasks.continued-processing.gpu"
     static let foundationModelAdapterKey = "com.apple.developer.foundation-model-adapter"
     static let carPlayVoiceConversationKey = "com.apple.developer.carplay-voice-based-conversation"
+    static let declaredAgeRangeKey = "com.apple.developer.declared-age-range"
 
     private static let signature: [String: Any] = {
         guard let url = Bundle.main.executableURL,
@@ -33,6 +34,7 @@ enum EntitlementsProbe {
     static var isBackgroundGPUEntitled: Bool { hasEntitlement(backgroundGPUKey) }
     static var isFoundationModelAdapterEntitled: Bool { hasEntitlement(foundationModelAdapterKey) }
     static var isCarPlayVoiceConversationEntitled: Bool { hasEntitlement(carPlayVoiceConversationKey) }
+    static var isDeclaredAgeRangeEntitled: Bool { hasEntitlement(declaredAgeRangeKey) }
 
     static func isGranted(signatureEntitled: Bool, hasEmbeddedProfile: Bool, profileEntitled: Bool) -> Bool {
         signatureEntitled && (!hasEmbeddedProfile || profileEntitled)

@@ -51,6 +51,7 @@ required_files=(
   LICENSES/Apple-Sample-Code-License.txt
   Patches/llama.cpp-ptq1_0.patch
   Patches/llama.cpp-qwen4-apple-perf.patch
+  Patches/llama.cpp-dflash2-perf.patch
 )
 
 for required_file in "${required_files[@]}"; do

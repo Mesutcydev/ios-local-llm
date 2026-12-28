@@ -625,6 +625,7 @@ private struct LocalAPISettingsSection: View {
             .padding(Space.s).background(theme.surface2, in: RoundedRectangle(cornerRadius: Radius.inner))
             .frame(minWidth: 90).focused($editingPort)
             .disabled(controlsBusy).accessibilityIdentifier("api.settings.port")
+            .accessibilityLabel(LocalizationService.shared.t("Port"))
         Button("Apply", action: applyPort)
             .font(theme.sans(14, .semibold)).tint(theme.accent)
             .frame(minWidth: 60, minHeight: 44).disabled(controlsBusy)

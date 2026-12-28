@@ -109,6 +109,27 @@ public enum MCPURLPolicy {
         return .init(isAllowed: true, reason: "ok", isLocalNetwork: isLocal, resolvedIPs: resolvedIPs)
     }
 
+    /// Validates a target URL against network safety rules and prevents a public
+    /// server (`serverIsLocal == false`) from directing requests to local/LAN targets.
+    public static func validate(
+        _ url: URL,
+        allowInsecureLANHTTP: Bool,
+        serverIsLocal: Bool,
+        resolveDNS: Bool = true
+    ) async -> MCPURLVerdict {
+        let base = await validate(url, allowInsecureLANHTTP: allowInsecureLANHTTP, resolveDNS: resolveDNS)
+        guard base.isAllowed else { return base }
+        if !serverIsLocal && base.isLocalNetwork {
+            return .init(
+                isAllowed: false,
+                reason: "A public MCP server cannot direct requests to a local network address.",
+                isLocalNetwork: true,
+                resolvedIPs: base.resolvedIPs
+            )
+        }
+        return base
+    }
+
     /// Validates a URL supplied by an MCP server for URL-mode elicitation.
     /// Blocks non-http(s), embedded credentials, metadata/unspecified IPs,
     /// public plaintext HTTP, and local/LAN URLs initiated by public servers.
@@ -416,6 +437,7 @@ public final class MCPURLSessionDelegate: NSObject, URLSessionDelegate, URLSessi
     private let pinnedOrigin: URL?
     private let allowInsecureLANHTTP: Bool
     private let enforceSameOriginRedirects: Bool
+    private let blockLocalNetworkTargets: Bool
     private var _pinFailed = false
 
     public var pinFailed: Bool {
@@ -426,13 +448,15 @@ public final class MCPURLSessionDelegate: NSObject, URLSessionDelegate, URLSessi
         pinnedFingerprint: String? = nil,
         pinnedOrigin: URL? = nil,
         allowInsecureLANHTTP: Bool = false,
-        enforceSameOriginRedirects: Bool = true
+        enforceSameOriginRedirects: Bool = true,
+        blockLocalNetworkTargets: Bool = false
     ) {
         let trimmed = pinnedFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.pinnedFingerprint = (trimmed?.isEmpty == false) ? trimmed : nil
         self.pinnedOrigin = pinnedOrigin
         self.allowInsecureLANHTTP = allowInsecureLANHTTP
         self.enforceSameOriginRedirects = enforceSameOriginRedirects
+        self.blockLocalNetworkTargets = blockLocalNetworkTargets
     }
 
     public func urlSession(
@@ -500,6 +524,9 @@ public final class MCPURLSessionDelegate: NSObject, URLSessionDelegate, URLSessi
         }
         let verdict = await MCPURLPolicy.validate(targetURL, allowInsecureLANHTTP: allowInsecureLANHTTP)
         guard verdict.isAllowed else {
+            return nil
+        }
+        if blockLocalNetworkTargets && verdict.isLocalNetwork {
             return nil
         }
         if let originalURL, !MCPURLPolicy.isSameOrigin(originalURL, targetURL) {

@@ -102,44 +102,12 @@ struct KTactileButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1.0)
-            .opacity(configuration.isPressed ? 0.90 : 1.0)
-            .animation(.easeOut(duration: 0.16), value: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.7 : 1.0)
+            .animation(AppAnimation.quick, value: configuration.isPressed)
     }
 }
 
 // MARK: - Studio screen chrome
-
-/// Shared hierarchy for the studio's browsing screens. Actions move below the
-/// title at accessibility sizes instead of squeezing the heading.
-struct KScreenHeader<Actions: View>: View {
-    @ObservedObject private var localization = LocalizationService.shared
-    let title: String
-    let eyebrow: String
-    @ViewBuilder var actions: () -> Actions
-    @Environment(\.koduTheme) private var T
-    @Environment(\.dynamicTypeSize) private var textSize
-
-    var body: some View {
-        let layout = textSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.s))
-            : AnyLayout(HStackLayout(alignment: .center, spacing: Space.s))
-        layout {
-            VStack(alignment: .leading, spacing: Space.xxs) {
-                Text(localization.t(eyebrow))
-                    .font(T.sans(12, .medium))
-                    .foregroundStyle(T.ink2)
-                Text(localization.t(title))
-                    .font(T.display(30, .semibold))
-                    .foregroundStyle(T.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            actions()
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
 
 /// A search field whose clear action has a full touch target without changing
 /// the row's height as text is entered.
@@ -184,12 +152,12 @@ struct KSearchField: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(LocalizationService.shared.t("Clear search"))
+                .accessibilityLabel(localization.t("Clear search"))
             }
         }
         .padding(.leading, Space.m)
         .padding(.trailing, text.isEmpty ? Space.m : Space.hair)
-        .frame(minHeight: 48)
+        .frame(minHeight: Size.feature)
         .padding(.vertical, Space.hair)
         .kGlass(cornerRadius: Radius.control)
     }
@@ -221,7 +189,7 @@ struct KFilterChip: View {
             .padding(.vertical, Space.s)
             .background(isSelected ? T.accentSoft : T.surface, in: Capsule())
             .overlay(Capsule().strokeBorder(isSelected ? T.rule2 : T.rule, lineWidth: AppStroke.hairline))
-            .frame(minHeight: 44)
+            .frame(minHeight: Size.control)
             .contentShape(Rectangle())
         }
         .buttonStyle(KTactileButtonStyle())
@@ -261,6 +229,8 @@ struct KIconButton<Icon: View>: View {
                     fallbackFill: T.surface,
                     fallbackStroke: T.rule
                 )
+                .frame(minWidth: max(size, Size.control), minHeight: max(size, Size.control))
+                .contentShape(Rectangle())
         }
         .buttonStyle(KTactileButtonStyle())
     }
@@ -274,6 +244,7 @@ struct KPrimaryButton: View {
     let label: String
     var systemImage: String? = nil
     var trailing: String? = nil      // e.g. a size on the right
+    var showsDFlash2Badge: Bool = false
     var action: () -> Void = {}
     var disabled: Bool = false
 
@@ -285,6 +256,9 @@ struct KPrimaryButton: View {
                     Image(systemName: sys)
                 }
                 Text(localization.t(label))
+                if showsDFlash2Badge {
+                    KDFlash2Pill()
+                }
                 Spacer(minLength: 0)
                 if let trailing {
                     Text(trailing)
@@ -332,8 +306,8 @@ struct KSecondaryButton: View {
                 }
             }
             .padding(.horizontal, Space.m)
-            .frame(height: 44)
-            .frame(maxWidth: .infinity)
+            .padding(.vertical, Space.xs)
+            .frame(maxWidth: .infinity, minHeight: Size.control)
             .kClearGlass(
                 in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous),
                 interactive: true,
@@ -348,6 +322,25 @@ struct KSecondaryButton: View {
 // MARK: - Section
 // A grouped settings/info block: small mono caption + a hairline rule
 // extending to the right, then a bordered surface container.
+
+private struct KCardModifier: ViewModifier {
+    let tinted: Bool
+    @Environment(\.koduTheme) private var T
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+        content
+            .background(tinted ? T.accentSofter : .clear, in: shape)
+            .background(T.surface, in: shape)
+            .overlay(shape.strokeBorder(T.rule, lineWidth: AppStroke.hairline).allowsHitTesting(false))
+    }
+}
+
+extension View {
+    /// Opaque content card. Glass is for controls: behind static text it
+    /// reacts to touches that do nothing.
+    func kCard(tinted: Bool = false) -> some View { modifier(KCardModifier(tinted: tinted)) }
+}
 
 struct KSection<Content: View>: View {
     @ObservedObject private var localization = LocalizationService.shared
@@ -378,12 +371,7 @@ struct KSection<Content: View>: View {
             VStack(spacing: 0) {
                 content()
             }
-            .kClearGlass(
-                in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous),
-                tint: tinted ? T.accentSofter : nil,
-                fallbackFill: T.surface,
-                fallbackStroke: T.rule
-            )
+            .kCard(tinted: tinted)
         }
         .padding(.horizontal, Space.m)
         .padding(.top, Space.l)   // section break: l above the header, s below
@@ -456,19 +444,15 @@ struct KCollapsibleSection<Content: View>: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(.isHeader)
+                .accessibilityValue(localization.t(localExpanded ? "Expanded" : "Collapsed"))
 
                 if localExpanded {
                     Rectangle().fill(T.rule).frame(height: 1)
                     VStack(spacing: 0) { content() }
                 }
             }
-            .kClearGlass(
-                in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous),
-                tint: tinted ? T.accentSofter : nil,
-                fallbackFill: T.surface,
-                fallbackStroke: T.rule
-            )
             .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+            .kCard(tinted: tinted)
         }
         .padding(.horizontal, Space.m)
         .padding(.top, Space.m)
@@ -477,9 +461,11 @@ struct KCollapsibleSection<Content: View>: View {
 
 /// One row inside a KSection. `last: true` removes the bottom divider.
 extension StringProtocol {
-    /// First letter upper-cased for the current locale, rest untouched.
+    /// First letter upper-cased for the app's resolved locale, rest untouched.
     /// Many localization keys are lowercase in every language table.
-    var sentenceCased: String { prefix(1).localizedUppercase + dropFirst() }
+    var sentenceCased: String {
+        prefix(1).uppercased(with: LocalizationService.shared.resolvedLocale) + dropFirst()
+    }
 }
 
 struct KRow<Trailing: View>: View {
@@ -561,41 +547,6 @@ struct KTelemetryItem: Identifiable {
     var align: HorizontalAlignment = .leading
 }
 
-struct KTelemetryStrip: View {
-    let items: [KTelemetryItem]
-
-    @Environment(\.koduTheme) private var T
-
-    var body: some View {
-        HStack(spacing: Space.s) {
-            ForEach(items) { item in
-                VStack(alignment: item.align, spacing: 1) {
-                    KCaption(text: item.caption)
-                    Text(item.value)
-                        .font(T.mono(13, .semibold))
-                        .foregroundColor(item.color ?? T.ink)
-                }
-                .frame(maxWidth: .infinity, alignment: alignment(item.align))
-            }
-        }
-        .padding(.horizontal, Space.s)
-        .padding(.vertical, Space.xs)
-        .kClearGlass(
-            in: RoundedRectangle(cornerRadius: Radius.inner),
-            fallbackFill: T.surface,
-            fallbackStroke: T.rule
-        )
-    }
-
-    private func alignment(_ h: HorizontalAlignment) -> Alignment {
-        switch h {
-        case .leading: return .leading
-        case .trailing: return .trailing
-        default: return .center
-        }
-    }
-}
-
 // MARK: - Tag / chip
 
 /// Small bordered tag — `qwen3`, `mlx`, `code`, etc.
@@ -648,9 +599,10 @@ struct KFlowLayout: Layout {
         var x = bounds.minX
         var y = bounds.minY
         var rowHeight: CGFloat = 0
+        let childProposal = ProposedViewSize(width: bounds.width, height: nil)
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            let size = subview.sizeThatFits(childProposal)
             if x > bounds.minX && x + size.width > bounds.maxX {
                 x = bounds.minX
                 y += rowHeight + verticalSpacing
@@ -660,7 +612,7 @@ struct KFlowLayout: Layout {
             subview.place(
                 at: CGPoint(x: x, y: y),
                 anchor: .topLeading,
-                proposal: ProposedViewSize(size)
+                proposal: ProposedViewSize(width: min(size.width, bounds.width), height: size.height)
             )
             x += size.width + horizontalSpacing
             rowHeight = max(rowHeight, size.height)
@@ -675,9 +627,10 @@ struct KFlowLayout: Layout {
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
         var contentWidth: CGFloat = 0
+        let childProposal = ProposedViewSize(width: availableWidth.isFinite ? availableWidth : nil, height: nil)
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            let size = subview.sizeThatFits(childProposal)
             if x > 0 && x + size.width > availableWidth {
                 contentWidth = max(contentWidth, x - horizontalSpacing)
                 x = 0
@@ -890,7 +843,7 @@ struct KPageTitle: View {
         Text(verbatim ? title : localization.t(title))
             .font(T.display(size, .semibold))
             .foregroundColor(T.ink)
-            .lineLimit(verbatim ? 2 : 1)
+            .lineLimit(2)
     }
 }
 
@@ -908,27 +861,6 @@ struct KToggle: View {
 }
 
 // MARK: - Active row marker (2px left accent stripe)
-
-/// Wrap any row to give it the "active model" 2px accent stripe on the left.
-struct KActiveRowMarker<Content: View>: View {
-    let isActive: Bool
-    @ViewBuilder var content: () -> Content
-
-    @Environment(\.koduTheme) private var T
-
-    var body: some View {
-        ZStack(alignment: .leading) {
-            content()
-                .background(isActive ? T.accentSofter : Color.clear)
-            if isActive {
-                Rectangle()
-                    .fill(T.accent)
-                    .frame(width: 2)
-                    .frame(maxHeight: .infinity)
-            }
-        }
-    }
-}
 
 // MARK: - KModelName
 //
@@ -994,36 +926,25 @@ struct KModelName: View {
             .truncationMode(.tail)
             .allowsTightening(true)
             .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel(raw)
     }
 
-    /// Sprinkle zero-width spaces around separator chars and digit/letter
-    /// boundaries so the layout engine has legal break-points without
-    /// changing the visible text. The Unicode `\u{200B}` (ZWSP) is
-    /// invisible AND copy-safe — round-trips through the clipboard look
-    /// identical to the original string for the user.
+    /// Sprinkle zero-width spaces around separator chars so the layout engine
+    /// has legal break-points without changing the visible text. VoiceOver
+    /// reads the raw unsplit string via `.accessibilityLabel(raw)`.
     private static func softBreakable(_ s: String) -> String {
         var out = ""
         out.reserveCapacity(s.count + 16)
-        var prev: Character = " "
         for ch in s {
-            // Allow a break BEFORE `/`, `-`, `_`, `.` so e.g.
-            // "org/Model-Name" can wrap as "org / Model‑Name".
+            // Allow a break BEFORE and AFTER `/`, `-`, `_`, `.` so e.g.
+            // "org/Model-Name" or "8B-Instruct-MLX-4bit" can wrap cleanly.
             if "/-_.".contains(ch) {
                 out.append("\u{200B}")
                 out.append(ch)
-                // ALSO allow a break AFTER, in case the suffix is the
-                // longer half (common for "8B-Instruct-MLX-4bit").
-                prev = ch
+                out.append("\u{200B}")
                 continue
             }
-            // Allow a break between a digit and a following letter
-            // ("8B" → "8" + ZWSP + "B"-letters that follow) so size
-            // codes can wrap onto their own line if the row is narrow.
-            if prev.isNumber, ch.isLetter, prev != " " {
-                out.append("\u{200B}")
-            }
             out.append(ch)
-            prev = ch
         }
         return out
     }
@@ -1050,76 +971,86 @@ struct MarqueeText: View {
     var spacing: CGFloat = 32               // gap between repeating runs
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
     @State private var textWidth: CGFloat = 0
     @State private var containerWidth: CGFloat = 0
     @State private var offset: CGFloat = 0
     @State private var resetTask: Task<Void, Never>?
 
     var body: some View {
-        GeometryReader { geo in
-            let needsScroll = !reduceMotion && textWidth > geo.size.width
-            HStack(spacing: spacing) {
-                Text(text)
-                    .font(font)
-                    .foregroundColor(color)
-                    .fixedSize()
-                    .background(
-                        // Measure the rendered width once, off the
-                        // GeometryReader, so we can decide whether to
-                        // animate. preferenceKey is cheaper than another
-                        // GeometryReader nested inside this one.
-                        GeometryReader { tg in
-                            Color.clear.preference(
-                                key: MarqueeWidthKey.self, value: tg.size.width
+        // Hidden single-line anchor sizes the marquee to the exact Dynamic Type
+        // line height of `font` on the first pass instead of hardcoding 20pt.
+        Text(text)
+            .font(font)
+            .lineLimit(1)
+            .opacity(0)
+            .accessibilityHidden(true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay {
+                GeometryReader { geo in
+                    let needsScroll = !reduceMotion && textWidth > geo.size.width
+                    HStack(spacing: spacing) {
+                        Text(text)
+                            .font(font)
+                            .foregroundColor(color)
+                            .fixedSize()
+                            .background(
+                                GeometryReader { tg in
+                                    Color.clear.preference(
+                                        key: MarqueeWidthKey.self, value: tg.size.width
+                                    )
+                                }
                             )
+                        if needsScroll {
+                            // Second copy of the label so the slide is seamless:
+                            // when the first copy scrolls off the leading edge,
+                            // the second is already in position to take over.
+                            Text(text)
+                                .font(font)
+                                .foregroundColor(color)
+                                .fixedSize()
+                                .accessibilityHidden(true)
                         }
-                    )
-                if needsScroll {
-                    // Second copy of the label so the slide is seamless:
-                    // when the first copy scrolls off the leading edge,
-                    // the second is already in position to take over.
-                    Text(text)
-                        .font(font)
-                        .foregroundColor(color)
-                        .fixedSize()
-                        .accessibilityHidden(true)
+                    }
+                    .offset(x: offset)
+                    .onPreferenceChange(MarqueeWidthKey.self) { w in
+                        textWidth = w
+                        containerWidth = geo.size.width
+                        restart()
+                    }
+                    .onChange(of: geo.size.width) { _, new in
+                        containerWidth = new
+                        restart()
+                    }
+                    .onChange(of: reduceMotion) { _, _ in
+                        restart()
+                    }
+                    .onChange(of: layoutDirection) { _, _ in
+                        restart()
+                    }
+                    .onDisappear {
+                        resetTask?.cancel()
+                        resetTask = nil
+                    }
+                    .if(needsScroll) { view in
+                        view.mask(
+                            // Soft fade at both edges only while scrolling so static
+                            // short text is never faded on either edge.
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0),
+                                    .init(color: .black, location: 0.08),
+                                    .init(color: .black, location: 0.92),
+                                    .init(color: .clear, location: 1),
+                                ],
+                                startPoint: .leading, endPoint: .trailing
+                            )
+                        )
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
                 }
             }
-            .offset(x: offset)
-            .onPreferenceChange(MarqueeWidthKey.self) { w in
-                textWidth = w
-                containerWidth = geo.size.width
-                restart()
-            }
-            .onChange(of: geo.size.width) { _, new in
-                containerWidth = new
-                restart()
-            }
-            .onChange(of: reduceMotion) { _, _ in
-                restart()
-            }
-            .onDisappear {
-                resetTask?.cancel()
-                resetTask = nil
-            }
-            .if(needsScroll) { view in
-                view.mask(
-                    // Soft fade at both edges only while scrolling so static
-                    // short text is never faded on either edge.
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0),
-                            .init(color: .black, location: 0.08),
-                            .init(color: .black, location: 0.92),
-                            .init(color: .clear, location: 1),
-                        ],
-                        startPoint: .leading, endPoint: .trailing
-                    )
-                )
-            }
-            .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
-        }
-        .frame(minHeight: lineHeight())
+            .clipped()
     }
 
     private func restart() {
@@ -1132,11 +1063,14 @@ struct MarqueeText: View {
         offset = 0
         let distance = textWidth + spacing
         let duration = Double(distance / speed)
+        // In RTL, leading is on the right and overflowing text extends left,
+        // so scrolling toward the trailing edge moves positively along +X.
+        let direction: CGFloat = layoutDirection == .rightToLeft ? 1 : -1
         // After one pass the second copy sits exactly where the first began;
         // then snap offset back to 0 without animation so the VoiceOver-visible
         // first copy rests on-screen at the leading edge.
         withAnimation(.linear(duration: duration).delay(1)) {
-            offset = -distance
+            offset = direction * distance
         }
         resetTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(duration + 1.05))
@@ -1147,18 +1081,6 @@ struct MarqueeText: View {
                 offset = 0
             }
         }
-    }
-
-    /// Rough single-line height — Marquee is single-line by definition
-    /// so we can match the font's natural lineHeight via a hidden Text
-    /// measurement. The actual character glyphs are rendered above.
-    private func lineHeight() -> CGFloat {
-        // Heuristic for the common font sizes used in IOSLocalLLM. A
-        // GeometryReader inside the body would be more precise but
-        // adds a layout pass we don't need — the values below match
-        // T.mono / T.sans / T.display rendered heights to within a
-        // pixel.
-        20
     }
 }
 

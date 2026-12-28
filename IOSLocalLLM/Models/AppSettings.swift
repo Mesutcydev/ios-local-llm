@@ -59,6 +59,9 @@ final class AppSettings: ObservableObject {
     /// are still clamped by the hard Metal/dirty ceilings at load time — see
     /// `GGUFLoadPolicy.moeCacheOverride`.
     @AppStorage("moeCacheOverrideGiB") var moeCacheOverrideGiB: Int = 0
+    /// Optional cache-biased MoE routing level for SSD-streamed models:
+    /// 0 = Off (default, exact routing), 1 = Gentle (0.015), 2 = Balanced (0.030), 3 = Fast (0.060).
+    @AppStorage("moeRoutingBiasLevel") var moeRoutingBiasLevel: Int = 0
 
     // Assistant
     @AppStorage("assistantThinking")       var assistantThinking: Bool = false  // Qwen3 /think mode

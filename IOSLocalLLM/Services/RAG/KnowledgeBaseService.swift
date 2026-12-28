@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import UIKit
 
 // MARK: - KnowledgeBaseService
 //
@@ -13,7 +14,7 @@ import Combine
 // uploaded. This is the flagship differentiator — no competitor offers private
 // on-device RAG.
 
-struct KBDocument: Codable, Identifiable, Hashable {
+struct KBDocument: Codable, Identifiable, Hashable, Sendable {
     let id: UUID
     var name: String
     var addedAt: Date
@@ -55,6 +56,14 @@ final class KnowledgeBaseService: ObservableObject {
     private let embedding: (@Sendable (String) async -> [Float]?)?
     private var importGeneration: UInt64 = 0
     private var importJobs: [UUID: Task<[KBChunk], Never>] = [:]
+    /// True while index.json exists on disk but could not be read (for example
+    /// on a background launch while the device is locked). Never overwrite it
+    /// until a load succeeds or the user explicitly wipes.
+    private var loadBlocked = false
+    private let ioQueue = DispatchQueue(label: "com.codelens.knowledge-base.io", qos: .utility)
+    private let stateLock = NSLock()
+    nonisolated(unsafe) private var persistGeneration: UInt64 = 0
+    nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
 
     private static let enabledKey = "knowledgeBase.enabled"
 
@@ -78,6 +87,22 @@ final class KnowledgeBaseService: ObservableObject {
         self.embedding = embedding
         isEnabled = preferences.bool(forKey: Self.enabledKey)
         load()
+        for name in [UIApplication.protectedDataDidBecomeAvailableNotification,
+                     UIApplication.didBecomeActiveNotification] {
+            let token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.loadBlocked else { return }
+                    self.load()
+                }
+            }
+            observerTokens.append(token)
+        }
+    }
+
+    deinit {
+        for token in observerTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 
     func cancelImports() {
@@ -91,10 +116,13 @@ final class KnowledgeBaseService: ObservableObject {
     /// restore private documents or recreate the index after a reset.
     func wipeFromDisk() {
         cancelImports()
+        _ = nextPersistGeneration()
+        loadBlocked = false
         documents.removeAll()
         chunks.removeAll()
         isEnabled = false
         preferences.removeObject(forKey: Self.enabledKey)
+        ioQueue.sync { }
         try? FileManager.default.removeItem(at: storageURL)
     }
 
@@ -169,7 +197,7 @@ final class KnowledgeBaseService: ObservableObject {
         chunks.append(contentsOf: newChunks)
         documents.append(KBDocument(id: docID, name: name, addedAt: Date(),
                                     chunkCount: newChunks.count, byteCount: clipped.utf8.count))
-        persist()
+        await persistAsync()
         HapticManager.impact(.medium)
         ToastCenter.shared.success("Added to Knowledge Base",
                                    detail: "\(name) · \(newChunks.count) chunks")
@@ -185,7 +213,7 @@ final class KnowledgeBaseService: ObservableObject {
         cancelImports()
         documents.removeAll()
         chunks.removeAll()
-        persist()
+        persistSync()
     }
 
     // MARK: - Retrieval
@@ -261,35 +289,124 @@ final class KnowledgeBaseService: ObservableObject {
 
     // MARK: - Persistence
 
-    private struct Index: Codable { var documents: [KBDocument]; var chunks: [KBChunk] }
+    private struct Index: Codable, Sendable { var documents: [KBDocument]; var chunks: [KBChunk] }
 
     private static var indexURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("KnowledgeBase", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        FileManager.excludeFromBackup(dir)
         return dir.appendingPathComponent("index.json")
     }
 
+    nonisolated private func nextPersistGeneration() -> UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        persistGeneration &+= 1
+        return persistGeneration
+    }
+
+    nonisolated private func isCurrentPersistGeneration(_ gen: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return persistGeneration == gen
+    }
+
     private func persist() {
-        let index = Index(documents: documents, chunks: chunks)
+        guard !loadBlocked else { return }
+        let snapshot = Index(documents: documents, chunks: chunks)
+        let gen = nextPersistGeneration()
+        let url = storageURL
+        ioQueue.async { [weak self] in
+            guard let self, self.isCurrentPersistGeneration(gen) else { return }
+            Self.writeIndex(snapshot, to: url)
+        }
+    }
+
+    private func persistAsync() async {
+        guard !loadBlocked else { return }
+        let snapshot = Index(documents: documents, chunks: chunks)
+        let gen = nextPersistGeneration()
+        let url = storageURL
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            ioQueue.async { [weak self] in
+                if let self, self.isCurrentPersistGeneration(gen) {
+                    Self.writeIndex(snapshot, to: url)
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    private func persistSync() {
+        guard !loadBlocked else { return }
+        let snapshot = Index(documents: documents, chunks: chunks)
+        let gen = nextPersistGeneration()
+        let url = storageURL
+        ioQueue.sync {
+            guard isCurrentPersistGeneration(gen) else { return }
+            Self.writeIndex(snapshot, to: url)
+        }
+    }
+
+    nonisolated private static func writeIndex(_ index: Index, to url: URL) {
         do {
+            let parent = url.deletingLastPathComponent()
             // A privacy reset removes the parent directory as well as the file.
             // Recreate it only when the user adds or edits the index again.
-            try FileManager.default.createDirectory(
-                at: storageURL.deletingLastPathComponent(), withIntermediateDirectories: true
-            )
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            FileManager.excludeFromBackup(parent)
             let data = try JSONEncoder().encode(index)
-            try data.write(to: storageURL, options: [.atomic, .completeFileProtectionUnlessOpen])
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+            FileManager.excludeFromBackup(url)
         } catch {
             // Non-fatal: the in-memory index still works this session.
-            print("[KnowledgeBase] persist failed: \(error)")
+            Diagnostics.shared.error("knowledge base persist failed: \(error.localizedDescription)", category: "rag")
         }
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: storageURL),
-              let index = try? JSONDecoder().decode(Index.self, from: data) else { return }
-        documents = index.documents
-        chunks = index.chunks
+        guard FileManager.default.fileExists(atPath: storageURL.path) else {
+            loadBlocked = false
+            return
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: storageURL)
+        } catch {
+            // Unreadable is not corrupt (e.g. locked device on background wake).
+            // Keep the file untouched and retry when protected data unlocks.
+            Diagnostics.shared.error("knowledge base read failed: \(error.localizedDescription)", category: "rag")
+            loadBlocked = true
+            return
+        }
+        loadBlocked = false
+        let index: Index
+        do {
+            index = try JSONDecoder().decode(Index.self, from: data)
+        } catch {
+            Diagnostics.shared.error("knowledge base load failed: \(error.localizedDescription)", category: "rag")
+            let quarantine = storageURL.deletingLastPathComponent()
+                .appendingPathComponent("index-corrupt-\(Int(Date().timeIntervalSince1970)).json")
+            try? FileManager.default.moveItem(at: storageURL, to: quarantine)
+            FileManager.excludeFromBackup(quarantine)
+            return
+        }
+        FileManager.excludeFromBackup(storageURL.deletingLastPathComponent())
+        FileManager.excludeFromBackup(storageURL)
+
+        let unsavedDocs = documents
+        let unsavedChunks = chunks
+        if unsavedDocs.isEmpty {
+            documents = index.documents
+            chunks = index.chunks
+        } else {
+            let unsavedIDs = Set(unsavedDocs.map(\.id))
+            let mergedDocs = unsavedDocs + index.documents.filter { !unsavedIDs.contains($0.id) }
+            let mergedChunks = unsavedChunks + index.chunks.filter { !unsavedIDs.contains($0.docID) }
+            documents = mergedDocs
+            chunks = mergedChunks
+            persist()
+        }
     }
 }

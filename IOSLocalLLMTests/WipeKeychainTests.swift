@@ -47,5 +47,57 @@ final class WipeKeychainTests: XCTestCase {
 
         XCTAssertFalse(HFTokenStore.shared.hasToken)
         XCTAssertGreaterThanOrEqual(receipt.keychainItemsCleared, 1)
+        XCTAssertFalse(HFTokenStore.shared.clear(), "Clearing an already-absent HF token must not report an item deleted")
+    }
+
+    func test_wipeAll_purgesTemporaryFilesPreservesTombstonesAndClearsInMemoryStores() async throws {
+        let fm = FileManager.default
+        let mdExport = fm.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString).md")
+        let cafAudio = fm.temporaryDirectory.appendingPathComponent("tts-\(UUID().uuidString).caf")
+        try Data("# Private Transcript".utf8).write(to: mdExport)
+        try Data([0x01, 0x02, 0x03]).write(to: cafAudio)
+
+        AppSettings.shared.iCloudSyncEnabled = false
+        let conv = ConversationStore.shared.create(title: "Wiped Local Chat")
+        let priorTombstone = UUID()
+        CloudSyncTombstones.mark(priorTombstone)
+        defer {
+            CloudSyncTombstones.clear(conv.id.uuidString)
+            CloudSyncTombstones.clear(priorTombstone.uuidString)
+        }
+
+        ModelUsageTracker.shared.recordGeneration(modelID: "test/model", tokens: 42, tokensPerSecond: 15)
+        LoRAAdapterStore.shared.add(LoRAAdapter(id: "lora-1", name: "Test", baseModelID: "test/model"))
+        AssistantModelSettingsStore.shared.save(.standard, for: "test/model", supportsThinking: false)
+        KeychainStore.set("local-bearer-fixture", account: "localAPI.bearerKey")
+        UserDefaults(suiteName: AppBridge.appGroupID)?.set("fr", forKey: "uiLanguage")
+
+        var receivedWipeNotification = false
+        let token = NotificationCenter.default.addObserver(
+            forName: .appDidWipeAllData,
+            object: nil,
+            queue: .main
+        ) { _ in
+            receivedWipeNotification = true
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        let receipt = await WipeAllDataService.wipeAll()
+
+        XCTAssertFalse(fm.fileExists(atPath: mdExport.path))
+        XCTAssertFalse(fm.fileExists(atPath: cafAudio.path))
+        XCTAssertFalse(KeychainStore.has(account: "localAPI.bearerKey"))
+        XCTAssertGreaterThanOrEqual(receipt.keychainItemsCleared, 1)
+        XCTAssertTrue(ModelUsageTracker.shared.stats.isEmpty)
+        XCTAssertTrue(LoRAAdapterStore.shared.adapters.isEmpty)
+        XCTAssertTrue(AssistantModelSettingsStore.shared.overrides.isEmpty)
+        XCTAssertNil(UserDefaults(suiteName: AppBridge.appGroupID)?.string(forKey: "uiLanguage"))
+        XCTAssertTrue(receivedWipeNotification)
+        // When iCloud is unavailable in tests, tombstones for wiped conversations +
+        // prior tombstones remain recorded even though iCloudSyncEnabled was false.
+        if !(await CloudSyncService.shared.iCloudAvailable()) {
+            XCTAssertNotNil(CloudSyncTombstones.deletionDate(conv.id.uuidString))
+            XCTAssertNotNil(CloudSyncTombstones.deletionDate(priorTombstone.uuidString))
+        }
     }
 }

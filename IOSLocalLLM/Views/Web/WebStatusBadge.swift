@@ -42,11 +42,11 @@ struct WebStatusBadge: View {
     private func pill(symbol: String, text: String, color: Color) -> some View {
         HStack(spacing: Space.xxs) {
             Image(systemName: symbol).font(.system(.caption2))
-            Text(text).font(T.mono(10, .semibold))
+            Text(LocalizationService.shared.t(text)).font(T.mono(10, .semibold))
         }
         .foregroundColor(color)
         .padding(.horizontal, Space.xs).padding(.vertical, Space.xxs)
-        .background(RoundedRectangle(cornerRadius: 4).fill(color.opacity(0.12)))
-        .overlay(RoundedRectangle(cornerRadius: 4).stroke(color.opacity(0.4), lineWidth: 0.5))
+        .background(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous).fill(color.opacity(0.12)))
+        .overlay(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous).stroke(color.opacity(0.4), lineWidth: 0.5))
     }
 }

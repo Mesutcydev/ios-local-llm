@@ -13,6 +13,7 @@
 "Done" = "Γινώμενος";
 "Empty text" = "Κενό κείμενο";
 "No content to share" = "Δεν υπάρχει περιεχόμενο για κοινή χρήση";
+"Only http and https links can be shared." = "Μπορούν να κοινοποιηθούν μόνο σύνδεσμοι http και https.";
 "Open OnDevice LLM to use your shared content. It is saved on this device." = "Ανοίξτε το OnDevice LLM για να χρησιμοποιήσετε το κοινόχρηστο περιεχόμενό σας. Είναι αποθηκευμένο σε αυτήν τη συσκευή.";
 "Saved to OnDevice LLM" = "Αποθηκεύτηκε στο OnDevice LLM";
 "Shared storage is unavailable. Try opening OnDevice LLM first." = "Ο κοινόχρηστος χώρος αποθήκευσης δεν είναι διαθέσιμος. Δοκιμάστε πρώτα να ανοίξετε το OnDevice LLM.";

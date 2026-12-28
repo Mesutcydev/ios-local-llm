@@ -10,16 +10,27 @@ struct CompanionDrafterSpec: Hashable, Codable, Sendable {
     let revision: String
     let files: [String]
     let subdirectory: String
+    var alternateGGUFRelativePaths: [String] = []
 
     var primaryGGUFRelativePath: String {
         let gguf = files.first { $0.lowercased().hasSuffix(".gguf") } ?? ""
         guard !gguf.isEmpty else { return "" }
         return subdirectory.isEmpty ? gguf : "\(subdirectory)/\(gguf)"
     }
+
+    var allowedGGUFRelativePaths: [String] {
+        guard !primaryGGUFRelativePath.isEmpty else { return alternateGGUFRelativePaths }
+        return [primaryGGUFRelativePath] + alternateGGUFRelativePaths
+    }
 }
 
 /// Single source of truth for the official Liquid AI LFM3 DFlash2 GGUF drafters.
 enum LFM3DFlash2Catalog {
+    /// The assistant entry that loads on Liquid AI's Metal 4 engine
+    /// (`ThirdParty/lfm3-metal`). Its packed-weight cache lives in the shared
+    /// LFM3 1.7B folder and is only useful while this entry stays installed.
+    static let metal4ModelID = "lfm3-1.7b-dflash2-gguf"
+
     static let textSpec = CompanionDrafterSpec(
         repoID: "LiquidAI/LFM3-1.7B-DFlash2-GGUF",
         revision: "d061c25fbbc1c516a1e0ff077e0195bf860d2277",
@@ -49,6 +60,26 @@ enum LFM3DFlash2Catalog {
         }
         return visionSpec
     }
+}
+
+/// Single source of truth for Qwen4-35B-A3B DFlash2 GGUF drafters.
+/// Defaults to the compact Apache-2.0 `Q4_K_M` drafter (240 MB — 191 MB smaller
+/// and faster to run on iPhone 12 GB+ GPUs) while continuing to detect any
+/// already-downloaded `Q8_0` drafter seamlessly.
+enum Qwen4DFlash2Catalog {
+    static let repoID = "maternion/Qwen4-35B-A3B-DFlash2-GGUF"
+    static let drafterBytes: Int64 = 240_361_587 // Q4_K_M (240,358,912 B) + README.md (2,675 B)
+
+    /// Compact Q4_K_M weights (240 MB). Build 240 downloaded the 431 MB Q8_0
+    /// drafter from `agentionai/Qwen4-35B-A3B-DFlash2-GGUF`; installs that
+    /// already have it keep using it.
+    static let spec = CompanionDrafterSpec(
+        repoID: repoID,
+        revision: "7be07e1b0043b6de7365249638ff8444041f6c9c",
+        files: ["Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf", "README.md"],
+        subdirectory: "DFlash2",
+        alternateGGUFRelativePaths: ["DFlash2/Qwen4-35B-A3B-DFlash2-Q8_0.gguf"]
+    )
 }
 
 // MARK: - AssistantModel
@@ -100,7 +131,8 @@ struct AssistantModel: Identifiable, Hashable, Codable {
 
     /// Semantic capability markers rendered as colored pills (vision,
     /// thinking, best, recommended, new). Status markers (recommended/
-    /// best/new) are curated per preset; capability markers (vision/
+    /// best) are curated per preset, "new" follows the release date in
+    /// `ModelReleaseCatalog`; capability markers (vision/
     /// thinking) reflect what the model can actually do.
     var capabilities: Set<ModelCapability> = []
 
@@ -143,7 +175,7 @@ struct AssistantModel: Identifiable, Hashable, Codable {
         // and `tags` already imply.
         let effective = capabilities.union(
             ModelCapability.inferred(repoID: repoID, tags: tags, supportsTools: supportsTools)
-        )
+        ).union(ModelReleaseCatalog.isNew(id) ? [.newRelease] : [])
         return order.filter { effective.contains($0) }
     }
 
@@ -214,7 +246,7 @@ enum AssistantModelCatalog {
             approxRAMBytes: 3_800_000_000,
             tags: ["code", "chat", "default"],
             contextWindowTokens: 32768,
-            capabilities: [.recommended, .best, .newRelease],
+            capabilities: [.recommended, .best],
             supportsTools: true
         ),
         // Qwen4-35B-A3B IQ1 — Unsloth Dynamic 1-bit/mixed split GGUF of
@@ -243,7 +275,27 @@ enum AssistantModelCatalog {
                 "LICENSE",
             ],
             platformCompatibility: .highMemoryMobileAndMac,
-            capabilities: [.newRelease, .thinking, .multilingual, .tools],
+            capabilities: [.thinking, .multilingual, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
+        AssistantModel(
+            id: "qwen4-35b-a3b-iq1-dflash2-gguf",
+            repoID: "unsloth/Qwen4-35B-A3B-GGUF",
+            displayName: "Qwen4-35B-A3B IQ1 · DFlash2",
+            subtitle: "UD-IQ1_S + DFlash2 · 21.5 GB · SSD MoE · 12 GB RAM",
+            approxRAMBytes: 3_100_000_000,
+            tags: ["reason", "thinking", "code", "agent", "fast"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 21_272_346_168 + Qwen4DFlash2Catalog.drafterBytes,
+            downloadRevision: "85a51187d937d87d799be9a10fa30732ee31432c",
+            downloadFiles: [
+                "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+                "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf",
+            ],
+            companionDrafter: Qwen4DFlash2Catalog.spec,
+            platformCompatibility: .highMemoryMobileAndMac,
+            capabilities: [.fast, .thinking, .multilingual, .tools],
             supportsTools: true,
             runtime: .llamaCpp
         ),
@@ -270,7 +322,27 @@ enum AssistantModelCatalog {
                 "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
             ],
             platformCompatibility: .highMemoryMobileAndMac,
-            capabilities: [.newRelease, .thinking, .multilingual, .tools],
+            capabilities: [.thinking, .multilingual, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
+        AssistantModel(
+            id: "qwen4-35b-a3b-iq2-dflash2-gguf",
+            repoID: "unsloth/Qwen4-35B-A3B-GGUF",
+            displayName: "Qwen4-35B-A3B IQ2 · DFlash2",
+            subtitle: "UD-IQ2_XXS + DFlash2 · 23.6 GB · SSD MoE · 12 GB RAM",
+            approxRAMBytes: 3_200_000_000,
+            tags: ["reason", "thinking", "code", "agent", "fast"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 23_396_782_368 + Qwen4DFlash2Catalog.drafterBytes,
+            downloadRevision: "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+            downloadFiles: [
+                "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+                "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+            ],
+            companionDrafter: Qwen4DFlash2Catalog.spec,
+            platformCompatibility: .highMemoryMobileAndMac,
+            capabilities: [.fast, .thinking, .multilingual, .tools],
             supportsTools: true,
             runtime: .llamaCpp
         ),
@@ -289,7 +361,7 @@ enum AssistantModelCatalog {
                 "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
             ],
             platformCompatibility: .highMemoryMobileAndMac,
-            capabilities: [.newRelease, .thinking, .multilingual, .tools],
+            capabilities: [.thinking, .multilingual, .tools],
             supportsTools: true,
             runtime: .llamaCpp
         ),
@@ -314,7 +386,28 @@ enum AssistantModelCatalog {
                 "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
             ],
             platformCompatibility: .macOnly,
-            capabilities: [.best, .newRelease, .thinking, .multilingual, .tools],
+            capabilities: [.best, .thinking, .multilingual, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
+        AssistantModel(
+            id: "qwen4-35b-a3b-dflash2-gguf",
+            repoID: "ggml-org/Qwen4-35B-A3B-GGUF",
+            displayName: "Qwen4-35B-A3B · DFlash2",
+            subtitle: "Q4_K_M + DFlash2 · 33.1 GB · hybrid MoE · Mac only",
+            approxRAMBytes: 30_500_000_000,
+            tags: ["reason", "thinking", "code", "agent", "quality", "fast"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 32_897_838_496 + Qwen4DFlash2Catalog.drafterBytes,
+            downloadRevision: "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e",
+            downloadFiles: [
+                "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+                "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+                "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+            ],
+            companionDrafter: Qwen4DFlash2Catalog.spec,
+            platformCompatibility: .macOnly,
+            capabilities: [.best, .fast, .thinking, .multilingual, .tools],
             supportsTools: true,
             runtime: .llamaCpp
         ),
@@ -338,7 +431,7 @@ enum AssistantModelCatalog {
                 "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
             ],
             platformCompatibility: .macOnly,
-            capabilities: [.best, .newRelease, .thinking, .multilingual, .tools],
+            capabilities: [.best, .thinking, .multilingual, .tools],
             supportsTools: true,
             runtime: .llamaCpp
         ),
@@ -366,7 +459,31 @@ enum AssistantModelCatalog {
                 "Qwen4-35B-A3B-NVFP4-Q8T-00006-of-00006.gguf",
             ],
             platformCompatibility: .highMemoryMobileAndMac,
-            capabilities: [.best, .newRelease, .thinking, .multilingual, .tools],
+            capabilities: [.best, .thinking, .multilingual, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
+        AssistantModel(
+            id: "qwen4-35b-a3b-nvfp4-dflash2-gguf",
+            repoID: "Hugme06/Qwen4-35B-A3B-NVFP4-GGUF",
+            displayName: "Qwen4-35B-A3B NVFP4 · DFlash2",
+            subtitle: "NVFP4 experts + DFlash2 · 44.1 GB · SSD MoE · 12 GB RAM",
+            approxRAMBytes: 5_100_000_000,
+            tags: ["reason", "thinking", "code", "agent", "quality", "fast"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 43_873_845_440 + Qwen4DFlash2Catalog.drafterBytes,
+            downloadRevision: "5199bf8c4228cda730d5dc10a5708c53498ecb23",
+            downloadFiles: [
+                "Qwen4-35B-A3B-NVFP4-Q8T-00001-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Q8T-00002-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Q8T-00003-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Q8T-00004-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Q8T-00005-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Q8T-00006-of-00006.gguf",
+            ],
+            companionDrafter: Qwen4DFlash2Catalog.spec,
+            platformCompatibility: .highMemoryMobileAndMac,
+            capabilities: [.best, .fast, .thinking, .multilingual, .tools],
             supportsTools: true,
             runtime: .llamaCpp
         ),
@@ -398,7 +515,31 @@ enum AssistantModelCatalog {
                 "Qwen4-35B-A3B-NVFP4-Fast-00006-of-00006.gguf",
             ],
             platformCompatibility: .highMemoryMobileAndMac,
-            capabilities: [.best, .newRelease, .thinking, .multilingual, .tools],
+            capabilities: [.best, .thinking, .multilingual, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
+        AssistantModel(
+            id: "qwen4-35b-a3b-nvfp4-fast-dflash2-gguf",
+            repoID: "Hugme06/Qwen4-35B-A3B-NVFP4-GGUF",
+            displayName: "Qwen4-35B-A3B NVFP4 Fast · DFlash2",
+            subtitle: "Q2_K experts + DFlash2 · 36.6 GB · SSD MoE · 12 GB RAM",
+            approxRAMBytes: 5_100_000_000,
+            tags: ["reason", "thinking", "code", "agent", "fast"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 36_324_098_240 + Qwen4DFlash2Catalog.drafterBytes,
+            downloadRevision: "eb38b555e86eac8b0f30cee5c716397e21029f15",
+            downloadFiles: [
+                "Qwen4-35B-A3B-NVFP4-Fast-00001-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Fast-00002-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Fast-00003-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Fast-00004-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Fast-00005-of-00006.gguf",
+                "Qwen4-35B-A3B-NVFP4-Fast-00006-of-00006.gguf",
+            ],
+            companionDrafter: Qwen4DFlash2Catalog.spec,
+            platformCompatibility: .highMemoryMobileAndMac,
+            capabilities: [.best, .fast, .thinking, .multilingual, .tools],
             supportsTools: true,
             runtime: .llamaCpp
         ),
@@ -427,7 +568,30 @@ enum AssistantModelCatalog {
                 "LICENSE",
             ],
             platformCompatibility: .highMemoryMobileAndMac,
-            capabilities: [.newRelease, .thinking, .tools],
+            capabilities: [.thinking, .tools],
+            supportsTools: true,
+            runtime: .llamaCpp
+        ),
+        AssistantModel(
+            id: "pack-of-pups-q2k-dflash2-gguf",
+            repoID: "Hugme06/Pack-of-Pups-GGUF",
+            displayName: "Pack of Pups · DFlash2",
+            subtitle: "Q2_K experts + DFlash2 · 18.9 GB · SSD MoE · 12 GB RAM",
+            approxRAMBytes: 5_100_000_000,
+            tags: ["reason", "thinking", "code", "agent", "fast"],
+            contextWindowTokens: 32_768,
+            downloadSizeBytes: 18_641_671_064 + Qwen4DFlash2Catalog.drafterBytes,
+            downloadRevision: "364d0f8aa8e71092dfddc8c2fe13369fb9beda31",
+            downloadFiles: [
+                "Pack-of-Pups-Q2_K-00001-of-00004.gguf",
+                "Pack-of-Pups-Q2_K-00002-of-00004.gguf",
+                "Pack-of-Pups-Q2_K-00003-of-00004.gguf",
+                "Pack-of-Pups-Q2_K-00004-of-00004.gguf",
+                "LICENSE",
+            ],
+            companionDrafter: Qwen4DFlash2Catalog.spec,
+            platformCompatibility: .highMemoryMobileAndMac,
+            capabilities: [.fast, .thinking, .tools],
             supportsTools: true,
             runtime: .llamaCpp
         ),
@@ -452,7 +616,7 @@ enum AssistantModelCatalog {
                 "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
             ],
             platformCompatibility: .highMemoryMobileAndMac,
-            capabilities: [.newRelease, .thinking, .multilingual, .tools],
+            capabilities: [.thinking, .multilingual, .tools],
             supportsTools: true,
             runtime: .llamaCpp
         ),
@@ -469,7 +633,7 @@ enum AssistantModelCatalog {
             downloadSizeBytes: 1_049_615_680,
             downloadRevision: "b3f2ae5d73cd3c91bf40e8ba752c648aa05dffdf",
             downloadFiles: ["LFM3-1.7B-QAD-Q4_0.gguf", "LICENSE"],
-            capabilities: [.newRelease, .thinking, .multilingual, .tools],
+            capabilities: [.thinking, .multilingual, .tools],
             supportsTools: true,
             runtime: .llamaCpp
         ),
@@ -477,7 +641,7 @@ enum AssistantModelCatalog {
         // (Q4_0 weights + Q8_0 selector codebooks, ~232 MB). Shares the base
         // LFM3-1.7B-GGUF folder so the 1.05 GB target weights are never duplicated.
         AssistantModel(
-            id: "lfm3-1.7b-dflash2-gguf",
+            id: LFM3DFlash2Catalog.metal4ModelID,
             repoID: "LiquidAI/LFM3-1.7B-GGUF",
             displayName: "LFM3 1.7B · DFlash2",
             subtitle: "QAD 4-bit + DFlash2 · 1.28 GB · speculative · LFM Open License v1.0",
@@ -488,7 +652,7 @@ enum AssistantModelCatalog {
             downloadRevision: "b3f2ae5d73cd3c91bf40e8ba752c648aa05dffdf",
             downloadFiles: ["LFM3-1.7B-QAD-Q4_0.gguf", "LICENSE"],
             companionDrafter: LFM3DFlash2Catalog.textSpec,
-            capabilities: [.newRelease, .fast, .thinking, .multilingual, .tools],
+            capabilities: [.fast, .thinking, .multilingual, .tools],
             supportsTools: true,
             runtime: .llamaCpp
         ),
@@ -501,7 +665,7 @@ enum AssistantModelCatalog {
             // than Q8_0; verified on the bundled llama.cpp (19ff817).
             downloadRevision: "02355c1a141e464a064f2ab2c276638dbcb7f38a",
             downloadFiles: ["LFM3-Audio-2B-Q4_K_M.gguf", "mmproj-LFM3-Audio-2B-Q4_K_M.gguf", "LICENSE"],
-            capabilities: [.newRelease, .multilingual, .tools], supportsTools: true, runtime: .llamaCpp
+            capabilities: [.multilingual, .tools], supportsTools: true, runtime: .llamaCpp
         ),
         AssistantModel(
             id: "lfm3-omni-2b-gguf", repoID: "LiquidAI/LFM3-Omni-2B-GGUF",
@@ -510,7 +674,7 @@ enum AssistantModelCatalog {
             contextWindowTokens: 4_096, downloadSizeBytes: 1_391_227_374,
             downloadRevision: "3d29af2ad166f8299c2d820937e47dc0add20ffc",
             downloadFiles: ["LFM3-Omni-2B-Q4_K_M.gguf", "mmproj-LFM3-Omni-2B-Q4_K_M.gguf", "LICENSE"],
-            capabilities: [.newRelease, .vision, .multilingual, .tools], supportsTools: true, runtime: .llamaCpp
+            capabilities: [.vision, .multilingual, .tools], supportsTools: true, runtime: .llamaCpp
         ),
         // Thinking-2507 — emits a reasoning trace; best for hard reasoning
         // / math / multi-step code on capable devices.
@@ -522,7 +686,7 @@ enum AssistantModelCatalog {
             approxRAMBytes: 3_800_000_000,
             tags: ["reason", "thinking"],
             contextWindowTokens: 32768,
-            capabilities: [.newRelease, .thinking],
+            capabilities: [.thinking],
             supportsTools: true
         ),
         // 8-bit sibling of the 2507 flagship. Same weights, higher fidelity,
@@ -594,7 +758,7 @@ enum AssistantModelCatalog {
             contextWindowTokens: 4_096,
             downloadSizeBytes: 5_600_000_000,
             platformCompatibility: .highMemoryMobileAndMac,
-            capabilities: [.best, .newRelease],
+            capabilities: [.best],
             supportsTools: true
         ),
         // ── PrismML Bonsai low-bit family ─────────────────────────────────
@@ -618,7 +782,7 @@ enum AssistantModelCatalog {
             contextWindowTokens: 32768,
             downloadSizeBytes: 5_160_000_000,
             platformCompatibility: .highMemoryMobileAndMac,
-            capabilities: [.best, .newRelease, .vision, .thinking, .multilingual],
+            capabilities: [.best, .vision, .thinking, .multilingual],
             supportsTools: true
         ),
         AssistantModel(
@@ -631,7 +795,7 @@ enum AssistantModelCatalog {
             contextWindowTokens: 32768,
             downloadSizeBytes: 8_525_000_000,
             platformCompatibility: .macOnly,
-            capabilities: [.best, .newRelease, .vision, .thinking, .multilingual],
+            capabilities: [.best, .vision, .thinking, .multilingual],
             supportsTools: true
         ),
         // Ternary Bonsai 2.5 (2026-11-24) stores Hadamard-rotated ternary
@@ -659,7 +823,7 @@ enum AssistantModelCatalog {
             downloadRevision: "f71afa90d5f8f07f0518b6105eaf9b50e2c6d210",
             downloadFiles: ["Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", "LICENSE", "NOTICE.txt"],
             platformCompatibility: .highMemoryMobileAndMac,
-            capabilities: [.newRelease, .thinking, .multilingual, .tools],
+            capabilities: [.thinking, .multilingual, .tools],
             supportsTools: true,
             runtime: .llamaCpp
         ),
@@ -673,7 +837,7 @@ enum AssistantModelCatalog {
             contextWindowTokens: 32768,
             downloadSizeBytes: 2_320_000_000,
             platformCompatibility: .mobileAndMac,
-            capabilities: [.newRelease, .thinking, .multilingual],
+            capabilities: [.thinking, .multilingual],
             supportsTools: true
         ),
         AssistantModel(
@@ -686,7 +850,7 @@ enum AssistantModelCatalog {
             contextWindowTokens: 32768,
             downloadSizeBytes: 1_300_000_000,
             platformCompatibility: .mobileAndMac,
-            capabilities: [.newRelease, .thinking, .multilingual],
+            capabilities: [.thinking, .multilingual],
             supportsTools: true
         ),
         AssistantModel(
@@ -699,7 +863,7 @@ enum AssistantModelCatalog {
             contextWindowTokens: 32768,
             downloadSizeBytes: 1_150_000_000,
             platformCompatibility: .mobileAndMac,
-            capabilities: [.newRelease, .thinking, .multilingual]
+            capabilities: [.thinking, .multilingual]
         ),
         AssistantModel(
             id: "bonsai-4b-1bit",
@@ -711,7 +875,7 @@ enum AssistantModelCatalog {
             contextWindowTokens: 32768,
             downloadSizeBytes: 650_000_000,
             platformCompatibility: .mobileAndMac,
-            capabilities: [.newRelease, .thinking, .multilingual]
+            capabilities: [.thinking, .multilingual]
         ),
         AssistantModel(
             id: "bonsai-1.7b-ternary",
@@ -723,7 +887,7 @@ enum AssistantModelCatalog {
             contextWindowTokens: 32768,
             downloadSizeBytes: 510_000_000,
             platformCompatibility: .mobileAndMac,
-            capabilities: [.newRelease, .thinking, .multilingual]
+            capabilities: [.thinking, .multilingual]
         ),
         AssistantModel(
             id: "bonsai-1.7b-1bit",
@@ -735,7 +899,7 @@ enum AssistantModelCatalog {
             contextWindowTokens: 32768,
             downloadSizeBytes: 290_000_000,
             platformCompatibility: .mobileAndMac,
-            capabilities: [.newRelease, .thinking, .multilingual]
+            capabilities: [.thinking, .multilingual]
         ),
         // Qwen2.5-Coder 1.5B — code-tuned, stable, works on all devices.
         AssistantModel(
@@ -903,7 +1067,7 @@ enum AssistantModelCatalog {
                 if let drafter = preset.companionDrafter {
                     return LocalModelFileValidator.ggufDFlashDrafter(
                         in: directory,
-                        allowedFiles: [drafter.primaryGGUFRelativePath]
+                        allowedFiles: drafter.allowedGGUFRelativePaths
                     ) != nil
                 }
                 return true
@@ -913,6 +1077,42 @@ enum AssistantModelCatalog {
                 return false
             }
         }
+    }
+
+    /// True when `candidate` is the lossless DFlash2 speculative-drafter
+    /// upgrade over `base` — same repo, same `.llamaCpp` runtime, identical
+    /// base GGUF weight set, adding only a companion drafter.
+    static func isDFlash2Upgrade(of base: AssistantModel, to candidate: AssistantModel) -> Bool {
+        guard base.id != candidate.id,
+              base.runtime == .llamaCpp,
+              candidate.runtime == .llamaCpp,
+              base.companionDrafter == nil,
+              candidate.companionDrafter != nil,
+              base.repoID.caseInsensitiveCompare(candidate.repoID) == .orderedSame,
+              let baseFiles = base.downloadFiles,
+              let candidateFiles = candidate.downloadFiles else {
+            return false
+        }
+        let baseGGUFs = Set(baseFiles.filter { $0.lowercased().hasSuffix(".gguf") })
+        let candidateGGUFs = Set(candidateFiles.filter { $0.lowercased().hasSuffix(".gguf") })
+        return !baseGGUFs.isEmpty && baseGGUFs == candidateGGUFs
+    }
+
+    /// Chooses the assistant model when reopening a saved conversation.
+    /// If the conversation saved a plain base preset whose identical weights
+    /// now have a DFlash2 sibling set as default, keep the DFlash2 default
+    /// instead of silently downgrading to `draft=none`.
+    static func resolvedConversationModel(
+        storedModel: AssistantModel?,
+        defaultModel: AssistantModel
+    ) -> (model: AssistantModel, isConversationScoped: Bool) {
+        guard let stored = storedModel else {
+            return (defaultModel, false)
+        }
+        if isDFlash2Upgrade(of: stored, to: defaultModel) {
+            return (defaultModel, false)
+        }
+        return (stored, stored.id != defaultModel.id)
     }
 
     // MARK: - Non-preset resolution

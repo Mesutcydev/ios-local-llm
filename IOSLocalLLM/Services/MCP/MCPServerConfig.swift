@@ -30,6 +30,7 @@ struct MCPServerConfig: Identifiable, Codable, Equatable, Sendable {
     var enabled: Bool
     var disabledToolNames: Set<String>
     var pinnedToolHashes: [String: String]
+    var hasCompletedInitialToolPin: Bool
     var customHeaderNames: [String]
     var oauthClientID: String
     var oauthScopes: String
@@ -37,6 +38,8 @@ struct MCPServerConfig: Identifiable, Codable, Equatable, Sendable {
     var oauthResourceURI: String
     var roots: [MCPRoot]
     var maxToolOutputChars: Int
+    /// Show the live preview card in chat when this server hosts a Linux VM.
+    var showsLivePreview: Bool
 
     init(
         id: UUID = UUID(),
@@ -51,13 +54,15 @@ struct MCPServerConfig: Identifiable, Codable, Equatable, Sendable {
         enabled: Bool = true,
         disabledToolNames: Set<String> = [],
         pinnedToolHashes: [String: String] = [:],
+        hasCompletedInitialToolPin: Bool? = nil,
         customHeaderNames: [String] = [],
         oauthClientID: String = "",
         oauthScopes: String = "",
         oauthTokenEndpoint: String = "",
         oauthResourceURI: String = "",
         roots: [MCPRoot] = [],
-        maxToolOutputChars: Int = 12_000
+        maxToolOutputChars: Int = 12_000,
+        showsLivePreview: Bool = true
     ) {
         self.id = id
         self.name = name
@@ -71,6 +76,7 @@ struct MCPServerConfig: Identifiable, Codable, Equatable, Sendable {
         self.enabled = enabled
         self.disabledToolNames = disabledToolNames
         self.pinnedToolHashes = pinnedToolHashes
+        self.hasCompletedInitialToolPin = hasCompletedInitialToolPin ?? !pinnedToolHashes.isEmpty
         self.customHeaderNames = customHeaderNames
         self.oauthClientID = oauthClientID
         self.oauthScopes = oauthScopes
@@ -78,6 +84,7 @@ struct MCPServerConfig: Identifiable, Codable, Equatable, Sendable {
         self.oauthResourceURI = oauthResourceURI
         self.roots = roots
         self.maxToolOutputChars = maxToolOutputChars
+        self.showsLivePreview = showsLivePreview
     }
 
     init(from decoder: Decoder) throws {
@@ -96,7 +103,9 @@ struct MCPServerConfig: Identifiable, Codable, Equatable, Sendable {
         self.approvalPolicy = try c.decodeIfPresent(MCPApprovalPolicy.self, forKey: .approvalPolicy) ?? .askEveryTime
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         self.disabledToolNames = try c.decodeIfPresent(Set<String>.self, forKey: .disabledToolNames) ?? []
-        self.pinnedToolHashes = try c.decodeIfPresent([String: String].self, forKey: .pinnedToolHashes) ?? [:]
+        let decodedPinned = try c.decodeIfPresent([String: String].self, forKey: .pinnedToolHashes) ?? [:]
+        self.pinnedToolHashes = decodedPinned
+        self.hasCompletedInitialToolPin = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedInitialToolPin) ?? !decodedPinned.isEmpty
         self.customHeaderNames = try c.decodeIfPresent([String].self, forKey: .customHeaderNames) ?? []
         self.oauthClientID = try c.decodeIfPresent(String.self, forKey: .oauthClientID) ?? ""
         self.oauthScopes = try c.decodeIfPresent(String.self, forKey: .oauthScopes) ?? ""
@@ -104,6 +113,7 @@ struct MCPServerConfig: Identifiable, Codable, Equatable, Sendable {
         self.oauthResourceURI = try c.decodeIfPresent(String.self, forKey: .oauthResourceURI) ?? ""
         self.roots = try c.decodeIfPresent([MCPRoot].self, forKey: .roots) ?? []
         self.maxToolOutputChars = try c.decodeIfPresent(Int.self, forKey: .maxToolOutputChars) ?? 12_000
+        self.showsLivePreview = try c.decodeIfPresent(Bool.self, forKey: .showsLivePreview) ?? true
     }
 
     var endpointURL: URL? {

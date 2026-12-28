@@ -25,6 +25,7 @@ struct VoiceLibraryView: View {
     @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
 
     @State private var showModelPicker = false
     @State private var showVoiceSettings = false
@@ -81,6 +82,15 @@ struct VoiceLibraryView: View {
         }
         .onChange(of: conversation.phase) { _, phase in
             if phase == .idle {
+                sessionStart = nil
+            }
+        }
+        .onChange(of: isActive) { _, active in
+            // iOS TabView does not reliably fire .onDisappear on tab switches.
+            // Suspend an inline voice session when leaving the Voice tab so
+            // mic/VAD never stay live behind another tab.
+            if !active && !showConversation && conversationActive {
+                conversation.suspend()
                 sessionStart = nil
             }
         }
@@ -312,11 +322,30 @@ struct VoiceLibraryView: View {
                 .wsFont(WS.secondaryTextSize, .regular)
                 .foregroundStyle(WS.secondary)
         case .failed(let message):
-            Text(message)
-                .wsFont(WS.captionTextSize, .regular)
-                .foregroundStyle(WS.secondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: Space.s) {
+                Text(message)
+                    .wsFont(WS.captionTextSize, .regular)
+                    .foregroundStyle(WS.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                if message.localizedCaseInsensitiveContains("permission") {
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            openURL(url)
+                        }
+                    } label: {
+                        Text(loc.t("Open Settings"))
+                            .wsFont(WS.secondaryTextSize, .semibold)
+                            .foregroundStyle(WS.ink)
+                            .padding(.horizontal, Space.m)
+                            .frame(minHeight: Size.control)
+                            .background(WS.surface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(WS.cardBorder, lineWidth: WS.border))
+                    }
+                    .buttonStyle(WSPressStyle())
+                    .accessibilityIdentifier("voice.openSettings")
+                }
+            }
         }
     }
 
@@ -418,6 +447,12 @@ struct VoiceLibraryView: View {
     /// never silently failed mid-preview.
     private func previewVoice(_ v: VoiceOption) {
         HapticManager.impact(.light)
+        // Suspend inline hands-free listening so preview playback isn't
+        // transcribed back into the mic or forced onto the HFP record route.
+        if conversationActive {
+            conversation.suspend()
+            sessionStart = nil
+        }
         if voice.isPlaying && v.id == settings.voiceID {
             voice.stop()
             return

@@ -2,8 +2,9 @@ import SwiftUI
 
 // MARK: - Shared chrome
 
-private struct ActivityCardChrome<Content: View>: View {
+struct ActivityCardChrome<Content: View>: View {
     @Environment(\.koduTheme) private var T
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let content: Content
 
     init(@ViewBuilder content: () -> Content) {
@@ -17,17 +18,19 @@ private struct ActivityCardChrome<Content: View>: View {
             .glassSurface(.card, cornerRadius: Radius.card)
             .overlay {
                 RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-                    .stroke(T.rule.opacity(0.7), lineWidth: 0.5)
+                    .stroke(T.rule.opacity(0.7), lineWidth: AppStroke.hairline)
             }
             .shadow(color: .black.opacity(T.isDark ? 0.14 : 0.05), radius: 10, y: 4)
             .padding(.horizontal, Space.m)
             .padding(.vertical, Space.xs)
             .accessibilityElement(children: .contain)
+            .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: Space.s)))
     }
 }
 
 private struct ActivityCardHeader: View {
     @Environment(\.koduTheme) private var T
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let symbol: String
     let title: String
     let subtitle: String
@@ -40,12 +43,13 @@ private struct ActivityCardHeader: View {
                 .foregroundStyle(T.accent)
                 .frame(width: Size.tile, height: Size.tile)
                 .background(T.accent.opacity(0.10), in: Circle())
-                .symbolEffect(.pulse, isActive: pulsing)
+                .symbolEffect(.pulse, isActive: pulsing && !reduceMotion)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: Space.hair) {
-                Text(title)
+                Text(LocalizationService.shared.t(title))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(T.ink)
-                Text(subtitle)
+                Text(LocalizationService.shared.t(subtitle))
                     .font(.caption)
                     .foregroundStyle(T.ink3)
             }
@@ -69,9 +73,11 @@ struct AssistantLiveStatusRow: View {
                 .fill(T.accent)
                 .frame(width: 6, height: 6)
                 .opacity(reduceMotion ? 0.7 : 0.9)
+                .accessibilityHidden(true)
             if let symbol {
                 Image(systemName: symbol)
                     .font(.system(.caption2, weight: .semibold))
+                    .accessibilityHidden(true)
             }
             Text(title)
                 .font(T.sans(11.5, .medium))
@@ -81,6 +87,7 @@ struct AssistantLiveStatusRow: View {
         .foregroundStyle(T.ink3)
         .padding(.horizontal, Space.m)
         .padding(.vertical, Space.hair)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
     }
 }
@@ -141,6 +148,7 @@ struct AssistantApprovalCard: View {
     let detail: String
     var warningBanner: String? = nil
     var alwaysAllowLabel: String? = nil
+    var allowLabel: String? = nil
     let onAllowOnce: () -> Void
     let onAlwaysAllow: (() -> Void)?
     let onDecline: () -> Void
@@ -162,7 +170,7 @@ struct AssistantApprovalCard: View {
                         .foregroundStyle(T.warn)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(reason)
+                Text(loc.t(reason))
                     .font(.footnote)
                     .foregroundStyle(T.ink2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -185,13 +193,13 @@ struct AssistantApprovalCard: View {
                         HapticManager.impact(.medium)
                         onAllowOnce()
                     }) {
-                        Text("Allow once")
-                            .scaledFont(size: 13, weight: .semibold, design: .monospaced)
+                        Text(allowLabel ?? loc.t("Allow once"))
+                            .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
                     }
                     .glassButton(prominent: true)
                     .controlSize(.large)
-                    .accessibilityLabel("Allow this \(AssistantActivity.displayName(forTool: toolName)) once")
+                    .accessibilityLabel(allowLabel ?? "Allow this \(AssistantActivity.displayName(forTool: toolName)) once")
 
                     if let onAlwaysAllow {
                         let secondaryTitle = alwaysAllowLabel ?? loc.t("Always allow")
@@ -200,13 +208,11 @@ struct AssistantApprovalCard: View {
                             onAlwaysAllow()
                         }) {
                             Text(secondaryTitle)
-                                .scaledFont(size: 13, weight: .semibold, design: .monospaced)
+                                .font(.subheadline.weight(.semibold))
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, Space.s)
-                                .foregroundStyle(T.ink)
-                                .kGlass(cornerRadius: Radius.inner, fallbackFill: T.surface)
                         }
-                        .buttonStyle(.plain)
+                        .glassButton()
+                        .controlSize(.large)
                         .accessibilityLabel(secondaryTitle)
                     }
 
@@ -215,10 +221,10 @@ struct AssistantApprovalCard: View {
                         onDecline()
                     }) {
                         Text("Not now")
-                            .scaledFont(size: 13, design: .monospaced)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, Space.s)
-                            .foregroundStyle(T.ink3)
+                            .font(.subheadline)
+                            .foregroundStyle(T.ink2)
+                            .frame(maxWidth: .infinity, minHeight: Size.control)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Decline and continue offline")
@@ -254,7 +260,7 @@ struct AssistantFileApprovalCard: View {
                     onChoose()
                 }) {
                     Text("Choose file")
-                        .scaledFont(size: 13, weight: .semibold, design: .monospaced)
+                        .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }
                 .glassButton(prominent: true)
@@ -266,10 +272,10 @@ struct AssistantFileApprovalCard: View {
                     onDecline()
                 }) {
                     Text("Not now")
-                        .scaledFont(size: 13, design: .monospaced)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, Space.s)
-                        .foregroundStyle(T.ink3)
+                        .font(.subheadline)
+                        .foregroundStyle(T.ink2)
+                        .frame(maxWidth: .infinity, minHeight: Size.control)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Decline file access")
@@ -284,6 +290,11 @@ struct AssistantImageGenerationCard: View {
     @Environment(\.koduTheme) private var T
     let status: AssistantActivity.ImageStatus
 
+    private var isFailed: Bool {
+        if case .failed = status { return true }
+        return false
+    }
+
     var body: some View {
         ActivityCardChrome {
             VStack(alignment: .leading, spacing: Space.s) {
@@ -291,7 +302,7 @@ struct AssistantImageGenerationCard: View {
                     symbol: "photo.on.rectangle.angled",
                     title: "Image generation",
                     subtitle: AssistantActivity.imageGenerationSubtitle(status),
-                    pulsing: true
+                    pulsing: !isFailed
                 )
                 // The Image tab's live progress bar. Loading and checking have
                 // no fraction; the pulsing header symbol covers them. The
@@ -336,7 +347,6 @@ struct AssistantCitationCard: View {
                     }
                 }
             }
-            .accessibilityLabel(AssistantActivity.citationTitle(visibleCount: visible.count))
         }
     }
 }

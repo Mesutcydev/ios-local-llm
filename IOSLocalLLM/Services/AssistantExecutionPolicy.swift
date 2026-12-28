@@ -257,6 +257,8 @@ struct GGUFWeightLayout: Equatable, Sendable {
     /// during `inspectWeightLayout`, avoiding a redundant second header open
     /// when sizing context growth in `memorySizedContext`.
     var kvBytesPerToken: Double = 0
+    /// The file carries an embedded MTP (NextN) draft head, like Qwen 4.
+    var hasMTPDraft: Bool = false
 
     /// Weight bytes that stay resident outside on-demand lazy tables.
     var residentWeightBytes: Int64 {
@@ -333,41 +335,79 @@ struct GGUFLoadPolicy: Equatable, Sendable {
 
     /// Bounded Metal LRU cache (`llama_context_params.moe_cache_size`) for
     /// hot routed experts when MoE experts stream from clean mmap'd storage.
-    /// Takes up to three-quarters of remaining Metal/dirty headroom (capped
-    /// at 4 GiB) so hot routed experts stay resident on 12 GB+ iPhones while
-    /// leaving ~1.2 GB+ of headroom for KV cache, MTP draft context, and
-    /// compute buffers.
-    static func moeCacheBudget(spareMetal: Int64) -> Int64 {
-        // Floor 1.0 GiB: below this the 1/4 leftover share cannot hold the
+    /// Takes up to three-quarters of remaining Metal/dirty headroom plain
+    /// (four-fifths with DFlash2's 8K Q4-KV context), capped at 3,328 MiB with
+    /// DFlash2 / 3,584 MiB plain on 12 GB iOS devices (and 4,096 MiB on 16 GB+
+    /// Macs/iPads) so KV cache, DFlash2 rollback states, and compute buffers
+    /// stay safely inside the Metal working set.
+    static func moeCacheBudget(
+        spareMetal: Int64,
+        hasDFlashDraft: Bool = false,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Int64 {
+        // Floor 1.0 GiB: below this the leftover share cannot hold the
         // compute buffers. NVFP4's round-1 missing cache was an accounting
         // bug (CPU-pinned embedding charged to Metal, see
         // `gpuResidentWeightBytes`), not this floor.
         guard spareMetal >= 1_000_000_000 else { return 0 }
-        // 4 GiB cap + 3/4 spare share (build 197): on-device NVFP4 round 2
-        // measured 10.29 tok/s with the cache RAM-bound at 2.88 GiB — both
-        // bounds left room, so the envelope grows for cache-starved tiers.
-        // Jetsam check at gen-end: footprint 4.44 GB + 0.7 GiB extra cache
-        // keeps >3 GB above the 8.5 GB 12 GB-tier ceiling.
-        let cap: Int64 = 4_294_967_296
-        return min((spareMetal * 3) / 4, cap)
+        let cap: Int64
+        if physicalMemoryBytes < 16_000_000_000 {
+            cap = hasDFlashDraft ? 3_489_660_928 : 3_758_096_384 // 3,328 MiB DFlash2 / 3,584 MiB plain on 12 GB iOS
+        } else {
+            cap = 4_294_967_296 // 4,096 MiB on 16 GB+ Macs/iPads
+        }
+        let share = hasDFlashDraft ? (spareMetal * 4) / 5 : (spareMetal * 3) / 4
+        return min(share, cap)
     }
 
     /// User override (`Settings → Advanced → Expert cache`, GiB; 0 = Auto).
     /// Replaces the 3/4-share auto formula with the user-chosen size, but the
     /// same hard ceilings still apply: the cache never exceeds the dirty RAM
     /// left after admission (`available − minimumNeeded`) nor the Metal budget
-    /// left after GPU-resident weights, each minus a small compute reserve.
+    /// left after GPU-resident weights, each minus a small compute reserve and
+    /// any paired DFlash2 drafter reserve (`dflashReserve`).
     /// Returns nil when there is no usable override (0 or clamped to 0).
     static func moeCacheOverride(
         overrideGiB: Int, available: Int64, minimumNeeded: Int64,
-        gpuWeightBytes: Int64, metalBudget: Int64
+        gpuWeightBytes: Int64, metalBudget: Int64,
+        dflashReserve: Int64 = 0,
+        dflashMetalReserve: Int64? = nil
     ) -> Int64? {
         guard overrideGiB > 0 else { return nil }
         let reserve: Int64 = 250_000_000
-        let dirtyCap = max(0, available - minimumNeeded - reserve)
-        let metalCap = max(0, metalBudget - gpuWeightBytes - reserve)
+        let extraDirtyReserve = max(0, dflashReserve)
+        let extraMetalReserve = max(0, dflashMetalReserve ?? dflashReserve)
+        let dirtyCap = max(0, available - minimumNeeded - reserve - extraDirtyReserve)
+        let metalCap = max(0, metalBudget - gpuWeightBytes - reserve - extraMetalReserve)
         let clamped = min(Int64(overrideGiB) * 1_073_741_824, dirtyCap, metalCap)
         return clamped > 0 ? clamped : nil
+    }
+
+    /// Selectable manual expert cache sizes (GiB) in Settings. Caps options at
+    /// 2–4 GiB on <16 GB iOS devices (keeping 2–5 GiB on 16 GB+ Macs/iPads),
+    /// while preserving an already-saved value so Picker tags stay valid.
+    static func expertCacheOverrideOptionsGiB(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        selectedGiB: Int = 0
+    ) -> [Int] {
+        var options = physicalMemoryBytes < 16_000_000_000 ? [2, 3, 4] : [2, 3, 4, 5]
+        if selectedGiB > 0 && !options.contains(selectedGiB) {
+            options.append(selectedGiB)
+            options.sort()
+        }
+        return options
+    }
+
+    /// Selection-only score bonus for cached MoE experts during decode
+    /// (`Settings → Advanced → Cache-biased routing`). `0` disables routing
+    /// bias completely (exact base-model routing).
+    static func moeRoutingBias(forLevel level: Int) -> Float {
+        switch level {
+        case 1: return 0.015 // Gentle
+        case 2: return 0.030 // Balanced
+        case 3: return 0.060 // Fast
+        default: return 0.0  // Off
+        }
     }
 
     /// Use 4-bit quantized K/V (`GGML_TYPE_Q4_0`) for MoE-streaming contexts
@@ -376,6 +416,40 @@ struct GGUFLoadPolicy: Equatable, Sendable {
     /// and embedded MTP draft context.
     static func prefersQ4KV(streamMoEExpertsFromStorage: Bool, quantizedKV: Bool) -> Bool {
         streamMoEExpertsFromStorage && quantizedKV
+    }
+
+    /// Prefer FP16 K/V over quantized 8-bit K/V when running a GPU DFlash2
+    /// speculative target (without MoE SSD streaming) and the full FP16 KV
+    /// footprint (target + paired draft) fits within `kvBudgetBytes`.
+    ///
+    /// In llama.cpp Metal (`ggml_metal_op_flash_attn_ext_use_tensor`), Metal 4
+    /// Tensor Flash Attention only executes for F16/BF16 KV caches; Q8_0 KV
+    /// disables the tensor attention path on A19/M5, adds dequantization work
+    /// on every verify and draft step, and quantizes projected target hidden
+    /// states inside the draft context's KV cache.
+    static func prefersFP16KV(
+        hasDFlashDraft: Bool,
+        usesGPU: Bool,
+        streamMoEExpertsFromStorage: Bool,
+        kvBudgetBytes: Int64,
+        kvBytesPerTokenQ8: Double,
+        targetContext: UInt32
+    ) -> Bool {
+        guard hasDFlashDraft,
+              usesGPU,
+              !streamMoEExpertsFromStorage,
+              kvBudgetBytes > 0,
+              targetContext > 0 else {
+            return false
+        }
+        // Convert q8_0 per-token KV bytes (34/32 B/elem) to fp16 (2 B/elem)
+        // and reserve 1.6x for the paired DFlash2 draft KV cache alongside the
+        // target KV cache.
+        let fp16PerToken: Double = kvBytesPerTokenQ8 > 0
+            ? kvBytesPerTokenQ8 * (64.0 / 34.0)
+            : 65_536.0
+        let estimatedTotalBytes = Int64((fp16PerToken * Double(targetContext) * 1.6).rounded(.up))
+        return estimatedTotalBytes <= kvBudgetBytes
     }
 
     /// Embedded MTP speculative draft depth (`LLAMA_CONTEXT_TYPE_MTP`).
@@ -389,10 +463,31 @@ struct GGUFLoadPolicy: Equatable, Sendable {
         usesGPU: Bool,
         spareMemoryBytes: Int64
     ) -> Int {
-        guard nLayerNextN == 1, usesGPU, spareMemoryBytes >= 1_800_000_000 else {
+        guard nLayerNextN == 1, usesGPU, spareMemoryBytes >= mtpMinimumSpareBytes else {
             return 0
         }
         return 1
+    }
+
+    /// Off until Qwen 4 drafting has been measured on an iPhone: it works on a
+    /// Mac GPU, but its speed and memory with SSD-streamed experts are unknown.
+    static let mtpDraftingEnabled = false
+    /// Spare memory `mtpDraftDepth` asks for, on top of `mtpRuntimeReserveBytes`.
+    static let mtpMinimumSpareBytes: Int64 = 1_800_000_000
+    /// Kept out of the MTP decision for prefill and the rest of the app.
+    static let mtpRuntimeReserveBytes: Int64 = 600_000_000
+
+    /// Trims the expert cache just enough for the MTP draft to be allowed after
+    /// the load. On a 12 GB iPhone, Qwen 4 ended up 30–80 MB short with the full
+    /// cache (2.32–2.37 GB free, 2.4 GB needed). Leaves the cache alone when
+    /// the draft fits anyway, or would cost more than 256 MiB of cache.
+    static func moeCacheLeavingRoomForMTP(_ cacheBytes: Int64, availableBytes: Int64) -> Int64 {
+        // KV, compute buffers and staging took 0.37–0.44 GB in those loads.
+        let loadOverhead: Int64 = 500_000_000
+        let room = availableBytes - mtpMinimumSpareBytes - mtpRuntimeReserveBytes - loadOverhead
+        let cut = cacheBytes - room
+        guard room > 0, cut > 0, cut <= 268_435_456 else { return cacheBytes }
+        return room
     }
 
     /// Bounded Metal LRU cache exclusively for the single MTP layer (Layer 40
@@ -418,6 +513,70 @@ struct GGUFLoadPolicy: Equatable, Sendable {
     /// forward pass (2×4 tree verification via `kv_unified` zero-copy branching).
     static let dflashMaxVerifyBranches: Int = 2
 
+    /// Maximum DFlash2 draft depth when MoE experts stream from SSD storage
+    /// and the Metal expert cache covers >= 25% of the expert pool (e.g.
+    /// NVFP4 Fast / Pack of Pups: 6-token verify batches on hot streaks).
+    static let dflashMoEStreamingMaxDraftTokens: Int = 5
+
+    /// Tighter DFlash2 draft cap when the MoE cache covers < 25% of a large
+    /// expert pool (e.g. 44 GB NVFP4 Q8T on 12 GB iOS), preventing 6-token
+    /// verify batches from thrashing SSD.
+    static let dflashMoEStreamingCompactMaxDraftTokens: Int = 4
+
+    /// Selects the SSD-streamed MoE DFlash2 draft cap based on cache coverage:
+    /// `5` when `moeCacheBytes >= 25%` of `moeExpertBytes` (or unknown),
+    /// otherwise `4`.
+    static func dflashMoEStreamingMaxDraftTokens(
+        moeCacheBytes: Int64,
+        moeExpertBytes: Int64
+    ) -> Int {
+        guard moeExpertBytes > 0 else { return dflashMoEStreamingMaxDraftTokens }
+        return moeCacheBytes * 4 >= moeExpertBytes
+            ? dflashMoEStreamingMaxDraftTokens
+            : dflashMoEStreamingCompactMaxDraftTokens
+    }
+
+    /// Minimum per-step draft token probability (`q(x_i)`) when MoE experts
+    /// stream from SSD storage; drops uncertain draft steps before paying
+    /// multi-layer NVMe reads on likely rejections.
+    static let dflashMoEStreamingPMin: Float = 0.40
+
+    /// Minimum cumulative chain probability (`∏ q(x_j)`) when MoE experts
+    /// stream from SSD storage; keeps full 4-draft chains on high-confidence
+    /// streaks while trimming speculative tails early.
+    static let dflashMoEStreamingCumulativePMin: Float = 0.25
+
+    /// Headroom reserved out of the auto MoE expert cache budget when DFlash2
+    /// is paired with a MoE-streaming target (~230–430 MB drafter weights,
+    /// KV cache, 5-layer feature tap, and `n_rs_seq = 5` rollback states).
+    static let dflashMoECacheReserveBytes: Int64 = 512 * 1_024 * 1_024
+
+    /// Reserves headroom for the paired DFlash2 drafter weights, KV cache,
+    /// 5-layer feature tap, and `n_rs_seq = 5` rollback states. Uses a 512 MiB
+    /// floor on 12 GB iPhones to prevent Metal working-set jetsam kills.
+    static func dflashMoECacheReserveBytes(draftFileBytes: Int64) -> Int64 {
+        guard draftFileBytes > 0 else { return dflashMoECacheReserveBytes }
+        let overhead: Int64 = 256 * 1_024 * 1_024
+        let floorBytes: Int64 = 512 * 1_024 * 1_024
+        return max(floorBytes, draftFileBytes + overhead)
+    }
+
+    /// Metal runtime reserve beyond the drafter weight bytes themselves, which
+    /// `gpuResidentWeightBytes(for:)` already charges via `extraFiles`. Covers
+    /// draft KV, the 5-layer feature tap, and `n_rs_seq = 6` rollback states.
+    static func dflashMetalRuntimeReserveBytes(draftFileBytes: Int64) -> Int64 {
+        224 * 1_024 * 1_024
+    }
+
+    /// Keeps MoE-streaming + DFlash2 contexts capped at 8,192 tokens on 12 GB
+    /// iPhones so target KV + draft KV + `n_rs_seq = 8` rollback states stay
+    /// inside the Metal working set. Returns `nil` on 16 GB+ devices.
+    static func moeStreamingDFlashContextCap(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> UInt32? {
+        physicalMemoryBytes < 16_000_000_000 ? 8_192 : nil
+    }
+
     /// Maximum DFlash2 speculative draft tokens allowed for this target/drafter
     /// pair under live memory headroom. Returns 0 when the drafter should be
     /// skipped so the target model still loads normally.
@@ -426,12 +585,24 @@ struct GGUFLoadPolicy: Equatable, Sendable {
         nRsSeq: Int,
         usesGPU: Bool,
         spareMemoryBytes: Int64,
-        draftFileBytes: Int64
+        draftFileBytes: Int64,
+        streamMoEExpertsFromStorage: Bool = false,
+        moeCacheBytes: Int64 = 0,
+        moeExpertBytes: Int64 = 0
     ) -> Int {
         guard blockSize >= 2, draftFileBytes > 0 else { return 0 }
-        let reserve: Int64 = usesGPU ? 250_000_000 : 180_000_000
+        let reserve: Int64 = !usesGPU
+            ? 180_000_000
+            : (streamMoEExpertsFromStorage ? 512 * 1_024 * 1_024 : 250_000_000)
         guard spareMemoryBytes >= draftFileBytes + reserve else { return 0 }
         var maxDraft = min(blockSize - 1, Self.dflashDefaultMaxDraftTokens)
+        if streamMoEExpertsFromStorage {
+            let streamingCap = Self.dflashMoEStreamingMaxDraftTokens(
+                moeCacheBytes: moeCacheBytes,
+                moeExpertBytes: moeExpertBytes
+            )
+            maxDraft = min(maxDraft, streamingCap)
+        }
         if nRsSeq > 0 {
             maxDraft = min(maxDraft, nRsSeq)
         }
@@ -443,20 +614,46 @@ struct GGUFLoadPolicy: Equatable, Sendable {
     /// (`ne11 = 5`) and target verification on `r1ptg = 3` (`ne11 = 6`).
     static let dflashBaseDraftTokens: Int = 5
 
+    /// Maximum temperature at which lossless sampled `2×4` tree verification is
+    /// enabled. Low-temperature sampling benefits from covering `{top1, top2}`
+    /// inside a single 8-row Metal tile while preserving exact target `p`.
+    static let dflashSampledTwoBranchMaxTemperature: Float = 0.4
+
     /// Selects per-round DFlash2 draft depth between `dflashBaseDraftTokens` (5)
-    /// and `maxDraft` (up to 7). Greedy decoding and short contexts (`frontier < 512`)
-    /// use `maxDraft` (7) for full `1×8` chain / `2×4` tree throughput; long-context
-    /// sampled prose (`frontier >= 512`) defaults to `5` for lowest per-round latency
+    /// and `maxDraft` (up to 7). Greedy decoding and short contexts
+    /// (`frontier < 512`) use `maxDraft` (7). On FP16/Metal-tensor full-block
+    /// paths (`preferFullBlock`), `maxDraft` (7) is kept even on cold streaks
+    /// because `4..7` drafts all share a single 8-row `rt = 1` Metal `mul_mv_mma`
+    /// tile, so shrinking yields no GPU latency win while capping acceptance
+    /// recovery. Quantized-KV sampled prose (`frontier >= 512`) defaults to `5`
     /// and expands to `maxDraft` on hot acceptance streaks.
     static func dflashAdaptiveRoundDraftCap(
         maxDraft: Int,
         frontier: Int,
         isSampled: Bool,
         lastAcceptedDrafts: Int,
-        ewmaAcceptedDrafts: Double
+        ewmaAcceptedDrafts: Double,
+        preferFullBlock: Bool = false,
+        streamMoEExpertsFromStorage: Bool = false
     ) -> Int {
+        if streamMoEExpertsFromStorage {
+            guard maxDraft > 2 else { return maxDraft }
+            if lastAcceptedDrafts >= 4 || ewmaAcceptedDrafts >= 2.8 {
+                return maxDraft
+            }
+            if lastAcceptedDrafts >= 3 || ewmaAcceptedDrafts >= 2.0 {
+                return min(maxDraft, 4)
+            }
+            if lastAcceptedDrafts >= 2 || ewmaAcceptedDrafts >= 1.2 {
+                return min(maxDraft, 3)
+            }
+            return min(maxDraft, 2)
+        }
         guard maxDraft > Self.dflashBaseDraftTokens else { return maxDraft }
         if !isSampled || frontier < 512 {
+            return maxDraft
+        }
+        if preferFullBlock {
             return maxDraft
         }
         if lastAcceptedDrafts >= 4 || ewmaAcceptedDrafts >= 1.6 {
@@ -525,7 +722,7 @@ struct GGUFLoadPolicy: Equatable, Sendable {
             batch = min(max(decode, min(pCores, active)), 12)
         } else {
             decode = min(4, active)
-            batch = min(max(decode, min(pCores, active)), 8)
+            batch = min(max(decode, active), 6)
         }
         return (Int32(decode), Int32(batch))
     }
@@ -570,10 +767,10 @@ struct GGUFLoadPolicy: Equatable, Sendable {
         return max(64, Int(configuredBatch))
     }
 
-    /// Chunk size for background system-prompt prewarm. Keeps Mac Catalyst at
-    /// `configuredBatch`, caps iOS MoE-streaming models at 256 tokens so
-    /// background prewarm stays interruptible (user send, memory warning, or
-    /// opening the QR scanner) with a lower compute-buffer footprint, and caps
+    /// Chunk size for background system-prompt prewarm. Keeps Mac Catalyst
+    /// and MoE-streaming models at `configuredBatch` (reusing already-reserved
+    /// `n_ubatch` compute buffers so background prewarm avoids multiplying
+    /// 11.4 GB routed-expert SSD sweeps across 256-token chunks), and caps
     /// other iOS models at 512. Interactive sends still use `prefillChunkSize`.
     static func prewarmChunkSize(
         configuredBatch: UInt32,
@@ -581,9 +778,8 @@ struct GGUFLoadPolicy: Equatable, Sendable {
         isMacCatalyst: Bool = defaultIsMacCatalyst
     ) -> Int {
         let base = max(64, Int(configuredBatch))
-        if isMacCatalyst { return base }
-        let cap = streamMoEExpertsFromStorage ? 256 : 512
-        return min(base, cap)
+        if isMacCatalyst || streamMoEExpertsFromStorage { return base }
+        return min(base, 512)
     }
 
     /// Metal weight bytes expected on GPU under this policy.

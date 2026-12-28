@@ -33,5 +33,9 @@
   <!-- Apple-managed: request via https://developer.apple.com/contact/request/carplay/ -->
   <key>com.apple.developer.carplay-voice-based-conversation</key>
   <true/>
+  <!-- Apple's Declared Age Range framework (California AB 1043 / regional
+       age assurance). Requests only age-range brackets, never exact birthdates. -->
+  <key>com.apple.developer.declared-age-range</key>
+  <true/>
 </dict>
 </plist>

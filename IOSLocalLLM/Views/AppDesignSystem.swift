@@ -117,15 +117,38 @@ struct AppPanelBackground: ViewModifier {
     }
 }
 
+/// The system's prominent button with a readable label: the accent is light in
+/// dark mode, where the system's white text disappeared on it.
+private struct ProminentGlassButtonStyle: PrimitiveButtonStyle {
+    @Environment(\.koduTheme) private var T
+    @Environment(\.isEnabled) private var isEnabled
+
+    @ViewBuilder
+    func makeBody(configuration: Configuration) -> some View {
+        let button = Button(role: configuration.role, action: configuration.trigger) {
+            if isEnabled {
+                configuration.label.foregroundStyle(T.bg)
+            } else {
+                configuration.label
+            }
+        }
+        if #available(iOS 26.0, *) {
+            button.buttonStyle(.glassProminent)
+        } else {
+            button.buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+        }
+    }
+}
+
 extension View {
     /// Apple's Liquid Glass button (iOS 26+); a bordered capsule before it.
     /// `prominent` is for the one main action on a screen or card.
     @ViewBuilder
     func glassButton(prominent: Bool = false) -> some View {
-        if #available(iOS 26.0, *) {
-            if prominent { buttonStyle(.glassProminent) } else { buttonStyle(.glass) }
-        } else if prominent {
-            buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+        if prominent {
+            buttonStyle(ProminentGlassButtonStyle())
+        } else if #available(iOS 26.0, *) {
+            buttonStyle(.glass)
         } else {
             buttonStyle(.bordered).buttonBorderShape(.capsule)
         }
@@ -135,8 +158,11 @@ extension View {
         modifier(AppPanelBackground(cornerRadius: cornerRadius, cameraSafe: cameraSafe))
     }
 
-    func minimumInteractiveSize() -> some View {
-        frame(minWidth: Size.control, minHeight: Size.control)
+    /// For an icon in a fixed-size tile: it stops growing before it leaves the tile.
+    func tileIcon() -> some View { dynamicTypeSize(...DynamicTypeSize.xxxLarge) }
+
+    func minimumInteractiveSize(alignment: Alignment = .center) -> some View {
+        frame(minWidth: Size.control, minHeight: Size.control, alignment: alignment)
     }
 }
 

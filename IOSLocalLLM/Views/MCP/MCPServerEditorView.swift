@@ -11,6 +11,7 @@ struct MCPServerEditorView: View {
 
     @ObservedObject private var manager = MCPManager.shared
     @ObservedObject private var loc = LocalizationService.shared
+    @State private var ageAssurance = AgeAssuranceService.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
 
@@ -109,7 +110,7 @@ struct MCPServerEditorView: View {
             }
             .onAppear {
                 loadIfNeeded()
-                if existing == nil {
+                if existing == nil && ageAssurance.allowsExternalMCPServers {
                     discovery.start()
                 }
             }
@@ -479,7 +480,7 @@ struct MCPServerEditorView: View {
                                     .font(T.sans(12, .semibold))
                             }
                             .glassButton(prominent: true)
-                            .disabled(isAuthenticatingOAuth)
+                            .disabled(isAuthenticatingOAuth || !ageAssurance.allowsExternalMCPServers)
                             if hasStoredOAuth {
                                 Button(loc.t("Sign out"), role: .destructive) {
                                     manager.signOutOAuth(serverID: existing.id)
@@ -547,7 +548,7 @@ struct MCPServerEditorView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .glassButton()
-                .disabled(isTesting)
+                .disabled(isTesting || !ageAssurance.allowsExternalMCPServers)
 
                 if let testStatus {
                     Text(testStatus)
@@ -726,8 +727,10 @@ struct MCPServerEditorView: View {
             .filter { !$0.isEmpty }
         var roots: [MCPRoot] = []
         for line in rootLines {
-            guard let uri = URL(string: line), let scheme = uri.scheme, !scheme.isEmpty else {
-                validationError = loc.t("Each root must be a valid URI (for example file:///workspace).")
+            guard let uri = URL(string: line),
+                  uri.scheme?.lowercased() == "file",
+                  !uri.path.isEmpty else {
+                validationError = loc.t("Each root must use a valid file:// URI (for example file:///workspace).")
                 return nil
             }
             roots.append(MCPRoot(uri: line))
@@ -736,9 +739,6 @@ struct MCPServerEditorView: View {
         validationError = nil
         let latest = existing.flatMap { manager.server(for: $0.id) } ?? existing
         let enteredOAuthClientID = oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveOAuthClientID = enteredOAuthClientID.isEmpty
-            ? (latest?.oauthClientID ?? "")
-            : enteredOAuthClientID
         return MCPServerConfig(
             id: latest?.id ?? UUID(),
             name: trimmedName,
@@ -752,13 +752,15 @@ struct MCPServerEditorView: View {
             enabled: latest?.enabled ?? true,
             disabledToolNames: latest?.disabledToolNames ?? [],
             pinnedToolHashes: latest?.pinnedToolHashes ?? [:],
+            hasCompletedInitialToolPin: latest?.hasCompletedInitialToolPin,
             customHeaderNames: authMode == .customHeaders ? Array(customHeaders.keys.sorted()) : [],
-            oauthClientID: effectiveOAuthClientID,
+            oauthClientID: enteredOAuthClientID,
             oauthScopes: oauthScopes.trimmingCharacters(in: .whitespacesAndNewlines),
             oauthTokenEndpoint: latest?.oauthTokenEndpoint ?? "",
             oauthResourceURI: latest?.oauthResourceURI ?? "",
             roots: roots,
-            maxToolOutputChars: latest?.maxToolOutputChars ?? 12_000
+            maxToolOutputChars: latest?.maxToolOutputChars ?? 12_000,
+            showsLivePreview: latest?.showsLivePreview ?? true
         )
     }
 
@@ -792,6 +794,7 @@ struct MCPServerEditorView: View {
                 config.id = matchingExisting.id
                 config.disabledToolNames = matchingExisting.disabledToolNames
                 config.pinnedToolHashes = matchingExisting.pinnedToolHashes
+                config.hasCompletedInitialToolPin = matchingExisting.hasCompletedInitialToolPin
                 if config.roots.isEmpty {
                     config.roots = matchingExisting.roots
                 }

@@ -15,15 +15,25 @@ struct AssistantModelPickerView: View {
     @ObservedObject private var registry = InstalledModelRegistry.shared
     @ObservedObject private var safety = DeviceSafetyMonitor.shared
     @ObservedObject private var settings = AppSettings.shared
+    @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
+
+    private enum PendingApplePCCAction {
+        case activate
+        case setDefault
+    }
 
     @State private var selectedID: String = AssistantModelCatalog.currentSelection().id
     @State private var customRepoID: String = ""
     @State private var localImportMode: LocalModelImportMode?
     @State private var showApplePrivateCloudDisclosure = false
+    @State private var pendingApplePCCAction: PendingApplePCCAction = .activate
+    @State private var untrackedDownloaders: [String: HFModelDownloadManager] = [:]
     @State private var isImporting = false
+    @State private var isScanningFiles = false
     @State private var isActivating = false
+    @State private var showsEarlierModels = false
 
     init(downloadedOnly: Bool = false, allowsApplePrivateCloud: Bool = true) {
         self.downloadedOnly = downloadedOnly
@@ -79,7 +89,7 @@ struct AssistantModelPickerView: View {
             }) else { continue }
 
             let downloader = center.existingDownloader(forRepoID: rec.repoID)
-                ?? untrackedDownloader(repoID: rec.repoID, destination: rec.localURL)
+                ?? untrackedDownloaders[rec.repoID.lowercased()]
             var caps = rec.capabilities
             if inferredCat == .vlm || LocalModelRegistry.supportsVision(repoID: rec.repoID, directory: rec.localURL) {
                 caps.insert(.vision)
@@ -93,6 +103,7 @@ struct AssistantModelPickerView: View {
                 isRequired: false,
                 docURL: "https://huggingface.co/\(rec.repoID)",
                 downloader: downloader,
+                repoID: rec.repoID,
                 capabilities: caps,
                 runtime: rec.engine
             )
@@ -102,13 +113,29 @@ struct AssistantModelPickerView: View {
         return result
     }
 
-    /// Downloader for a registry record the center does not track yet. Only
-    /// this case needs a disk check; the center keeps its own entries current,
-    /// and probing them here ran file I/O on every render.
-    private func untrackedDownloader(repoID: String, destination: URL) -> HFModelDownloadManager {
-        let downloader = HFModelDownloadManager(repoID: repoID, destination: destination)
-        downloader.checkIfReady()
-        return downloader
+    /// Populates cached downloaders for registry records not yet tracked by
+    /// `ModelDownloadCenter`. Runs outside `body` (on appear / record change)
+    /// so rendering never allocates downloaders or runs synchronous disk I/O.
+    private func refreshUntrackedDownloaders() {
+        var updated = untrackedDownloaders
+        let activeKeys = Set(registry.records.map { $0.repoID.lowercased() })
+        updated = updated.filter { activeKeys.contains($0.key) }
+        for rec in registry.records {
+            guard rec.validationState.isActivatable,
+                  rec.engine == .mlx || rec.engine == .llamaCpp else { continue }
+            let key = rec.repoID.lowercased()
+            if center.existingDownloader(forRepoID: rec.repoID) != nil {
+                updated.removeValue(forKey: key)
+                continue
+            }
+            if let existing = updated[key], existing.destination == rec.localURL {
+                continue
+            }
+            let downloader = HFModelDownloadManager(repoID: rec.repoID, destination: rec.localURL)
+            downloader.checkIfReady()
+            updated[key] = downloader
+        }
+        untrackedDownloaders = updated
     }
 
     /// Complete downloaded-only list used by chat and API/server surfaces.
@@ -125,7 +152,7 @@ struct AssistantModelPickerView: View {
                 : [],
             activeModelID: assistant.activeModel.id,
             existingDownloader: { center.existingDownloader(forRepoID: $0) },
-            untrackedDownloader: { untrackedDownloader(repoID: $0, destination: $1) },
+            untrackedDownloader: { repoID, _ in untrackedDownloaders[repoID.lowercased()] },
             wrapDownloadable: { assistantModel(from: $0) }
         )
     }
@@ -137,10 +164,10 @@ struct AssistantModelPickerView: View {
         coreAIModels: [AssistantModel] = [],
         activeModelID: String,
         existingDownloader: (String) -> HFModelDownloadManager? = { _ in nil },
-        untrackedDownloader: ((String, URL) -> HFModelDownloadManager)? = nil,
+        untrackedDownloader: ((String, URL) -> HFModelDownloadManager?)? = nil,
         wrapDownloadable: ((DownloadableModel) -> AssistantModel)? = nil
     ) -> [AssistantModel] {
-        let makeUntracked: (String, URL) -> HFModelDownloadManager = untrackedDownloader ?? { repoID, destination in
+        let makeUntracked: (String, URL) -> HFModelDownloadManager? = untrackedDownloader ?? { repoID, destination in
             let downloader = HFModelDownloadManager(repoID: repoID, destination: destination)
             downloader.checkIfReady()
             return downloader
@@ -201,6 +228,7 @@ struct AssistantModelPickerView: View {
                     isRequired: false,
                     docURL: "https://huggingface.co/\(record.repoID)",
                     downloader: downloader,
+                    repoID: record.repoID,
                     capabilities: caps,
                     runtime: record.engine
                 )
@@ -245,6 +273,13 @@ struct AssistantModelPickerView: View {
             let lhsActive = $0.id == activeModelID
             let rhsActive = $1.id == activeModelID
             if lhsActive != rhsActive { return lhsActive }
+            let lhsBase = $0.displayName.replacingOccurrences(of: " · DFlash2", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            let rhsBase = $1.displayName.replacingOccurrences(of: " · DFlash2", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            let baseCmp = lhsBase.localizedCaseInsensitiveCompare(rhsBase)
+            if baseCmp != .orderedSame { return baseCmp == .orderedAscending }
+            if $0.isDFlash2 != $1.isDFlash2 { return $0.isDFlash2 }
             return $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
                 == .orderedAscending
         }
@@ -350,22 +385,35 @@ struct AssistantModelPickerView: View {
                 ApplePrivateCloudPrivacyDisclosureView {
                     settings.applePCCPrivacyConsentVersion =
                         ApplePrivateCloud.privacyDisclosureVersion
-                    activateApplePrivateCloud()
+                    switch pendingApplePCCAction {
+                    case .activate:
+                        activateApplePrivateCloud()
+                    case .setDefault:
+                        commitApplePrivateCloudAsDefault()
+                    }
                 }
+                .preferredColorScheme(settings.resolvedColorScheme)
             }
             .background(LiquidPinkBackdrop())
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done", systemImage: "checkmark") { dismiss() }.foregroundColor(T.ink)
+                    Button(loc.t("Done"), systemImage: "checkmark") { dismiss() }.foregroundColor(T.ink)
                 }
             }
             .onAppear {
                 selectedID = assistant.activeSelectionID
+                refreshUntrackedDownloaders()
                 if ApplePrivateCloud.isSupportedOnCurrentOS {
                     Task { await assistant.refreshApplePrivateCloudStatus() }
                 }
+            }
+            .onChange(of: registry.records) { _, _ in
+                refreshUntrackedDownloaders()
+            }
+            .onChange(of: center.models.count) { _, _ in
+                refreshUntrackedDownloaders()
             }
         }
     }
@@ -376,6 +424,7 @@ struct AssistantModelPickerView: View {
         if settings.hasCurrentApplePCCPrivacyConsent {
             activateApplePrivateCloud()
         } else {
+            pendingApplePCCAction = .activate
             showApplePrivateCloudDisclosure = true
         }
     }
@@ -393,16 +442,24 @@ struct AssistantModelPickerView: View {
     }
 
     private func setApplePrivateCloudAsDefault() {
+        guard !isActivating else { return }
         if settings.hasCurrentApplePCCPrivacyConsent {
-            settings.assistantModelID = ApplePrivateCloud.modelID
-            settings.hasPickedAssistantModel = true
-            ToastCenter.shared.success(
-                "Default model updated",
-                detail: "\(ApplePrivateCloud.displayName) will be used for new chats."
-            )
+            commitApplePrivateCloudAsDefault()
         } else {
+            pendingApplePCCAction = .setDefault
             showApplePrivateCloudDisclosure = true
         }
+    }
+
+    private func commitApplePrivateCloudAsDefault() {
+        settings.assistantModelID = ApplePrivateCloud.modelID
+        settings.hasPickedAssistantModel = true
+        CodingAssistantService.shared.syncDefaultSelectionFromSettings()
+        HapticManager.impact(.medium)
+        ToastCenter.shared.success(
+            "Default model updated",
+            detail: "\(ApplePrivateCloud.displayName) will be used for new chats."
+        )
     }
 
     // MARK: - Thermal banner
@@ -470,10 +527,13 @@ struct AssistantModelPickerView: View {
     private func recommendedSection(model: AssistantModel) -> some View {
         modelSection(title: "Recommended") {
             Button {
+                guard !isActivating else { return }
                 selectedID = model.id
                 HapticManager.impact(.light)
+                isActivating = true
                 Task {
                     await activate(model)
+                    isActivating = false
                     dismiss()
                 }
             } label: {
@@ -526,6 +586,7 @@ struct AssistantModelPickerView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(isActivating)
         }
     }
 
@@ -601,11 +662,27 @@ struct AssistantModelPickerView: View {
             }
         }
         let recommendedID = recommendedAssistant?.id
-        let remainingPresets = visiblePresets.filter { $0.id != recommendedID }
+        // Newest first, like the Models screen; models older than a year fold.
+        // Downloaded ones are already listed above.
+        let groups = ModelReleaseCatalog.arrange(
+            visiblePresets.filter { $0.id != recommendedID }, by: .newest, id: \.id,
+            size: { MemoryAdvisor.estimatedFootprint(for: $0.id) }, name: \.displayName)
         return modelSection(title: "Models") {
             LazyVStack(spacing: Space.s) {
-                ForEach(remainingPresets) { model in
+                ForEach(groups.current.flatMap(\.models)) { model in
                     row(for: model)
+                }
+                if !groups.earlier.isEmpty {
+                    ModelsDisclosureRow(
+                        title: LocalizationService.shared.t("Earlier models") + " · \(groups.earlier.flatMap(\.models).count)",
+                        isExpanded: showsEarlierModels,
+                        identifier: "assistant.picker.earlier"
+                    ) { withAnimation(AppAnimation.state) { showsEarlierModels.toggle() } }
+                    if showsEarlierModels {
+                        ForEach(groups.earlier.flatMap(\.models)) { model in
+                            row(for: model)
+                        }
+                    }
                 }
             }
         }
@@ -736,6 +813,7 @@ struct AssistantModelPickerView: View {
                 Button {
                     settings.assistantModelID = model.id
                     settings.hasPickedAssistantModel = true
+                    CodingAssistantService.shared.syncDefaultSelectionFromSettings()
                     HapticManager.impact(.medium)
                     ToastCenter.shared.success(
                         "Default model updated",
@@ -856,50 +934,122 @@ struct AssistantModelPickerView: View {
 
     private var importSection: some View {
         KSection(title: "from_files") {
-            Menu {
-                Button {
-                    localImportMode = .folder
-                    HapticManager.impact(.light)
-                } label: {
-                    Label(LocalizationService.shared.t("Import folder"), systemImage: "folder.badge.plus")
-                }
-                Button {
-                    localImportMode = .file
-                    HapticManager.impact(.light)
-                } label: {
-                    Label(LocalizationService.shared.t("Import file"), systemImage: "doc.badge.plus")
-                }
-            } label: {
-                HStack(spacing: Space.s) {
-                    Image(systemName: "tray.and.arrow.down")
-                        .font(.system(.subheadline, weight: .medium))
-                        .foregroundColor(T.good)
-                        .frame(width: Size.tile, height: Size.tile)
-                        .background(RoundedRectangle(cornerRadius: Radius.inner)
-                            .fill(T.good.opacity(0.12)))
-                    VStack(alignment: .leading, spacing: Space.hair) {
-                        Text("import from files")
-                            .font(T.mono(13, .semibold))
-                            .foregroundColor(T.ink)
-                        KMono(text: "load an mlx folder, .mlpackage, or .mlmodel",
-                               size: 10, color: T.ink3)
-                            .fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 0) {
+                Menu {
+                    Button {
+                        localImportMode = .folder
+                        HapticManager.impact(.light)
+                    } label: {
+                        Label(LocalizationService.shared.t("Import folder"), systemImage: "folder.badge.plus")
                     }
-                    Spacer()
-                    if isImporting {
-                        ProgressView().tint(T.good).scaleEffect(0.7)
-                    } else {
-                        Image(systemName: "chevron.forward")
-                            .font(.system(.caption2))
-                            .foregroundColor(T.ink3)
+                    Button {
+                        localImportMode = .file
+                        HapticManager.impact(.light)
+                    } label: {
+                        Label(LocalizationService.shared.t("Import file"), systemImage: "doc.badge.plus")
                     }
+                } label: {
+                    HStack(spacing: Space.s) {
+                        Image(systemName: "tray.and.arrow.down")
+                            .font(.system(.subheadline, weight: .medium))
+                            .foregroundColor(T.good)
+                            .frame(width: Size.tile, height: Size.tile)
+                            .background(RoundedRectangle(cornerRadius: Radius.inner)
+                                .fill(T.good.opacity(0.12)))
+                        VStack(alignment: .leading, spacing: Space.hair) {
+                            Text("import from files")
+                                .font(T.mono(13, .semibold))
+                                .foregroundColor(T.ink)
+                            KMono(text: "load an mlx folder, .mlpackage, or .mlmodel",
+                                   size: 10, color: T.ink3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        if isImporting {
+                            ProgressView().tint(T.good).scaleEffect(0.7)
+                        } else {
+                            Image(systemName: "chevron.forward")
+                                .font(.system(.caption2))
+                                .foregroundColor(T.ink3)
+                        }
+                    }
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.s)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, Space.m)
-                .padding(.vertical, Space.s)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .disabled(isImporting || isScanningFiles)
+
+                Divider()
+                    .overlay(T.rule)
+                    .padding(.leading, Space.m + Size.tile + Space.s)
+
+                Button {
+                    Task { await scanFilesFolder() }
+                } label: {
+                    HStack(spacing: Space.s) {
+                        Image(systemName: "folder.badge.gearshape")
+                            .font(.system(.subheadline, weight: .medium))
+                            .foregroundColor(T.accent)
+                            .frame(width: Size.tile, height: Size.tile)
+                            .background(RoundedRectangle(cornerRadius: Radius.inner)
+                                .fill(T.accent.opacity(0.12)))
+                        VStack(alignment: .leading, spacing: Space.hair) {
+                            Text(LocalizationService.shared.t(isScanningFiles ? "Scanning Files folder…" : "Scan Files folder"))
+                                .font(T.mono(13, .semibold))
+                                .foregroundColor(T.ink)
+                            KMono(text: LocalizationService.shared.t("Recognize models copied into this app's Files folder."),
+                                   size: 10, color: T.ink3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        if isScanningFiles {
+                            ProgressView().tint(T.accent).scaleEffect(0.7)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(.caption2))
+                                .foregroundColor(T.ink3)
+                        }
+                    }
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.s)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isImporting || isScanningFiles)
+                .accessibilityIdentifier("assistantPicker.scanFiles.button")
             }
-            .buttonStyle(.plain)
-            .disabled(isImporting)
+        }
+    }
+
+    private func scanFilesFolder() async {
+        guard !isScanningFiles else { return }
+        isScanningFiles = true
+        HapticManager.impact(.light)
+        defer { isScanningFiles = false }
+
+        let loc = LocalizationService.shared
+        let result = await LocalModelImportService.shared.scanAppFilesFolder()
+        if !result.discovered.isEmpty {
+            HapticManager.impact(.medium)
+            let names = result.discovered.prefix(3).map(\.displayName).joined(separator: ", ")
+            if result.discovered.count == 1 {
+                ToastCenter.shared.success(loc.t("Found 1 model"), detail: names)
+            } else {
+                let count = result.discovered.count
+                ToastCenter.shared.success(loc.t("Found \(count) models"), detail: names)
+            }
+        } else if !result.incompleteItems.isEmpty {
+            let names = result.incompleteItems.prefix(2).joined(separator: ", ")
+            ToastCenter.shared.error(
+                loc.t("Incomplete model files"),
+                detail: loc.t("Finish copying \(names), then scan again.")
+            )
+        } else {
+            ToastCenter.shared.info(
+                loc.t("No new models found"),
+                detail: loc.t("Copy a model into this app's Files folder, then tap Scan Files folder.")
+            )
         }
     }
 
@@ -937,6 +1087,23 @@ struct AssistantModelPickerView: View {
 
     // MARK: - Custom
 
+    static func isValidRepoID(_ raw: String) -> Bool {
+        let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let pattern = #"^[A-Za-z0-9._-]+$"#
+        for part in parts {
+            let segment = String(part)
+            guard !segment.isEmpty,
+                  segment != ".",
+                  segment != "..",
+                  !segment.contains(".."),
+                  segment.range(of: pattern, options: .regularExpression) != nil else {
+                return false
+            }
+        }
+        return true
+    }
+
     private var customSection: some View {
         KSection(title: "custom_repo") {
             VStack(alignment: .leading, spacing: Space.s) {
@@ -953,8 +1120,9 @@ struct AssistantModelPickerView: View {
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                 Button {
+                    guard !isActivating else { return }
                     let trimmed = customRepoID.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty, trimmed.contains("/") else {
+                    guard Self.isValidRepoID(trimmed) else {
                         ToastCenter.shared.error("Invalid repo ID",
                                                   detail: "Format: author/repo-name")
                         return
@@ -963,8 +1131,10 @@ struct AssistantModelPickerView: View {
                         .customAssistantDescriptor(repoID: trimmed, origin: .custom)
                         .assistantModel!
                     HapticManager.impact(.medium)
+                    isActivating = true
                     Task {
                         await activate(custom)
+                        isActivating = false
                         dismiss()
                     }
                 } label: {
@@ -976,6 +1146,7 @@ struct AssistantModelPickerView: View {
                     }
                 }
                 .glassButton(prominent: true)
+                .disabled(isActivating)
             }
             .padding(Space.m)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -995,6 +1166,7 @@ private struct ApplePrivateCloudPickerSection: View {
     let onReasoningChange: (ApplePCCReasoningLevel) -> Void
     let onShowLimitOptions: () -> Void
 
+    @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.koduTheme) private var T
 
     var body: some View {
@@ -1157,6 +1329,7 @@ private struct ApplePrivateCloudPickerSection: View {
 private struct ApplePrivateCloudPrivacyDisclosureView: View {
     let onAccept: () -> Void
 
+    @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
 
@@ -1218,7 +1391,7 @@ private struct ApplePrivateCloudPrivacyDisclosureView: View {
 
     private func disclosureRow(symbol: String, text: String) -> some View {
         Label {
-            Text(text)
+            Text(loc.t(text))
                 .font(T.sans(13))
                 .foregroundStyle(T.ink2)
         } icon: {

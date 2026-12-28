@@ -10,6 +10,7 @@ struct MCPServerDetailView: View {
     @ObservedObject private var activityLog = MCPActivityLogger.shared
     @ObservedObject private var appSettings = AppSettings.shared
     @ObservedObject private var loc = LocalizationService.shared
+    @State private var ageAssurance = AgeAssuranceService.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
 
@@ -206,6 +207,23 @@ struct MCPServerDetailView: View {
                 .font(T.sans(13))
                 .tint(T.accent)
 
+                if manager.hostsLinuxVM(serverID: serverID) {
+                    Toggle(isOn: Binding(
+                        get: { config.showsLivePreview },
+                        set: { manager.setLivePreview(serverID: serverID, shown: $0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: Space.hair) {
+                            Text(loc.t("Live VM preview")).font(T.sans(13))
+                            Text(loc.t("Shows the VM's screen and commands in chat while a model uses it."))
+                                .font(T.sans(11))
+                                .foregroundColor(T.ink3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .tint(T.accent)
+                    .accessibilityIdentifier("mcp.server.livePreview")
+                }
+
                 HStack(spacing: Space.s) {
                     if state.isConnected {
                         Button {
@@ -221,7 +239,7 @@ struct MCPServerDetailView: View {
                                 .font(T.sans(12, .semibold))
                         }
                         .glassButton()
-                        .disabled(isRefreshing)
+                        .disabled(isRefreshing || !ageAssurance.allowsExternalMCPServers)
 
                         Button {
                             actionStatus = nil
@@ -243,7 +261,7 @@ struct MCPServerDetailView: View {
                                 .font(T.sans(12, .semibold))
                         }
                         .glassButton()
-                        .disabled(isPinging)
+                        .disabled(isPinging || !ageAssurance.allowsExternalMCPServers)
 
                         Button(loc.t("Disconnect"), role: .destructive) {
                             actionStatus = nil
@@ -259,7 +277,7 @@ struct MCPServerDetailView: View {
                             Text(loc.t(state == .connecting ? "Connecting…" : "Connect"))
                         }
                         .glassButton(prominent: true)
-                        .disabled(state == .connecting || !config.enabled)
+                        .disabled(state == .connecting || !config.enabled || !ageAssurance.allowsExternalMCPServers)
                     }
                 }
 
@@ -295,7 +313,7 @@ struct MCPServerDetailView: View {
                         Text(loc.t(isAuthenticatingOAuth ? "Signing in…" : "OAuth Sign In"))
                     }
                     .glassButton()
-                    .disabled(isAuthenticatingOAuth)
+                    .disabled(isAuthenticatingOAuth || !ageAssurance.allowsExternalMCPServers)
                 }
 
                 if let actionStatus {
@@ -344,7 +362,9 @@ struct MCPServerDetailView: View {
 
     // MARK: - Tools Tab
 
+    @ViewBuilder
     private func toolsSection(_ config: MCPServerConfig) -> some View {
+        MCPPausedToolsSection(serverID: serverID)
         KSection(title: "discovered tools") {
             if tools.isEmpty {
                 Text(loc.t(state.isConnected ? "No tools advertised by this server." : "Connect to discover tools from this server."))
@@ -407,7 +427,7 @@ struct MCPServerDetailView: View {
                     annotationBadge("Open-world hint", color: T.warn)
                 }
                 if rugPulled {
-                    annotationBadge("Schema changed", color: T.warn)
+                    annotationBadge("Paused", color: T.warn)
                 }
                 Spacer(minLength: Space.xxs)
                 if state.isConnected && !rugPulled {
@@ -416,20 +436,8 @@ struct MCPServerDetailView: View {
                     }
                     .font(T.sans(11, .semibold))
                     .glassButton()
+                    .disabled(!ageAssurance.allowsExternalMCPServers)
                     .accessibilityIdentifier("mcp.tool.test.\(tool.name)")
-                }
-            }
-            if rugPulled {
-                VStack(alignment: .leading, spacing: Space.xs) {
-                    Text(loc.t("This tool's definition changed since you last connected. It is paused until you review and trust the update."))
-                        .font(T.sans(11))
-                        .foregroundColor(T.warn)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button(loc.t("Trust updated schema")) {
-                        manager.acknowledgeRugPull(serverID: serverID, toolName: tool.name)
-                    }
-                    .font(T.sans(12, .semibold))
-                    .glassButton()
                 }
             }
             DisclosureGroup(loc.t("Input schema")) {
@@ -802,8 +810,10 @@ struct MCPServerDetailView: View {
 
     private func addRoot(to config: MCPServerConfig) {
         let trimmed = newRootURI.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed), let scheme = url.scheme, !scheme.isEmpty else {
-            rootError = loc.t("Each root must be a valid URI (for example file:///workspace).")
+        guard let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "file",
+              !url.path.isEmpty else {
+            rootError = loc.t("Each root must use a valid file:// URI (for example file:///workspace).")
             return
         }
         guard !config.roots.contains(where: { $0.uri == trimmed }) else {

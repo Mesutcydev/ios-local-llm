@@ -28,10 +28,51 @@ struct Metal4GenerationStats: Equatable, Sendable {
     let speculativeCycles: Int
     let speculativeAccepted: Int
     let hitTokenLimit: Bool
+    /// The GPU's share of `decodeMilliseconds` when drafting; the rest is waiting on the CPU.
+    var gpuMilliseconds: Double = 0
 
     var tokensPerSecond: Double {
         guard outputTokens > 0, decodeMilliseconds > 0 else { return 0 }
         return Double(outputTokens) / (decodeMilliseconds / 1000.0)
+    }
+}
+
+/// Joins streamed pieces into one update per `interval` (zero: sends each one). The chat lays out the
+/// whole reply again on every update, on the GPU the engine is using, and at
+/// 200–500 tok/s one update per token is several per frame.
+///
+/// A piece that can end a tool call goes out at once: the chat stops the reply
+/// on it (`stopAfterCompleteToolCallIfNeeded`).
+struct Metal4StreamBatcher: Sendable {
+    let interval: Duration
+    let send: @Sendable (String) -> Void
+    private let state: OSAllocatedUnfairLock<(text: String, sent: ContinuousClock.Instant?)>
+
+    init(interval: Duration, send: @escaping @Sendable (String) -> Void) {
+        self.interval = interval
+        self.send = send
+        state = OSAllocatedUnfairLock(initialState: ("", nil))
+    }
+
+    func add(_ piece: String) {
+        let due = state.withLock { state -> String? in
+            state.text += piece
+            let now = ContinuousClock.now
+            let endsToolCall = piece.utf8.contains { $0 == UInt8(ascii: "}") || $0 == UInt8(ascii: ">") || $0 == UInt8(ascii: "`") }
+            if let sent = state.sent, now - sent < interval, !endsToolCall { return nil }
+            defer { state = ("", now) }
+            return state.text
+        }
+        if let due { send(due) }
+    }
+
+    /// Sends what is left. Call once the engine has returned.
+    func flush() {
+        let rest = state.withLock { state -> String in
+            defer { state.text = "" }
+            return state.text
+        }
+        if !rest.isEmpty { send(rest) }
     }
 }
 

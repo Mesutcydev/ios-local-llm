@@ -13,6 +13,7 @@
 "Done" = "Hecho";
 "Empty text" = "Texto vacío";
 "No content to share" = "No hay contenido para compartir";
+"Only http and https links can be shared." = "Solo se pueden compartir enlaces http y https.";
 "Open OnDevice LLM to use your shared content. It is saved on this device." = "Abra OnDevice LLM para utilizar su contenido compartido. Se guarda en este dispositivo.";
 "Saved to OnDevice LLM" = "Guardado en OnDevice LLM";
 "Shared storage is unavailable. Try opening OnDevice LLM first." = "El almacenamiento compartido no está disponible. Intente abrir OnDevice LLM primero.";

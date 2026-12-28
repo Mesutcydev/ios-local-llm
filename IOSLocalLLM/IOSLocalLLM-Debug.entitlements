@@ -33,5 +33,9 @@
   <array>
     <string>CloudKit</string>
   </array>
+  <!-- Apple's Declared Age Range framework (California AB 1043 / regional
+       age assurance). Requests only age-range brackets, never exact birthdates. -->
+  <key>com.apple.developer.declared-age-range</key>
+  <true/>
 </dict>
 </plist>

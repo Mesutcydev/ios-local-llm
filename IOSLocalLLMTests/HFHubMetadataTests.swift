@@ -203,6 +203,40 @@ final class HFDownloadReadinessTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
     }
 
+    /// A file that arrived while the app wasn't running counts as installed only
+    /// after its checksum was verified, which has to work without a network.
+    @MainActor
+    func testFileThatArrivedInTheBackgroundIsCheckedBeforeItCounts() async throws {
+        for damaged in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let file = root.appendingPathComponent("model.gguf")
+            let marker = HFModelDownloadManager.uncheckedMarker(for: file)
+            try Data("GGUF weights".utf8).write(to: file)
+            try Data(try HFHubMetadata.sha256Hex(ofFileAt: file).utf8).write(to: marker)
+            if damaged { try Data("GGUF w3ights".utf8).write(to: file) }
+
+            var requests = 0
+            let manager = HFModelDownloadManager(
+                repoID: "test/arrived", destination: root, fileAllowlist: ["model.gguf"]
+            ) { request in
+                requests += 1
+                return (Data("[]".utf8), HTTPURLResponse(
+                    url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            manager.checkIfReady()
+            XCTAssertEqual(manager.state, .idle, "an unchecked file is not an installed model")
+            manager.start()
+            for _ in 0..<500 where manager.state.isActive { try await Task.sleep(for: .milliseconds(10)) }
+
+            XCTAssertEqual(manager.state == .ready, !damaged)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: file.path), !damaged)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+            XCTAssertEqual(requests == 0, !damaged, "a good file needs no network")
+        }
+    }
+
     @MainActor
     func testMLXFolderNeedsTokenizerAndCustomRuntimeIsDetected() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -394,12 +428,16 @@ final class HFDownloadReadinessTests: XCTestCase {
         let unsloth = try XCTUnwrap(AssistantModelCatalog.presets.first { $0.id == "qwen4-35b-a3b-iq1-gguf" })
         let ggml = try XCTUnwrap(AssistantModelCatalog.presets.first { $0.id == "qwen4-35b-a3b-gguf" })
         let nvfp4 = try XCTUnwrap(AssistantModelCatalog.presets.first { $0.id == "qwen4-35b-a3b-nvfp4-gguf" })
+        let nvfp4DFlash = try XCTUnwrap(AssistantModelCatalog.presets.first { $0.id == "qwen4-35b-a3b-nvfp4-dflash2-gguf" })
         let nvfp4Fast = try XCTUnwrap(AssistantModelCatalog.presets.first { $0.id == "qwen4-35b-a3b-nvfp4-fast-gguf" })
+        let pupsDFlash = try XCTUnwrap(AssistantModelCatalog.presets.first { $0.id == "pack-of-pups-q2k-dflash2-gguf" })
         let qwen3 = try XCTUnwrap(AssistantModelCatalog.presets.first { $0.id == "qwen3-4b-2507" })
         XCTAssertEqual(AssistantModelCatalog.storageDirectoryName(for: unsloth), "unsloth_Qwen4-35B-A3B-GGUF")
         XCTAssertEqual(AssistantModelCatalog.storageDirectoryName(for: ggml), "ggml-org_Qwen4-35B-A3B-GGUF")
         XCTAssertEqual(AssistantModelCatalog.storageDirectoryName(for: nvfp4), "Qwen4-35B-A3B-NVFP4-GGUF")
+        XCTAssertEqual(AssistantModelCatalog.storageDirectoryName(for: nvfp4DFlash), "Qwen4-35B-A3B-NVFP4-GGUF")
         XCTAssertEqual(AssistantModelCatalog.storageDirectoryName(for: nvfp4Fast), "Qwen4-35B-A3B-NVFP4-GGUF")
+        XCTAssertEqual(AssistantModelCatalog.storageDirectoryName(for: pupsDFlash), "Pack-of-Pups-GGUF")
         XCTAssertEqual(AssistantModelCatalog.storageDirectoryName(for: qwen3), "Qwen3-4B-Instruct-2507-4bit")
 
         // Unsloth calibration file (`imatrix_unsloth.gguf_file.gguf`) is skipped as auxiliary

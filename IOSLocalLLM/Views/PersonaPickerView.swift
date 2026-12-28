@@ -11,6 +11,7 @@ struct PersonaPickerView: View {
 
     @State private var showEditor = false
     @State private var editingPersona: Persona?
+    @State private var pendingDeletePersona: Persona?
 
     var body: some View {
         NavigationStack {
@@ -23,6 +24,7 @@ struct PersonaPickerView: View {
                 }
                 .padding(.bottom, Space.l)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(LiquidPinkBackdrop())
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
@@ -35,6 +37,24 @@ struct PersonaPickerView: View {
             .sheet(isPresented: $showEditor) {
                 PersonaEditorView(persona: editingPersona)
                     .onDisappear { editingPersona = nil }
+            }
+            .confirmationDialog(
+                "Delete \(pendingDeletePersona?.name ?? "persona")?",
+                isPresented: Binding(
+                    get: { pendingDeletePersona != nil },
+                    set: { if !$0 { pendingDeletePersona = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Delete", role: .destructive) {
+                    if let persona = pendingDeletePersona {
+                        store.delete(persona.id)
+                        HapticManager.impact(.light)
+                    }
+                    pendingDeletePersona = nil
+                }
+            } message: {
+                Text("This custom persona is permanently removed from this device.")
             }
         }
     }
@@ -55,8 +75,8 @@ struct PersonaPickerView: View {
     private var builtInsSection: some View {
         KSection(title: "built-in") {
             let items = store.personas.filter { $0.isBuiltIn }
-            ForEach(Array(items.enumerated()), id: \.offset) { i, persona in
-                if i > 0 { Rectangle().fill(T.rule).frame(height: 1) }
+            ForEach(items) { persona in
+                if persona.id != items.first?.id { Rectangle().fill(T.rule).frame(height: 1) }
                 row(for: persona)
             }
         }
@@ -67,8 +87,8 @@ struct PersonaPickerView: View {
         let custom = store.personas.filter { !$0.isBuiltIn }
         if !custom.isEmpty {
             KSection(title: "custom") {
-                ForEach(Array(custom.enumerated()), id: \.offset) { i, persona in
-                    if i > 0 { Rectangle().fill(T.rule).frame(height: 1) }
+                ForEach(custom) { persona in
+                    if persona.id != custom.first?.id { Rectangle().fill(T.rule).frame(height: 1) }
                     row(for: persona)
                         .contextMenu {
                             Button {
@@ -76,7 +96,7 @@ struct PersonaPickerView: View {
                                 showEditor = true
                             } label: { Label("Edit", systemImage: "pencil") }
                             Button(role: .destructive) {
-                                store.delete(persona.id)
+                                pendingDeletePersona = persona
                             } label: { Label("Delete", systemImage: "trash") }
                         }
                 }
@@ -189,6 +209,7 @@ struct PersonaEditorView: View {
                 }
                 .padding(.bottom, Space.l)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(LiquidPinkBackdrop())
             .navigationTitle(isNew ? "new persona" : "edit persona")
             .navigationBarTitleDisplayMode(.inline)

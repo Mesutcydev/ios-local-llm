@@ -629,7 +629,10 @@ final class CodeBlockFileTests: XCTestCase {
             model.output += "\nStreamed explanation line \(i) describing the captured code."
             try await Task.sleep(for: .milliseconds(25))
         }
-        try await Task.sleep(for: .milliseconds(400))
+        // The last scroll is animated, so a busy machine needs longer to settle.
+        for _ in 0..<50 where (model.latestMetrics?.distanceFromBottom ?? .infinity) > 4 {
+            try await Task.sleep(for: .milliseconds(100))
+        }
 
         let final = try XCTUnwrap(model.latestMetrics)
         XCTAssertLessThanOrEqual(

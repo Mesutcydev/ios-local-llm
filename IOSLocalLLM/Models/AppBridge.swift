@@ -180,6 +180,7 @@ final class AppBridge: ObservableObject {
 
     private static let maxInlineQueryCharacters = 64 * 1024
     private static let maxInlineURLCharacters = 4 * 1024
+    private static let maxStagedImageBytes = 16 * 1024 * 1024
 
     /// Share extensions cannot launch their containing app. Pick up saved
     /// content when the user opens or returns to the app instead.
@@ -241,7 +242,14 @@ final class AppBridge: ObservableObject {
         // container (a disk + privacy residue).
         defer { try? FileManager.default.removeItem(at: stagedURL) }
 
-        guard let data = try? Data(contentsOf: stagedURL),
+        guard let fh = try? FileHandle(forReadingFrom: stagedURL) else {
+            ToastCenter.shared.error("Couldn't open shared image")
+            return
+        }
+        defer { try? fh.close() }
+        guard let data = try? fh.read(upToCount: Self.maxStagedImageBytes + 1),
+              !data.isEmpty,
+              data.count <= Self.maxStagedImageBytes,
               let image = UIImage(data: data) else {
             ToastCenter.shared.error("Couldn't open shared image")
             return

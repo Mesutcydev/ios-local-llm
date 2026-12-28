@@ -496,6 +496,8 @@ struct VoiceSettingsView: View {
             }
             Slider(value: value, in: range, step: 0.05)
                 .tint(T.accent)
+                .accessibilityLabel(LocalizationService.shared.t(label))
+                .accessibilityValue(String(format: format, value.wrappedValue))
         }
         .padding(.horizontal, Space.m).padding(.vertical, Space.s)
     }
@@ -528,6 +530,8 @@ struct VoiceSettingsView: View {
             }
             Slider(value: value, in: range, step: 0.05)
                 .tint(T.accent)
+                .accessibilityLabel(LocalizationService.shared.t(label))
+                .accessibilityValue(String(format: format, value.wrappedValue * scale))
         }
         .padding(.horizontal, Space.m)
         .padding(.vertical, Space.s)

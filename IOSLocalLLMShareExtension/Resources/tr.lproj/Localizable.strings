@@ -13,6 +13,7 @@
 "Done" = "Tamam";
 "Empty text" = "Boş metin";
 "No content to share" = "Paylaşılacak içerik yok";
+"Only http and https links can be shared." = "Yalnızca http ve https bağlantıları paylaşılabilir.";
 "Open OnDevice LLM to use your shared content. It is saved on this device." = "Paylaşılan içeriğinizi kullanmak için OnDevice LLM'yi açın. Bu cihaza kaydedildi.";
 "Saved to OnDevice LLM" = "OnDevice LLM'ye kaydedildi";
 "Shared storage is unavailable. Try opening OnDevice LLM first." = "Paylaşılan depolama alanı kullanılamıyor. Önce OnDevice LLM'yi açmayı deneyin.";

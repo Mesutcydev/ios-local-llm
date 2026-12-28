@@ -159,4 +159,19 @@ struct MCPCoreModelTests {
         #expect(reservedTpl.expanding(values: ["owner": "me", "path": "dir/file.swift"]) ==
             "repo://me/dir/file.swift")
     }
+
+    @Test func jsonRPCRejectsOversizedBatch() throws {
+        let validItems = (0..<JSONRPCMessage.maxBatchSize).map { i in
+            #"{"jsonrpc":"2.0","id":\#(i),"method":"ping"}"#
+        }.joined(separator: ",")
+        let validBatch = try JSONRPCMessage.decodePayload(Data("[\(validItems)]".utf8))
+        #expect(validBatch.count == JSONRPCMessage.maxBatchSize)
+
+        let oversizedItems = (0..<(JSONRPCMessage.maxBatchSize + 1)).map { i in
+            #"{"jsonrpc":"2.0","id":\#(i),"method":"ping"}"#
+        }.joined(separator: ",")
+        #expect(throws: JSONRPCError.self) {
+            _ = try JSONRPCMessage.decodePayload(Data("[\(oversizedItems)]".utf8))
+        }
+    }
 }

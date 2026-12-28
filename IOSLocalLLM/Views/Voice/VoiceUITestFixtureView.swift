@@ -1,3 +1,4 @@
+import MCPCore
 import SwiftUI
 
 #if DEBUG
@@ -165,6 +166,9 @@ struct ReleaseUITestFixtureView: View {
         case "vision": VisualModelPickerView()
         case "models": NavigationStack { ModelsManagerView() }
         case "composer": ComposerUITestFixtureView()
+        case "chat": ChatBubblesUITestFixtureView()
+        case "sampling": SamplingUITestFixtureView()
+        case "vm": LinuxVMUITestFixtureView(serverURL: environment["VM_MOCK_URL"] ?? "")
         case "studio": ContentView()
         case "home": HomeView(onNewChat: {}, onOpenLens: {}, onOpenVoice: {}, onOpenModels: {},
                               onOpenLocalAPIServer: {}, onGenerateImage: {}, onOpenSettings: {}, onOpenConversation: { _ in })
@@ -173,6 +177,91 @@ struct ReleaseUITestFixtureView: View {
                 let data = Data(#"[{"id":"mlx-community/Qwen2.5-Coder-1.5B-Instruct-4bit","tags":["mlx","license:apache-2.0"],"pipeline_tag":"text-generation","downloads":1200}]"#.utf8)
                 return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
             }, estimateSizes: false)
+        }
+    }
+}
+
+/// One conversation with each kind of bubble, the last one still being written.
+private struct ChatBubblesUITestFixtureView: View {
+    private let messages = [
+        ChatMessage(role: .user, content: "Hi"),
+        ChatMessage(role: .assistant, content: "Hello! What are you working on?"),
+        ChatMessage(role: .user, content: "Explain in two sentences why the sky is blue, then give me a list."),
+        ChatMessage(role: .assistant, content: "Air scatters **short wavelengths** more strongly.\n\n- Blue light spreads\n- Red light passes"),
+        ChatMessage(role: .assistant, content: "Let me look that up.\n```tool\n{\"name\":", isStreaming: true),
+    ]
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 0) { ForEach(messages) { MessageBubble(message: $0) } }
+        }
+        .background(LiquidPinkBackdrop())
+    }
+}
+
+/// The sampling card, first asking and then running once it is allowed.
+private struct SamplingUITestFixtureView: View {
+    @State private var isRunning = false
+    private let request = PendingMCPSampling(
+        id: UUID(), serverID: UUID(), serverName: "Notes", serverHost: "notes.example.com",
+        params: MCPSamplingCreateMessageParams(
+            messages: [MCPSamplingMessage(role: "user", content: .text("Summarize my last three notes."))],
+            systemPrompt: "Answer in one paragraph.", maxTokens: 256)
+    )
+
+    var body: some View {
+        MCPSamplingApprovalCard(
+            request: request, isRunning: isRunning || ProcessInfo.processInfo.environment["RELEASE_RUNNING"] == "1",
+            onAllow: { isRunning = true }, onDecline: { isRunning = false })
+    }
+}
+
+/// The live VM preview against a stand-in server, stepping through tool calls
+/// the way a model does.
+private struct LinuxVMUITestFixtureView: View {
+    let server: MCPServerConfig
+    @State private var preview: LinuxVMPreviewController
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    private static let calls: [(tool: String, args: [String: Any])] = [
+        ("vm_start", [:]),
+        ("vm_exec", ["command": "apt list --installed | grep python3"]),
+        ("browser_open", ["url": "https://example.com/docs"]),
+        ("browser_type", ["selector": "#q", "value": "secret"]),
+        ("vm_exec", ["command": "python3 build_report.py --out report.html"]),
+        ("browser_click", ["text": "Download report"]),
+    ]
+
+    init(serverURL: String) {
+        let server = MCPServerConfig(name: "Mock VM", urlString: serverURL, allowInsecureLANHTTP: true)
+        self.server = server
+        _preview = State(initialValue: LinuxVMPreviewController(
+            allowedServer: { _ in server }, isConnected: { _ in true }
+        ))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                Text(verbatim: "Build the report in the VM and show me the page.")
+                    .padding(Space.m)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            LinuxVMPreviewHost(preview: preview, needsRoom: focused)
+            TextField(text: $text) { Text(verbatim: "Message") }
+                .textFieldStyle(.roundedBorder)
+                .focused($focused)
+                .padding(Space.m)
+        }
+        .task {
+            for (index, call) in Self.calls.enumerated() {
+                let id = UUID()
+                preview.begin(id: id, serverID: server.id, tool: call.tool, args: call.args, startsTurn: index == 0)
+                try? await Task.sleep(for: .seconds(4))
+                preview.finish(id: id)
+                try? await Task.sleep(for: .seconds(1))
+            }
         }
     }
 }

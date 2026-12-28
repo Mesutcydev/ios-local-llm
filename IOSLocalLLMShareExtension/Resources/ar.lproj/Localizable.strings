@@ -13,6 +13,7 @@
 "Done" = "تم";
 "Empty text" = "نص فارغ";
 "No content to share" = "لا يوجد محتوى للمشاركة";
+"Only http and https links can be shared." = "يمكن مشاركة روابط http وhttps فقط.";
 "Open OnDevice LLM to use your shared content. It is saved on this device." = "افتح OnDevice LLM لاستخدام المحتوى المشترك الخاص بك. يتم حفظه على هذا الجهاز.";
 "Saved to OnDevice LLM" = "تم الحفظ في OnDevice LLM";
 "Shared storage is unavailable. Try opening OnDevice LLM first." = "التخزين المشترك غير متوفر. حاول فتح OnDevice LLM أولاً.";

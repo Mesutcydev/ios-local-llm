@@ -10,6 +10,7 @@ struct OnboardingModelPickerView: View {
 
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var center   = ModelDownloadCenter.shared
+    @ObservedObject private var loc      = LocalizationService.shared
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.koduTheme) private var T
 
@@ -25,7 +26,7 @@ struct OnboardingModelPickerView: View {
     // than the safe-small fallback. The seed values below only apply
     // before `.onAppear` runs (a flash for one frame at most).
 
-    @State private var pickedAssistantID: String = "qwen2.5-coder-1.5b"
+    @State private var pickedAssistantID: String = DeviceTierAdvisor.recommendedModelID
     @State private var pickedVisualRepoID: String = "ggml-org/SmolVLM2-500M-Video-Instruct-GGUF"
 
     /// Onboarding splits into the model picker and a download gate. The gate
@@ -48,14 +49,7 @@ struct OnboardingModelPickerView: View {
     /// a Skip — the user can override but they don't have to.
     private func tierAwareDefaults() -> (assistantID: String, visualRepoID: String) {
         let tier = DeviceTierAdvisor.current
-        let assistant: String = {
-            switch tier {
-            case .max:                  return "qwen3-4b"             // best of our picks
-            case .pro:                  return "qwen3-4b"             // pro can fit 4B
-            case .mid:                  return "llama-3.2-3b"
-            case .entry, .lite:         return "qwen2.5-coder-1.5b"
-            }
-        }()
+        let assistant = DeviceTierAdvisor.recommendedModelID
         let visual: String = {
             switch tier {
             case .max:                  return "mlx-community/Qwen3-VL-4B-Instruct-4bit"
@@ -64,20 +58,35 @@ struct OnboardingModelPickerView: View {
             }
         }()
         // Only return picks we actually have curated entries for —
-        // otherwise the radio would have nothing to land on.
-        let safeAssistant = assistantPicks.contains(where: { $0.id == assistant })
+        // otherwise the radio would have nothing to land on. Also avoid
+        // pre-selecting a model that won't fit in live device memory.
+        var safeAssistant = assistantPicks.contains(where: { $0.id == assistant })
             ? assistant : "qwen2.5-coder-1.5b"
-        let safeVisual = visualPicks.contains(where: { $0.id == visual })
+        if wontFit(MemoryAdvisor.verdictWithCurrentlyLoaded(for: safeAssistant)),
+           let fitting = assistantPicks.first(where: {
+               !wontFit(MemoryAdvisor.verdictWithCurrentlyLoaded(for: $0.id))
+           }) {
+            safeAssistant = fitting.id
+        }
+        var safeVisual = visualPicks.contains(where: { $0.id == visual })
             ? visual : "ggml-org/SmolVLM2-500M-Video-Instruct-GGUF"
+        if wontFit(MemoryAdvisor.verdictWithCurrentlyLoaded(
+            for: LocalModelRegistry.visionMemoryAdvisorKey(for: safeVisual)
+        )),
+           let fitting = visualPicks.first(where: {
+               !wontFit(MemoryAdvisor.verdictWithCurrentlyLoaded(
+                   for: LocalModelRegistry.visionMemoryAdvisorKey(for: $0.id)
+               ))
+           }) {
+            safeVisual = fitting.id
+        }
         return (safeAssistant, safeVisual)
     }
 
     // MARK: - Curated options
     //
-    // Hand-picked 3 per slot. Order = display order (recommended
-    // first). The recommendations match what DeviceTierAdvisor
-    // would have picked on a mid-tier device — keeps Skip and
-    // pick-the-default users in the same state.
+    // Hand-picked 3 per slot, in display order. The pre-selected one is
+    // DeviceTierAdvisor's, so Skip and Continue lead to the same model.
 
     private struct AssistantPick: Identifiable {
         let id: String           // matches AssistantModel.id
@@ -89,27 +98,27 @@ struct OnboardingModelPickerView: View {
     }
     private let assistantPicks: [AssistantPick] = [
         AssistantPick(
+            id: "qwen3-4b-2507",
+            displayName: "Qwen3-4B 2507",
+            summary: "The best all-round choice for chat, writing and code.",
+            sizeLabel: "~2.3 GB",
+            vendor: .qwen,
+            capabilities: [.recommended, .best]
+        ),
+        AssistantPick(
+            id: "lfm3-1.7b-gguf",
+            displayName: "LFM3 1.7B",
+            summary: "New and small. Thinks before it answers. Best for shorter chats.",
+            sizeLabel: "~1.05 GB",
+            vendor: .liquid,
+            capabilities: [.thinking]
+        ),
+        AssistantPick(
             id: "qwen2.5-coder-1.5b",
             displayName: "Qwen 2.5 Coder 1.5B",
             summary: "Fast, code-tuned, runs on every device. The safe default.",
             sizeLabel: "~900 MB",
             vendor: .qwen,
-            capabilities: [.recommended]
-        ),
-        AssistantPick(
-            id: "qwen3-4b",
-            displayName: "Qwen 3 4B",
-            summary: "Stronger reasoning with /think mode. Needs ≥ 6 GB process memory.",
-            sizeLabel: "~2.3 GB",
-            vendor: .qwen,
-            capabilities: [.thinking, .best]
-        ),
-        AssistantPick(
-            id: "llama-3.2-3b",
-            displayName: "Llama 3.2 3B",
-            summary: "Meta's general-purpose chat model. Good fallback if Qwen feels too terse.",
-            sizeLabel: "~1.8 GB",
-            vendor: .meta,
             capabilities: []
         ),
     ]
@@ -155,17 +164,17 @@ struct OnboardingModelPickerView: View {
         ScrollView {
             VStack(spacing: Space.l) {
                 heroBlock
-                Picker("Start with", selection: $goal) {
-                    ForEach(Goal.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                Picker(loc.t("Start with"), selection: $goal) {
+                    ForEach(Goal.allCases, id: \.self) { Text(loc.t($0.rawValue)).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 if needsAssistant { assistantSection }
                 if needsVision { visualSection }
                 if goal == .voice {
-                    Text("Start with an assistant model. The Voice tab guides you through speech-model downloads and microphone permission when you are ready.")
+                    Text(loc.t("Start with an assistant model. The Voice tab guides you through speech-model downloads and microphone permission when you are ready."))
                         .font(T.sans(14))
                 }
-                Color.clear.frame(height: 16)
+                Color.clear.frame(height: Space.m)
             }
             .padding(.horizontal, Space.m)
             .padding(.top, Space.s)
@@ -199,7 +208,7 @@ struct OnboardingModelPickerView: View {
             // recommendation. Avoid clobbering an explicit `commit()` /
             // re-entry — only seed when we're still on the static defaults.
             let defaults = tierAwareDefaults()
-            if pickedAssistantID == "qwen2.5-coder-1.5b" {
+            if pickedAssistantID == DeviceTierAdvisor.recommendedModelID {
                 pickedAssistantID = defaults.assistantID
             }
             if pickedVisualRepoID == "ggml-org/SmolVLM2-500M-Video-Instruct-GGUF" {
@@ -233,11 +242,11 @@ struct OnboardingModelPickerView: View {
 
             VStack(spacing: Space.xs) {
                 KCaption(text: "STEP · MODEL PICK")
-                Text("Choose your models")
+                Text(loc.t("Choose your models"))
                     .font(T.display(26, .semibold))
                     .tracking(-0.5)
                     .foregroundColor(T.ink)
-                Text("Choose what you want to try first. Download only the model you need now; add the others later in Models.")
+                Text(loc.t("Choose what you want to try first. Download only the model you need now; add the others later in Models."))
                     .font(T.sans(13.5))
                     .foregroundColor(T.ink2)
                     .multilineTextAlignment(.center)
@@ -283,10 +292,10 @@ struct OnboardingModelPickerView: View {
                     .fixedSize(horizontal: true, vertical: false)
                 Rectangle().fill(T.rule).frame(height: 1)
             }
-            Text(title)
+            Text(loc.t(title))
                 .font(T.display(18, .semibold))
                 .foregroundColor(T.ink)
-            Text(subtitle)
+            Text(loc.t(subtitle))
                 .font(T.sans(11.5))
                 .foregroundColor(T.ink3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -376,7 +385,7 @@ struct OnboardingModelPickerView: View {
                             .font(T.mono(9.5, .semibold))
                             .foregroundColor(T.ink3)
                     }
-                    Text(summary)
+                    Text(loc.t(summary))
                         .font(T.sans(11.5))
                         .foregroundColor(T.ink2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -408,7 +417,7 @@ struct OnboardingModelPickerView: View {
         // downloaded. A card that is already the pick stays as it is.
         .disabled(wontFit(verdict) && !selected)
         .opacity(wontFit(verdict) && !selected ? 0.55 : 1)
-        .accessibilityValue(selected ? "Selected" : "Not selected")
+        .accessibilityValue(loc.t(selected ? "Selected" : "Not selected"))
         .animation(.spring(response: 0.25, dampingFraction: 0.85), value: selected)
     }
 
@@ -466,10 +475,22 @@ struct OnboardingModelPickerView: View {
 
     // MARK: - CTA bar
 
+    private var selectedPickWontFit: Bool {
+        if needsAssistant, wontFit(MemoryAdvisor.verdictWithCurrentlyLoaded(for: pickedAssistantID)) {
+            return true
+        }
+        if needsVision, wontFit(MemoryAdvisor.verdictWithCurrentlyLoaded(
+            for: LocalModelRegistry.visionMemoryAdvisorKey(for: pickedVisualRepoID)
+        )) {
+            return true
+        }
+        return false
+    }
+
     private var ctaBar: some View {
         VStack(spacing: Space.xs) {
             Button(action: requestCommit) {
-                Label(needsAnyDownload ? "Download model" : "Continue",
+                Label(loc.t(needsAnyDownload ? "Download model" : "Continue"),
                       systemImage: needsAnyDownload ? "arrow.down.circle" : "arrow.right")
                     .font(T.sans(16, .semibold))
                     .fixedSize(horizontal: false, vertical: true)
@@ -477,17 +498,18 @@ struct OnboardingModelPickerView: View {
             }
             .glassButton(prominent: true)
             .controlSize(.large)
+            .disabled(selectedPickWontFit)
             .accessibilityIdentifier("onboarding.install")
             .padding(.horizontal, Space.m)
 
             // Starting a multi-gigabyte download must not be the only way out
             // of onboarding; models can be added later from Models.
-            if needsAnyDownload {
+            if needsAnyDownload || selectedPickWontFit {
                 Button { onComplete() } label: {
-                    Text("Not now")
+                    Text(loc.t("Not now"))
                         .font(T.sans(14, .medium))
                         .foregroundColor(T.ink2)
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .frame(maxWidth: .infinity, minHeight: Size.control)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -497,16 +519,17 @@ struct OnboardingModelPickerView: View {
         .padding(.top, Space.s)
         .padding(.bottom, Space.m)
         .background(T.bg)
-        .confirmationDialog("Download over cellular data?",
+        .confirmationDialog(loc.t("Download over cellular data?"),
                             isPresented: $confirmCellular,
                             titleVisibility: .visible) {
-            Button("Download model") { commit() }
+            Button(loc.t("Download model")) { commit() }
         }
     }
 
     /// "Wi-Fi only downloads" is off by default, so ask before a multi-GB
     /// download starts on a cellular or hotspot link.
     private func requestCommit() {
+        guard !selectedPickWontFit else { return }
         if needsAnyDownload, !settings.wifiOnlyDownloads,
            BackgroundDownloadCoordinator.shared.isOnExpensiveNetwork {
             confirmCellular = true
@@ -528,8 +551,8 @@ struct OnboardingModelPickerView: View {
     }
     /// "Settled" = on disk, OR no catalog entry to track (so we never hang the
     /// gate waiting on something that can't report readiness).
-    private var assistantSettled: Bool { !needsAssistant || (assistantDLModel.map { $0.isReady } ?? false) }
-    private var visualSettled: Bool { !needsVision || (visualDLModel.map { $0.isReady } ?? false) }
+    private var assistantSettled: Bool { !needsAssistant || (assistantDLModel.map { $0.isReady } ?? true) }
+    private var visualSettled: Bool { !needsVision || (visualDLModel.map { $0.isReady } ?? true) }
 
     private func isFailed(_ m: DownloadableModel?) -> Bool {
         guard let s = m?.state else { return false }
@@ -537,7 +560,7 @@ struct OnboardingModelPickerView: View {
         return false
     }
     private var anyDownloadFailed: Bool {
-        (needsAssistant && (assistantDLModel == nil || isFailed(assistantDLModel))) || (needsVision && (visualDLModel == nil || isFailed(visualDLModel)))
+        (needsAssistant && isFailed(assistantDLModel)) || (needsVision && isFailed(visualDLModel))
     }
 
     /// Full-screen blocking overlay for the download phase: a dimming scrim
@@ -556,10 +579,10 @@ struct OnboardingModelPickerView: View {
     private var gateBar: some View {
         VStack(spacing: Space.m) {
             VStack(spacing: Space.xs) {
-                Text("Setting up your models")
+                Text(loc.t("Setting up your models"))
                     .font(T.display(17, .semibold))
                     .foregroundColor(T.ink)
-                Text("Your selected model is downloading for offline use. You can continue to the app and track progress in Models.")
+                Text(loc.t("Your selected model is downloading for offline use. You can continue to the app and track progress in Models."))
                     .font(T.sans(11.5))
                     .foregroundColor(T.ink2)
                     .multilineTextAlignment(.center)
@@ -568,29 +591,32 @@ struct OnboardingModelPickerView: View {
             }
 
             VStack(spacing: Space.s) {
-                if needsAssistant { gateProgressRow(label: "Assistant", model: assistantDLModel, settled: assistantSettled) }
-                if needsVision { gateProgressRow(label: "Vision", model: visualDLModel, settled: visualSettled) }
+                if needsAssistant { gateProgressRow(label: loc.t("Assistant"), model: assistantDLModel, settled: assistantSettled) }
+                if needsVision { gateProgressRow(label: loc.t("Vision"), model: visualDLModel, settled: visualSettled) }
             }
 
             if anyDownloadFailed {
                 Button { retryDownloads() } label: {
                     HStack(spacing: Space.xs) {
                         Image(systemName: "arrow.clockwise").font(.system(.caption2, weight: .semibold))
-                        Text("Retry download").font(T.mono(11, .semibold))
+                        Text(loc.t("Retry download")).font(T.mono(11, .semibold))
                     }
                     .foregroundColor(T.bad)
                     .padding(.horizontal, Space.s).padding(.vertical, Space.xs)
+                    .frame(minHeight: Size.control)
                     .background(Capsule().fill(T.bad.opacity(0.10)))
                     .overlay(Capsule().stroke(T.bad.opacity(0.4), lineWidth: 0.5))
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
 
             Button { onComplete() } label: {
-                Text("Skip for now — finish in Models")
+                Text(loc.t("Skip for now — finish in Models"))
                     .font(T.mono(10, .semibold))
                     .foregroundColor(T.ink3)
-                    .padding(.vertical, Space.xs)
+                    .frame(maxWidth: .infinity, minHeight: Size.control)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
@@ -634,7 +660,7 @@ struct OnboardingModelPickerView: View {
                 HStack {
                     KMono(text: label, size: 11, color: T.ink2)
                     Spacer()
-                    KMono(text: settled ? "ready" : (failed ? "failed" : "\(Int(progress * 100))%"),
+                    KMono(text: settled ? loc.t("ready") : (failed ? loc.t("failed") : "\(Int(progress * 100))%"),
                           size: 10, color: settled ? T.good : (failed ? T.bad : T.ink3))
                 }
                 GeometryReader { geo in
@@ -676,6 +702,7 @@ struct OnboardingModelPickerView: View {
     /// Downloads run in the background — the user lands on the home tab
     /// where the Models tab Installing section surfaces progress.
     private func commit() {
+        guard !selectedPickWontFit else { return }
         // Save assistant pick.
         if needsAssistant {
             settings.assistantModelID = pickedAssistantID

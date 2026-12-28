@@ -22,6 +22,7 @@ struct ContentView: View {
     private var analysis: AnalysisService { lensServices.analysis }
 
     @State private var showSettings = false
+    @State private var reopenOnboardingAfterSettingsDismiss = false
     @State private var showUserGuide = false
     // Preserve the paired Mac sheet for AppBridge.requestTab(.mac) (index 3).
     @State private var showMac = false
@@ -252,10 +253,12 @@ struct ContentView: View {
             // view mounts on a cold launch — `.onChange` won't fire for a
             // value already present at first render, so apply it here too.
             if bridge.requestedTab != nil { applyRequestedTab(bridge.requestedTab) }
-            // Seed the Spotlight index with existing chats on launch (the
-            // per-save reindex in ConversationStore.persist keeps it fresh
-            // thereafter).
-            SpotlightIndexer.reindexAll(ConversationStore.shared.conversations)
+            // Seed the Spotlight index with existing chats after the first
+            // launch frame settles (per-save reindex keeps it fresh after).
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(350))
+                SpotlightIndexer.reindexAll(ConversationStore.shared.conversations)
+            }
         }
         // colorScheme is set by IOSLocalLLMApp root via AppSettings.appearance
         // Switch tabs when the camera bridge requests it. Use a no-animation
@@ -273,9 +276,18 @@ struct ContentView: View {
             if phase == .active { bridge.receiveSavedShare(afterSetup: canReceiveSavedShare) }
             if phase == .background { bridge.beginNextShareVisit() }
         }
+        .ageAssuranceGate(isReady: canReceiveSavedShare)
         // Settings sheet
-        .sheet(isPresented: $showSettings) {
-            SettingsView(assistant: CodingAssistantService.shared)
+        .sheet(isPresented: $showSettings, onDismiss: {
+            if reopenOnboardingAfterSettingsDismiss {
+                reopenOnboardingAfterSettingsDismiss = false
+                settings.hasSeenOnboarding = false
+            }
+        }) {
+            SettingsView(
+                assistant: CodingAssistantService.shared,
+                onShowOnboardingAgain: { reopenOnboardingAfterSettingsDismiss = true }
+            )
                 // FastVLM status is now observed live inside SettingsView via FastVLMService.shared
         }
         .sheet(isPresented: $showUserGuide) {
@@ -328,9 +340,11 @@ struct ContentView: View {
             case .sampling(let req):
                 MCPSamplingApprovalCard(
                     request: req,
-                    onAllow: { Task { await mcpManager.approveSamplingRequest() } },
+                    isRunning: mcpManager.runningSamplingID == req.id,
+                    onAllow: { mcpManager.approveSamplingRequest() },
                     onDecline: { mcpManager.declineSamplingRequest() }
                 )
+                .id(req.id)
                 .interactiveDismissDisabled(true)
                 .preferredColorScheme(settings.resolvedColorScheme)
             case .elicitation(let req):
@@ -340,6 +354,7 @@ struct ContentView: View {
                         mcpManager.resolveElicitation(action: action, content: content)
                     }
                 )
+                .id(req.id)
                 .interactiveDismissDisabled(true)
                 .preferredColorScheme(settings.resolvedColorScheme)
             }

@@ -13,11 +13,19 @@ import Combine
 @MainActor
 final class HFSearchService: ObservableObject {
 
+    enum SearchErrorKind: Equatable {
+        case none
+        case generic
+        case rateLimited(retryAfterSeconds: Int?)
+        case authRequired
+    }
+
     // MARK: - Published state
 
     @Published private(set) var results: [HFModelSummary] = []
     @Published private(set) var isSearching = false
     @Published private(set) var lastError: String?
+    @Published private(set) var lastErrorKind: SearchErrorKind = .none
     @Published private(set) var lastQuery: String = ""
 
     private var activeSearchID = UUID()
@@ -64,6 +72,7 @@ final class HFSearchService: ObservableObject {
         activeSearchID = searchID
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         lastError = nil
+        lastErrorKind = .none
         lastQuery = trimmed
         // Allow filter-only browsing (empty query) when the caller has picked
         // a non-.all filter — that's how the download manager's "browse visual
@@ -105,8 +114,35 @@ final class HFSearchService: ObservableObject {
             let (data, response) = try await fetch(request)
             guard activeSearchID == searchID else { return }
             try Task.checkCancellation()
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            guard let http = response as? HTTPURLResponse else {
                 throw URLError(.badServerResponse)
+            }
+            if http.statusCode == 429 {
+                let retryAfter = Self.parseRetryAfter(http.value(forHTTPHeaderField: "Retry-After"))
+                lastErrorKind = .rateLimited(retryAfterSeconds: retryAfter)
+                if let retryAfter {
+                    let wait = Self.formatRetryAfter(retryAfter)
+                    lastError = LocalizationService.shared.t("Rate-limited. Retry after \(wait).")
+                } else {
+                    lastError = LocalizationService.shared.t("Hugging Face HTTP \(http.statusCode)")
+                }
+                results = []
+                return
+            }
+            if http.statusCode == 401 || http.statusCode == 403 {
+                lastErrorKind = .authRequired
+                let sentToken = request.value(forHTTPHeaderField: "Authorization") != nil
+                lastError = sentToken
+                    ? LocalizationService.shared.t("Check your Hugging Face token and accept the model's terms on its repository page.")
+                    : LocalizationService.shared.t("Hugging Face returned 401/403. Add an access token for gated repos.")
+                results = []
+                return
+            }
+            guard http.statusCode == 200 else {
+                lastErrorKind = .generic
+                lastError = LocalizationService.shared.t("Hugging Face HTTP \(http.statusCode)")
+                results = []
+                return
             }
 
             let raw = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] ?? []
@@ -117,16 +153,79 @@ final class HFSearchService: ObservableObject {
             // Typing another query or closing search is not a network failure.
             guard !Task.isCancelled, !(error is CancellationError),
                   (error as? URLError)?.code != .cancelled else { return }
+            lastErrorKind = .generic
             lastError = error.localizedDescription
             results = []
         }
     }
 
+    static func parseRetryAfter(_ header: String?) -> Int? {
+        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        if let seconds = Int(raw), seconds > 0 {
+            return seconds
+        }
+        if let secondsDouble = Double(raw), secondsDouble > 0 {
+            return Int(ceil(secondsDouble))
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        for format in [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        ] {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: raw) {
+                let delta = Int(ceil(date.timeIntervalSinceNow))
+                return delta > 0 ? delta : nil
+            }
+        }
+        return nil
+    }
+
+    private static func formatRetryAfter(_ seconds: Int) -> String {
+        if seconds >= 60 {
+            let mins = Int(ceil(Double(seconds) / 60.0))
+            return "\(mins)m"
+        }
+        return "\(seconds)s"
+    }
+
     // MARK: - Repo file size estimate (for cards)
 
-    /// Cached size lookups so each scroll-into-view row doesn't fire a fresh
-    /// network call. Cache lives for the process lifetime.
-    private static var sizeCache: [String: Int64] = [:]
+    /// Bounded size cache so each scroll-into-view row doesn't fire a fresh
+    /// network call while keeping memory bounded under long browsing sessions.
+    private static let sizeCache: NSCache<NSString, NSNumber> = {
+        let cache = NSCache<NSString, NSNumber>()
+        cache.countLimit = 200
+        return cache
+    }()
+
+    /// Percent-encodes each path segment of `repoID` while preserving `/`.
+    static func encodedRepoPath(_ repoID: String) -> String? {
+        let parts = repoID.split(separator: "/", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return nil }
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/")
+        var encoded: [String] = []
+        encoded.reserveCapacity(parts.count)
+        for part in parts {
+            let segment = String(part)
+            guard !segment.isEmpty, segment != ".", segment != ".." else { return nil }
+            guard let escaped = segment.addingPercentEncoding(withAllowedCharacters: allowed) else {
+                return nil
+            }
+            encoded.append(escaped)
+        }
+        return encoded.joined(separator: "/")
+    }
+
+    /// Instance variant that uses this service's injected `fetch` closure.
+    func estimatedSize(for repoID: String) async -> Int64? {
+        await Self.estimatedSize(for: repoID, fetch: fetch)
+    }
 
     /// Fetches an estimated total file size by listing the repo's file tree.
     /// Returns nil if the call fails or the repo is private.
@@ -139,12 +238,21 @@ final class HFSearchService: ObservableObject {
     // `static` so HFSearchRow doesn't instantiate a throwaway @MainActor
     // ObservableObject per visible row just to read this. Stays @MainActor via
     // the class isolation, so the static `sizeCache` access remains serialized.
-    static func estimatedSize(for repoID: String) async -> Int64? {
-        // Fast path: process-lifetime cache. Prevents the per-row network
+    static func estimatedSize(
+        for repoID: String,
+        fetch: @escaping (URLRequest) async throws -> (Data, URLResponse) = {
+            try await URLSession.shared.data(for: $0)
+        }
+    ) async -> Int64? {
+        let cacheKey = repoID as NSString
+        // Fast path: bounded process-lifetime cache. Prevents the per-row network
         // storm when the user scrolls through HF search results.
-        if let cached = Self.sizeCache[repoID] { return cached }
+        if let cached = Self.sizeCache.object(forKey: cacheKey) {
+            return cached.int64Value
+        }
 
-        let urlString = "https://huggingface.co/api/models/\(repoID)/tree/main?recursive=true&expand=true"
+        guard let encodedPath = encodedRepoPath(repoID) else { return nil }
+        let urlString = "https://huggingface.co/api/models/\(encodedPath)/tree/main?recursive=true&expand=true"
         guard let url = URL(string: urlString) else { return nil }
 
         var request = URLRequest(url: url)
@@ -154,7 +262,7 @@ final class HFSearchService: ObservableObject {
         HFTokenStore.authorize(&request)
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await fetch(request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200,
                   let raw = try? JSONSerialization.jsonObject(with: data)
             else { return nil }
@@ -171,16 +279,7 @@ final class HFSearchService: ObservableObject {
                 if let type_ = item["type"] as? String,
                    type_ == "directory" || type_ == "tree" { return nil }
                 guard let path = item["path"] as? String else { return nil }
-                // size can be Int, NSNumber, or nested in lfs
-                let s: Int64 = {
-                    if let n = item["size"] as? NSNumber { return n.int64Value }
-                    if let n = item["size"] as? Int      { return Int64(n) }
-                    if let lfs = item["lfs"] as? [String: Any] {
-                        if let n = lfs["size"] as? NSNumber { return n.int64Value }
-                        if let n = lfs["size"] as? Int      { return Int64(n) }
-                    }
-                    return 0
-                }()
+                let s = extractFileSize(from: item)
                 return .init(path: path, name: URL(fileURLWithPath: path).lastPathComponent, size: s)
             }
             // Count what a download fetches: one quantization of a GGUF
@@ -189,12 +288,12 @@ final class HFSearchService: ObservableObject {
                 .reduce(Int64(0)) { $0 + $1.size }
 
             if total > 0 {
-                Self.sizeCache[repoID] = total
+                Self.sizeCache.setObject(NSNumber(value: total), forKey: cacheKey)
                 return total
             }
             // Fallback: siblings endpoint can have sizes when tree returns 0
-            if let sib = await siblingsSize(for: repoID) {
-                Self.sizeCache[repoID] = sib
+            if let sib = await siblingsSize(for: repoID, fetch: fetch) {
+                Self.sizeCache.setObject(NSNumber(value: sib), forKey: cacheKey)
                 return sib
             }
             return nil
@@ -204,26 +303,48 @@ final class HFSearchService: ObservableObject {
     }
 
     /// Last-resort size estimate via /api/models/{repo} siblings list.
-    private static func siblingsSize(for repoID: String) async -> Int64? {
-        let urlString = "https://huggingface.co/api/models/\(repoID)"
+    private static func siblingsSize(
+        for repoID: String,
+        fetch: @escaping (URLRequest) async throws -> (Data, URLResponse)
+    ) async -> Int64? {
+        guard let encodedPath = encodedRepoPath(repoID) else { return nil }
+        let urlString = "https://huggingface.co/api/models/\(encodedPath)"
         guard let url = URL(string: urlString) else { return nil }
         var request = URLRequest(url: url)
         request.setValue("ios-local-llm/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         HFTokenStore.authorize(&request)
         do {
-            let (data, _) = try await URLSession.shared.data(for: request)
-            guard let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let (data, response) = try await fetch(request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let siblings = dict["siblings"] as? [[String: Any]] else { return nil }
-            let total = siblings.reduce(Int64(0)) { sum, s in
-                if let n = s["size"] as? NSNumber { return sum + n.int64Value }
-                if let n = s["size"] as? Int      { return sum + Int64(n) }
-                return sum
+            let files = siblings.compactMap { s -> HFModelDownloadManager.HFFileMeta? in
+                guard let path = (s["rfilename"] as? String) ?? (s["path"] as? String) else {
+                    return nil
+                }
+                return .init(
+                    path: path,
+                    name: URL(fileURLWithPath: path).lastPathComponent,
+                    size: extractFileSize(from: s)
+                )
             }
+            let total = HFModelDownloadManager.selectingOneGGUFVariant(from: files)
+                .reduce(Int64(0)) { $0 + $1.size }
             return total > 0 ? total : nil
         } catch {
             return nil
         }
+    }
+
+    private static func extractFileSize(from item: [String: Any]) -> Int64 {
+        if let n = item["size"] as? NSNumber, n.int64Value > 0 { return n.int64Value }
+        if let n = item["size"] as? Int, n > 0 { return Int64(n) }
+        if let lfs = item["lfs"] as? [String: Any] {
+            if let n = lfs["size"] as? NSNumber, n.int64Value > 0 { return n.int64Value }
+            if let n = lfs["size"] as? Int, n > 0 { return Int64(n) }
+        }
+        return 0
     }
 }
 
@@ -239,6 +360,25 @@ struct HFModelSummary: Identifiable, Hashable {
     let tags: [String]
     let pipelineTag: String?
 
+    private static let dateFormatterLock = NSLock()
+    private static let isoFormatterWithFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoFormatterStandard: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    static func parseLastModified(_ timestamp: String) -> Date? {
+        dateFormatterLock.lock()
+        defer { dateFormatterLock.unlock() }
+        return isoFormatterWithFractional.date(from: timestamp)
+            ?? isoFormatterStandard.date(from: timestamp)
+    }
+
     init(json: [String: Any]) {
         let repoID = (json["modelId"] as? String)
                    ?? (json["id"]      as? String) ?? "unknown"
@@ -251,9 +391,10 @@ struct HFModelSummary: Identifiable, Hashable {
         self.tags        = (json["tags"]      as? [String]) ?? []
         self.pipelineTag = json["pipeline_tag"] as? String
         if let ts = json["lastModified"] as? String {
-            let f = ISO8601DateFormatter()
-            self.lastModified = f.date(from: ts)
-        } else { self.lastModified = nil }
+            self.lastModified = Self.parseLastModified(ts)
+        } else {
+            self.lastModified = nil
+        }
     }
 
     // MARK: - Convenience
@@ -266,7 +407,7 @@ struct HFModelSummary: Identifiable, Hashable {
 
     /// True when the repo is plausibly on-device usable on iOS.
     var isLikelyOnDeviceCompatible: Bool {
-        isMLX || isCoreML
+        isMLX || isCoreML || isGGUF
     }
 
     /// License tag if present (e.g. "license:apache-2.0").

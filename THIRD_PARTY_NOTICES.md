@@ -133,6 +133,21 @@ licenses of every model and binary they add.
   revision `d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e`. Selects the three-shard
   `Q4_K_M` package (`Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf` through
   `00003-of-00003.gguf`, 32,897,838,496 bytes total) at that revision.
+- DFlash2 presets (`*-dflash2-gguf`) add one speculative drafter to the
+  packages above: [maternion/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/maternion/Qwen4-35B-A3B-DFlash2-GGUF),
+  revision `7be07e1b0043b6de7365249638ff8444041f6c9c`
+  (`Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` and `README.md`, 240,361,587 bytes
+  total), quantized from
+  [incoai/Qwen4-35B-A3B-DFlash2](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2),
+  a fine-tune of
+  [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
+  Its model card states Apache-2.0.
+- Build 240 instead downloaded
+  [agentionai/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/agentionai/Qwen4-35B-A3B-DFlash2-GGUF),
+  revision `d52abbfbc84a6db3ec9b31968b98d56da84a3691`
+  (`Qwen4-35B-A3B-DFlash2-Q8_0.gguf` and `LICENSE`, Apache-2.0), a conversion of
+  the same RadixArk drafter. Later builds still use that file where it is
+  already installed, but no longer download it.
 - License: [Apache-2.0](LICENSES/Apache-2.0.txt). Model weights remain outside
   Git.
 - Runtime: native Qwen 4 (`qwen4exp`, `qwen4` pre-tokenizer, lazy PLE, and
@@ -327,6 +342,15 @@ Optional DFlash2 speculative-decoding drafter GGUF packages from the
 | [LFM3-VL-2B-DFlash2-GGUF](https://huggingface.co/LiquidAI/LFM3-VL-2B-DFlash2-GGUF) | `029d22bdaef815fd6ec44e9a6b01521b947a1729` | `LFM3-VL-2B-DFlash2-Q4_0.gguf`, `LICENSE` |
 
 DFlash2 speculative decoding runs natively through the pinned MIT
-`ThirdParty/llama.cpp` runtime (`075e6c75d`). Source code and assets from
-`Liquid4All/lfm3-metal` are intentionally not included because that repository
-currently publishes no license file and targets Metal 4 / Apple10+ GPUs only.
+`ThirdParty/llama.cpp` runtime (`075e6c75d`).
+
+## Liquid AI lfm3-metal engine
+
+[`ThirdParty/lfm3-metal`](ThirdParty/lfm3-metal/README.md) contains source code
+from <https://github.com/Liquid4All/lfm3-metal> at commit
+`2ac2333bb1f6509d193813f2d3620618c7a16dfc`, partly modified, and code derived
+from it. The whole folder is under the LFM Open License v1.0
+([`LICENSE`](ThirdParty/lfm3-metal/LICENSE)), **not** MIT, with the same
+$10 million annual-revenue threshold for commercial use as the weights above.
+Its README lists the changes. The app uses it for LFM3-1.7B with DFlash2 on
+Apple10 GPUs with iOS 27, and llama.cpp everywhere else.

@@ -3,9 +3,504 @@
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and intends to use semantic version tags for source releases.
 
-## [3.11.1] - Build 228 (Clean-room Metal 4 LFM3 integration layer)
+## [Unreleased]
 
-- **Clean-room Metal 4 LFM3 integration layer.** Adds MIT-licensed
+## [3.11.5] - Build 258 (LFM3 · DFlash2 cards, black screen fix)
+
+### Changed
+
+- **LFM3 · DFlash2 draws tables, charts, checklists, timelines and diagrams as
+  native cards.** It has five card functions in its prompt, so a request for a
+  table is answered with a card instead of a tool call that drew nothing, or a
+  plain text table. Only while Answer Cards is on in Settings; ordinary
+  questions get no cards.
+
+### Fixed
+
+- **The app turned black and had to be force-quit** after it was left and
+  reopened, or after Notification Center or Control Center, once the keyboard
+  had been used. Each time it became active, the app painted all of its windows
+  black, including iOS's transparent keyboard window on top of it. Builds 250 to
+  257 (TestFlight only).
+
+## [3.11.5] - Build 257 (LFM3 · DFlash2 reads less before replying)
+
+### Changed
+
+- **LFM3 · DFlash2 reads the system prompt before the first message**, right
+  after the model loads and again when the MCP tools change. A message sent
+  meanwhile interrupts it and keeps what was read.
+- **LFM3 · DFlash2 no longer rereads the whole prompt when only a later part
+  changed.** The engine keeps up to 20 restore points (6 MB) and continues from
+  the last one that still fits, for example when a request for a table adds the
+  card instructions to the system prompt.
+
+### Fixed
+
+- A first message that also loads the model got the card instructions twice in
+  its prompt (every on-device model).
+- Such a message, and one sent while a reply was finishing, drew LFM3 · DFlash2
+  text once per token instead of about 30 times a second.
+
+## [3.11.5] - Build 256 (LFM3 · DFlash2 chat redraws)
+
+### Changed
+
+- **LFM3 · DFlash2 chat text is drawn about 30 times a second** instead of once
+  per token. Each update lays out the whole reply again, on the GPU the engine
+  is using. Text that can end a tool call is still shown at once, and the local
+  API, benchmarks and voice still get every piece.
+- The Metal 4 diagnostics line also reports `decodeMs` and `gpuMs`, so a slow
+  reply shows whether the GPU or the app held it up.
+
+## [3.11.5] - Build 255 (revert LFM3 · DFlash2 temperature default; share extension version)
+
+### Fixed
+
+- **Reverted build 253's LFM3 · DFlash2 default temperature of 0.3.** It did not
+  help: in the 253 diagnostics the drafter accepted fewer tokens per verify
+  step (≈3.0–3.4 vs ≈3.3–4.1 at 0.6), so replies got slower (177–212 tok/s vs
+  211–271). The app-wide temperature (0.6) applies to the model again, and the
+  Metal 4 diagnostics line keeps its `temp=… · topK=… · penalty=…` fields.
+- **Share extension version (`ITMS-90473`).** Build 254 was uploaded with
+  `IOSLocalLLMShareExtension/Info.plist` still at 3.11.4 while the app said
+  3.11.5, which App Store Connect flags as a CFBundleShortVersionString
+  mismatch. The extension plist is 3.11.5 now, and `release.sh` checks every
+  `PlugIns/*.appex` version and build against the app before uploading.
+
+## [3.11.4] - Build 253 (LFM3 · DFlash2 default temperature)
+
+### Changed
+
+- **LFM3 1.7B · DFlash2 answers default to temperature 0.3** — the same
+  on-device default Vezir uses. Every other model still follows the app-wide
+  setting, and the per-message Sampling sheet and per-model profile can still
+  override it. A lower temperature also makes the DFlash2 drafter's proposals
+  match the target more often, which is what the reported tok/s mostly
+  measures.
+- **The Metal 4 generation diagnostics line now records the sampler** it ran
+  with (`temp=… · topK=… · penalty=…`) beside rate, tokens, cycles and
+  footprint.
+
+## [3.11.4] - Build 252 (Metal 4 engine fallback hardening, top-p note)
+
+### Fixed
+
+- **Metal 4 engine crash and error fallback.** An attempt marker is written
+  before the engine is entered and cleared when it returns; a launch that
+  starts with it still set (the previous one died inside the engine) loads
+  llama.cpp for that launch, then tries the engine again. A lost engine
+  session during a chat turn now also turns the engine off for the rest of the
+  launch; transient refusals (thermal/memory gate, another turn in flight,
+  over-long prompt, cancel) leave it on.
+- **Storage accounting for the hidden `.metal4-packed` copy.** Space freed by
+  deleting models or wiping all data now counts hidden files, and the packed
+  copy is kept while the LFM3 1.7B · DFlash2 entry still needs it and removed
+  with it otherwise.
+
+### Changed
+
+- **Top-p on the LFM3 Metal 4 engine.** The engine's sampler has no top-p
+  stage, so the next-message Sampling sheet shows Top-p disabled with a note
+  while the engine is running the chat. The llama.cpp path is unchanged.
+- **Tool-call parsing on the engine path** now runs like the llama.cpp path
+  (`parseLFM3ToolCalls` on).
+
+## [3.11.4] - Build 251 (LFM3 Metal 4 engine, Scan Files folder, full-app audit fixes)
+
+### Added
+
+- **Metal 4 engine for LFM3 1.7B · DFlash2** on A19/A20 iPhones with iOS 27,
+  based on Liquid AI's lfm3-metal (`ThirdParty/lfm3-metal`, LFM Open License
+  v1.0, not MIT). The first load converts the downloaded files, which takes
+  about 1.8 GB more storage. The engine checks itself at load; if it can't run,
+  the model uses llama.cpp as before.
+
+- **Scan Files folder.** A new button on Models → Installed, in the import (+)
+  menu, and in the assistant picker's Files section finds models you copied
+  into the app's Files folder — loose `.gguf` files, complete split GGUF shard
+  sets, MLX/GGUF model folders (up to two levels deep) and `Documents/Inbox`
+  items — and registers them as installed in place without duplicating
+  multi-GB files. Incomplete or truncated files are left untouched and
+  reported.
+- **Delete iCloud Copies** control under Settings → iCloud Sync.
+
+### Fixed
+
+- **Full-app audit hardening** across every subsystem outside the model
+  runtimes:
+  - Camera and photos: camera-denied Open Settings button, serialized
+    capture startup, lock-guarded high-resolution captures, rotation
+    coordinator, photo-picker EXIF orientation / 48 MP downsampling, and
+    Lens cancel/detent/popover fixes.
+  - Voice and orbs: main-thread thermal notifications, a `CADisplayLink`
+    retain cycle, Reduce Motion support, TTS replay races, tab-leave suspend,
+    and audio teardown on failure.
+  - Local API, Mac Bridge and Share Extension: premature SSE stream close
+    fixed, per-write timeouts and stream budgets, rotatable LAN identifier,
+    stricter HTTP request parsing, fail-closed SSRF and HTTPS→HTTP downgrade
+    blocking, Share Extension backup exclusion and size caps.
+  - MCP client, OAuth 2.1 and tools: SSRF-safe OAuth metadata and issuer
+    checks, Streamable HTTP 401/404/`Last-Event-ID` handling, advertised
+    capability enforcement, Linux VM memory/history clamps, JPEG validation,
+    queued approval sheet lock, Local Safe Mode gating, document indexing
+    behind approval, and a bounded arithmetic evaluator.
+  - Data, sync and privacy: Age Assurance fails closed in regulated regions,
+    parental PIN recovery on a locked device, Knowledge Base load-blocked
+    retry and quarantine, CloudKit conversation payloads via `CKAsset`,
+    main-actor `ConversationStore`, Wipe All Data now purges temp files and
+    serializes Spotlight cleanup, and crash reports redact personal data.
+  - Chat, Settings, Models and Downloads: surfaced chat errors, background
+    cancellation made synchronous, deep links gated behind Legal and
+    Onboarding, destructive-action confirmations, CDN-expiry retry cap,
+    live Wi-Fi-only toggle, resume sidecar races, sequential batch delete,
+    right-to-left swipe-to-delete, Russian `{{0}}ms` placeholder fix,
+    Increase Contrast support, live picker progress rows, and 43 new strings
+    localized across all 15 languages (including the Share Extension).
+
+## [3.11.4] - Build 249 (Coverage-aware DFlash2 draft cap)
+
+### Changed
+
+- **Coverage-aware SSD-streamed DFlash2 draft cap.** Uses `maxDraft = 5`
+  (`n_rs_seq = 6`, verified at `26.05 tok/s` peak / `23.40 tok/s` sustained on
+  `NVFP4 Fast · DFlash2`) when the Metal MoE cache covers `>= 25%` of routed
+  experts, and automatically tightens to `maxDraft = 4` (`n_rs_seq = 5`,
+  verified at `16.29 tok/s` on `44 GB NVFP4 Q8T · DFlash2`) when cache
+  coverage is `< 25%`.
+
+## [3.11.4] - Build 248 (DFlash2 hot-streak draft depth and cache share)
+
+### Changed
+
+- **Reclaimed extra MoE cache headroom for DFlash2 on 12 GB iOS.** Raised the
+  DFlash2 auto MoE cache share from `3/4` to `4/5` of spare headroom (still
+  capped at `3,328 MiB`) and tightened `dflashMetalRuntimeReserveBytes` to
+  `224 MiB` (since drafter weights are already counted via `extraFiles`).
+- **4-step SSD-streamed DFlash2 draft ladder (`2 → 3 → 4 → 5`).** Raised
+  `dflashMoEStreamingMaxDraftTokens` from `4` to `5` (`n_rs_seq = 6`) on hot
+  acceptance streaks while keeping `pMin = 0.40` and `cumP = 0.25` pruning.
+
+## [3.11.4] - Build 247 (Qwen4 DFlash2 MoE cache tuning)
+
+### Fixed
+
+- **Eliminated MoE cache thrashing under Qwen4 + DFlash2.** Fixed multi-token
+  CRF weighting in `llama-moe-cache.cpp` so experts shared across a verify
+  batch accumulate `+k` uses matching `clock += n_tokens`, and raised
+  multi-token lookahead prefetch cap from `3` to `4`.
+- **Reclaimed ~1.25 GiB of Metal MoE cache headroom for DFlash2 on 12 GB iOS.**
+  Raised the DFlash2 cache cap (`2,048 → 3,328 MiB`), lowered the DFlash2
+  reserve floor (`640 → 512 MiB`), stopped double-charging drafter weights
+  against `metalBudget` via `dflashMetalRuntimeReserveBytes`, and added a
+  `2 GiB` step-down tier.
+- **Pruned low-confidence SSD-streamed DFlash2 tails.** Capped SSD-streamed
+  MoE DFlash2 verify depth at `4` (`2 → 3 → 4` adaptive, `n_rs_seq = 5`) with
+  `pMin = 0.40` and cumulative `cumP = 0.25` (logged in diagnostics) so
+  rejected speculative tokens stop pulling cold experts from flash.
+
+## [3.11.4] - Build 246 (DFlash2 selection, dedup, and default sync)
+
+### Fixed
+
+- **Suppress duplicate plain shadow card in `Models → Installed`.** When a
+  DFlash2 bundle covers all GGUF files of its plain sibling in the same folder,
+  the redundant plain card is hidden unless active or loaded, and DFlash2
+  siblings sort ahead of plain siblings in both Installed and the Assistant
+  Model Picker.
+- **Sync assistant default changes immediately.** `ModelsManagerView.setActive`
+  and `CodingAssistantView.ensureModelReady()` now sync `activeModel` when
+  unloaded, and `CodingAssistantService.loadedModelID` tracks which exact model
+  owns the resident runtime so switching defaults never keeps a stale model
+  marked ready.
+- **Upgrade plain base presets to DFlash2 seamlessly.** Completing a DFlash2
+  companion download upgrades an identical plain base default, reopening an
+  older chat saved with the plain sibling keeps the DFlash2 default active, and
+  `AssistantModelCatalog.installedPresets` recognizes legacy alternate drafter
+  filenames (such as `Q8_0`).
+- **Clearer load diagnostics.** `GGUF assistant load` logs `id=` and warns if
+  an expected DFlash2 companion drafter is missing; `ModelsManagerView.setActive`
+  logs a `picker` breadcrumb.
+
+## [3.11.4] - Build 245 (Library DFlash2 badges)
+
+### Improved
+
+- **DFlash2 badges beside Library download controls.** Added monochrome
+  `⚡ DFLASH2` pills directly beside `Get`, `Download`, collapsed version
+  disclosure rows (`1 more version` / `N more versions`), New models shelf
+  cards, detail headers, and active/completed download rows in the Models tab.
+- **Keep sibling DFlash2 versions visible in the overview.** When a family's
+  lead card appears on the *New models* shelf, only that lead card is excluded
+  from the category list below so sibling DFlash2 presets remain discoverable.
+
+## [3.11.4] - Build 244 (Qwen4 speed upgrades)
+
+### Added
+
+- **Qwen4-35B-A3B NVFP4 · DFlash2 and Pack of Pups · DFlash2 presets.** Both
+  reuse existing downloaded shard folders and add only the compact ~240 MB
+  `Q4_K_M` DFlash2 speculative drafter (while continuing to detect `Q8_0`
+  drafters already on disk).
+- **Opt-in Cache-biased routing (`Settings → Advanced`).** Adds selection-only
+  residency bias levels (`Off` default, `Gentle` `0.015`, `Balanced` `0.030`,
+  `Fast` `0.060`) for SSD-streamed MoE experts in `llama.cpp`, leaving router
+  mixing weights exact, fused in Metal `kernel_topk_moe_f32`, and logged as
+  `rbias=` in diagnostics when enabled.
+
+### Changed
+
+- **Plain 12 GB iOS MoE cache cap raised to `3,584 MiB` (`3.5 GiB`).** Recovers
+  Turn-1 prewarm expert hits on plain (`draft=none`) Qwen 4 runs while keeping
+  DFlash2 capped at `2,048 MiB`.
+
+## [3.11.4] - Build 243 (audit polish)
+
+### Fixed
+
+- **Manual Expert Cache override respects DFlash2 headroom.** Selecting a manual
+  cache size in Settings now preserves `dflashReserve` in both RAM and Metal
+  caps (and in `kvBudget`), and picker options cap at `2–4 GiB` on `<16 GB` iOS
+  devices while keeping any previously saved value selectable.
+- **MCP QR scanner enforces Local Safe Mode.** Opening the QR pairing scanner
+  while Local Safe Mode is active now shows the paused notice instead of
+  activating the camera scanner.
+
+## [3.11.4] - Build 242 (audit fixes)
+
+### Fixed
+
+- **Local Safe Mode stays on when a re-check fails.** *Check age range* without
+  an answer from Apple, for example offline, used to lift the restrictions. An
+  eligibility check that fails at launch is now tried again the next time the
+  app becomes active.
+- **Qwen 4 DFlash2 installs from build 240** count as installed again. They have
+  the older Q8_0 drafter, which chat already accepted but Models did not. The
+  old drafter is deleted once the new one is on disk, and with its model.
+- **Closing a Qwen 4 model** frees its 64 MB row cache and closes the model file,
+  so deleting the model gives its storage back right away.
+- **Stopping a DFlash2 reply before its first word**, or getting an empty reply,
+  no longer turns drafting off for the next turns.
+- **DFlash2 verify timing, TTFT, and single-tile draft depth.** Restored GPU
+  synchronization (`llama_synchronize`) after `llama_decode` in all three verify
+  paths so diagnostics separate GPU `verifyMs` from CPU `sampleMs`, synchronized
+  prefill timing before `GGUF prefill complete` and deferred hybrid partial
+  checkpoint capture until after token 0 emits, and kept full 7-token single-tile
+  drafting on FP16 GPU cold streaks.
+- **12 GB iPhone Qwen 4 + DFlash2 jetsam guards.** Capped MoE-streaming +
+  DFlash2 context growth at `8,192` tokens on `<16 GB` devices, raised the
+  DFlash2 reserve floor to `640 MiB` (and deducted it from both KV and MoE cache
+  budgets), returned `moeCacheBudget` to a `3/4` spare envelope (`2,048 MiB`
+  DFlash2 / `3,072 MiB` plain on 12 GB iOS; `4,096 MiB` on 16 GB+), required
+  `640 MiB` post-target live headroom before attaching DFlash2 to MoE-streaming
+  GPU models, and disabled `kv_unified` when `streamMoE` is active.
+- **A Metal wait that times out** makes the reply fail with an error, instead of
+  continuing with incomplete data.
+- The experts' router ids are read only after the GPU has finished writing them,
+  also on devices without shared memory.
+- MCP requests stopped by Local Safe Mode no longer say the app moved to the
+  background.
+
+### Changed
+
+- The engine's memory breakdown includes the prefetch pool, the read buffers and
+  the row cache.
+- Corrected the download sizes of the Qwen 4 DFlash2 presets, and added their
+  drafters to the third-party notices.
+
+## [3.11.4] - Build 241 (Precision-gated lookahead, compact Q4_K_M DFlash2, Mac Catalyst slice)
+
+### Changed
+
+- **Precision-gated Qwen 4 lookahead & targeted I/O wakeup.** Tightened router lookahead to top-4 (`k_la = 4`), added a rolling precision gate with cooldown and rank-major scheduling, switched `moe_cache_reader` wakeups from `notify_all()` to piece-counted `notify_one()`, and summed `stats_small + stats_large` so prefill cache telemetry covers all 40 layers.
+- **Compact `240 MB` Qwen 4 DFlash2 drafter default.** Switched `Qwen4DFlash2Catalog` to `maternion/Qwen4-35B-A3B-DFlash2-GGUF` (`Q4_K_M`, `240 MB`, Apache-2.0) with backward-compatible detection of existing `Q8_0` drafter installs and dynamic DFlash2 cache headroom reservation (`384 MiB` floor for `Q4_K_M`, scaled up for `Q8_0`).
+- **Mac Catalyst XCFramework slice.** Rebuilt `llama.xcframework` with `ios-arm64`, `ios-arm64_x86_64-simulator`, and `ios-arm64-maccatalyst`.
+
+## [3.11.4] - Build 240 (Qwen 4 speed & TTFT, Declared Age Range Local Safe Mode, image reporting)
+
+### Added
+
+- **Qwen 4 (35B) first-answer & decode speed stack.** Direct zero-blit UMA `moe_cache_reader` (16 NVMe I/O threads, 16 KiB-aligned direct `F_NOCACHE` `pread`, overlapped `copy_experts` UMA `memcpy`), `seed_from_prefill` cache warming from prefill RAM, `512`-token MoE prewarm chunks (`2×` fewer sweeps), `64 MiB` parallel `dispatch_apply_f` PLE LRU cache, direct-indexed `O(token_count)` penalties fast path, `dflashMoEStreamingMaxDraftTokens = 7` with deferred final-chunk DFlash2 injection, dynamic expert cache picker (`2–5 GiB`), 4 Qwen4-35B-A3B DFlash2 catalog presets, XNU `vm_statistics64` fix (`#34961`), and non-fatal Metal event timeout logging.
+
+- **Age Assurance & Local Safe Mode (`AgeAssuranceService`).** Integrates
+  Apple's `DeclaredAgeRange` API (`ageGates: 13, 16, 18`) in supported regions on
+  iOS 26.2+. Age brackets remain strictly in memory on device and are never
+  logged or transmitted. Under-16 or declined-sharing states enable Local Safe
+  Mode, keeping offline chat, camera OCR, and voice available while pausing
+  external web access, external MCP servers, and image generation.
+- **Guideline 1.2 image reporting.** Added a `Report` action directly on
+  generated images alongside AI chat responses.
+
+### Changed
+
+- Reinforced `ConsumerContentPolicy` safety instructions to explicitly refuse
+  romantic/sexual virtual-companion roleplay.
+- Updated in-app privacy policy and legal disclosures, synced localized privacy
+  policy links to `https://ondevice.fun/local-ai-studio/privacy/`, and updated
+  all 15 app localizations.
+
+### Fixed
+
+- **LFM3 DFlash2:** Continue no longer fails with a decode error after a reply
+  that hits its token limit in the middle of a draft round.
+- **Qwen 4 MTP drafting** is switched off (`GGUFLoadPolicy.mtpDraftingEnabled`)
+  until it has been measured on an iPhone, so loads no longer build a draft
+  context that failed its warm-up. The cause, a state of the wrong width, is
+  fixed for when it is switched on.
+- **Prompt cache after tool calls.** Stopping a reply, which also happens after
+  every tool call, keeps what was already read instead of reading it all again.
+- **LFM3 tool list** keeps one order for every question, so the prompt cache
+  still matches on the next turn.
+- **Repetition penalty** counts each generated token once instead of twice.
+
+## [3.11.3] - Build 236 (reset a forgotten parental PIN)
+
+### Added
+
+- **A forgotten parental PIN can be reset.** *Forgot PIN?* asks for Face ID,
+  Touch ID or the device passcode, then for a new PIN. Models, chats and
+  settings stay. Before, the PIN outlived even a reinstall, so there was no way
+  back in. A parent can turn the reset off when setting the PIN, for example
+  when a child knows the device passcode.
+- The parental PIN can be changed after unlocking.
+
+## [3.11.2] - Build 234 (VM and MCP tools work after a server update, paused tools in one place)
+
+### Fixed
+
+- **A tool call that can't run no longer shows up as raw text in chat.** When a
+  server such as vzrmcp changes a tool after you trusted it, the app pauses the
+  tool. The assistant could still try to call it, and the chat printed the
+  call. Chat now shows what changed and asks whether to trust the tool, then
+  carries on with the request.
+- A call with the wrong arguments, or for a tool that doesn't exist, goes back
+  to the model with the right parameters so it can correct itself.
+- The MCP bar in chat opens the server list, as intended, the first time too.
+- Main buttons such as "Load model" and "Allow once" are readable in dark mode.
+  Their text was white on a light button.
+
+### Added
+
+- Paused tools are listed with their descriptions, marked New or Changed, in
+  the chat's MCP sheet and on the server's page. Trust them one at a time or
+  all together. A tool that changes again while you review it stays paused.
+- The MCP pages show vzrmcp, a free Mac app that provides these tools, with its
+  logo as a direct link to GitHub.
+
+## [3.11.1] - Build 232 (smoother long replies, checked background downloads, MCP sampling progress)
+
+### Changed
+
+- **Long replies stream more smoothly.** The search for tool calls and
+  reasoning tags that runs on every token is much faster, and typing no longer
+  redraws the whole conversation.
+- Searching past chats is about four times faster on long messages and ignores
+  accents.
+- 12 GB iPhones now start with Qwen3-4B 2507 instead of Qwen2.5 7B: half the
+  download, four times the context and better published scores. A default that
+  is already downloaded stays. First-run setup offers Qwen3-4B 2507, LFM3 1.7B
+  and Qwen2.5-Coder 1.5B.
+- An approved MCP sampling request keeps its card open while the model works,
+  with a Stop button. A stopped answer is no longer sent to the server.
+- Chat bubbles are solid and easy to see in light and dark mode, and every
+  button gives the same press feedback.
+
+### Fixed
+
+- A model file that finishes downloading while the app isn't running is checked
+  against its checksum before the model counts as installed. This also works
+  offline, and a damaged file is downloaded again.
+- When an MCP session expires, other requests waiting on it are retried. A tool
+  call that may already have run is never repeated.
+- Deleting a download before its first part is saved removes its resume data,
+  erasing all data waits for a write in progress, and the progress no longer
+  jumps back when a download retries.
+- VoiceOver names every slider.
+- Page titles wrap at the largest text sizes instead of being cut off.
+
+### Removed
+
+- The AltStore source is retired and empty, as on `main`. Public sideload builds
+  ended in October 2026.
+
+## [3.11.1] - Build 231 (live Linux VM preview, newest-first model catalog, MCP and interface fixes)
+
+### Added
+
+- **Live preview of the Linux VM.** While a model works in the VM of a
+  connected vzrmcp server, a card above the composer shows the VM's browser or
+  terminal and names the current step. It switches between the two with the
+  running tool, collapses to one row, opens full screen, and lets you take
+  control of the browser for two minutes after a confirmation. Text the model
+  types is never shown. Turn it off per server under **MCP Servers → server →
+  Live VM preview**. Polling pauses after five idle minutes so the VM can still
+  go to sleep.
+
+### Changed
+
+- **Models → Catalog shows the newest models first.** Models released in the
+  last three months get their own row at the top. Each type lists its newest
+  models, versions of one model share a row, and models older than a year are
+  folded under *Earlier models*. You can filter by type and sort by release
+  date, fit for this device, size or name. Every model page shows its release
+  date, and the model pickers use the same order.
+- "New" labels now follow the release date and disappear after 90 days.
+- Settings-style cards are opaque; glass is kept for controls. Approval cards
+  use native buttons and animate in and out.
+- Models without a bundled logo show a neutral tile instead of a coloured
+  letter. The Mac Bridge screen uses the system font and a plain header.
+
+### Fixed
+
+- Long-running MCP tools no longer fail after 60 seconds. A tool may stay
+  silent for 5 minutes, each progress message restarts that limit (30 minutes at
+  most), and the server is told when a call times out.
+- A failed MCP tool call is reported to the model as an error.
+- An MCP server that closes the connection no longer stays "Connected", servers
+  you had connected come back when you return to the app, and turning off or
+  editing a server while it connects takes effect.
+- Leaving the app while a tool runs leaves a message in the chat instead of an
+  unanswered question.
+- A paused download stays paused after a relaunch, so *Clean up* no longer
+  deletes it as a leftover.
+- Text-to-speech models are unloaded when the app goes to the background, and an
+  older background cleanup can't end the time given to a newer one.
+- Compare says when a model can't be loaded or fails to answer.
+- At the largest text sizes, icons stay inside their buttons, button titles
+  wrap, and the Models storage line is no longer cut off.
+- Compare, approval cards, Mac Bridge messages and other text that stayed in
+  English is now translated in all 15 languages.
+- VoiceOver labels for the photo, copy, port and close controls that had none,
+  larger tap areas, and no looping status animation with Reduce Motion on.
+
+### Removed
+
+- Views and helpers that nothing used any more.
+
+## [3.11.1] - Builds 228–230 (DFlash2 FP16 KV / Metal 4 Tensor FA, low-temp sampled tree verification, sampler-aligned drafting, and Metal 4 LFM3 integration layer)
+
+- **DFlash2 low-temp sampled 2-branch tree & cold-streak tuning (Build 230).**
+  Enables sampler-aligned lossless `2×4` tree verification for low-temperature
+  sampled decoding (`temp <= 0.4`) with `repetitionPenalty` and pre-temp `topP`
+  alignment across branch steps and a stricter EV margin (`0.15`), and shrinks
+  FP16 GPU draft blocks temporarily from `7` to `4` during cold streaks
+  (`lastAcceptedDrafts <= 1 && ewmaAcceptedDrafts < 0.75`) to reduce wasted
+  draft/verify latency on high-entropy prose without capping hot streaks.
+- **DFlash2 speculative decoding performance & acceptance upgrades (Build 229).**
+  Uses FP16 KV caching for GPU DFlash2 targets when headroom permits (unlocking
+  Metal 4 Tensor Flash Attention on A19/M5 and preserving full-precision draft
+  cross-attention KV while keeping 16K context), aligns DFlash2 proposal
+  distributions with the target sampler's repetition penalty (including in-block
+  drafted tokens) and top-p nucleus while preserving exact lossless Leviathan
+  rejection sampling, keeps full 7-token draft blocks on FP16 GPU paths,
+  allocates `n_rs_seq = 8` rollback slots, reuses persistent `llama_batch_ext`
+  handles across rounds, and scales 6-core iOS batch prefill to 6 threads.
+- **Smoother model switching & startup registry dedupe (Build 229).** Keeps an
+  explicitly picked chat model loaded across New Chat instead of bouncing back
+  to the default (while archived conversation switches still restore default on
+  New Chat), deduplicates `ModelDownloadCenter.registerIfReady` by standardized
+  destination path, and makes `InstalledModelRegistry.register` idempotent.
+- **Clean-room Metal 4 LFM3 integration layer (Build 228).** Adds MIT-licensed
   `Metal4AcceleratorCapability` (`MTLGPUFamily.apple10` + iOS/macOS 27.0+
   gating with automatic `llama.cpp` fallback), streaming GGUF v2/v3
   `GGUFStructureInspector` + `GGUFQ40BlockCodec` + `Metal4PackedWeightCache`

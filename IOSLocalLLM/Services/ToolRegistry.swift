@@ -85,7 +85,10 @@ enum RegisteredTool: Equatable, Sendable {
     var requiresApproval: Bool {
         switch self {
         case .builtIn(let name):
-            return PersonalDataTool.names.contains(name) || name == "web_search" || name == "file_read"
+            return PersonalDataTool.names.contains(name)
+                || name == "web_search"
+                || name == "file_read"
+                || name == "index_document"
         case .mcp:
             return true
         }
@@ -117,8 +120,10 @@ final class ToolRegistry: @unchecked Sendable {
         }
     }
 
+    /// Tools the assistant may use. Paused ones are registered too, so a call
+    /// to one can be recognised, but are only reachable through `mcpInfo`.
     var activeMCPTools: [RegisteredMCPTool] {
-        state.withLock { $0.mcpTools }
+        state.withLock { $0.mcpTools.filter { !$0.rugPulled } }
     }
 
     func mcpInfo(forAlias alias: String) -> RegisteredMCPTool? {
@@ -130,17 +135,14 @@ final class ToolRegistry: @unchecked Sendable {
     }
 
     var allowedToolNames: Set<String> {
-        let mcpNames = state.withLock { Set($0.byAlias.keys) }
-        return ToolRunner.builtInToolNames.union(mcpNames)
+        ToolRunner.builtInToolNames.union(activeMCPTools.map(\.alias))
     }
 
     func lfm3Tools(
         includeMCP: Bool = true,
-        inputBudgetTokens: Int? = nil,
-        query: String? = nil,
-        preferredAliases: Set<String> = []
+        inputBudgetTokens: Int? = nil
     ) -> [LocalAPIToolDefinition] {
-        var definitions = LFM3ToolCodec.localTools
+        var definitions = LFM3ToolCodec.localTools + LFM3ToolCodec.promptCardTools
         guard includeMCP else { return definitions }
         let effectiveBudget = inputBudgetTokens ?? ToolPromptBuilder.defaultBudgetTokens
         guard effectiveBudget >= ToolPromptBuilder.minimumMCPInputBudgetTokens else {
@@ -153,21 +155,8 @@ final class ToolRegistry: @unchecked Sendable {
         let fullTotal = candidates.reduce(0) { $0 + max(1, $1.estimatedTokens) }
         let useFullSchemas = fullTotal <= budget
 
-        let minimalTotal = candidates.reduce(0) { $0 + max(1, $1.minimalEstimatedTokens) }
-        let orderedCandidates: [RegisteredMCPTool]
-        if !useFullSchemas && minimalTotal > budget,
-           (query?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false || !preferredAliases.isEmpty) {
-            orderedCandidates = ToolPromptBuilder.rankByRelevance(
-                candidates,
-                query: query ?? "",
-                preferredAliases: preferredAliases
-            )
-        } else {
-            orderedCandidates = candidates
-        }
-
         var used = 0
-        for tool in orderedCandidates {
+        for tool in candidates {
             let cost = max(1, useFullSchemas ? tool.estimatedTokens : tool.minimalEstimatedTokens)
             if used + cost > budget { continue }
             used += cost

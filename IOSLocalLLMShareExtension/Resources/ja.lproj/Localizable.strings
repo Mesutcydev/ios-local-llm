@@ -13,6 +13,7 @@
 "Done" = "完了";
 "Empty text" = "空のテキスト";
 "No content to share" = "共有するコンテンツがありません";
+"Only http and https links can be shared." = "共有できるのは http および https リンクのみです。";
 "Open OnDevice LLM to use your shared content. It is saved on this device." = "OnDevice LLM を開いて共有コンテンツを使用します。このデバイスに保存されます。";
 "Saved to OnDevice LLM" = "OnDevice LLM に保存されました";
 "Shared storage is unavailable. Try opening OnDevice LLM first." = "共有ストレージは利用できません。まず OnDevice LLM を開いてみてください。";

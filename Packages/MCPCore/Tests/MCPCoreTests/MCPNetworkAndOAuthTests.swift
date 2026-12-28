@@ -362,4 +362,89 @@ struct MCPNetworkAndOAuthTests {
         #expect(crossResult?.value(forHTTPHeaderField: "Authorization") == nil)
         #expect(crossResult?.value(forHTTPHeaderField: "Mcp-Session-Id") == nil)
     }
+
+    @Test func oauthSSRFProtectionCallbackPathAndRFC9207IssuerEnforcement() async throws {
+        // Cross-origin WWW-Authenticate resource_metadata is ignored (RFC 9728)
+        let resourceURL = URL(string: "https://mcp.example.com/mcp")!
+        let crossOriginChallenge = MCPWWWAuthenticateChallenge(
+            scheme: "Bearer",
+            resourceMetadataURL: URL(string: "https://192.168.1.1/.well-known/oauth-protected-resource")!
+        )
+        let prmURLs = MCPOAuthClient.protectedResourceMetadataURLs(for: resourceURL, challenge: crossOriginChallenge)
+        #expect(!prmURLs.contains(where: { $0.host == "192.168.1.1" }))
+
+        // Public MCP server cannot point OAuth endpoints at localhost/LAN HTTPS
+        let ssrfID = UUID().uuidString
+        defer { MockURLProtocol.unregister(id: ssrfID) }
+        MockURLProtocol.register(id: ssrfID) { request in
+            let url = request.url!
+            let jsonResp: (String) -> (HTTPURLResponse, [Data]) = { body in
+                (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!, [Data(body.utf8)])
+            }
+            if url.path == "/.well-known/oauth-protected-resource/mcp" {
+                return jsonResp(#"{"resource":"https://mcp.example.com/mcp","authorization_servers":["https://auth.example.com"]}"#)
+            }
+            if url.path == "/.well-known/oauth-authorization-server" {
+                return jsonResp(#"""
+                    {
+                        "issuer":"https://auth.example.com",
+                        "authorization_endpoint":"https://127.0.0.1:8443/authorize",
+                        "token_endpoint":"https://auth.example.com/token",
+                        "code_challenge_methods_supported":["S256"]
+                    }
+                    """#)
+            }
+            return jsonResp("{}")
+        }
+        await #expect(throws: MCPOAuthError.self) {
+            _ = try await MCPOAuthClient.discover(
+                resourceURL: resourceURL,
+                sessionConfiguration: MockURLProtocol.makeSessionConfiguration(id: ssrfID)
+            )
+        }
+
+        // Redirect delegate with blockLocalNetworkTargets blocks public -> LAN HTTPS redirects
+        let ssrfDelegate = MCPURLSessionDelegate(
+            allowInsecureLANHTTP: false,
+            enforceSameOriginRedirects: false,
+            blockLocalNetworkTargets: true
+        )
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let origReq = URLRequest(url: URL(string: "https://mcp.example.com/.well-known/oauth-protected-resource")!)
+        let task = session.dataTask(with: origReq)
+        defer { task.cancel() }
+        let redirResp = HTTPURLResponse(url: origReq.url!, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: nil)!
+        let lanTarget = URLRequest(url: URL(string: "https://127.0.0.1:8443/secret")!)
+        let blocked = await ssrfDelegate.urlSession(session, task: task, willPerformHTTPRedirection: redirResp, newRequest: lanTarget)
+        #expect(blocked == nil)
+
+        // Callback host/path and RFC 9207 iss enforcement
+        let wrongHost = URL(string: "ios-local-llm://evil-host/callback?code=c1&state=s1")!
+        #expect(throws: MCPOAuthError.stateMismatch) {
+            _ = try MCPOAuthClient.parseCallbackURL(wrongHost, expectedState: "s1")
+        }
+        let wrongPath = URL(string: "ios-local-llm://mcp-oauth/other?code=c1&state=s1")!
+        #expect(throws: MCPOAuthError.stateMismatch) {
+            _ = try MCPOAuthClient.parseCallbackURL(wrongPath, expectedState: "s1")
+        }
+        let missingIss = URL(string: "ios-local-llm://mcp-oauth/callback?code=c1&state=s1")!
+        #expect(throws: MCPOAuthError.self) {
+            _ = try MCPOAuthClient.parseCallbackURL(
+                missingIss,
+                expectedState: "s1",
+                expectedIssuer: "https://auth.example.com",
+                requireIssuerParameter: true
+            )
+        }
+        let withIss = URL(string: "ios-local-llm://mcp-oauth/callback?code=c1&state=s1&iss=https%3A%2F%2Fauth.example.com")!
+        let parsedCode = try MCPOAuthClient.parseCallbackURL(
+            withIss,
+            expectedState: "s1",
+            expectedIssuer: "https://auth.example.com",
+            requireIssuerParameter: true,
+            expectedRedirectURI: "ios-local-llm://mcp-oauth/callback"
+        )
+        #expect(parsedCode == "c1")
+    }
 }

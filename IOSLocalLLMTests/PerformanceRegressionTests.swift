@@ -46,6 +46,7 @@ final class PerformanceRegressionTests: XCTestCase {
         XCTAssertEqual(inputs, [1, 100])
     }
 
+    @MainActor
     func testPaginationKeepsBoundariesAndGenerationMetadata() {
         let store = ConversationStore()
         defer { store.clearAllForWipe() }

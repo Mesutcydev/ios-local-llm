@@ -31,10 +31,7 @@ enum AssistantActivity {
     }
 
     static func isOpenReasoning(_ content: String) -> Bool {
-        let c = content
-        if c.contains("<think>"), !c.contains("</think>") { return true }
-        if !c.contains("<think>"), c.contains("</think>") { return false }
-        return false
+        content.rangeOfMarker("<think>") != nil && content.rangeOfMarker("</think>") == nil
     }
 
     static func displayName(forTool name: String) -> String {
@@ -240,9 +237,35 @@ enum AssistantActivity {
     /// Streaming text up to a tool call the model is still writing. The call
     /// only parses once complete; until then its raw markup showed in the bubble.
     static func hidingToolCallMarkup(_ text: String) -> String {
-        guard let start = text.range(of: #"<tool_call|```tool(?![A-Za-z0-9_])"#,
-                                     options: .regularExpression) else { return text }
-        return String(text[..<start.lowerBound])
+        var start = text.rangeOfMarker("<tool_call")?.lowerBound
+        var from = text.startIndex
+        // ```tool, but not ```tool_result or ```toolbar.
+        while let fence = text.rangeOfMarker("```tool", from: from), fence.lowerBound < start ?? text.endIndex {
+            let next = text[fence.upperBound...].unicodeScalars.first
+            if next.map({ $0 == "_" || ($0.isASCII && $0.properties.isAlphabetic) || ("0"..."9").contains($0) }) != true {
+                start = fence.lowerBound
+                break
+            }
+            from = fence.upperBound
+        }
+        return start.map { String(text[..<$0]) } ?? text
+    }
+
+    /// A finished reply without the tool call it ended in; `note` stands in
+    /// when the call was all there was. Other replies come back unchanged.
+    static func replacingLeftoverToolCall(in reply: String, with note: String) -> String {
+        let visible = hidingToolCallMarkup(reply)
+        guard visible.utf8.count < reply.utf8.count,
+              ToolRunner.extractCall(from: reply, includingUnusable: true) != nil else { return reply }
+        let answer = LocalAPIToolCalling.outsideReasoning(visible) ?? ""
+        return answer.allSatisfy(\.isWhitespace) ? visible + note : visible
+    }
+
+    /// Whether a reply that is still being written has anything to show yet.
+    static func hasVisibleText(_ text: String) -> Bool {
+        let body = text.drop { $0.isWhitespace }
+        // Longer than either marker, so the rest of the reply isn't scanned.
+        return !hidingToolCallMarkup(String(body.prefix(16))).isEmpty
     }
 
     /// The user's own latest message, skipping tool-result turns.

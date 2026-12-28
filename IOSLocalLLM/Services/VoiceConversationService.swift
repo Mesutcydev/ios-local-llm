@@ -146,6 +146,10 @@ final class VoiceConversationService: ObservableObject {
     /// can rebuild the recognition session when `resumeRecognition()` fails
     /// (the "Listening but dead mic after first reply" path).
     private var continuousTranscriptHandler: ((String, Bool) -> Void)?
+    /// Phase active before a one-shot TTS (Test audio / Replay) so we can
+    /// restore the orb and deactivate the audio session when triggered from
+    /// `.paused`, `.failed`, or `.idle`.
+    private var phaseBeforeOneShotTTS: Phase?
 
     // MARK: - Listening cadence
     //
@@ -198,6 +202,7 @@ final class VoiceConversationService: ObservableObject {
     func start() async -> Bool {
         modelRestoreTask?.cancel()
         modelRestoreTask = nil
+        phaseBeforeOneShotTTS = nil
         let fresh: Bool
         switch phase {
         case .idle:              fresh = true
@@ -342,6 +347,7 @@ final class VoiceConversationService: ObservableObject {
     private func teardown() {
         lifecycleToken &+= 1
         turnID &+= 1
+        phaseBeforeOneShotTTS = nil
         finalizeAssistantTurn(interrupted: true)
         clearNativeAudio()
         vadTask?.cancel()
@@ -356,6 +362,7 @@ final class VoiceConversationService: ObservableObject {
         continuousTranscriptHandler = nil
         pendingTranscript = ""
         liveTranscript = ""
+        lastTranscriptChangeAt = nil
         resetLiveReply()
 
         // Now that nothing else needs audio, give the session back AND
@@ -366,17 +373,27 @@ final class VoiceConversationService: ObservableObject {
     }
 
     /// Stops the reply and parks voice mode with the mic off and the error
-    /// on screen. Leaving the recogniser running behind a failure banner
-    /// kept transcribing (heat, battery) with nothing consuming it.
+    /// on screen. Leaving the recogniser or VAD loop running behind a failure
+    /// banner kept transcribing (heat, battery) with nothing consuming it.
     private func fail(_ message: String) {
+        lifecycleToken &+= 1
         turnID &+= 1
+        phaseBeforeOneShotTTS = nil
         finalizeAssistantTurn(interrupted: true)
+        vadTask?.cancel()
+        vadTask = nil
+        replyTask?.cancel()
+        replyTask = nil
+        removeSessionObservers()
         voice.stop()
         AudioPlaybackService.shared.stop()
-        dictation.pauseEngineForTTS()
+        assistant.stopGeneration()
+        dictation.stop()
         clearNativeAudio()
         pendingTranscript = ""
         liveTranscript = ""
+        lastTranscriptChangeAt = nil
+        teardownPlaybackSession()
         phase = .failed(message)
         SpeechPlaybackCoordinator.shared.bindSessionPhase(.failed(message))
     }
@@ -418,6 +435,7 @@ final class VoiceConversationService: ObservableObject {
     /// Audio stop is synchronous and first; state reconciliation follows.
     func interrupt() async {
         turnID &+= 1
+        phaseBeforeOneShotTTS = nil
         finalizeAssistantTurn(interrupted: true)
         clearNativeAudio()
         // Generation bump + audible stop before any awaitable work.
@@ -451,6 +469,9 @@ final class VoiceConversationService: ObservableObject {
     /// Flips to `.playback` and stops the mic engine so Apple System Voice
     /// isn't thinned by a live playAndRecord route.
     func prepareForTTSPlayback() {
+        if phaseBeforeOneShotTTS == nil {
+            phaseBeforeOneShotTTS = phase
+        }
         try? applyConversationSession(forSpeaking: true)
         // A one-shot (Test audio / Replay) is the assistant speaking: the
         // mic is off now, so `.listening` would be a lie and would trip the
@@ -463,15 +484,29 @@ final class VoiceConversationService: ObservableObject {
         SpeechPlaybackCoordinator.shared.bindSessionPhase(.speaking)
     }
 
-    /// Restore mic-capable session after a one-shot TTS (Test audio) while
-    /// still in voice mode. No-op when the conversation isn't running.
+    /// Restore mic-capable session after a one-shot TTS (Test audio / Replay).
+    /// When triggered while paused/failed/idle, restores the prior coordinator
+    /// phase and deactivates the audio session cleanly.
     func restoreListeningAfterTTS() {
-        switch phase {
-        case .listening, .speaking: break
-        default: return
+        guard let prior = phaseBeforeOneShotTTS else { return }
+        phaseBeforeOneShotTTS = nil
+
+        switch (prior, phase) {
+        case (.listening, .speaking), (.listening, .listening):
+            try? applyConversationSession(forSpeaking: false)
+            _ = resumeListeningOrFail()
+        case (.paused, .paused):
+            teardownPlaybackSession()
+            SpeechPlaybackCoordinator.shared.bindSessionPhase(.paused)
+        case (.failed(let message), .failed):
+            teardownPlaybackSession()
+            SpeechPlaybackCoordinator.shared.bindSessionPhase(.failed(message))
+        case (.idle, .idle):
+            teardownPlaybackSession()
+            SpeechPlaybackCoordinator.shared.bindSessionPhase(.idle)
+        default:
+            break
         }
-        try? applyConversationSession(forSpeaking: false)
-        _ = resumeListeningOrFail()
     }
 
     /// Resume continuous dictation and publish `.listening`. On failure,
@@ -572,9 +607,15 @@ final class VoiceConversationService: ObservableObject {
     /// An explicit pick from the voice menus. The UI confirms the download
     /// size first for a model that isn't on disk; this call may download it.
     func setVoiceModel(_ id: String?) async {
-        if assistant.activeModel.supportsNativeAudio && phase != .idle { await interrupt() }
+        let token = lifecycleToken
+        if phase == .thinking || phase == .speaking {
+            await interrupt()
+            guard token == lifecycleToken, phase != .idle else { return }
+        } else if assistant.activeModel.supportsNativeAudio && phase != .idle {
+            clearNativeAudio()
+        }
         AppSettings.shared.voiceConversationModelID = id ?? ""
-        guard phase != .idle else { return }
+        guard token == lifecycleToken, phase != .idle else { return }
         let resumeAfter: Bool
         switch phase {
         case .failed, .paused: resumeAfter = true
@@ -593,6 +634,7 @@ final class VoiceConversationService: ObservableObject {
         } else {
             await applyVoiceModelOverrideIfNeeded(force: true)
         }
+        guard token == lifecycleToken, phase != .idle else { return }
         if resumeAfter {
             // Picked from a failure such as "isn't downloaded": go again.
             _ = await start()
@@ -917,11 +959,8 @@ final class VoiceConversationService: ObservableObject {
         }
 
         let history = Self.sanitizedHistory(Array(session.dropLast()))
+        let token = lifecycleToken
         let turn = turnID
-        // Thermal / memory refusals and "model busy" arrive here. They used
-        // to be dropped: the turn ended in silence and the next one did the
-        // same — the "voice just stops" report. Surfaced in onComplete.
-        let failure = OSAllocatedUnfairLock<String?>(initialState: nil)
         let speakAloud = AppSettings.shared.voiceAnswerEnabled
         let audioQueue: AudioQueue?
         if speakAloud {
@@ -965,151 +1004,172 @@ final class VoiceConversationService: ObservableObject {
         let chunker  = SemanticChunker(strategy: profile.chunkingStrategy)
         let hints    = profile.dominantLanguages
         var startedSpeaking = false
+        var failureMessage: String?
 
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            assistant.generate(
-                messages: history,
-                maxTokensOverride: Self.voiceMaxTokens,
-                // Thinking adds a long silent decode before the first spoken
-                // word (the stripper hides it from TTS anyway) — the wrong
-                // trade-off for a spoken back-and-forth, so it stays off
-                // unless the user flips the voice Reasoning toggle on.
-                forceNoThinking: !AppSettings.shared.voiceReasoningEnabled,
-                onToken: { [weak self] token in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.turnID == turn else { return }
-                        // 1. UI receives the raw token unchanged — batched
-                        //    (~8 Hz publish) so SwiftUI doesn't re-evaluate
-                        //    the whole voice surface per token.
-                        self.appendLiveReplyToken(token)
+        // Serialize token, error, and completion callbacks through a single
+        // FIFO AsyncStream so `onComplete` can never overtake trailing tokens
+        // on the MainActor.
+        enum StreamEvent: Sendable {
+            case token(String)
+            case error(String)
+            case complete
+        }
+        let (events, eventSink) = AsyncStream.makeStream(of: StreamEvent.self)
 
-                        guard let audioQueue else { return }
+        assistant.generate(
+            messages: history,
+            maxTokensOverride: Self.voiceMaxTokens,
+            // Thinking adds a long silent decode before the first spoken
+            // word (the stripper hides it from TTS anyway) — the wrong
+            // trade-off for a spoken back-and-forth, so it stays off
+            // unless the user flips the voice Reasoning toggle on.
+            forceNoThinking: !AppSettings.shared.voiceReasoningEnabled,
+            onToken: { tokenText in
+                eventSink.yield(.token(tokenText))
+            },
+            onComplete: { _ in
+                eventSink.yield(.complete)
+                eventSink.finish()
+            },
+            onError: { error in
+                eventSink.yield(.error(error))
+            }
+        )
 
-                        // 2. TTS branch sees the (optionally) stripped
-                        //    projection, fed into the chunker so the
-                        //    sentence-boundary state lives inside one
-                        //    object rather than parallel scalars. When
-                        //    the active profile has no reasoning
-                        //    tokens (`usesReasoningTokens == false`),
-                        //    `stripper` is nil and we pass the token
-                        //    through unchanged.
-                        let filtered = stripper?.feed(token) ?? token
-                        guard !filtered.isEmpty else { return }
-                        let chunks = chunker.append(filtered)
-                        guard !chunks.isEmpty else { return }
+        await withTaskCancellationHandler {
+            for await event in events {
+                guard !Task.isCancelled,
+                      self.lifecycleToken == token,
+                      self.turnID == turn,
+                      self.phase == .thinking || self.phase == .speaking else {
+                    audioQueue?.stop()
+                    return
+                }
+                switch event {
+                case .token(let tokenText):
+                    // 1. UI receives the raw token unchanged — batched
+                    //    (~8 Hz publish) so SwiftUI doesn't re-evaluate
+                    //    the whole voice surface per token.
+                    self.appendLiveReplyToken(tokenText)
 
-                        // 3. For each ready chunk, language-tag it
-                        //    using the profile's `dominantLanguages`
-                        //    as hints, and enqueue.
-                        for chunk in chunks {
-                            if !startedSpeaking {
-                                startedSpeaking = true
-                                // Drop Bluetooth HFP before the first TTS
-                                // chunk so the utterance isn't 8 kHz mono.
-                                try? self.applyConversationSession(forSpeaking: true)
-                                self.phase = .speaking
-                                SpeechPlaybackCoordinator.shared.bindSessionPhase(.speaking)
-                                self.voice.speakStream(audioQueue)
-                            }
-                            let language = detector.detect(chunk.text, hints: hints)
-                            audioQueue.enqueue(AudioQueue.Utterance(
-                                text: chunk.text, language: language
-                            ))
+                    guard let audioQueue else { continue }
+
+                    // 2. TTS branch sees the (optionally) stripped
+                    //    projection, fed into the chunker so the
+                    //    sentence-boundary state lives inside one
+                    //    object rather than parallel scalars. When
+                    //    the active profile has no reasoning
+                    //    tokens (`usesReasoningTokens == false`),
+                    //    `stripper` is nil and we pass the token
+                    //    through unchanged.
+                    let filtered = stripper?.feed(tokenText) ?? tokenText
+                    guard !filtered.isEmpty else { continue }
+                    let chunks = chunker.append(filtered)
+                    guard !chunks.isEmpty else { continue }
+
+                    // 3. For each ready chunk, language-tag it
+                    //    using the profile's `dominantLanguages`
+                    //    as hints, and enqueue.
+                    for chunk in chunks {
+                        if !startedSpeaking {
+                            startedSpeaking = true
+                            // Drop Bluetooth HFP before the first TTS
+                            // chunk so the utterance isn't 8 kHz mono.
+                            try? self.applyConversationSession(forSpeaking: true)
+                            self.phase = .speaking
+                            SpeechPlaybackCoordinator.shared.bindSessionPhase(.speaking)
+                            self.voice.speakStream(audioQueue)
                         }
+                        let language = detector.detect(chunk.text, hints: hints)
+                        audioQueue.enqueue(AudioQueue.Utterance(
+                            text: chunk.text, language: language
+                        ))
                     }
-                },
-                onComplete: { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        guard let self else { continuation.resume(); return }
-                        // Stale completion from an interrupted / abandoned
-                        // turn: must not touch the next turn's session or phase.
-                        guard self.turnID == turn,
-                              self.phase == .thinking || self.phase == .speaking else {
-                            audioQueue?.stop()
-                            continuation.resume()
-                            return
-                        }
-                        self.flushLiveReply()
-                        if let error = failure.withLock({ $0 }),
-                           self.liveReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            audioQueue?.stop()
-                            self.fail(error)
-                            continuation.resume()
-                            return
-                        }
-                        self.finalizeAssistantTurn(interrupted: false)
 
-                        if let audioQueue {
-                            // Flush whatever the stripper still has
-                            // buffered (a pending partial open-tag
-                            // candidate that never completed, or just
-                            // tail text after the last `</think>`).
-                            // Drop an unclosed think block — flush()
-                            // returns empty in that case. Profiles
-                            // with no reasoning tokens skip this
-                            // step entirely.
-                            let trailing = stripper?.flush() ?? ""
-                            if !trailing.isEmpty {
-                                // Any sentence boundaries that close
-                                // out IN this trailing batch flush
-                                // first; whatever the chunker still
-                                // holds after that lands in finish().
-                                for chunk in chunker.append(trailing) {
-                                    let language = detector.detect(chunk.text, hints: hints)
-                                    audioQueue.enqueue(AudioQueue.Utterance(
-                                        text: chunk.text, language: language
-                                    ))
-                                }
-                            }
-                            if let tail = chunker.finish() {
-                                let language = detector.detect(tail.text, hints: hints)
+                case .error(let error):
+                    failureMessage = error
+
+                case .complete:
+                    self.flushLiveReply()
+                    if let error = failureMessage,
+                       self.liveReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        audioQueue?.stop()
+                        self.fail(error)
+                        return
+                    }
+                    self.finalizeAssistantTurn(interrupted: false)
+
+                    if let audioQueue {
+                        // Flush whatever the stripper still has
+                        // buffered (a pending partial open-tag
+                        // candidate that never completed, or just
+                        // tail text after the last `</think>`).
+                        // Drop an unclosed think block — flush()
+                        // returns empty in that case. Profiles
+                        // with no reasoning tokens skip this
+                        // step entirely.
+                        let trailing = stripper?.flush() ?? ""
+                        if !trailing.isEmpty {
+                            // Any sentence boundaries that close
+                            // out IN this trailing batch flush
+                            // first; whatever the chunker still
+                            // holds after that lands in finish().
+                            for chunk in chunker.append(trailing) {
+                                let language = detector.detect(chunk.text, hints: hints)
                                 audioQueue.enqueue(AudioQueue.Utterance(
-                                    text: tail.text, language: language
+                                    text: chunk.text, language: language
                                 ))
                             }
-                            audioQueue.finish()
-                            if !startedSpeaking {
-                                // Edge case: no sentence boundary was ever
-                                // detected (very short reply, or a reply
-                                // with no terminal punctuation). The
-                                // remainder push above was the only chunk
-                                // — kick off the stream now.
-                                startedSpeaking = true
-                                try? self.applyConversationSession(forSpeaking: true)
-                                self.phase = .speaking
-                                SpeechPlaybackCoordinator.shared.bindSessionPhase(.speaking)
-                                self.voice.speakStream(audioQueue)
-                            }
-                            await self.waitForSpeechCompletion()
-                            // Always return the mic after a spoken reply unless
-                            // the user already interrupted back to listening or
-                            // ended the session. Previously we required
-                            // `.speaking`, so a race that cleared isPlaying
-                            // early could strand the session mid-phase.
-                            if !Task.isCancelled, self.turnID == turn {
-                                switch self.phase {
-                                case .speaking, .thinking:
-                                    self.pendingTranscript = ""
-                                    self.liveTranscript = ""
-                                    try? self.applyConversationSession(forSpeaking: false)
-                                    _ = self.resumeListeningOrFail()
-                                default:
-                                    break
-                                }
-                            }
-                        } else {
-                            // Voice-answer toggle is OFF — show the reply
-                            // silently and hand the mic straight back.
-                            self.pendingTranscript = ""
-                            self.liveTranscript = ""
-                            try? self.applyConversationSession(forSpeaking: false)
-                            _ = self.resumeListeningOrFail()
                         }
-                        continuation.resume()
+                        if let tail = chunker.finish() {
+                            let language = detector.detect(tail.text, hints: hints)
+                            audioQueue.enqueue(AudioQueue.Utterance(
+                                text: tail.text, language: language
+                            ))
+                        }
+                        audioQueue.finish()
+                        if !startedSpeaking {
+                            // Edge case: no sentence boundary was ever
+                            // detected (very short reply, or a reply
+                            // with no terminal punctuation). The
+                            // remainder push above was the only chunk
+                            // — kick off the stream now.
+                            startedSpeaking = true
+                            try? self.applyConversationSession(forSpeaking: true)
+                            self.phase = .speaking
+                            SpeechPlaybackCoordinator.shared.bindSessionPhase(.speaking)
+                            self.voice.speakStream(audioQueue)
+                        }
+                        await self.waitForSpeechCompletion()
+                        // Always return the mic after a spoken reply unless
+                        // the user already interrupted back to listening or
+                        // ended the session. Previously we required
+                        // `.speaking`, so a race that cleared isPlaying
+                        // early could strand the session mid-phase.
+                        if !Task.isCancelled, self.lifecycleToken == token, self.turnID == turn {
+                            switch self.phase {
+                            case .speaking, .thinking:
+                                self.pendingTranscript = ""
+                                self.liveTranscript = ""
+                                try? self.applyConversationSession(forSpeaking: false)
+                                _ = self.resumeListeningOrFail()
+                            default:
+                                break
+                            }
+                        }
+                    } else {
+                        // Voice-answer toggle is OFF — show the reply
+                        // silently and hand the mic straight back.
+                        self.pendingTranscript = ""
+                        self.liveTranscript = ""
+                        try? self.applyConversationSession(forSpeaking: false)
+                        _ = self.resumeListeningOrFail()
                     }
-                },
-                onError: { error in failure.withLock { $0 = error } }
-            )
+                    return
+                }
+            }
+        } onCancel: {
+            eventSink.finish()
         }
     }
 
@@ -1167,9 +1227,13 @@ final class VoiceConversationService: ObservableObject {
     private func streamNativeReply(audio: [Float]?) async {
         let toolsEnabled = AppSettings.shared.toolsEnabled && assistant.activeModel.supportsTools
         let speak = AppSettings.shared.voiceAnswerEnabled
+        let token = lifecycleToken
         let turn = turnID
         for _ in 0..<4 {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled,
+                  lifecycleToken == token,
+                  turnID == turn,
+                  phase == .thinking || phase == .speaking else { return }
             let reply = OSAllocatedUnfairLock(initialState: NativeReply())
             var history = Self.sanitizedHistory(Array(session.dropLast()))
             let voiceInstruction: String
@@ -1204,6 +1268,9 @@ final class VoiceConversationService: ObservableObject {
                 var rate = 24_000.0
                 @MainActor func play(_ samples: [Float]) async {
                     guard let self, !Task.isCancelled,
+                          self.lifecycleToken == token,
+                          self.turnID == turn,
+                          self.phase == .thinking || self.phase == .speaking,
                           let buffer = AudioPlaybackService.makeBuffer(from: samples, sampleRate: rate) else { return }
                     if !started {
                         started = true
@@ -1243,11 +1310,14 @@ final class VoiceConversationService: ObservableObject {
                         // and speech instead of forcing a mixed audio prefill.
                         letModelChooseAudio: toolsEnabled,
                         onAudioChunk: { samples, rate in speechSink.yield((samples, rate)) },
-                        onToken: { [weak self] token in
-                            reply.withLock { $0.text += token }
+                        onToken: { [weak self] tokenText in
+                            reply.withLock { $0.text += tokenText }
                             Task { @MainActor [weak self] in
-                                guard let self, self.turnID == turn else { return }
-                                self.appendLiveReplyToken(token)
+                                guard let self,
+                                      self.lifecycleToken == token,
+                                      self.turnID == turn,
+                                      self.phase == .thinking || self.phase == .speaking else { return }
+                                self.appendLiveReplyToken(tokenText)
                             }
                         },
                         onComplete: { _ in continuation.resume() },
@@ -1261,7 +1331,10 @@ final class VoiceConversationService: ObservableObject {
             }
             speechSink.finish()
             let spoke = await player.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled,
+                  lifecycleToken == token,
+                  turnID == turn,
+                  phase == .thinking || phase == .speaking else { return }
             let result = reply.withLock { $0 }
             flushLiveReply()
             if let error = result.error {
@@ -1272,14 +1345,17 @@ final class VoiceConversationService: ObservableObject {
                 session[last].content = result.text
                 session[last].isStreaming = false
             }
-            if toolsEnabled, let call = ToolRunner.extractCall(from: result.text) {
+            if toolsEnabled, let call = ToolRunner.extractCall(from: result.text, includingUnusable: true) {
                 let output = call.name == "file_read"
                     ? "Error: file_read is unavailable in Voice. Ask the user to attach the file in chat."
                     : await ToolRunner.run(call)
                 // Let any spoken preamble finish; the next round's first
                 // chunk restarts the playback timeline.
                 if spoke { await waitForNativeSpeechEnd() }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled,
+                      lifecycleToken == token,
+                      turnID == turn,
+                      phase == .thinking || phase == .speaking else { return }
                 session.append(ChatMessage(role: .tool, content: output))
                 session.append(ChatMessage(role: .assistant, content: "", isStreaming: true))
                 resetLiveReply()
@@ -1292,13 +1368,20 @@ final class VoiceConversationService: ObservableObject {
                 // text only; never leave a spoken turn silent.
                 await speakNativeTextReply(result.text)
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled,
+                  lifecycleToken == token,
+                  turnID == turn,
+                  phase == .thinking || phase == .speaking else { return }
             pendingTranscript = ""
             liveTranscript = ""
             try? applyConversationSession(forSpeaking: false)
             _ = resumeListeningOrFail()
             return
         }
+        guard !Task.isCancelled,
+              lifecycleToken == token,
+              turnID == turn,
+              phase == .thinking || phase == .speaking else { return }
         fail("The model reached the tool-call limit. Try a shorter request.")
     }
 
@@ -1484,13 +1567,25 @@ final class VoiceConversationService: ObservableObject {
     /// user can tap End and re-enter), and emit a toast so they know what
     /// happened.
     private func handleMediaServicesReset() {
+        let message = "Audio system was reset. Tap Retry to continue."
+        lifecycleToken &+= 1
+        turnID &+= 1
+        phaseBeforeOneShotTTS = nil
+        finalizeAssistantTurn(interrupted: true)
         vadTask?.cancel()
         vadTask = nil
+        replyTask?.cancel()
+        replyTask = nil
         voice.stop()
         AudioPlaybackService.shared.stop()
         assistant.stopGeneration()
         dictation.stop()
-        phase = .failed("Audio system was reset. Tap Retry to continue.")
+        clearNativeAudio()
+        pendingTranscript = ""
+        liveTranscript = ""
+        lastTranscriptChangeAt = nil
+        phase = .failed(message)
+        SpeechPlaybackCoordinator.shared.bindSessionPhase(.failed(message))
         ToastCenter.shared.info(
             "Audio system reset",
             detail: "Restart voice mode to continue."

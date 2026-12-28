@@ -10,6 +10,8 @@ final class BonjourPublisher: NSObject {
 
     private var service: NetService?
 
+    /// Advertises the bridge on mDNS using a locally generated rotatable
+    /// `deviceId` (never `identifierForVendor`) and a neutral service name.
     func publish(port: UInt16, deviceId: String, certFingerprint: String, modelName: String) {
         stop()
         let txt = NetService.data(fromTXTRecord: [

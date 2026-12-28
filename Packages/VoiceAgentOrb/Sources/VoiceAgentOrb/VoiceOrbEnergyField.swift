@@ -76,21 +76,28 @@ public struct VoiceOrbEnergyField: Sendable, Equatable {
         level: Double,
         deformation: Double,
         inwardPull: Double,
-        wave: Double
+        wave: Double,
+        reducedMotion: Bool = false
     ) -> Double {
         let a = amplitudes
         let k = counts
         let w = speeds
         let p = phases
-        let ts = t * Self.baseSpeed
+        let ts = reducedMotion ? 0 : t * Self.baseSpeed
 
-        var value =
-            a.0 * sin(k.0 * theta + w.0 * ts + p.0) +
-            a.1 * sin(k.1 * theta - w.1 * ts + p.1) +
-            a.2 * sin(k.2 * theta + w.2 * ts + p.2)
+        var value: Double
+        if reducedMotion {
+            // Freeze harmonic wobble when Reduce Motion is enabled.
+            value = 0
+        } else {
+            value =
+                a.0 * sin(k.0 * theta + w.0 * ts + p.0) +
+                a.1 * sin(k.1 * theta - w.1 * ts + p.1) +
+                a.2 * sin(k.2 * theta + w.2 * ts + p.2)
 
-        // Audio-reactive amplitude, deformation widens the lobes.
-        value *= (1 + level * 1.6) * (0.6 + deformation * 0.8)
+            // Audio-reactive amplitude, deformation widens the lobes.
+            value *= (1 + level * 1.6) * (0.6 + deformation * 0.8)
+        }
 
         // Listening: energy pulled inward (negative = toward center).
         value -= inwardPull * (0.22 + level * 0.30)

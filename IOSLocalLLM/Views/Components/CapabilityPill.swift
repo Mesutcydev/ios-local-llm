@@ -88,8 +88,8 @@ struct KCapabilityPillRow: View {
 //
 // Bare vector brand mark for compact surfaces (the top-bar Liquid Glass model
 // pill, composer model button, and inline headers). Uses bundled MIT-licensed
-// SVGs for recognized model families, SF Symbols for Apple, and a clean
-// gradient monogram badge as a fallback.
+// SVGs for recognized model families, an SF Symbol for Apple, and a neutral
+// cube for everyone else.
 
 struct ModelBrandIcon: View {
     static let compactSize: CGFloat = 15
@@ -113,21 +113,10 @@ struct ModelBrandIcon: View {
                     .scaledToFit()
                     .foregroundStyle(T.ink)
             } else {
-                ZStack {
-                    Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [vendor.gradient.0, vendor.gradient.1],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                    Text(vendor.monogram)
-                        .font(.caption2.weight(.heavy))
-                        .foregroundStyle(.white)
-                        .minimumScaleFactor(0.5)
-                        .lineLimit(1)
-                }
+                Image(systemName: "cube")
+                    .resizable()
+                    .scaledToFit()
+                    .foregroundStyle(T.ink2)
             }
         }
         .frame(width: size, height: size)
@@ -207,7 +196,7 @@ struct ModelPickerGlassPill: View {
 //
 // Rounded-square thumbnail tile that identifies the model family/publisher.
 // Renders the bundled brand SVG on a clean adaptive plate for color marks,
-// white template/SF marks on the brand gradient, or a monogram fallback.
+// white template/SF marks on the brand color, or a neutral cube.
 //
 // Sizes:
 //   • `.tile` — 28pt, used in compact list cards
@@ -236,6 +225,9 @@ struct KVendorThumb: View {
     private var usesColorPlate: Bool {
         vendor.logoAssetName != nil && !vendor.isTemplateLogo
     }
+    /// Without a real mark the tile stays neutral: a coloured initial looks
+    /// like a logo the vendor doesn't have.
+    private var hasMark: Bool { vendor.logoAssetName != nil || vendor.systemSymbol != nil }
 
     var body: some View {
         ZStack {
@@ -246,13 +238,7 @@ struct KVendorThumb: View {
                     .fill(vendor.gradient.0.opacity(T.isDark ? 0.14 : 0.08))
             } else {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [vendor.gradient.0, vendor.gradient.1],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+                    .fill(hasMark ? vendor.gradient.1 : T.surface2)
             }
 
             if let assetName = vendor.logoAssetName {
@@ -267,21 +253,16 @@ struct KVendorThumb: View {
                     .font(.system(size: glyphSize, weight: .semibold))
                     .foregroundStyle(.white)
             } else {
-                Text(vendor.monogram)
-                    .font(.system(size: monogramSize,
-                                  weight: .heavy,
-                                  design: vendor == .ggmlOrg ? .monospaced : .rounded))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .padding(.horizontal, Space.xxs)
+                Image(systemName: "cube")
+                    .font(.system(size: glyphSize, weight: .medium))
+                    .foregroundStyle(T.ink2)
             }
         }
         .frame(width: size.px, height: size.px)
         .overlay(
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .stroke(
-                    usesColorPlate
+                    usesColorPlate || !hasMark
                         ? T.rule
                         : Color.white.opacity(T.isDark ? 0.10 : 0.20),
                     lineWidth: AppStroke.hairline
@@ -295,12 +276,6 @@ struct KVendorThumb: View {
     private var cornerRadius: CGFloat { size.px * 0.24 }
     private var logoSize: CGFloat     { size.px * 0.62 }
     private var glyphSize: CGFloat    { size.px * 0.50 }
-    private var monogramSize: CGFloat {
-        // IBM/DS and other multi-glyph monograms need a smaller body
-        // size to fit, while single letters can fill the tile.
-        let multiChar = vendor.monogram.count > 1
-        return size.px * (multiChar ? 0.36 : 0.55)
-    }
 }
 
 // MARK: - Preview (debug only)

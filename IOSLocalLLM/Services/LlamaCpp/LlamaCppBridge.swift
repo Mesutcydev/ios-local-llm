@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import CoreImage
+import Accelerate
 import os   // OSAllocatedUnfairLock
 
 // MARK: - LlamaCppBridge
@@ -107,15 +108,28 @@ final class LlamaCppVLM: @unchecked Sendable {
     private var mtpEmbedDim: Int
     /// Embedded MTP draft context (`LLAMA_CONTEXT_TYPE_MTP`), single layer.
     private var mtpCtx: OpaquePointer?
+    /// Reusable batches and softmax scratch buffer for the MTP hot loop.
+    private var mtpDraftBatch: OpaquePointer?
+    private var mtpCatchUpBatch: OpaquePointer?
+    private var mtpVerifyBatch: llama_batch?
+    private var mtpDraftScratch: [Float] = []
+    /// Position whose token is currently committed in `mtpCtx` from the last
+    /// `mtpDraftOne` call (avoids unconditional `seq_rm` + re-decode).
+    private var mtpDraftCommittedPosition: Int? = nil
     /// True when an MTP draft context is eligible and deferred until post-ready
     /// background prewarm so "Preparing…" finishes as soon as the target is ready.
     private var mtpDraftPendingInit = false
     /// Target speculative depth and MoE cache budget for deferred MTP init.
     private let mtpDraftTargetDepth: Int
     private let mtpDraftMoECacheBytes: Int64
+    /// Resolved MoE cache bytes and total routed expert bytes for coverage-aware DFlash2 caps.
+    private let activeMoECacheBytes: Int64
+    private let layoutMoEExpertBytes: Int64
     /// Optional external DFlash2 speculative drafter paired with `ctx` via `ctx_other`.
     private var dflashModel: OpaquePointer?
     private var dflashCtx: OpaquePointer?
+    private var dflashDraftBatch: OpaquePointer?
+    private var dflashInjectBatch: OpaquePointer?
     private var dflashTargetLayerIds: [Int32] = []
     private var dflashUseDevFeatures = false
     private var dflashBlockSize = 0
@@ -154,6 +168,7 @@ final class LlamaCppVLM: @unchecked Sendable {
     /// low-temperature sampler; the generic caption defaults are too loose.
     private var usesLFM3VisionTemplate = false
     private let textGenerationActive = OSAllocatedUnfairLock(initialState: false)
+    private let pendingMoERoutingBias = OSAllocatedUnfairLock<Float>(initialState: 0)
     private struct PartialStateCheckpoint {
         let tokens: [llama_token]
         let data: [UInt8]
@@ -186,6 +201,26 @@ final class LlamaCppVLM: @unchecked Sendable {
     var hasContinuableCache: Bool {
         let state = tokenCacheLock.withLock { $0 }
         return state.usableForContinue && ctx != nil && !state.sequence.isEmpty && !hasLFM3AudioGenerator
+    }
+
+    /// Rules out Continue but keeps the cached tokens for the next prompt.
+    func disallowContinue() {
+        tokenCacheLock.withLock { $0.usableForContinue = false }
+    }
+
+    /// Ends a cancelled run at a point where the KV holds exactly the prompt
+    /// and the first `decoded` generated tokens, and keeps those cached. Falls
+    /// back to dropping the cache when it doesn't describe this run's prompt
+    /// (vision turns, or an invalidation from another thread).
+    private func cancelKeepingCache(promptCount: Int, generated: [llama_token], decoded: Int) -> LlamaCppError {
+        let kept = tokenCacheLock.withLock { state -> Bool in
+            guard promptCount > 0, state.sequence.count == promptCount else { return false }
+            state.sequence.append(contentsOf: generated.prefix(decoded))
+            state.usableForContinue = false
+            return true
+        }
+        if !kept { invalidateTokenCache() }
+        return .cancelled
     }
 
     func invalidateTokenCache() {
@@ -388,7 +423,8 @@ final class LlamaCppVLM: @unchecked Sendable {
         nSeqMax: UInt32 = 1,
         kvUnified: Bool = false,
         ctxType: llama_context_type = LLAMA_CONTEXT_TYPE_DEFAULT,
-        moeCacheBytes: Int64 = 0
+        moeCacheBytes: Int64 = 0,
+        moeRoutingBias: Float = 0
     ) -> llama_context_params {
         var params = llama_context_default_params()
         params.n_ctx = nCtx
@@ -406,6 +442,7 @@ final class LlamaCppVLM: @unchecked Sendable {
         params.ctx_type = ctxType
         if moeCacheBytes > 0 {
             params.moe_cache_size = Int(moeCacheBytes)
+            params.moe_cache_routing_bias = moeRoutingBias
         }
         if quantizedKV {
             // 4-bit halves the KV footprint again vs q8_0 (negligible quality
@@ -417,14 +454,21 @@ final class LlamaCppVLM: @unchecked Sendable {
         return params
     }
 
-    /// Largest 8-bit-KV context the budget holds, from the GGUF's real key /
+    /// Largest KV context the budget holds, from the GGUF's real key /
     /// value head sizes. Sliding-window layers count as full ones, so those
     /// models get a conservative (smaller) answer.
     private static func memorySizedContext(
         model m: OpaquePointer, path: String, floor: UInt32, ceiling: UInt32, kvBudgetBytes: Int64,
+        quantizedKV: Bool = true, reserveDraftKV: Bool = false,
         precomputedKVBytesPerToken: Double = 0
     ) -> UInt32 {
-        let perToken = precomputedKVBytesPerToken > 0 ? precomputedKVBytesPerToken : kvBytesPerToken(path: path)
+        var perToken = precomputedKVBytesPerToken > 0 ? precomputedKVBytesPerToken : kvBytesPerToken(path: path)
+        if !quantizedKV {
+            perToken *= (64.0 / 34.0)
+        }
+        if reserveDraftKV {
+            perToken *= 1.6
+        }
         return kvSizedContext(
             perTokenBytes: perToken,
             kvBudgetBytes: kvBudgetBytes, floor: floor, ceiling: ceiling,
@@ -560,6 +604,7 @@ final class LlamaCppVLM: @unchecked Sendable {
         var tokenEmbeddingBytes: Int64 = 0
         var hasOutputHead = false
         var kvBytesPerToken: Double = 0
+        var hasMTPDraft = false
         var inspectedAny = false
 
         for url in shardURLs {
@@ -578,6 +623,7 @@ final class LlamaCppVLM: @unchecked Sendable {
                 let size = Int64(gguf_get_tensor_size(gguf, idx))
                 if name == "token_embd.weight" { tokenEmbeddingBytes = size }
                 if name == "output.weight" { hasOutputHead = true }
+                if name.hasSuffix(".nextn.eh_proj.weight") { hasMTPDraft = true }
                 if name == "per_layer_token_embd.weight" {
                     lazyBytes += size
                 } else if Self.isRoutedMoEExpertTensorName(name) {
@@ -606,7 +652,8 @@ final class LlamaCppVLM: @unchecked Sendable {
             moeExpertBytes: moeExpertBytes,
             denseNonExpertBytes: denseBytes,
             cpuInputEmbeddingBytes: hasOutputHead ? tokenEmbeddingBytes : 0,
-            kvBytesPerToken: kvBytesPerToken
+            kvBytesPerToken: kvBytesPerToken,
+            hasMTPDraft: hasMTPDraft
         )
     }
 
@@ -632,7 +679,7 @@ final class LlamaCppVLM: @unchecked Sendable {
         contextSize: UInt32, batchSize: UInt32?,
         maxContextSize: UInt32?, kvBudgetBytes: Int64, quantizedKV wantsQuantizedKV: Bool,
         enableAudio: Bool, streamMoEExpertsFromStorage: Bool, lazyModeOn: Bool,
-        moeCacheBytes: Int64, loadMTP: Bool = false, q4KV: Bool = false,
+        moeCacheBytes: Int64, moeRoutingBias: Float = 0, loadMTP: Bool = false, q4KV: Bool = false,
         nRsSeq: Int32 = 0, nSeqMax: UInt32 = 1, kvUnified: Bool = false,
         precomputedKVBytesPerToken: Double = 0,
         onProgress: (@Sendable (Double) -> Void)? = nil,
@@ -707,15 +754,20 @@ final class LlamaCppVLM: @unchecked Sendable {
         // n_batch is the max tokens per llama_decode call; image embeddings
         // can arrive in larger batches than typical text, so we bump above
         // the 32-token default.
-        // A text-only assistant context (maxContextSize set) uses an 8-bit
-        // K/V cache — half of f16, so the same memory holds twice the
-        // context — sized to the caller's KV budget.
+        // A text-only assistant context (maxContextSize set) sizes KV to the
+        // caller's KV budget — using FP16 KV when a GPU DFlash2 target fits
+        // comfortably (unlocking Metal 4 Tensor Flash Attention and full
+        // precision draft cross-attention) or 8-bit K/V otherwise.
         var quantizedKV = wantsQuantizedKV
         var nCtx = contextSize
-        if quantizedKV, let maxContextSize {
-            nCtx = memorySizedContext(model: m, path: llmPath, floor: contextSize,
-                                      ceiling: maxContextSize, kvBudgetBytes: kvBudgetBytes,
-                                      precomputedKVBytesPerToken: precomputedKVBytesPerToken)
+        if let maxContextSize {
+            nCtx = memorySizedContext(
+                model: m, path: llmPath, floor: contextSize,
+                ceiling: maxContextSize, kvBudgetBytes: kvBudgetBytes,
+                quantizedKV: quantizedKV,
+                reserveDraftKV: !quantizedKV && nRsSeq > 1,
+                precomputedKVBytesPerToken: precomputedKVBytesPerToken
+            )
         }
         let activeMoECache = (streamMoEExpertsFromStorage && gpuLayers > 0) ? moeCacheBytes : 0
         let postAllocationSpare = GGUFLoadPolicy.postAllocationSpareMemory(
@@ -739,7 +791,7 @@ final class LlamaCppVLM: @unchecked Sendable {
             nCtx: nCtx, batch: effectiveBatch, threads: nThreads, batchThreads: nThreadsBatch,
             quantizedKV: quantizedKV, q4KV: activeQ4KV, nRsSeq: UInt32(max(0, nRsSeq)),
             nOutputsMax: targetOutputsMax, nSeqMax: nSeqMax, kvUnified: kvUnified,
-            moeCacheBytes: activeMoECache
+            moeCacheBytes: activeMoECache, moeRoutingBias: moeRoutingBias
         )
         if enableAudio {
             ctxParams.embeddings = true
@@ -755,7 +807,7 @@ final class LlamaCppVLM: @unchecked Sendable {
                 nCtx: nCtx, batch: effectiveBatch, threads: nThreads, batchThreads: nThreadsBatch,
                 quantizedKV: quantizedKV, q4KV: false, nRsSeq: UInt32(max(0, nRsSeq)),
                 nOutputsMax: targetOutputsMax, nSeqMax: nSeqMax, kvUnified: kvUnified,
-                moeCacheBytes: activeMoECache
+                moeCacheBytes: activeMoECache, moeRoutingBias: moeRoutingBias
             )
             created = llama_init_from_model(m, ctxParams)
         }
@@ -770,7 +822,7 @@ final class LlamaCppVLM: @unchecked Sendable {
                 nCtx: nCtx, batch: retryBatch, threads: nThreads, batchThreads: nThreadsBatch,
                 quantizedKV: false, nRsSeq: UInt32(max(0, nRsSeq)),
                 nOutputsMax: targetOutputsMax, nSeqMax: nSeqMax, kvUnified: kvUnified,
-                moeCacheBytes: activeMoECache
+                moeCacheBytes: activeMoECache, moeRoutingBias: moeRoutingBias
             )
             created = llama_init_from_model(m, ctxParams)
         }
@@ -876,6 +928,7 @@ final class LlamaCppVLM: @unchecked Sendable {
         streamMoEExpertsFromStorage: Bool = false,
         lazyModeOn: Bool = false,
         moeCacheBytes: Int64 = 0,
+        moeRoutingBias: Float = 0,
         precomputedLayout: GGUFWeightLayout? = nil,
         onLoadProgress: (@Sendable (Double) -> Void)? = nil,
         shouldCancel: (@Sendable () -> Bool)? = nil
@@ -883,6 +936,8 @@ final class LlamaCppVLM: @unchecked Sendable {
         let resolvedBatchThreads = max(nThreads, nThreadsBatch ?? nThreads)
         self.configuredThreads = nThreads
         self.configuredBatchThreads = resolvedBatchThreads
+        let clampedBias: Float = (moeRoutingBias.isFinite && moeRoutingBias > 0) ? min(moeRoutingBias, 1.0) : 0
+        self.pendingMoERoutingBias.withLock { $0 = clampedBias }
         Self.ensureBackendInit()
 
         // 1–2. Load the text LLM and create the inference context.
@@ -895,7 +950,13 @@ final class LlamaCppVLM: @unchecked Sendable {
         let requestedDFlashDraft: Int = {
             guard let draftPath = effectiveDraftPath else { return 0 }
             let blockSize = Self.readDFlashBlockSize(path: draftPath) ?? 16
-            return max(0, min(blockSize - 1, GGUFLoadPolicy.dflashDefaultMaxDraftTokens))
+            let cap = streamMoE
+                ? GGUFLoadPolicy.dflashMoEStreamingMaxDraftTokens(
+                    moeCacheBytes: moeCache,
+                    moeExpertBytes: weightLayout.moeExpertBytes
+                )
+                : GGUFLoadPolicy.dflashDefaultMaxDraftTokens
+            return max(0, min(blockSize - 1, cap))
         }()
         #if targetEnvironment(simulator)
         // The simulator's Metal driver traps while llama.cpp sets up the
@@ -905,17 +966,30 @@ final class LlamaCppVLM: @unchecked Sendable {
         #endif
         var kvBudget = kvBudgetBytes
         var batchOverride = batchSize
+        var allowFP16ForDFlash = true
         // Text-only GPU contexts may carry an embedded MTP draft (loaded
         // lazily with the trunk) and use a 4-bit K/V cache while routed MoE
         // experts stream from storage. `n_rs_seq = 1` lets a rejected MTP draft
-        // roll back with one recurrent-snapshot trim; DFlash2 requests up to
-        // `dflashDefaultMaxDraftTokens` snapshots for LFM3 ShortConv rollback.
+        // roll back with one recurrent-snapshot trim; DFlash2 requests
+        // `requestedDFlashDraft + 1` snapshots (8 for maxDraft 7) for LFM3
+        // ShortConv rollback with one slot of margin.
         func load() throws -> (model: OpaquePointer, ctx: OpaquePointer, nCtx: UInt32, nBatch: UInt32, quantizedKV: Bool, usedQ4KV: Bool) {
             let textEligible = mmprojPath == nil && !enableAudio && layers > 0
-            let wantsQuantizedKV = maxContextSize != nil && mmprojPath == nil && !enableAudio
+            let useFP16ForDFlash = allowFP16ForDFlash && GGUFLoadPolicy.prefersFP16KV(
+                hasDFlashDraft: requestedDFlashDraft > 0,
+                usesGPU: layers > 0,
+                streamMoEExpertsFromStorage: streamMoE,
+                kvBudgetBytes: kvBudget,
+                kvBytesPerTokenQ8: weightLayout.kvBytesPerToken,
+                targetContext: maxContextSize ?? contextSize
+            )
+            let wantsQuantizedKV = maxContextSize != nil && mmprojPath == nil && !enableAudio && !useFP16ForDFlash
+            let wantsMTP = GGUFLoadPolicy.mtpDraftingEnabled
+                && textEligible
+                && effectiveDraftPath == nil
             let nRsSeq: Int32 = requestedDFlashDraft > 0
-                ? Int32(requestedDFlashDraft)
-                : (textEligible ? 1 : 0)
+                ? Int32(requestedDFlashDraft + 1)
+                : (wantsMTP ? 1 : 0)
             return try Self.loadModelAndContext(
                 llmPath: llmPath, gpuLayers: layers, nThreads: nThreads,
                 nThreadsBatch: resolvedBatchThreads,
@@ -926,13 +1000,16 @@ final class LlamaCppVLM: @unchecked Sendable {
                 streamMoEExpertsFromStorage: streamMoE,
                 lazyModeOn: useLazyOn,
                 moeCacheBytes: moeCache,
-                loadMTP: textEligible && effectiveDraftPath == nil,
+                moeRoutingBias: clampedBias,
+                loadMTP: wantsMTP,
                 q4KV: GGUFLoadPolicy.prefersQ4KV(
                     streamMoEExpertsFromStorage: streamMoE && layers > 0,
                     quantizedKV: wantsQuantizedKV),
                 nRsSeq: nRsSeq,
-                nSeqMax: requestedDFlashDraft > 0 ? UInt32(GGUFLoadPolicy.dflashMaxVerifyBranches) : 1,
-                kvUnified: requestedDFlashDraft > 0,
+                nSeqMax: (requestedDFlashDraft > 0 && !streamMoE)
+                    ? UInt32(GGUFLoadPolicy.dflashMaxVerifyBranches)
+                    : 1,
+                kvUnified: requestedDFlashDraft > 0 && !streamMoE,
                 precomputedKVBytesPerToken: weightLayout.kvBytesPerToken,
                 onProgress: onLoadProgress,
                 shouldCancel: shouldCancel)
@@ -941,11 +1018,17 @@ final class LlamaCppVLM: @unchecked Sendable {
             if usedBatch > 512 && batchOverride == nil {
                 batchOverride = 512
                 return true
+            } else if moeCache > 2_147_483_648 {
+                moeCache = 2_147_483_648
+                return true
             } else if moeCache > 1_024 * 1024 * 1024 {
                 moeCache = 1_024 * 1024 * 1024
                 return true
             } else if moeCache > 0 {
                 moeCache = 0
+                return true
+            } else if allowFP16ForDFlash && requestedDFlashDraft > 0 && mmprojPath == nil && !enableAudio && maxContextSize != nil {
+                allowFP16ForDFlash = false
                 return true
             } else if grownContext && kvBudget > 0 {
                 kvBudget = 0
@@ -1009,6 +1092,8 @@ final class LlamaCppVLM: @unchecked Sendable {
         self.requestedGPULayers = gpuLayers
         self.usesGPU = layers > 0
         self.streamsMoEExpertsFromStorage = layers > 0 && streamMoE
+        self.activeMoECacheBytes = (layers > 0 && streamMoE) ? moeCache : 0
+        self.layoutMoEExpertBytes = weightLayout.moeExpertBytes
         self.configuredContextSize = loaded.nCtx
         self.configuredBatchSize = loaded.nBatch
         self.usesQuantizedKV = loaded.quantizedKV
@@ -1019,11 +1104,12 @@ final class LlamaCppVLM: @unchecked Sendable {
         // the target context is proven ready.
         var resolvedDepth = 0
         var draftMoECache: Int64 = 0
-        if mmprojPath == nil, !enableAudio, maxContextSize != nil, layers > 0, effectiveDraftPath == nil {
+        if GGUFLoadPolicy.mtpDraftingEnabled, mmprojPath == nil, !enableAudio,
+           maxContextSize != nil, layers > 0, effectiveDraftPath == nil {
             resolvedDepth = GGUFLoadPolicy.mtpDraftDepth(
                 nLayerNextN: Int(llama_model_n_layer_nextn(m)),
                 usesGPU: true,
-                spareMemoryBytes: MemoryAdvisor.availableMemoryForModel - 600_000_000
+                spareMemoryBytes: MemoryAdvisor.availableMemoryForModel - GGUFLoadPolicy.mtpRuntimeReserveBytes
             )
             if resolvedDepth > 0 {
                 draftMoECache = GGUFLoadPolicy.mtpMoECacheBudget(
@@ -1149,9 +1235,15 @@ final class LlamaCppVLM: @unchecked Sendable {
     deinit {
         if let s = sampler { llama_sampler_free(s) }
         if let mc = mtmdCtx { mtmd_free(mc) }
-        // Free `dflashCtx` before `ctx` because it holds `ctx_other = ctx`.
+        // Free batches before their owning contexts, and `dflashCtx` before `ctx`
+        // because it holds `ctx_other = ctx`.
+        if let db = dflashDraftBatch { llama_batch_ext_free(db) }
+        if let ib = dflashInjectBatch { llama_batch_ext_free(ib) }
         if let dc = dflashCtx { llama_free(dc) }
         if let dm = dflashModel { llama_model_free(dm) }
+        if let mb = mtpDraftBatch { llama_batch_ext_free(mb) }
+        if let cb = mtpCatchUpBatch { llama_batch_ext_free(cb) }
+        if let vb = mtpVerifyBatch { llama_batch_free(vb) }
         if let d = mtpCtx { llama_free(d) }
         if let c = ctx { llama_free(c) }
         if let m = model { llama_model_free(m) }
@@ -1263,12 +1355,21 @@ final class LlamaCppVLM: @unchecked Sendable {
             return
         }
         llama_set_embeddings_nextn(draft, true, false)
-        let embedDim = Int(llama_model_n_embd_out(m))
+        // The width the draft context reads, not `n_embd_out`: Qwen 4 hands its
+        // MTP head every hyper-connection stream (hc × n_embd), and llama.cpp
+        // refuses a state row of any other size.
+        let embedDim = Int(llama_model_n_embd_nextn(m))
         if Self.mtpDraftWarmup(model: m, ctx: draft, embedDim: embedDim) {
             llama_set_embeddings_nextn(c, true, false)
             mtpCtx = draft
+            mtpDraftBatch = llama_batch_ext_init(draft)
+            mtpCatchUpBatch = llama_batch_ext_init(draft)
+            if mtpVerifyBatch == nil {
+                mtpVerifyBatch = llama_batch_init(2, 0, 1)
+            }
             mtpDepth = mtpDraftTargetDepth
             mtpEmbedDim = embedDim
+            mtpDraftCommittedPosition = nil
             tokenCacheLock.withLock { $0.mtpReady = true }
             Diagnostics.shared.breadcrumb(
                 "GGUF MTP draft ready · depth=\(mtpDraftTargetDepth) · q4kv=\(usesQ4KV) · moeCache=\(mtpDraftMoECacheBytes)",
@@ -1363,6 +1464,8 @@ final class LlamaCppVLM: @unchecked Sendable {
         var promptBatch = llama_batch_init(Int32(chunkLimit), 0, 1)
         defer { llama_batch_free(promptBatch) }
 
+        llama_reset_moe_cache_stats(c)
+        let prewarmStart = DispatchTime.now().uptimeNanoseconds
         var promptOffset = 0
         var chunkIndex = 0
         let chunkCount = (tokens.count + chunkLimit - 1) / chunkLimit
@@ -1448,13 +1551,15 @@ final class LlamaCppVLM: @unchecked Sendable {
                     )
                 }
             }
+            logMoECacheStats(context: c, label: "prewarm")
             Diagnostics.shared.breadcrumb(
-                "GGUF prewarm complete · tokens=\(tokens.count) · chunks=\(chunkCount)",
+                "GGUF prewarm complete · tokens=\(tokens.count) · chunks=\(chunkCount) · ms=\((DispatchTime.now().uptimeNanoseconds - prewarmStart) / 1_000_000)",
                 category: "assistant"
             )
         } else if promptOffset > 0 {
+            logMoECacheStats(context: c, label: "prewarm")
             Diagnostics.shared.breadcrumb(
-                "GGUF prewarm partial · tokens=\(promptOffset)/\(tokens.count) · chunks=\(chunkIndex)/\(chunkCount)",
+                "GGUF prewarm partial · tokens=\(promptOffset)/\(tokens.count) · chunks=\(chunkIndex)/\(chunkCount) · ms=\((DispatchTime.now().uptimeNanoseconds - prewarmStart) / 1_000_000)",
                 category: "assistant"
             )
         }
@@ -1478,8 +1583,27 @@ final class LlamaCppVLM: @unchecked Sendable {
         guard let draft = mtpCtx else { return }
         llama_memory_clear(llama_get_memory(draft), true)
         mtpSyncedTokens = 0
+        mtpDraftCommittedPosition = nil
         pendingMTPState = []
         mtpRunAvailable = true
+    }
+
+    /// Advances `pendingMTPState` and `mtpSyncedTokens` when `mtpDraftOne`
+    /// already committed the current token into `mtpCtx` at `frontier`.
+    private func mtpAdvanceCommittedState(
+        target: OpaquePointer,
+        targetRowIndex: Int,
+        newSyncedTokens: Int
+    ) -> Bool {
+        guard let row = llama_get_embeddings_nextn_ith(target, Int32(targetRowIndex)) else {
+            mtpDraftCommittedPosition = nil
+            mtpRunAvailable = false
+            return false
+        }
+        pendingMTPState = Array(UnsafeBufferPointer(start: row, count: mtpEmbedDim))
+        mtpSyncedTokens = newSyncedTokens
+        mtpDraftCommittedPosition = nil
+        return true
     }
 
     /// Mirrors one target-decoded token range into the draft context
@@ -1493,10 +1617,17 @@ final class LlamaCppVLM: @unchecked Sendable {
         target: OpaquePointer,
         tokensInRange: [llama_token],
         positionBase: Int,
-        firstState: [Float]?
+        firstState: [Float]?,
+        targetRowOffset: Int = 0
     ) -> Bool {
         guard let draft = mtpCtx, mtpRunAvailable, !tokensInRange.isEmpty else {
             return tokensInRange.isEmpty
+        }
+        if let committed = mtpDraftCommittedPosition {
+            if positionBase <= committed {
+                _ = llama_memory_seq_rm(llama_get_memory(draft), 0, llama_pos(positionBase), -1)
+            }
+            mtpDraftCommittedPosition = nil
         }
         if positionBase == 0 {
             if mtpSyncedTokens > 0 { resetMTPDraft() }
@@ -1521,18 +1652,27 @@ final class LlamaCppVLM: @unchecked Sendable {
         var flat = [Float](repeating: 0, count: count * mtpEmbedDim)
         flat.replaceSubrange(0..<mtpEmbedDim, with: state)
         for k in 1..<count {
-            guard let row = llama_get_embeddings_nextn_ith(target, Int32(k - 1)) else {
+            guard let row = llama_get_embeddings_nextn_ith(target, Int32(targetRowOffset + k - 1)) else {
                 mtpRunAvailable = false
                 return false
             }
             flat.replaceSubrange((k * mtpEmbedDim)..<((k + 1) * mtpEmbedDim),
                                  with: UnsafeBufferPointer(start: row, count: mtpEmbedDim))
         }
-        guard let batch = llama_batch_ext_init(draft) else {
-            mtpRunAvailable = false
-            return false
+        let ownedBatch: OpaquePointer?
+        let batch: OpaquePointer
+        if let reusable = mtpCatchUpBatch {
+            ownedBatch = nil
+            batch = reusable
+        } else {
+            guard let fresh = llama_batch_ext_init(draft) else {
+                mtpRunAvailable = false
+                return false
+            }
+            ownedBatch = fresh
+            batch = fresh
         }
-        defer { llama_batch_ext_free(batch) }
+        defer { if let ownedBatch { llama_batch_ext_free(ownedBatch) } }
         llama_batch_ext_clear(batch)
         let decoded = flat.withUnsafeMutableBufferPointer { buf -> Bool in
             let base = buf.baseAddress!
@@ -1552,7 +1692,7 @@ final class LlamaCppVLM: @unchecked Sendable {
         }
         // The pending state for the next draft step is the target's h_nextn
         // row of the last token in this range (llama.cpp accept()/process()).
-        guard let lastRow = llama_get_embeddings_nextn_ith(target, Int32(count - 1)) else {
+        guard let lastRow = llama_get_embeddings_nextn_ith(target, Int32(targetRowOffset + count - 1)) else {
             mtpRunAvailable = false
             return false
         }
@@ -1563,11 +1703,73 @@ final class LlamaCppVLM: @unchecked Sendable {
 
     /// Greedy draft gate — skip low-confidence drafts like llama.cpp's
     /// `--spec-p-min`, since a rejected verification costs a rollback.
-    private static let mtpDraftPMin: Float = 0.75
+    private static let mtpDraftPMin: Float = 0.55
+
+    /// Computes the greedy top-1 token and exact softmax probability using a
+    /// single scan + exact top1-top2 margin early-reject + Accelerate vDSP/vvexpf.
+    static func greedyTopTokenProbability(
+        logits: UnsafePointer<Float>,
+        count: Int,
+        pMin: Float
+    ) -> (token: Int32, probability: Float)? {
+        var scratch: [Float] = []
+        return greedyTopTokenProbability(logits: logits, count: count, pMin: pMin, scratch: &scratch)
+    }
+
+    static func greedyTopTokenProbability(
+        logits: UnsafePointer<Float>,
+        count: Int,
+        pMin: Float,
+        scratch: inout [Float]
+    ) -> (token: Int32, probability: Float)? {
+        guard count > 0 else { return nil }
+        var top1Idx = 0
+        var top1Val = logits[0]
+        var top2Val = -Float.infinity
+        for i in 1..<count {
+            let v = logits[i]
+            if v > top1Val {
+                top2Val = top1Val
+                top1Val = v
+                top1Idx = i
+            } else if v > top2Val {
+                top2Val = v
+            }
+        }
+        guard top1Val.isFinite else { return nil }
+        if count == 1 {
+            return (0, 1.0)
+        }
+        // Exact early reject: p1 <= 1 / (1 + exp(top2 - top1)).
+        if pMin > 0 && pMin < 1 {
+            let margin = logf(pMin / (1.0 - pMin))
+            if (top1Val - top2Val) < margin {
+                return nil
+            }
+        }
+        if scratch.count < count {
+            scratch = [Float](repeating: 0, count: count)
+        }
+        var negMax = -top1Val
+        var n = Int32(count)
+        var sum: Float = 0
+        scratch.withUnsafeMutableBufferPointer { buf in
+            guard let dst = buf.baseAddress else { return }
+            vDSP_vsadd(logits, 1, &negMax, dst, 1, vDSP_Length(count))
+            vvexpf(dst, dst, &n)
+            vDSP_sve(dst, 1, &sum, vDSP_Length(count))
+        }
+        guard sum > 0 && sum.isFinite else { return nil }
+        let prob = 1.0 / sum
+        guard prob >= pMin else { return nil }
+        return (Int32(top1Idx), prob)
+    }
 
     /// One speculative draft step: decode (`token` at `position`) with the
     /// pending `h_nextn` state on the MTP context and take the greedy top
-    /// candidate. Mirrors `common_speculative_impl_draft_mtp::draft()`.
+    /// candidate. Keeps `position` committed in `mtpCtx` on success so the
+    /// loop avoids re-decoding `current` on reject/skip and only decodes
+    /// `draft.token` on accept.
     private func mtpDraftOne(
         token: llama_token,
         position: Int,
@@ -1575,44 +1777,50 @@ final class LlamaCppVLM: @unchecked Sendable {
     ) -> (token: llama_token, probability: Float)? {
         guard let draft = mtpCtx, mtpRunAvailable,
               pendingMTPState.count == mtpEmbedDim else { return nil }
-        guard let batch = llama_batch_ext_init(draft) else { return nil }
-        defer { llama_batch_ext_free(batch) }
+        if let committed = mtpDraftCommittedPosition {
+            _ = llama_memory_seq_rm(llama_get_memory(draft), 0, llama_pos(committed), -1)
+            mtpDraftCommittedPosition = nil
+        }
+        let ownedBatch: OpaquePointer?
+        let batch: OpaquePointer
+        if let reusable = mtpDraftBatch {
+            ownedBatch = nil
+            batch = reusable
+        } else {
+            guard let fresh = llama_batch_ext_init(draft) else { return nil }
+            ownedBatch = fresh
+            batch = fresh
+        }
+        defer { if let ownedBatch { llama_batch_ext_free(ownedBatch) } }
         llama_batch_ext_clear(batch)
         var state = pendingMTPState
-        let result = state.withUnsafeMutableBufferPointer { buf -> (token: llama_token, probability: Float)? in
+        return state.withUnsafeMutableBufferPointer { buf -> (token: llama_token, probability: Float)? in
             guard llama_batch_ext_add_token(batch, 0, token) >= 0 else { return nil }
             let embd = llama_embd(data: buf.baseAddress, n_rows: 1, n_embd: mtpEmbedDim)
             guard llama_batch_ext_set_embd_state(batch, 0, embd) else { return nil }
             var positions: [llama_pos] = [llama_pos(position)]
             guard llama_batch_ext_set_pos(batch, 0, positions) else { return nil }
             llama_batch_ext_set_output_logits(batch, 0, true)
-            guard llama_process(draft, LLAMA_PROCESS_TYPE_DECODE, batch) == 0 else { return nil }
-            // Reset the draft context back to `position` before verification /
-            // catch-up (matches upstream `speculative-simple.cpp`), otherwise
-            // `mtpCatchUp` writes a duplicate KV entry at `position` every round.
-            defer {
+            guard llama_process(draft, LLAMA_PROCESS_TYPE_DECODE, batch) == 0 else {
                 _ = llama_memory_seq_rm(llama_get_memory(draft), 0, llama_pos(position), -1)
+                mtpDraftCommittedPosition = nil
+                return nil
             }
+            // Keep `position` committed even if confidence falls below pMin;
+            // the caller advances `pendingMTPState` in place or trims on rollback.
+            mtpDraftCommittedPosition = position
             guard let logits = llama_get_logits_ith(draft, 0) else { return nil }
             let nVocab = Int(llama_vocab_n_tokens(vocab))
-            guard nVocab > 0 else { return nil }
-            var bestIndex = 0
-            var bestLogit = logits[0]
-            for i in 1..<nVocab where logits[i] > bestLogit {
-                bestLogit = logits[i]
-                bestIndex = i
+            guard let drafted = Self.greedyTopTokenProbability(
+                logits: logits,
+                count: nVocab,
+                pMin: Self.mtpDraftPMin,
+                scratch: &mtpDraftScratch
+            ) else {
+                return nil
             }
-            var sum = 0.0
-            for i in 0..<nVocab {
-                sum += exp(Double(logits[i]) - Double(bestLogit))
-            }
-            guard sum > 0, sum.isFinite else { return nil }
-            return (llama_token(bestIndex), Float(1.0 / sum))
+            return (llama_token(drafted.token), drafted.probability)
         }
-        guard let drafted = result, drafted.probability >= Self.mtpDraftPMin else {
-            return nil
-        }
-        return drafted
     }
 
     /// Speculative decode loop for a context whose KV already ends at
@@ -1630,6 +1838,23 @@ final class LlamaCppVLM: @unchecked Sendable {
         generationLimit: Int,
         onToken: (String) -> Void
     ) throws -> (generated: [llama_token], hitTokenLimit: Bool) {
+        defer {
+            if let draft = mtpCtx, let committed = mtpDraftCommittedPosition {
+                _ = llama_memory_seq_rm(llama_get_memory(draft), 0, llama_pos(committed), -1)
+                mtpDraftCommittedPosition = nil
+            }
+        }
+        var ownedVerifyBatch: llama_batch? = nil
+        var verifyBatch: llama_batch
+        if let reusable = mtpVerifyBatch {
+            verifyBatch = reusable
+        } else {
+            let fresh = llama_batch_init(2, 0, 1)
+            ownedVerifyBatch = fresh
+            verifyBatch = fresh
+        }
+        defer { if let ownedVerifyBatch { llama_batch_free(ownedVerifyBatch) } }
+
         var pendingUTF8: [UInt8] = []
         func emit(_ id: llama_token) {
             let pieceBytes = Self.tokenPieceBytes(vocab: vocab, token: id)
@@ -1648,11 +1873,9 @@ final class LlamaCppVLM: @unchecked Sendable {
         var pending: llama_token?
         var pendingDecoded = true
         if Task.isCancelled || cancelFlag.withLock({ $0 }) {
-            invalidateTokenCache()
-            throw LlamaCppError.cancelled
+            throw cancelKeepingCache(promptCount: frontierStart, generated: [], decoded: 0)
         }
         let first = llama_sampler_sample(samp, c, -1)
-        llama_sampler_accept(samp, first)
         if llama_vocab_is_eog(vocab, first) {
             hitTokenLimit = false
         } else {
@@ -1663,8 +1886,8 @@ final class LlamaCppVLM: @unchecked Sendable {
         }
         while let current = pending, hitTokenLimit, generated.count < generationLimit {
             if Task.isCancelled || cancelFlag.withLock({ $0 }) {
-                invalidateTokenCache()
-                throw LlamaCppError.cancelled
+                throw cancelKeepingCache(
+                    promptCount: frontierStart, generated: generated, decoded: frontier - frontierStart)
             }
             let canDraft = mtpActive
                 && frontier + 1 < Int(configuredContextSize)
@@ -1674,36 +1897,46 @@ final class LlamaCppVLM: @unchecked Sendable {
                 : nil
             if let draft = drafted {
                 stats.drafted += 1
-                var batch = llama_batch_init(2, 0, 1)
-                defer { llama_batch_free(batch) }
-                batch.n_tokens = 2
-                batch.token[0] = current
-                batch.pos[0] = llama_pos(frontier)
-                batch.n_seq_id[0] = 1
-                batch.seq_id[0]?.pointee = 0
-                batch.logits[0] = 1
-                batch.token[1] = draft.token
-                batch.pos[1] = llama_pos(frontier + 1)
-                batch.n_seq_id[1] = 1
-                batch.seq_id[1]?.pointee = 0
-                batch.logits[1] = 1
-                let status = llama_decode(c, batch)
+                verifyBatch.n_tokens = 2
+                verifyBatch.token[0] = current
+                verifyBatch.pos[0] = llama_pos(frontier)
+                verifyBatch.n_seq_id[0] = 1
+                verifyBatch.seq_id[0]?.pointee = 0
+                verifyBatch.logits[0] = 1
+                verifyBatch.token[1] = draft.token
+                verifyBatch.pos[1] = llama_pos(frontier + 1)
+                verifyBatch.n_seq_id[1] = 1
+                verifyBatch.seq_id[1]?.pointee = 0
+                verifyBatch.logits[1] = 1
+                let status = llama_decode(c, verifyBatch)
                 guard status == 0 else {
                     invalidateTokenCache()
                     throw LlamaCppError.decodeFailed(status)
                 }
                 let t0 = llama_sampler_sample(samp, c, 0)
-                llama_sampler_accept(samp, t0)
                 if t0 == draft.token {
-                    let t1 = llama_sampler_sample(samp, c, 1)
-                    llama_sampler_accept(samp, t1)
-                    _ = mtpCatchUp(target: c, tokensInRange: [current, draft.token],
-                                   positionBase: frontier, firstState: nil)
+                    if mtpDraftCommittedPosition == frontier,
+                       let row0 = llama_get_embeddings_nextn_ith(c, 0) {
+                        let row0Copy = Array(UnsafeBufferPointer(start: row0, count: mtpEmbedDim))
+                        mtpDraftCommittedPosition = nil
+                        mtpSyncedTokens = frontier + 1
+                        _ = mtpCatchUp(
+                            target: c,
+                            tokensInRange: [draft.token],
+                            positionBase: frontier + 1,
+                            firstState: row0Copy,
+                            targetRowOffset: 1
+                        )
+                    } else {
+                        _ = mtpCatchUp(target: c, tokensInRange: [current, draft.token],
+                                       positionBase: frontier, firstState: nil)
+                    }
                     stats.accepted += 1
                     if llama_vocab_is_eog(vocab, t0) {
                         hitTokenLimit = false
                         pending = nil
                     } else {
+                        let t1 = llama_sampler_sample(samp, c, 1)
                         emit(t0)
                         generated.append(t0)
                         if llama_vocab_is_eog(vocab, t1) {
@@ -1729,8 +1962,16 @@ final class LlamaCppVLM: @unchecked Sendable {
                         invalidateTokenCache()
                         throw LlamaCppError.decodeFailed(-1)
                     }
-                    _ = mtpCatchUp(target: c, tokensInRange: [current],
-                                   positionBase: frontier, firstState: nil)
+                    if mtpDraftCommittedPosition == frontier {
+                        _ = mtpAdvanceCommittedState(
+                            target: c,
+                            targetRowIndex: 0,
+                            newSyncedTokens: frontier + 1
+                        )
+                    } else {
+                        _ = mtpCatchUp(target: c, tokensInRange: [current],
+                                       positionBase: frontier, firstState: nil)
+                    }
                     stats.rejected += 1
                     if llama_vocab_is_eog(vocab, t0) {
                         hitTokenLimit = false
@@ -1746,28 +1987,33 @@ final class LlamaCppVLM: @unchecked Sendable {
             } else {
                 // Plain round — drafting was skipped or unavailable.
                 stats.plain += 1
-                var batch = llama_batch_init(1, 0, 1)
-                defer { llama_batch_free(batch) }
-                batch.n_tokens = 1
-                batch.token[0] = current
-                batch.pos[0] = llama_pos(frontier)
-                batch.n_seq_id[0] = 1
-                batch.seq_id[0]?.pointee = 0
-                batch.logits[0] = 1
-                let status = llama_decode(c, batch)
+                verifyBatch.n_tokens = 1
+                verifyBatch.token[0] = current
+                verifyBatch.pos[0] = llama_pos(frontier)
+                verifyBatch.n_seq_id[0] = 1
+                verifyBatch.seq_id[0]?.pointee = 0
+                verifyBatch.logits[0] = 1
+                let status = llama_decode(c, verifyBatch)
                 guard status == 0 else {
                     invalidateTokenCache()
                     throw LlamaCppError.decodeFailed(status)
                 }
                 if mtpActive {
-                    _ = mtpCatchUp(target: c, tokensInRange: [current],
-                                   positionBase: frontier, firstState: nil)
+                    if mtpDraftCommittedPosition == frontier {
+                        _ = mtpAdvanceCommittedState(
+                            target: c,
+                            targetRowIndex: 0,
+                            newSyncedTokens: frontier + 1
+                        )
+                    } else {
+                        _ = mtpCatchUp(target: c, tokensInRange: [current],
+                                       positionBase: frontier, firstState: nil)
+                    }
                 }
                 frontier += 1
                 pendingDecoded = true
                 if generated.count < generationLimit {
                     let next = llama_sampler_sample(samp, c, -1)
-                    llama_sampler_accept(samp, next)
                     if llama_vocab_is_eog(vocab, next) {
                         hitTokenLimit = false
                         pending = nil
@@ -1786,15 +2032,13 @@ final class LlamaCppVLM: @unchecked Sendable {
         // frontier token so the target KV ends exactly at prompt + generated
         // (the continuation-cache contract).
         if hitTokenLimit, let current = pending, !pendingDecoded {
-            var batch = llama_batch_init(1, 0, 1)
-            defer { llama_batch_free(batch) }
-            batch.n_tokens = 1
-            batch.token[0] = current
-            batch.pos[0] = llama_pos(frontier)
-            batch.n_seq_id[0] = 1
-            batch.seq_id[0]?.pointee = 0
-            batch.logits[0] = 1
-            let status = llama_decode(c, batch)
+            verifyBatch.n_tokens = 1
+            verifyBatch.token[0] = current
+            verifyBatch.pos[0] = llama_pos(frontier)
+            verifyBatch.n_seq_id[0] = 1
+            verifyBatch.seq_id[0]?.pointee = 0
+            verifyBatch.logits[0] = 1
+            let status = llama_decode(c, verifyBatch)
             guard status == 0 else {
                 invalidateTokenCache()
                 throw LlamaCppError.decodeFailed(status)
@@ -1830,6 +2074,14 @@ final class LlamaCppVLM: @unchecked Sendable {
     /// Releases the external DFlash2 draft context and model before `ctx` is
     /// freed so `ctx_other` can never dangle.
     private func teardownDFlashDraft() {
+        if let db = dflashDraftBatch {
+            llama_batch_ext_free(db)
+            dflashDraftBatch = nil
+        }
+        if let ib = dflashInjectBatch {
+            llama_batch_ext_free(ib)
+            dflashInjectBatch = nil
+        }
         if let dc = dflashCtx {
             llama_free(dc)
             dflashCtx = nil
@@ -1868,7 +2120,10 @@ final class LlamaCppVLM: @unchecked Sendable {
             nRsSeq: targetRS,
             usesGPU: gpuLayers > 0,
             spareMemoryBytes: MemoryAdvisor.availableMemoryForModel,
-            draftFileBytes: draftBytes
+            draftFileBytes: draftBytes,
+            streamMoEExpertsFromStorage: streamsMoEExpertsFromStorage,
+            moeCacheBytes: activeMoECacheBytes,
+            moeExpertBytes: layoutMoEExpertBytes
         )
         guard admittedMax > 0 else {
             Diagnostics.shared.breadcrumb(
@@ -1921,14 +2176,32 @@ final class LlamaCppVLM: @unchecked Sendable {
             return
         }
 
+        if let tap = Self.metaString(dm, "dflash.target_feature_tap") {
+            if tap == "attn_input" {
+                guard llama_set_embeddings_layer_inp_attn(targetCtx, true) else {
+                    llama_model_free(dm)
+                    Diagnostics.shared.breadcrumb("GGUF DFlash2 skipped · target model lacks attn_input tap", category: "assistant")
+                    return
+                }
+            } else if tap != "layer_input" {
+                llama_model_free(dm)
+                Diagnostics.shared.breadcrumb("GGUF DFlash2 skipped · unsupported target_feature_tap=\(tap)", category: "assistant")
+                return
+            }
+        }
+
         let blockSize = Self.metaString(dm, "dflash.block_size").flatMap(Int.init) ?? blockHint
-        let causalAttn = Self.metaString(dm, "dflash.attention.causal") == "true"
+        let causalMeta = Self.metaString(dm, "dflash.attention.causal")?.lowercased()
+        let causalAttn = causalMeta == "true" || causalMeta == "1"
         let maxDraft = GGUFLoadPolicy.dflashDraftMaxTokens(
             blockSize: blockSize,
             nRsSeq: targetRS,
             usesGPU: gpuLayers > 0,
             spareMemoryBytes: MemoryAdvisor.availableMemoryForModel,
-            draftFileBytes: draftBytes
+            draftFileBytes: draftBytes,
+            streamMoEExpertsFromStorage: streamsMoEExpertsFromStorage,
+            moeCacheBytes: activeMoECacheBytes,
+            moeExpertBytes: layoutMoEExpertBytes
         )
         guard maxDraft > 0 else {
             llama_model_free(dm)
@@ -1987,6 +2260,8 @@ final class LlamaCppVLM: @unchecked Sendable {
 
         self.dflashModel = dm
         self.dflashCtx = draftCtx
+        self.dflashDraftBatch = llama_batch_ext_init(draftCtx)
+        self.dflashInjectBatch = llama_batch_ext_init(draftCtx)
         self.dflashTargetLayerIds = layerIds
         self.dflashUseDevFeatures = useDevFeatures
         self.dflashBlockSize = blockSize
@@ -1996,11 +2271,11 @@ final class LlamaCppVLM: @unchecked Sendable {
         self.dflashMaskToken = maskToken
         self.dflashSyncedTokens = 0
         self.dflashMaxDraftTokens = maxDraft
-        self.dflashSupportsTwoBranch = llama_n_seq_max(targetCtx) >= 2 && maxDraft >= 3
+        self.dflashSupportsTwoBranch = !streamsMoEExpertsFromStorage && llama_n_seq_max(targetCtx) >= 2 && maxDraft >= 3
         self.dflashRunAvailable = true
 
         Diagnostics.shared.breadcrumb(
-            "GGUF DFlash2 draft ready · maxDraft=\(maxDraft) · tree=\(self.dflashSupportsTwoBranch) · topK=\(selectorTopK) · devFeatures=\(useDevFeatures) · layers=\(layerIds.count) · block=\(blockSize) · gpu=\(gpuLayers > 0)",
+            "GGUF DFlash2 draft ready · maxDraft=\(maxDraft) · rs=\(targetRS) · qkv=\(usesQuantizedKV) · tree=\(self.dflashSupportsTwoBranch) · topK=\(selectorTopK) · devFeatures=\(useDevFeatures) · layers=\(layerIds.count) · block=\(blockSize) · gpu=\(gpuLayers > 0)",
             category: "assistant"
         )
     }
@@ -2018,11 +2293,22 @@ final class LlamaCppVLM: @unchecked Sendable {
         guard let draft = dflashCtx, dflashRunAvailable, !positions.isEmpty else {
             return positions.isEmpty
         }
-        guard let batch = llama_batch_ext_init(draft) else {
-            dflashRunAvailable = false
-            return false
+        let ownedBatch: OpaquePointer?
+        let batch: OpaquePointer
+        if let reusable = dflashInjectBatch {
+            ownedBatch = nil
+            batch = reusable
+        } else {
+            guard let fresh = llama_batch_ext_init(draft) else {
+                dflashRunAvailable = false
+                return false
+            }
+            ownedBatch = fresh
+            batch = fresh
         }
-        defer { llama_batch_ext_free(batch) }
+        defer {
+            if let ownedBatch { llama_batch_ext_free(ownedBatch) }
+        }
 
         let nUbatch = max(1, Int(llama_n_ubatch(draft)))
         let layerCount = dflashTargetLayerIds.count
@@ -2105,14 +2391,30 @@ final class LlamaCppVLM: @unchecked Sendable {
         position: Int,
         maxDraft: Int,
         temperature: Float,
+        pMin: Float = 0.0,
+        minCumulativeProbability: Float = 0.0,
+        topP: Float = 1.0,
+        repetitionPenalty: Float = 1.0,
+        recentTokenCounts: [Int32: Int] = [:],
         allowTwoBranch: Bool,
         rng: inout DFlash2RNG?
     ) -> DFlash2VerifyPlan? {
         guard let draft = dflashCtx, dflashActive, maxDraft >= 1 else { return nil }
         let nBlock = maxDraft + 1
         guard position + nBlock <= Int(configuredContextSize) else { return nil }
-        guard let batch = llama_batch_ext_init(draft) else { return nil }
-        defer { llama_batch_ext_free(batch) }
+        let ownedBatch: OpaquePointer?
+        let batch: OpaquePointer
+        if let reusable = dflashDraftBatch {
+            ownedBatch = nil
+            batch = reusable
+        } else {
+            guard let fresh = llama_batch_ext_init(draft) else { return nil }
+            ownedBatch = fresh
+            batch = fresh
+        }
+        defer {
+            if let ownedBatch { llama_batch_ext_free(ownedBatch) }
+        }
 
         llama_batch_ext_clear(batch)
         for i in 0..<nBlock {
@@ -2142,9 +2444,13 @@ final class LlamaCppVLM: @unchecked Sendable {
             embedDim: dflashEmbedDim,
             topK: dflashSelectorTopK,
             temperature: temperature,
-            pMin: Self.dflashPMin,
+            pMin: pMin,
+            minCumulativeProbability: minCumulativeProbability,
             maxDraftTokens: maxDraft,
             allowTwoBranch: allowTwoBranch,
+            topP: topP,
+            repetitionPenalty: repetitionPenalty,
+            recentTokenCounts: recentTokenCounts,
             rng: &rng
         )
         switch plan {
@@ -2168,6 +2474,8 @@ final class LlamaCppVLM: @unchecked Sendable {
         frontierStart: Int,
         generationLimit: Int,
         flushTrailingToken: Bool,
+        deferredPrefillInject: (offset: Int, count: Int)? = nil,
+        deferredCheckpointTokens: [llama_token]? = nil,
         onToken: (String) -> Void
     ) throws -> (generated: [llama_token], hitTokenLimit: Bool) {
         let isSampled = spec.temperature > 0
@@ -2183,12 +2491,15 @@ final class LlamaCppVLM: @unchecked Sendable {
         var recentRing: [Int32] = []
         var recentTokenCounts: [Int32: Int] = [:]
 
+        let trackRepetitionWindow = spec.repetitionPenalty > 1.0 && repWindow > 0
+        if trackRepetitionWindow {
+            recentRing.reserveCapacity(repWindow)
+            recentTokenCounts.reserveCapacity(repWindow)
+        }
+
         if isSampled {
             draftRNG = DFlash2RNG(seed: spec.seed)
-            if useFastSampler {
-                recentRing.reserveCapacity(repWindow)
-                recentTokenCounts.reserveCapacity(repWindow)
-            } else {
+            if !useFastSampler {
                 guard let chain = llama_sampler_chain_init(llama_sampler_chain_default_params()) else {
                     throw LlamaCppError.samplerInitFailed
                 }
@@ -2212,9 +2523,7 @@ final class LlamaCppVLM: @unchecked Sendable {
 
         var recentRingHead = 0
         func recordAcceptedToken(_ token: llama_token) {
-            guard isSampled else { return }
-            if useFastSampler {
-                guard spec.repetitionPenalty > 1.0, repWindow > 0 else { return }
+            if trackRepetitionWindow {
                 if recentRing.count < repWindow {
                     recentRing.append(token)
                 } else {
@@ -2230,7 +2539,8 @@ final class LlamaCppVLM: @unchecked Sendable {
                     recentRingHead = (recentRingHead + 1) % repWindow
                 }
                 recentTokenCounts[token, default: 0] += 1
-            } else if let chain = distChain {
+            }
+            if isSampled, !useFastSampler, let chain = distChain {
                 llama_sampler_accept(chain, token)
             }
         }
@@ -2280,7 +2590,7 @@ final class LlamaCppVLM: @unchecked Sendable {
                 return DFlash2Selector.fastGreedyArgmax(logits: logits, vocabSize: nVocab)
             } else if let greedySampler {
                 let token = llama_sampler_sample(greedySampler, c, batchIndex)
-                llama_sampler_accept(greedySampler, token)
+                recordAcceptedToken(token)
                 return token
             }
             return 0
@@ -2308,24 +2618,46 @@ final class LlamaCppVLM: @unchecked Sendable {
         var pending: llama_token?
         var pendingDecoded = true
 
+        // The drafter still needs the last prompt chunk, and hybrid models may
+        // defer partial checkpoint capture until token 0 is emitted. Every way
+        // out of here completes both before the first verify batch mutates KV.
+        func finishDeferredPrefill() {
+            if let ckptTokens = deferredCheckpointTokens {
+                capturePartialCheckpoint(ctx: c, tokens: ckptTokens)
+            }
+            guard let deferred = deferredPrefillInject, dflashActive else { return }
+            let injectStart = DispatchTime.now().uptimeNanoseconds
+            let positions = (0..<deferred.count).map { llama_pos(deferred.offset + $0) }
+            _ = dflashInjectFromTarget(target: c, rowStart: 0, positions: positions)
+            injectNs &+= DispatchTime.now().uptimeNanoseconds - injectStart
+        }
+
         if Task.isCancelled || cancelFlag.withLock({ $0 }) {
-            invalidateTokenCache()
-            throw LlamaCppError.cancelled
+            finishDeferredPrefill()
+            throw cancelKeepingCache(promptCount: frontierStart, generated: [], decoded: 0)
         }
 
         let firstSampleStart = DispatchTime.now().uptimeNanoseconds
         let first = sampleSingleToken(at: -1)
         sampleNs &+= DispatchTime.now().uptimeNanoseconds - firstSampleStart
         if llama_vocab_is_eog(vocab, first) {
+            finishDeferredPrefill()
             hitTokenLimit = false
         } else {
             emit(first)
             generated.append(first)
             pending = first
             pendingDecoded = false
+            finishDeferredPrefill()
         }
 
         let roundLimit = dflashMaxDraftTokens
+        let effectivePMin: Float = streamsMoEExpertsFromStorage
+            ? GGUFLoadPolicy.dflashMoEStreamingPMin
+            : Self.dflashPMin
+        let effectiveCumPMin: Float = streamsMoEExpertsFromStorage
+            ? GGUFLoadPolicy.dflashMoEStreamingCumulativePMin
+            : 0.0
         var lastAcceptedDrafts = 0
         var ewmaAcceptedDrafts = 1.0
         let maxBatchCap = max(8, roundLimit + 1)
@@ -2334,8 +2666,8 @@ final class LlamaCppVLM: @unchecked Sendable {
 
         while let current = pending, hitTokenLimit, generated.count < generationLimit {
             if Task.isCancelled || cancelFlag.withLock({ $0 }) {
-                invalidateTokenCache()
-                throw LlamaCppError.cancelled
+                throw cancelKeepingCache(
+                    promptCount: frontierStart, generated: generated, decoded: frontier - frontierStart)
             }
 
             let adaptiveCap = GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
@@ -2343,14 +2675,18 @@ final class LlamaCppVLM: @unchecked Sendable {
                 frontier: frontier,
                 isSampled: isSampled,
                 lastAcceptedDrafts: lastAcceptedDrafts,
-                ewmaAcceptedDrafts: ewmaAcceptedDrafts
+                ewmaAcceptedDrafts: ewmaAcceptedDrafts,
+                preferFullBlock: !usesQuantizedKV && usesGPU,
+                streamMoEExpertsFromStorage: streamsMoEExpertsFromStorage
             )
             let roundMaxDraft = min(
                 adaptiveCap,
                 Int(configuredContextSize) - frontier - 1,
                 generationLimit - generated.count - 1
             )
-            let canForkThisRound = !isSampled && dflashSupportsTwoBranch && roundMaxDraft >= 3
+            let canForkThisRound = dflashSupportsTwoBranch
+                && roundMaxDraft >= 3
+                && (!isSampled || spec.temperature <= GGUFLoadPolicy.dflashSampledTwoBranchMaxTemperature)
             let draftStart = DispatchTime.now().uptimeNanoseconds
             let planned = (dflashActive && roundMaxDraft >= 1)
                 ? dflashDraft(
@@ -2358,6 +2694,11 @@ final class LlamaCppVLM: @unchecked Sendable {
                     position: frontier,
                     maxDraft: roundMaxDraft,
                     temperature: spec.temperature,
+                    pMin: effectivePMin,
+                    minCumulativeProbability: effectiveCumPMin,
+                    topP: spec.topP,
+                    repetitionPenalty: spec.repetitionPenalty,
+                    recentTokenCounts: recentTokenCounts,
                     allowTwoBranch: canForkThisRound,
                     rng: &draftRNG
                 )
@@ -2475,17 +2816,12 @@ final class LlamaCppVLM: @unchecked Sendable {
                     generated.append(token)
                 }
 
-                if hitEOG {
-                    hitTokenLimit = false
-                    pending = nil
-                    pendingDecoded = true
-                } else if generated.count < generationLimit, let lastToken = newTokens.last {
-                    pending = lastToken
-                    pendingDecoded = false
-                } else {
-                    pending = nil
-                    pendingDecoded = true
-                }
+                // The round's last token is sampled but not decoded yet, also when it
+                // spends the output budget: the flush below decodes it, so the KV ends
+                // at prompt + generated and Continue can resume there.
+                if hitEOG { hitTokenLimit = false }
+                pending = hitEOG ? nil : newTokens.last
+                pendingDecoded = pending == nil
             } else if case .twoBranch(let forkDepth, let branch0, let branch1, let forkQ2) = planned {
                 let mem = llama_get_memory(c)
                 llama_memory_seq_cp(mem, 0, 1, -1, -1)
@@ -2649,17 +2985,12 @@ final class LlamaCppVLM: @unchecked Sendable {
                     generated.append(token)
                 }
 
-                if hitEOG {
-                    hitTokenLimit = false
-                    pending = nil
-                    pendingDecoded = true
-                } else if generated.count < generationLimit, let lastToken = newTokens.last {
-                    pending = lastToken
-                    pendingDecoded = false
-                } else {
-                    pending = nil
-                    pendingDecoded = true
-                }
+                // The round's last token is sampled but not decoded yet, also when it
+                // spends the output budget: the flush below decodes it, so the KV ends
+                // at prompt + generated and Continue can resume there.
+                if hitEOG { hitTokenLimit = false }
+                pending = hitEOG ? nil : newTokens.last
+                pendingDecoded = pending == nil
             } else {
                 stats.plain += 1
                 verifyBatch.n_tokens = 1
@@ -2731,8 +3062,11 @@ final class LlamaCppVLM: @unchecked Sendable {
         let meanPerVerify = stats.rounds > 0
             ? Double(stats.rounds + stats.accepted) / Double(stats.rounds)
             : 0
+        let cumPSuffix = effectiveCumPMin > 0
+            ? " · cumP=\(String(format: "%.2f", effectiveCumPMin))"
+            : ""
         Diagnostics.shared.breadcrumb(
-            "GGUF DFlash2 generation · rounds=\(stats.rounds) · drafted=\(stats.drafted) · accepted=\(stats.accepted) · plain=\(stats.plain) · forks=\(stats.forkRounds) · b1=\(stats.branch1Wins) · mean=\(String(format: "%.2f", meanPerVerify)) · tokens=\(generated.count) · draftMs=\(draftNs / 1_000_000) · verifyMs=\(verifyNs / 1_000_000) · sampleMs=\(sampleNs / 1_000_000) · injectMs=\(injectNs / 1_000_000) · rmMs=\(rmNs / 1_000_000) · sampled=\(isSampled) · fast=\(useFastSampler) · qkv=\(usesQuantizedKV) · maxD=\(roundLimit) · pMin=\(String(format: "%.2f", Self.dflashPMin))",
+            "GGUF DFlash2 generation · rounds=\(stats.rounds) · drafted=\(stats.drafted) · accepted=\(stats.accepted) · plain=\(stats.plain) · forks=\(stats.forkRounds) · b1=\(stats.branch1Wins) · mean=\(String(format: "%.2f", meanPerVerify)) · tokens=\(generated.count) · draftMs=\(draftNs / 1_000_000) · verifyMs=\(verifyNs / 1_000_000) · sampleMs=\(sampleNs / 1_000_000) · injectMs=\(injectNs / 1_000_000) · rmMs=\(rmNs / 1_000_000) · sampled=\(isSampled) · fast=\(useFastSampler) · qkv=\(usesQuantizedKV) · maxD=\(roundLimit) · pMin=\(String(format: "%.2f", effectivePMin))\(cumPSuffix) · temp=\(String(format: "%.2f", spec.temperature)) · topP=\(String(format: "%.2f", spec.topP)) · rep=\(String(format: "%.2f", spec.repetitionPenalty))",
             category: "assistant"
         )
         return (generated, hitTokenLimit)
@@ -3121,6 +3455,10 @@ final class LlamaCppVLM: @unchecked Sendable {
         }
 
         var generatedIDs: [llama_token] = []
+        var deferredDFlashInject: (offset: Int, count: Int)? = nil
+        var deferredCheckpointTokens: [llama_token]? = nil
+        let targetRoutingBias = pendingMoERoutingBias.withLock { $0 }
+        llama_set_moe_cache_routing_bias(c, targetRoutingBias)
         if decodeFrom < tokens.count {
             var promptBatch = llama_batch_init(Int32(physicalBatchSize), 0, 1)
             defer { llama_batch_free(promptBatch) }
@@ -3130,6 +3468,8 @@ final class LlamaCppVLM: @unchecked Sendable {
                 "GGUF prefill start · tokens=\(tokens.count) · from=\(decodeFrom) · batch=\(physicalBatchSize) · chunks=\(chunkCount)",
                 category: "assistant"
             )
+            llama_reset_moe_cache_stats(c)
+            let prefillStart = DispatchTime.now().uptimeNanoseconds
             var promptOffset = decodeFrom
             var chunkIndex = 0
             while promptOffset < tokens.count {
@@ -3170,17 +3510,30 @@ final class LlamaCppVLM: @unchecked Sendable {
                     )
                 }
                 if dflashActive {
-                    let positions = (0..<count).map { llama_pos(promptOffset + $0) }
-                    _ = dflashInjectFromTarget(target: c, rowStart: 0, positions: positions)
+                    if promptOffset + count == tokens.count {
+                        // Defer final-chunk drafter injection until after token 0 emits for faster TTFT.
+                        deferredDFlashInject = (offset: promptOffset, count: count)
+                    } else {
+                        let positions = (0..<count).map { llama_pos(promptOffset + $0) }
+                        _ = dflashInjectFromTarget(target: c, rowStart: 0, positions: positions)
+                    }
                 }
                 promptOffset += count
             }
+            if deferredDFlashInject != nil {
+                llama_synchronize(c)
+            }
+            logMoECacheStats(context: c, label: "prefill")
             Diagnostics.shared.breadcrumb(
-                "GGUF prefill complete · tokens=\(tokens.count) · reused=\(decodeFrom) · chunks=\(chunkCount)",
+                "GGUF prefill complete · tokens=\(tokens.count) · reused=\(decodeFrom) · chunks=\(chunkCount) · ms=\((DispatchTime.now().uptimeNanoseconds - prefillStart) / 1_000_000)",
                 category: "assistant"
             )
             if reuseContext {
-                capturePartialCheckpoint(ctx: c, tokens: tokens)
+                if dflashActive {
+                    deferredCheckpointTokens = tokens
+                } else {
+                    capturePartialCheckpoint(ctx: c, tokens: tokens)
+                }
             }
         } else {
             Diagnostics.shared.breadcrumb(
@@ -3189,7 +3542,16 @@ final class LlamaCppVLM: @unchecked Sendable {
             )
         }
 
+        // The KV now holds exactly this prompt; a cancelled reply builds on it.
+        let decodedPrompt = tokens
+        tokenCacheLock.withLock { state in
+            state.sequence = decodedPrompt
+            state.usableForContinue = false
+        }
+
         let startTime = Date()
+        llama_reset_moe_cache_stats(c)
+        defer { logMoECacheStats(context: c, label: "gen") }
         var tokensGenerated = 0
         var hitTokenLimit = true
         if dflashActive {
@@ -3201,6 +3563,8 @@ final class LlamaCppVLM: @unchecked Sendable {
                 frontierStart: tokens.count,
                 generationLimit: generationLimit,
                 flushTrailingToken: true,
+                deferredPrefillInject: deferredDFlashInject,
+                deferredCheckpointTokens: deferredCheckpointTokens,
                 onToken: onToken)
             generatedIDs = result.generated
             hitTokenLimit = result.hitTokenLimit
@@ -3223,11 +3587,10 @@ final class LlamaCppVLM: @unchecked Sendable {
 
             for _ in 0..<generationLimit {
                 if Task.isCancelled || cancelFlag.withLock({ $0 }) {
-                    invalidateTokenCache()
-                    throw LlamaCppError.cancelled
+                    throw cancelKeepingCache(
+                        promptCount: tokens.count, generated: generatedIDs, decoded: generatedIDs.count)
                 }
                 let tokenID = llama_sampler_sample(samp, c, -1)
-                llama_sampler_accept(samp, tokenID)
                 if llama_vocab_is_eog(vocab, tokenID) {
                     hitTokenLimit = false
                     break
@@ -3271,6 +3634,31 @@ final class LlamaCppVLM: @unchecked Sendable {
             hitTokenLimit: hitTokenLimit,
             promptTokens: tokens.count,
             outputTokens: tokensGenerated
+        )
+    }
+
+    func setMoERoutingBias(_ bias: Float) {
+        let clamped: Float = (bias.isFinite && bias > 0) ? min(bias, 1.0) : 0
+        pendingMoERoutingBias.withLock { $0 = clamped }
+    }
+
+    private func logMoECacheStats(context c: OpaquePointer, label: String) {
+        var stats = llama_moe_cache_stats()
+        guard llama_get_moe_cache_stats(c, &stats) else { return }
+        let total = stats.hits + stats.misses
+        let pleTotal = stats.ple_hits + stats.ple_misses
+        guard total > 0 || stats.copy_hits > 0 || stats.seed_slots > 0 || stats.bytes_direct_io > 0 || pleTotal > 0 else { return }
+        let hitRate = total > 0 ? 100.0 * Double(stats.hits) / Double(total) : 0
+        let readMB = Double(stats.bytes_direct_io) / 1_048_576.0
+        let copySeedSuffix = (stats.copy_hits > 0 || stats.seed_slots > 0)
+            ? " · copyHits=\(stats.copy_hits) · seeded=\(stats.seed_slots)"
+            : ""
+        let biasSuffix = stats.routing_bias > 0
+            ? " · rbias=\(String(format: "%.3f", stats.routing_bias))"
+            : ""
+        Diagnostics.shared.breadcrumb(
+            "GGUF MoE cache (\(label)) · hits=\(stats.hits) · misses=\(stats.misses) · hitRate=\(String(format: "%.1f", hitRate))% · lesHit=\(stats.les_hits) · lesMiss=\(stats.les_misses) · ioMs=\(stats.io_us / 1000) · pfMs=\(stats.pf_wait_us / 1000) · syncMs=\(stats.sync_us / 1000) · pleMs=\(stats.ple_us / 1000) · pleHit=\(stats.ple_hits)/\(pleTotal) · readMB=\(String(format: "%.1f", readMB))\(copySeedSuffix)\(biasSuffix) · dio=\(stats.direct_io_ok) · uma=\(stats.direct_uma) · les=\(stats.les_active)",
+            category: "assistant"
         )
     }
 
@@ -3333,6 +3721,8 @@ final class LlamaCppVLM: @unchecked Sendable {
         )
 
         let startTime = Date()
+        llama_reset_moe_cache_stats(c)
+        defer { logMoECacheStats(context: c, label: "cont") }
         var tokensGenerated = 0
         var generatedIDs: [llama_token] = []
         var hitTokenLimit = true
@@ -3366,11 +3756,10 @@ final class LlamaCppVLM: @unchecked Sendable {
             defer { llama_batch_free(batch) }
             for _ in 0..<generationLimit {
                 if Task.isCancelled || cancelFlag.withLock({ $0 }) {
-                    invalidateTokenCache()
-                    throw LlamaCppError.cancelled
+                    throw cancelKeepingCache(
+                        promptCount: promptTokenCount, generated: generatedIDs, decoded: generatedIDs.count)
                 }
                 let tokenID = llama_sampler_sample(samp, c, -1)
-                llama_sampler_accept(samp, tokenID)
                 if llama_vocab_is_eog(vocab, tokenID) {
                     hitTokenLimit = false
                     break
@@ -3575,7 +3964,6 @@ final class LlamaCppVLM: @unchecked Sendable {
             try checkCancellation()
             let isText = mtmd_helper_gen_audio_next_is_text(generator)
             let token = isText ? llama_sampler_sample(sampling, c, -1) : LLAMA_TOKEN_NULL
-            if isText { llama_sampler_accept(sampling, token) }
             var next: UnsafePointer<Float>?
             let status = mtmd_helper_gen_audio_step_gen(generator, token, hidden, &next, &stopped)
             guard status == 0 else { throw LlamaCppError.decodeFailed(status) }
@@ -3678,6 +4066,9 @@ final class LlamaCppVLM: @unchecked Sendable {
         defer { textGenerationActive.withLock { $0 = false } }
         cancelFlag.withLock { $0 = false }
         if Task.isCancelled { throw LlamaCppError.cancelled }
+
+        let targetRoutingBias = pendingMoERoutingBias.withLock { $0 }
+        llama_set_moe_cache_routing_bias(c, targetRoutingBias)
 
         llama_memory_clear(llama_get_memory(c), false)
         invalidateTokenCache()
@@ -3808,7 +4199,6 @@ final class LlamaCppVLM: @unchecked Sendable {
                     throw LlamaCppError.cancelled
                 }
                 let tokenID = llama_sampler_sample(samp, c, -1)
-                llama_sampler_accept(samp, tokenID)
                 if llama_vocab_is_eog(vocab, tokenID) {
                     hitTokenLimit = false
                     break
@@ -4019,7 +4409,6 @@ final class LlamaCppVLM: @unchecked Sendable {
             }
 
             let tokenID = llama_sampler_sample(samp, c, -1)
-            llama_sampler_accept(samp, tokenID)
 
             if llama_vocab_is_eog(vocab, tokenID) {
                 break
@@ -4069,7 +4458,7 @@ final class LlamaCppVLM: @unchecked Sendable {
     /// UTF-8 character and the trailing bytes of an incomplete multi-byte
     /// sequence (0–3 bytes). llama.cpp tokens routinely split a character
     /// across pieces, so the tail is carried over to the next piece.
-    private static func splitCompleteUTF8Prefix(_ bytes: [UInt8]) -> (String, [UInt8]) {
+    static func splitCompleteUTF8Prefix(_ bytes: [UInt8]) -> (String, [UInt8]) {
         guard !bytes.isEmpty else { return ("", []) }
         // Walk back over at most 3 trailing continuation bytes to find the
         // lead byte of the final character, then check whether the sequence
@@ -4210,7 +4599,7 @@ final class LlamaCppVLM: @unchecked Sendable {
 
     /// Converts a token into its raw UTF-8 byte piece, growing the buffer
     /// dynamically when `llama_token_to_piece` returns a negative required length.
-    private static func tokenPieceBytes(vocab: OpaquePointer?, token: llama_token) -> [UInt8] {
+    static func tokenPieceBytes(vocab: OpaquePointer?, token: llama_token) -> [UInt8] {
         guard let vocab else { return [] }
         var buffer = [Int8](repeating: 0, count: 256)
         var n = buffer.withUnsafeMutableBufferPointer { buf in

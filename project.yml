@@ -127,11 +127,18 @@ targets:
           # would silently drop any resources entry pointing into Fonts/.
           # Leaving the .ttf files in the source scan lets xcodegen file them
           # into the Copy Resources phase itself (unknown types → resources).
+      # Liquid AI's LFM3 engine: LFM Open License v1.0, not MIT. See its README.
+      - path: ThirdParty/lfm3-metal/Engine/lfm.mm
+        compilerFlags: ["-DLFM_LIB=1", "-std=c++17", "-O2", "-Wno-unguarded-availability-new"]
+      - path: ThirdParty/lfm3-metal/App/lfm_convert.mm
+        compilerFlags: ["-std=c++17", "-O2"]
+      - path: ThirdParty/lfm3-metal/App/LFM3MetalBackend.swift
     resources:
       # Model-specific tokenizers and processor files are intentionally not
       # redistributed. The downloaded model must provide its own metadata.
       - path: IOSLocalLLM/PrivacyInfo.xcprivacy
       - path: IOSLocalLLM/Resources/ThirdPartyLicenses.txt
+      - path: ThirdParty/lfm3-metal/App/lfm3-draft-vocab.i32
       # OpenMono monospace family (SIL OFL 1.1, anomalyco/openmono) — the
       # typeface behind every mono() surface in the UI. Bundled via the
       # source scan (see the NOTE above); registered via UIAppFonts.
@@ -162,7 +169,7 @@ targets:
         # writes these into the generated Info.plist files on every run,
         # so hand-edits to those plists get reverted next regen — always
         # bump HERE first, then `xcodegen` to propagate.
-        CFBundleShortVersionString: "3.11.1"
+        CFBundleShortVersionString: "3.11.5"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         # OpenMono (SIL OFL 1.1, anomalyco/openmono) — bundled monospace used
         # by the mono() typography helper. Files copy flat to the bundle root.
@@ -178,6 +185,8 @@ targets:
         NSCalendarsWriteOnlyAccessUsageDescription: "OnDevice LLM adds an event to your calendar only when you approve an assistant request."
         NSRemindersFullAccessUsageDescription: "OnDevice LLM adds a reminder only when you approve an assistant request."
         NSCameraUsageDescription: "OnDevice LLM uses the camera to recognize text and analyze images locally in Lens."
+        NSFaceIDUsageDescription: "OnDevice LLM uses Face ID only to confirm that you own this device when you reset a forgotten parental PIN."
+        NSPhotoLibraryAddUsageDescription: "OnDevice LLM saves generated images to your photo library only when you choose to save them."
         NSPhotoLibraryUsageDescription: "OnDevice LLM lets you choose photos to analyze locally or attach to a conversation."
         NSMicrophoneUsageDescription: "OnDevice LLM uses the microphone for dictation and voice conversations. Speech is transcribed on your device."
         NSLocalNetworkUsageDescription: "OnDevice LLM uses your local network to connect to your paired Mac, user-configured local MCP servers, and trusted computers when you enable the Mac Bridge or Local API Server."
@@ -225,7 +234,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: IOSLocalLLM/IOSLocalLLM.entitlements
         CODE_SIGN_STYLE: Automatic
         VERSIONING_SYSTEM: apple-generic
-        CURRENT_PROJECT_VERSION: "228"
+        CURRENT_PROJECT_VERSION: "258"
         # Private Cloud Compute requires a managed capability granted to the
         # developer account. Standard builds use the local-only entitlement
         # file. Enable FM_PCC and IOSLocalLLM-PCC.entitlements explicitly only
@@ -278,6 +287,8 @@ targets:
           # include dir makes the bridging header importable without
           # full module-map gymnastics.
           - "$(SRCROOT)/ThirdParty/whisper.cpp/include"
+          - "$(SRCROOT)/ThirdParty/lfm3-metal/Engine"
+          - "$(SRCROOT)/ThirdParty/lfm3-metal/App"
       configs:
         Debug:
           ENABLE_TESTABILITY: YES
@@ -346,6 +357,21 @@ targets:
     # before Copy Resources / codesign, so the weights end up signed
     # like any other bundled asset.
     postCompileScripts:
+      # LFM3's Metal 4 kernels need iOS 27, the app iOS 18, so they are a
+      # library of their own instead of part of the default one. Only iPhone
+      # builds get it: without it LFM3 runs on llama.cpp like every other GGUF.
+      - name: Compile LFM3 Metal 4 kernels
+        script: |
+          set -e
+          OUT="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/lfm3.metallib"
+          if [ "$PLATFORM_NAME" != "iphoneos" ]; then
+            rm -f "$OUT"
+            exit 0
+          fi
+          xcrun --sdk iphoneos metal -target air64-apple-ios27.0 -std=metal4.0 -O2 -o "$OUT" "${SRCROOT}/ThirdParty/lfm3-metal/Engine/lfm.metal"
+        runOnlyWhenInstalling: false
+        basedOnDependencyAnalysis: false
+
       - name: Copy bundled VLM (SmolVLM2 GGUF)
         script: |
           set -e
@@ -438,7 +464,7 @@ targets:
         CFBundleDisplayName: OnDevice LLM
         # Must match the main target's version above — App Store rejects
         # extension targets with mismatched marketing versions.
-        CFBundleShortVersionString: "3.11.1"
+        CFBundleShortVersionString: "3.11.5"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         ITSAppUsesNonExemptEncryption: false
         NSExtension:
@@ -458,7 +484,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: IOSLocalLLMShareExtension/IOSLocalLLMShareExtension.entitlements
         CODE_SIGN_STYLE: Automatic
         VERSIONING_SYSTEM: apple-generic
-        CURRENT_PROJECT_VERSION: "228"
+        CURRENT_PROJECT_VERSION: "258"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_EMIT_LOC_STRINGS: YES
 
@@ -490,6 +516,8 @@ targets:
           - "$(SRCROOT)/ThirdParty/llama.cpp/include"
           - "$(SRCROOT)/ThirdParty/llama.cpp/ggml/include"
           - "$(SRCROOT)/ThirdParty/whisper.cpp/include"
+          - "$(SRCROOT)/ThirdParty/lfm3-metal/Engine"
+          - "$(SRCROOT)/ThirdParty/lfm3-metal/App"
 
   IOSLocalLLMUITests:
     type: bundle.ui-testing

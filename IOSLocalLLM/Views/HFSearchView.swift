@@ -6,12 +6,14 @@ import SwiftUI
 
 struct HFSearchView: View {
     @ObservedObject private var loc = LocalizationService.shared
+    @ObservedObject private var settings = AppSettings.shared
 
     @StateObject private var search: HFSearchService
     private let estimateSizes: Bool
     @State private var query: String
     @State private var filter: HFSearchService.Filter
     @State private var debounceTask: Task<Void, Never>?
+    @State private var showingHFTokenSheet = false
     /// When true, hide HF results that OnDeviceCompatibility marks as
     /// `.blocked`. On by default — users almost never want to see GGUF or
     /// 70B PyTorch repos in a list filtered to "what I can actually run".
@@ -52,7 +54,15 @@ struct HFSearchView: View {
                 }
             }
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
-                        prompt: "search models (qwen, llama, kokoro…)")
+                        prompt: loc.t("search models (qwen, llama, kokoro…)"))
+            .sheet(isPresented: $showingHFTokenSheet, onDismiss: {
+                if HFTokenStore.shared.hasToken && search.lastErrorKind == .authRequired {
+                    scheduleSearch()
+                }
+            }) {
+                HFTokenSheet()
+                    .preferredColorScheme(settings.resolvedColorScheme)
+            }
             .onDisappear { debounceTask?.cancel() }
             .onChange(of: query) { _, _ in scheduleSearch() }
             .onChange(of: filter) { _, _ in scheduleSearch() }
@@ -151,12 +161,18 @@ struct HFSearchView: View {
             }
         } else if let err = search.lastError {
             VStack(spacing: Space.s) {
-                Image(systemName: "wifi.exclamationmark")
+                Image(systemName: search.lastErrorKind == .authRequired ? "key.fill" : "wifi.exclamationmark")
                     .font(.system(.title))
                     .foregroundColor(T.ink3)
-                KMono(text: "search failed", size: 12, color: T.ink2)
-                Button("Retry") { scheduleSearch() }
-                    .glassButton()
+                KMono(text: LocalizedStringKey(loc.t("search failed")), size: 12, color: T.ink2)
+                HStack(spacing: Space.s) {
+                    if search.lastErrorKind == .authRequired {
+                        Button(loc.t("Set Token")) { showingHFTokenSheet = true }
+                            .glassButton(prominent: true)
+                    }
+                    Button(loc.t("Retry")) { scheduleSearch() }
+                        .glassButton()
+                }
                 Text(err)
                     .font(T.sans(11))
                     .foregroundColor(T.ink3)
@@ -171,15 +187,19 @@ struct HFSearchView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(.title))
                     .foregroundColor(T.ink3)
-                KMono(text: "no matches", size: 12, color: T.ink2)
-                KMono(text: "try a different query or filter.", size: 10, color: T.ink3)
+                KMono(text: LocalizedStringKey(loc.t("no matches")), size: 12, color: T.ink2)
+                KMono(text: LocalizedStringKey(loc.t("try a different query or filter.")), size: 10, color: T.ink3)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             Group {
                 LazyVStack(spacing: Space.s) {
                     ForEach(results) { model in
-                        HFSearchRow(model: model, estimateSize: estimateSizes)
+                        HFSearchRow(
+                            model: model,
+                            estimateSize: estimateSizes,
+                            sizeFetcher: { await search.estimatedSize(for: $0) }
+                        )
                     }
                 }
                 .padding(.horizontal, Space.m)
@@ -247,11 +267,11 @@ struct HFSearchView: View {
                 Image(systemName: "iphone.gen3")
                     .font(.system(.footnote, weight: .medium))
                     .foregroundColor(T.good)
-                Text("Built for on-device use")
+                Text(loc.t("Built for on-device use"))
                     .font(T.sans(13, .semibold))
                     .foregroundColor(T.ink)
             }
-            Text("Results filtered to on-device runtimes by default — MLX, Core ML, and supported GGUF vision repos. Files are stored privately in the app's Documents folder.")
+            Text(loc.t("Results filtered to on-device runtimes by default — MLX, Core ML, and supported GGUF vision repos. Files are stored privately in the app's Documents folder."))
                 .font(T.sans(11))
                 .foregroundColor(T.ink2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -276,8 +296,10 @@ struct HFSearchView: View {
 
 struct HFSearchRow: View {
     @ObservedObject private var loc = LocalizationService.shared
+    @ObservedObject private var settings = AppSettings.shared
     let model: HFModelSummary
     private let estimateSize: Bool
+    private let sizeFetcher: ((String) async -> Int64?)?
 
     @State private var isExpanded = false
     @State private var estimatedSize: Int64? = nil
@@ -286,11 +308,17 @@ struct HFSearchRow: View {
     @StateObject private var downloader: HFModelDownloadManager
     @State private var didStartDownload = false
     @State private var showPreflight = false
+    @State private var confirmingCancel = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.koduTheme) private var T
 
-    init(model: HFModelSummary, estimateSize: Bool = true) {
+    init(
+        model: HFModelSummary,
+        estimateSize: Bool = true,
+        sizeFetcher: ((String) async -> Int64?)? = nil
+    ) {
         self.estimateSize = estimateSize
+        self.sizeFetcher = sizeFetcher
         self.model = model
         // Reuse an existing catalog-registered downloader when possible so
         // search and download-center views share the same progress state.
@@ -391,7 +419,7 @@ struct HFSearchRow: View {
                             .frame(width: Size.control, height: Size.control)
                             .background(Circle().fill(T.surface2))
                     }
-                    .accessibilityLabel("Open model on Hugging Face")
+                    .accessibilityLabel(loc.t("Open model on Hugging Face"))
                     .accessibilityValue(model.modelName)
                 }
 
@@ -405,7 +433,7 @@ struct HFSearchRow: View {
                         .background(Circle().fill(T.surface2))
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(isExpanded ? "Hide model details" : "Show model details")
+                .accessibilityLabel(loc.t(isExpanded ? "Hide model details" : "Show model details"))
                 .accessibilityValue(model.modelName)
             }
 
@@ -421,12 +449,38 @@ struct HFSearchRow: View {
         .padding(Space.m)
         .frame(maxWidth: .infinity, alignment: .leading)
         .kGlass(cornerRadius: Radius.card, fallbackFill: T.surface, fallbackStroke: T.glassBorder)
-        .sheet(isPresented: $showPreflight) { installationPreflight }
+        .sheet(isPresented: $showPreflight) {
+            installationPreflight
+                .preferredColorScheme(settings.resolvedColorScheme)
+        }
+        .alert(loc.t("Are you sure?"), isPresented: $confirmingCancel) {
+            Button(loc.t("Cancel"), role: .cancel) {}
+            Button(loc.t("Delete"), role: .destructive) {
+                cancelAndRemoveDownload()
+            }
+        } message: {
+            Text(loc.t("This frees up disk space. The model can be downloaded again later."))
+        }
         .task {
             if estimateSize && !didFetchSize {
                 didFetchSize = true
-                estimatedSize = await HFSearchService.estimatedSize(for: model.id)
+                if let sizeFetcher {
+                    estimatedSize = await sizeFetcher(model.id)
+                } else {
+                    estimatedSize = await HFSearchService.estimatedSize(for: model.id)
+                }
             }
+        }
+    }
+
+    private func cancelAndRemoveDownload() {
+        if let catalogModel = ModelDownloadCenter.shared.models.first(where: {
+            $0.id == model.id || $0.sourceRepoID == model.id
+        }) {
+            ModelDownloadCenter.shared.handleDeletion(of: catalogModel)
+        } else {
+            downloader.cancel()
+            Task { try? await downloader.delete() }
         }
     }
 
@@ -572,7 +626,7 @@ struct HFSearchRow: View {
             HStack(spacing: Space.xxs) {
                 Image(systemName: "wand.and.stars")
                     .font(.system(.caption, weight: .semibold))
-                Text("Images tab")
+                Text(loc.t("Images tab"))
                     .font(T.sans(13, .semibold))
             }
             .foregroundColor(T.accent2)
@@ -583,28 +637,63 @@ struct HFSearchRow: View {
         } else {
         switch state {
         case .idle, .failed:
-            let isFailed: Bool = { if case .failed = state { return true } else { return false } }()
-            Button {
-                showPreflight = true
-            } label: {
-                HStack(spacing: Space.xxs) {
-                    Image(systemName: isFailed ? "arrow.clockwise" : "arrow.down")
-                        .font(.system(.caption, weight: .semibold))
-                    Text((isFailed ? "retry" : (isBlocked ? "incompatible" : "download")).tr)
-                        .font(T.sans(13, .semibold))
-                        .fixedSize(horizontal: false, vertical: true)
+            if state == .idle && downloader.isPaused {
+                HStack(spacing: Space.xs) {
+                    Button {
+                        downloader.start()
+                        HapticManager.impact(.medium)
+                    } label: {
+                        Text(loc.t("Resume"))
+                            .font(T.sans(13, .semibold))
+                    }
+                    .glassButton(prominent: true)
+                    Button {
+                        confirmingCancel = true
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(.caption2, weight: .bold))
+                            .foregroundColor(T.warn)
+                            .frame(width: Size.control, height: Size.control)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(loc.t("Cancel download"))
+                    .accessibilityValue(model.modelName)
                 }
+            } else {
+                let isFailed: Bool = { if case .failed = state { return true } else { return false } }()
+                Button {
+                    showPreflight = true
+                } label: {
+                    HStack(spacing: Space.xxs) {
+                        Image(systemName: isFailed ? "arrow.clockwise" : "arrow.down")
+                            .font(.system(.caption, weight: .semibold))
+                        Text((isFailed ? "retry" : (isBlocked ? "incompatible" : "download")).tr)
+                            .font(T.sans(13, .semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .glassButton(prominent: true)
+                .accessibilityIdentifier("model.download.\(model.id)")
+                .disabled(isBlocked)
+                .opacity(isBlocked ? 0.6 : 1)
             }
-            .glassButton(prominent: true)
-            .accessibilityIdentifier("model.download.\(model.id)")
-            .disabled(isBlocked)
-            .opacity(isBlocked ? 0.6 : 1)
         case .enumerating:
-            HStack(spacing: Space.xxs) {
+            HStack(spacing: Space.xs) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(.caption2))
-                Text("checking…")
+                Text(loc.t("checking…"))
                     .font(T.mono(10))
+                Button {
+                    confirmingCancel = true
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(.caption2, weight: .bold))
+                        .foregroundColor(T.warn)
+                        .frame(width: Size.control, height: Size.control)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(loc.t("Cancel download"))
+                .accessibilityValue(model.modelName)
             }
             .foregroundColor(T.ink3)
         case .downloading:
@@ -621,14 +710,26 @@ struct HFSearchRow: View {
                        size: 10, weight: .semibold, color: T.accent)
                     .contentTransition(.numericText())
                     .animation(.easeInOut(duration: 0.18), value: downloader.progress)
-                Button { downloader.cancel() } label: {
+                Button {
+                    downloader.pause()
+                    HapticManager.impact(.light)
+                } label: {
+                    Image(systemName: "pause.fill")
+                        .font(.system(.caption2, weight: .bold))
+                        .foregroundColor(T.ink2)
+                        .frame(width: Size.control, height: Size.control)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(loc.t("Pause"))
+                .accessibilityValue(model.modelName)
+                Button { confirmingCancel = true } label: {
                     Image(systemName: "xmark")
                         .font(.system(.caption2, weight: .bold))
                         .foregroundColor(T.warn)
                         .frame(width: Size.control, height: Size.control)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Cancel download")
+                .accessibilityLabel(loc.t("Cancel download"))
                 .accessibilityValue(model.modelName)
             }
         case .ready:
@@ -643,10 +744,11 @@ struct HFSearchRow: View {
                 .padding(.vertical, Space.xxs)
 
             if let license = model.licenseTag {
-                KMono(text: "license · \(license)", size: 10, color: T.ink2)
+                KMono(text: LocalizedStringKey(loc.t("license · \(license)")), size: 10, color: T.ink2)
             }
             if let ts = model.lastModified {
-                KMono(text: "updated · \(ts.formatted(date: .abbreviated, time: .omitted))",
+                let formattedDate = ts.formatted(date: .abbreviated, time: .omitted)
+                KMono(text: LocalizedStringKey(loc.t("updated · \(formattedDate)")),
                        size: 10, color: T.ink2)
             }
             // (Compatibility is stated authoritatively by the always-visible

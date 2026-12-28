@@ -56,7 +56,7 @@ public enum WebSearchProvider: String, Codable, Sendable, CaseIterable, Identifi
 }
 
 public struct WebToolSettings: Codable, Sendable, Equatable {
-    public var mode: WebAccessMode = .askEveryTime
+    public var mode: WebAccessMode = .off
     public var provider: WebSearchProvider = .duckduckgoHTML
     public var maxSearchResults: Int = 5
     public var maxPagesToFetch: Int = 3

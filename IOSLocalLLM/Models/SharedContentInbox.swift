@@ -28,9 +28,41 @@ enum SharedContentInbox {
         guard data.count <= maximumBytes else { throw CocoaError(.fileWriteOutOfSpace) }
         let directory = container.appendingPathComponent(directoryName, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        excludeFromBackup(directory)
+        pruneExpired(in: directory, now: now)
         let destination = directory.appendingPathComponent("share-\(UUID().uuidString).json")
         try data.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        excludeFromBackup(destination)
         return destination
+    }
+
+    private static func excludeFromBackup(_ url: URL) {
+        var mutable = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutable.setResourceValues(values)
+    }
+
+    private static func pruneExpired(in directory: URL, now: Date) {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        for file in files where file.pathExtension == "json" {
+            guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+            guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
+            let data = try? handle.read(upToCount: maximumBytes + 1)
+            try? handle.close()
+            guard let data, data.count <= maximumBytes,
+                  let entry = try? JSONDecoder().decode(Entry.self, from: data),
+                  isShareURL(entry.url),
+                  now.timeIntervalSince(entry.createdAt) < maximumAge else {
+                try? FileManager.default.removeItem(at: file)
+                continue
+            }
+        }
     }
 
     /// Consume one item per foreground visit so additional shares cannot

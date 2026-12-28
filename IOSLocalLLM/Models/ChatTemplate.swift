@@ -634,13 +634,11 @@ struct ChatTemplate: Codable, Hashable {
             switch msg.role {
             case .system:
                 if !systemPrefix.isEmpty {
-                    let latestUserQuery = lastUserIndex.map { messages[$0].contentForModel }
                     let content: String
                     if isLFM3 {
                         let tools = ToolRegistry.shared.lfm3Tools(
                             includeMCP: true,
-                            inputBudgetTokens: inputBudgetTokens,
-                            query: latestUserQuery
+                            inputBudgetTokens: inputBudgetTokens
                         )
                         let mcpSummary = ToolRegistry.shared.lfm3MCPSummary(
                             includeMCP: true,
@@ -889,6 +887,22 @@ enum LFM3ToolCodec {
         definition("generate_image", "Generate an image on-device with the downloaded diffusion model. Only when the user asks for a picture, photo or drawing. Never for code, HTML or animations.", ["prompt": "string", "model": "string"], required: ["prompt"]),
     ]
 
+    /// Card functions. LFM3 writes a table, chart, checklist, timeline or
+    /// diagram as a call to one of these, and `AnswerComponents` draws the
+    /// card. They never run as tools.
+    static let cardTools: [LocalAPIToolDefinition] = [
+        definition("table", "Show a table. Use it whenever the user asks for a table, a comparison, or pros and cons, instead of writing the table as text.", ["title": "string", "columns": "array", "rows": "array"], required: ["columns", "rows"]),
+        definition("chart", "Show a chart or graph of numbers. kind is bar or line. points is a list of [label, value].", ["title": "string", "kind": "string", "unit": "string", "points": "array"], required: ["points"]),
+        definition("checklist", "Show a checklist the user can tick.", ["title": "string", "items": "array"], required: ["items"]),
+        definition("timeline", "Show a timeline. items is a list of at least three [when, what] pairs, one for each step or date.", ["title": "string", "items": "array"], required: ["items"]),
+        definition("diagram", "Show a flowchart, mind map or tree. kind is flow or tree. nodes is a list of names. edges is a list of [from, to] using those names. Use this for diagrams, never generate_image.", ["title": "string", "kind": "string", "nodes": "array", "edges": "array"], required: ["nodes", "edges"]),
+    ]
+
+    /// The card functions for the prompt, while answer cards are on in Settings.
+    static var promptCardTools: [LocalAPIToolDefinition] {
+        ((UserDefaults.standard.object(forKey: "answerCardsEnabled") as? Bool) ?? true) ? cardTools : []
+    }
+
     private static func definition(_ name: String, _ description: String, _ fields: [String: String], required: [String] = []) -> LocalAPIToolDefinition {
         let schema: [String: Any] = ["type": "object", "properties": fields.mapValues { ["type": $0] }, "required": required]
         // `name`, `description`, `fields` and `required` are literal Swift strings,
@@ -929,26 +943,65 @@ enum LFM3ToolCodec {
     }
 
     static func parse(_ output: String, tools: [LocalAPIToolDefinition]) -> [Call] {
+        let definitions = Dictionary(tools.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        return completeCalls(in: output).compactMap { name, body in
+            guard let definition = definitions[name],
+                  let schemaData = definition.parametersJSON.data(using: .utf8),
+                  let schema = (try? JSONSerialization.jsonObject(with: schemaData)) as? [String: Any],
+                  let arguments = parameters(body, schema: schema) else { return nil }
+            return Call(name: definition.name, arguments: arguments)
+        }
+    }
+
+    /// The first complete call whatever its name and arguments, read loosely
+    /// as strings. For telling the model why it can't run, never for running it.
+    static func firstCallIgnoringSchema(in output: String) -> Call? {
+        guard let (name, body) = completeCalls(in: output).first,
+              let regex = try? NSRegularExpression(pattern: #"<parameter=([^>\s]+)>\s*([\s\S]*?)\s*</parameter>"#) else { return nil }
+        var arguments: [String: Any] = [:]
+        for match in regex.matches(in: body, range: NSRange(body.startIndex..., in: body)).prefix(128) {
+            guard let key = Range(match.range(at: 1), in: body), let value = Range(match.range(at: 2), in: body) else { continue }
+            arguments[String(body[key])] = String(body[value])
+        }
+        return Call(name: name, arguments: arguments)
+    }
+
+    private static func completeCalls(in output: String) -> [(name: String, body: String)] {
         guard output.utf8.count <= 1_048_576 else { return [] }
-        // Reasoning is never executable. Wait for a complete closing tag.
+        // Reasoning is never executable. Strip complete <think>...</think> blocks
+        // sequentially so a literal "</think>" inside a later tool argument does
+        // not break parsing; wait if an unclosed <think> remains.
         let text: String
-        if let end = output.range(of: "</think>", options: .backwards) {
-            text = String(output[end.upperBound...])
-        } else if output.contains("<think>") {
-            return []
+        if output.contains("<think>") {
+            var stripped = ""
+            var cursor = output.startIndex
+            while cursor < output.endIndex {
+                if let open = output.range(of: "<think>", range: cursor..<output.endIndex) {
+                    stripped.append(contentsOf: output[cursor..<open.lowerBound])
+                    guard let close = output.range(of: "</think>", range: open.upperBound..<output.endIndex) else {
+                        return []
+                    }
+                    cursor = close.upperBound
+                } else {
+                    stripped.append(contentsOf: output[cursor..<output.endIndex])
+                    break
+                }
+            }
+            text = stripped
+        } else if let end = output.range(of: "</think>") {
+            if let callStart = output.range(of: "<tool_call>"), callStart.lowerBound < end.lowerBound {
+                text = output
+            } else {
+                text = String(output[end.upperBound...])
+            }
         } else {
             text = output
         }
-        let definitions = Dictionary(tools.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         guard let regex = try? NSRegularExpression(pattern: #"<tool_call>\s*<function=([A-Za-z_][A-Za-z0-9_.-]*)>([\s\S]*?)</function>\s*</tool_call>"#) else { return [] }
         return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).prefix(64).compactMap { match in
             guard let nameRange = Range(match.range(at: 1), in: text),
-                  let bodyRange = Range(match.range(at: 2), in: text),
-                  let definition = definitions[String(text[nameRange])],
-                  let schemaData = definition.parametersJSON.data(using: .utf8),
-                  let schema = (try? JSONSerialization.jsonObject(with: schemaData)) as? [String: Any],
-                  let arguments = parameters(String(text[bodyRange]), schema: schema) else { return nil }
-            return Call(name: definition.name, arguments: arguments)
+                  let bodyRange = Range(match.range(at: 2), in: text) else { return nil }
+            return (String(text[nameRange]), String(text[bodyRange]))
         }
     }
 

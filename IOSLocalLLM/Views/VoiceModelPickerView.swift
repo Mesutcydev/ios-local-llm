@@ -56,7 +56,7 @@ struct VoiceModelPickerView: View {
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done", systemImage: "checkmark") { dismiss() }.foregroundColor(T.ink)
+                    Button(loc.t("Done"), systemImage: "checkmark") { dismiss() }.foregroundColor(T.ink)
                 }
             }
             .onAppear { center.refreshAllStates() }
@@ -67,6 +67,7 @@ struct VoiceModelPickerView: View {
             }
             .sheet(item: $selectedCatalogEntry) { entry in
                 VoiceCatalogDetailView(entry: entry)
+                    .preferredColorScheme(settings.resolvedColorScheme)
             }
             .confirmationDialog(
                 loc.t("Download \(confirmDownload?.name ?? "")"),
@@ -107,7 +108,12 @@ struct VoiceModelPickerView: View {
     }
 
     private var visibleCatalogEntries: [VoiceCatalogEntry] {
-        catalog.entries(query: query)
+        // Newest first, with the built-in system voices on top.
+        catalog.entries(query: query).sorted {
+            let first = $0.legacyDownloadID ?? $0.id, second = $1.legacyDownloadID ?? $1.id
+            if (first == "tts.apple.system") != (second == "tts.apple.system") { return first == "tts.apple.system" }
+            return ModelReleaseCatalog.isNewer(first, than: second)
+        }
     }
 
     @ViewBuilder
@@ -259,27 +265,36 @@ struct VoiceModelPickerView: View {
                 .accessibilityLabel(loc.t("Details"))
             }
 
-            switch state {
-            case .notDownloaded:
-                Button {
-                    confirmDownload = entry
-                } label: {
-                    Label(sizeText(for: entry).map { loc.t("Download \($0)") } ?? loc.t("Download"),
-                          systemImage: "arrow.down")
+            if let model, let downloader = model.downloader {
+                VoiceCatalogDownloadFooter(
+                    model: model,
+                    downloader: downloader,
+                    downloadButtonLabel: sizeText(for: entry).map { loc.t("Download \($0)") } ?? loc.t("Download"),
+                    onRequestDownload: { confirmDownload = entry }
+                )
+            } else {
+                switch state {
+                case .notDownloaded:
+                    Button {
+                        confirmDownload = entry
+                    } label: {
+                        Label(sizeText(for: entry).map { loc.t("Download \($0)") } ?? loc.t("Download"),
+                              systemImage: "arrow.down")
+                    }
+                    .glassButton(prominent: true)
+                case .downloading(let progress):
+                    VStack(alignment: .leading, spacing: Space.xs) {
+                        ProgressView(value: progress).tint(T.accent)
+                        Text(loc.t("Downloading \(progress.formatted(.percent.precision(.fractionLength(0))))"))
+                            .font(T.mono(10))
+                            .foregroundColor(T.ink3)
+                    }
+                case .failed:
+                    Button(loc.t("Retry")) { model?.start() }
+                        .glassButton()
+                case .builtIn, .ready, .unavailable:
+                    EmptyView()
                 }
-                .glassButton(prominent: true)
-            case .downloading(let progress):
-                VStack(alignment: .leading, spacing: Space.xs) {
-                    ProgressView(value: progress).tint(T.accent)
-                    Text(loc.t("Downloading \(progress.formatted(.percent.precision(.fractionLength(0))))"))
-                        .font(T.mono(10))
-                        .foregroundColor(T.ink3)
-                }
-            case .failed:
-                Button(loc.t("Retry")) { model?.start() }
-                    .glassButton()
-            case .builtIn, .ready, .unavailable:
-                EmptyView()
             }
         }
         .padding(Space.m)
@@ -316,7 +331,7 @@ struct VoiceModelPickerView: View {
         case .downloading:
             KStatusBadge(glyph: .streaming, label: "Downloading…", color: T.accent)
         case .failed:
-            KStatusBadge(glyph: .remote, label: "Unavailable", color: T.bad)
+            KStatusBadge(glyph: .remote, label: loc.t("failed").sentenceCased, color: T.bad)
         case .unavailable:
             KStatusBadge(glyph: .remote, label: "Unavailable", color: T.ink3)
         }
@@ -354,7 +369,11 @@ struct VoiceModelPickerView: View {
                 selectedCatalogEntry = entry
             }
         case .notDownloaded:
-            confirmDownload = entry
+            if model?.isPaused == true {
+                model?.start()
+            } else {
+                confirmDownload = entry
+            }
         case .failed:
             model?.start()
         case .downloading, .unavailable:
@@ -421,7 +440,14 @@ struct VoiceModelPickerView: View {
 
         guard kind != .appleSystem else { return }   // always ready
 
-        if !filesPresent(for: kind) {
+        let needsDownload: Bool = {
+            if kind == .kittenTTS, let model {
+                return !model.isReady
+            }
+            return !filesPresent(for: kind)
+        }()
+
+        if needsDownload {
             // Not downloaded → start it here. The download-complete
             // observer auto-loads the now-preferred engine.
             model?.start()
@@ -472,10 +498,10 @@ struct VoiceModelPickerView: View {
 
     private var hintCard: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
-            Text("tip")
+            Text(loc.t("tip"))
                 .font(T.mono(9, .semibold))
                 .foregroundColor(T.ink3)
-            Text("Apple System Voice ships with iOS premium voices and works offline out of the box — it's the most reliable choice. On-device neural voices (KittenTTS, Kokoro) are smaller English voices that some people prefer; if one ever fails its self-check, the app reads replies through System Voice automatically. Pick the specific voice and speed in Voice settings.")
+            Text(loc.t("Apple System Voice ships with iOS premium voices and works offline out of the box — it's the most reliable choice. On-device neural voices (KittenTTS, Kokoro) are smaller English voices that some people prefer; if one ever fails its self-check, the app reads replies through System Voice automatically. Pick the specific voice and speed in Voice settings."))
                 .font(T.sans(11))
                 .foregroundColor(T.ink2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -487,6 +513,113 @@ struct VoiceModelPickerView: View {
         .padding(.top, Space.l)
     }
 
+}
+
+/// Live-updating download progress + Pause/Resume/Cancel controls for a voice
+/// catalog card. Observes `HFModelDownloadManager` directly because
+/// `ModelDownloadCenter` forwards `$state` but not `$progress`.
+private struct VoiceCatalogDownloadFooter: View {
+    let model: DownloadableModel
+    @ObservedObject var downloader: HFModelDownloadManager
+    let downloadButtonLabel: String
+    let onRequestDownload: () -> Void
+
+    @ObservedObject private var loc = LocalizationService.shared
+    @Environment(\.koduTheme) private var T
+    @State private var confirmingCancel = false
+
+    var body: some View {
+        Group {
+            switch downloader.state {
+            case .idle:
+                if downloader.isPaused {
+                    VStack(alignment: .leading, spacing: Space.xs) {
+                        if downloader.totalBytes > 0 {
+                            ProgressView(value: downloader.progress).tint(T.accent)
+                        }
+                        Text(loc.t("Paused"))
+                            .font(T.mono(10))
+                            .foregroundColor(T.ink3)
+                        HStack(spacing: Space.xs) {
+                            Button(loc.t("Resume")) {
+                                downloader.start()
+                                HapticManager.impact(.medium)
+                            }
+                            .glassButton(prominent: true)
+                            Button(loc.t("Cancel")) {
+                                confirmingCancel = true
+                            }
+                            .glassButton()
+                        }
+                    }
+                } else {
+                    Button(action: onRequestDownload) {
+                        Label(downloadButtonLabel, systemImage: "arrow.down")
+                    }
+                    .glassButton(prominent: true)
+                }
+            case .enumerating, .downloading:
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    if downloader.state == .enumerating || downloader.totalBytes <= 0 {
+                        ProgressView()
+                            .tint(T.accent)
+                            .progressViewStyle(.linear)
+                        Text(loc.t("Preparing…"))
+                            .font(T.mono(10))
+                            .foregroundColor(T.ink3)
+                    } else {
+                        ProgressView(value: downloader.progress).tint(T.accent)
+                        Text(loc.t("Downloading \(downloader.progress.formatted(.percent.precision(.fractionLength(0))))"))
+                            .font(T.mono(10))
+                            .foregroundColor(T.ink3)
+                    }
+                    HStack(spacing: Space.xs) {
+                        Button(loc.t("Pause")) {
+                            downloader.pause()
+                            HapticManager.impact(.light)
+                        }
+                        .glassButton()
+                        Button(loc.t("Cancel")) {
+                            confirmingCancel = true
+                        }
+                        .glassButton()
+                    }
+                }
+            case .failed(let message):
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    if !message.isEmpty {
+                        Text(message)
+                            .font(T.sans(11))
+                            .foregroundColor(T.bad)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack(spacing: Space.xs) {
+                        Button(loc.t("Retry")) {
+                            model.start()
+                            HapticManager.impact(.medium)
+                        }
+                        .glassButton()
+                        if model.hasUnfinishedDownload {
+                            Button(loc.t("Cancel")) {
+                                confirmingCancel = true
+                            }
+                            .glassButton()
+                        }
+                    }
+                }
+            case .ready:
+                EmptyView()
+            }
+        }
+        .alert(loc.t("Are you sure?"), isPresented: $confirmingCancel) {
+            Button(loc.t("Cancel"), role: .cancel) {}
+            Button(loc.t("Delete"), role: .destructive) {
+                ModelDownloadCenter.shared.handleDeletion(of: model)
+            }
+        } message: {
+            Text(loc.t("This frees up disk space. The model can be downloaded again later."))
+        }
+    }
 }
 
 struct VoiceCatalogDetailView: View {
@@ -535,7 +668,7 @@ struct VoiceCatalogDetailView: View {
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done", systemImage: "checkmark") { dismiss() }.foregroundColor(T.ink)
+                    Button(loc.t("Done"), systemImage: "checkmark") { dismiss() }.foregroundColor(T.ink)
                 }
             }
         }

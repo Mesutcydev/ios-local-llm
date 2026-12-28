@@ -10,10 +10,12 @@ struct ModelStorageCleanupView: View {
     @Environment(\.koduTheme) private var T
 
     @ObservedObject private var center = ModelDownloadCenter.shared
+    @ObservedObject private var loc = LocalizationService.shared
     @State private var items: [ModelStorageCleanupItem] = []
     @State private var keepIDs: Set<String> = []
     @State private var removePartialDownloads = true
     @State private var showRemovalConfirmation = false
+    @State private var isCleaning = false
     @State private var didLoad = false
 
     private var removableItems: [ModelStorageCleanupItem] {
@@ -69,11 +71,12 @@ struct ModelStorageCleanupView: View {
                     .padding(.top, Space.s)
                 }
             }
-            .navigationTitle("Storage Cleanup")
+            .navigationTitle(loc.t("Storage Cleanup"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done", systemImage: "checkmark") { dismiss() }
+                    Button(loc.t("Done"), systemImage: "checkmark") { dismiss() }
+                        .disabled(isCleaning)
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -82,6 +85,7 @@ struct ModelStorageCleanupView: View {
                     reclaimableBytes: reclaimableBytes,
                     enabled: !removableItems.isEmpty
                         || (removePartialDownloads && center.orphanedDownloadBytes > 0),
+                    isCleaning: isCleaning,
                     onRemove: { showRemovalConfirmation = true }
                 )
                 .padding(.horizontal, Space.m)
@@ -89,16 +93,16 @@ struct ModelStorageCleanupView: View {
                 .background(.ultraThinMaterial)
             }
             .confirmationDialog(
-                "Remove unselected models?",
+                loc.t("Remove unselected models?"),
                 isPresented: $showRemovalConfirmation,
                 titleVisibility: .visible
             ) {
-                Button("Remove and free \(reclaimableBytes.formattedBytes)", role: .destructive) {
+                Button(loc.t("Remove and free \(reclaimableBytes.formattedBytes)"), role: .destructive) {
                     performCleanup()
                 }
-                Button("Cancel", role: .cancel) {}
+                Button(loc.t("Cancel"), role: .cancel) {}
             } message: {
-                Text("Models marked Keep stay on this device. Removed models can be downloaded again later.")
+                Text(loc.t("Models marked Keep stay on this device. Removed models can be downloaded again later."))
             }
             .onAppear(perform: loadItemsIfNeeded)
         }
@@ -107,30 +111,46 @@ struct ModelStorageCleanupView: View {
     private func loadItemsIfNeeded() {
         guard !didLoad else { return }
         didLoad = true
+        reloadItems(resetSelection: true)
+    }
+
+    private func reloadItems(resetSelection: Bool) {
         center.refreshAllStates()
-        items = center.models
-            .filter(\.isReady)
-            .map(ModelStorageCleanupItem.init)
-            .sorted {
-                if $0.isRequired != $1.isRequired { return $0.isRequired }
-                if $0.isActive != $1.isActive { return $0.isActive }
-                return $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+        let readyModels = center.models.filter(\.isReady)
+        items = readyModels
+            .map { ModelStorageCleanupItem(model: $0, actualDiskBytes: nil) }
+            .sorted(by: ModelStorageCleanupItem.sortOrder)
+        if resetSelection {
+            keepActiveAndRequiredOnly()
+        } else {
+            keepIDs = keepIDs.intersection(Set(items.map(\.id)))
+        }
+        Task { @MainActor in
+            let measured = await center.diskBytesByModelID(for: readyModels)
+            let refreshedReady = center.models.filter(\.isReady)
+            items = refreshedReady
+                .map { ModelStorageCleanupItem(model: $0, actualDiskBytes: measured[$0.id]) }
+                .sorted(by: ModelStorageCleanupItem.sortOrder)
+            if !resetSelection {
+                keepIDs = keepIDs.intersection(Set(items.map(\.id)))
             }
-        keepActiveAndRequiredOnly()
+        }
     }
 
     private func selectAll() {
+        guard !isCleaning else { return }
         keepIDs = Set(items.map(\.id))
         HapticManager.selection()
     }
 
     private func keepActiveAndRequiredOnly() {
+        guard !isCleaning else { return }
         keepIDs = Set(items.filter { $0.isActive || $0.isRequired }.map(\.id))
         HapticManager.selection()
     }
 
     private func toggleKeep(_ item: ModelStorageCleanupItem) {
-        guard !item.isRequired else { return }
+        guard !item.isRequired, !isCleaning else { return }
         if keepIDs.contains(item.id) {
             keepIDs.remove(item.id)
         } else {
@@ -140,19 +160,35 @@ struct ModelStorageCleanupView: View {
     }
 
     private func performCleanup() {
-        let removed = removableItems
-        for item in removed {
-            guard let model = center.models.first(where: { $0.id == item.id }) else { continue }
-            center.handleDeletion(of: model)
+        guard !isCleaning else { return }
+        isCleaning = true
+        let modelsToRemove: [DownloadableModel] = removableItems.compactMap { item in
+            center.models.first(where: { $0.id == item.id })
         }
-        var freed = removed.reduce(Int64(0)) { $0 + $1.estimatedBytes }
-        if removePartialDownloads {
-            freed += center.cleanupOrphanedDownloads()
+        let shouldCleanPartials = removePartialDownloads
+        Task { @MainActor in
+            let result = await center.deleteModelsBatch(
+                modelsToRemove,
+                cleanupOrphans: shouldCleanPartials
+            )
+            isCleaning = false
+            HapticManager.impact(.medium)
+            if result.failures.isEmpty {
+                ToastCenter.shared.success(
+                    "Storage cleaned",
+                    detail: "Freed about \(result.freedBytes.formattedBytes)"
+                )
+                dismiss()
+            } else {
+                ToastCenter.shared.error(
+                    "Couldn't delete \(result.failures.joined(separator: ", "))",
+                    detail: result.freedBytes > 0
+                        ? "Freed about \(result.freedBytes.formattedBytes)"
+                        : nil
+                )
+                reloadItems(resetSelection: false)
+            }
         }
-        center.refreshAllStates()
-        HapticManager.impact(.medium)
-        ToastCenter.shared.success("Storage cleaned", detail: "Freed about \(freed.formattedBytes)")
-        dismiss()
     }
 }
 
@@ -166,14 +202,29 @@ private struct ModelStorageCleanupItem: Identifiable {
     let isActive: Bool
 
     @MainActor
-    init(model: DownloadableModel) {
+    init(model: DownloadableModel, actualDiskBytes: Int64? = nil) {
         id = model.id
         displayName = model.displayName
-        detail = "\(model.sizeLabel) · \(model.sourceRepoID)"
+        let resolvedBytes: Int64
+        if let actualDiskBytes, actualDiskBytes > 0 {
+            resolvedBytes = actualDiskBytes
+        } else {
+            resolvedBytes = Self.parseBytes(model.sizeLabel)
+        }
+        let displaySize = (actualDiskBytes ?? 0) > 0
+            ? resolvedBytes.formattedBytes
+            : model.sizeLabel
+        detail = "\(displaySize) · \(model.sourceRepoID)"
         category = model.category
-        estimatedBytes = Self.parseBytes(model.sizeLabel)
+        estimatedBytes = resolvedBytes
         isRequired = model.isRequired
         isActive = Self.isActive(model)
+    }
+
+    static func sortOrder(_ lhs: ModelStorageCleanupItem, _ rhs: ModelStorageCleanupItem) -> Bool {
+        if lhs.isRequired != rhs.isRequired { return lhs.isRequired }
+        if lhs.isActive != rhs.isActive { return lhs.isActive }
+        return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
     }
 
     @MainActor
@@ -211,22 +262,23 @@ private struct ModelStorageCleanupHeader: View {
     let storageUsed: Int64
 
     @Environment(\.koduTheme) private var T
+    @ObservedObject private var loc = LocalizationService.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s) {
             KCaption(text: "KEEP WHAT YOU USE", color: T.accent)
-            Text("Models are stored separately from the app")
+            Text(loc.t("Models are stored separately from the app"))
                 .font(T.display(24, .semibold))
                 .foregroundColor(T.ink)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("Select the models you want to keep. Required and currently active models start selected; everything else can be removed in one step.")
+            Text(loc.t("Select the models you want to keep. Required and currently active models start selected; everything else can be removed in one step."))
                 .font(T.sans(13))
                 .foregroundColor(T.ink2)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: Space.s) {
-                Label("\(selectedCount) kept", systemImage: "checkmark.circle.fill")
+                Label(loc.t("\(selectedCount) kept"), systemImage: "checkmark.circle.fill")
                 Spacer()
-                Text("\(installedCount) installed · \(storageUsed.formattedBytes)")
+                Text(loc.t("\(installedCount) installed · \(storageUsed.formattedBytes)"))
             }
             .font(T.mono(10, .semibold))
             .foregroundColor(T.ink3)
@@ -242,15 +294,16 @@ private struct ModelStorageCleanupSelectionBar: View {
     let onKeepActiveOnly: () -> Void
 
     @Environment(\.koduTheme) private var T
+    @ObservedObject private var loc = LocalizationService.shared
 
     var body: some View {
         HStack(spacing: Space.s) {
-            Text("Keep")
+            Text(loc.t("Keep"))
                 .font(T.sans(13, .semibold))
                 .foregroundColor(T.ink)
             Spacer()
-            Button("Active only", action: onKeepActiveOnly)
-            Button(allSelected ? "All selected" : "Select all", action: onSelectAll)
+            Button(loc.t("Active only"), action: onKeepActiveOnly)
+            Button(loc.t(allSelected ? "All selected" : "Select all"), action: onSelectAll)
                 .disabled(allSelected)
         }
         .font(T.sans(12, .semibold))
@@ -265,6 +318,7 @@ private struct ModelStorageCleanupRow: View {
     let onToggle: () -> Void
 
     @Environment(\.koduTheme) private var T
+    @ObservedObject private var loc = LocalizationService.shared
 
     var body: some View {
         Button(action: onToggle) {
@@ -282,7 +336,7 @@ private struct ModelStorageCleanupRow: View {
                             .foregroundColor(T.ink)
                             .lineLimit(2)
                         if item.isActive {
-                            Text("ACTIVE")
+                            Text(loc.t("ACTIVE"))
                                 .font(T.mono(8, .bold))
                                 .foregroundColor(T.good)
                         }
@@ -293,9 +347,9 @@ private struct ModelStorageCleanupRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: Space.xxs)
                 if item.isRequired {
-                    Label("Required", systemImage: "lock.fill")
+                    Label(loc.t("Required"), systemImage: "lock.fill")
                         .font(T.mono(9, .semibold))
                         .foregroundColor(T.warn)
                 } else {
@@ -310,7 +364,7 @@ private struct ModelStorageCleanupRow: View {
         }
         .buttonStyle(.plain)
         .disabled(item.isRequired)
-        .accessibilityLabel("\(item.displayName), \(isKept ? "keep" : "remove")")
+        .accessibilityLabel("\(item.displayName), \(loc.t(isKept ? "Keep" : "Remove"))")
     }
 
     private var categoryGlyph: String {
@@ -329,6 +383,7 @@ private struct ModelPartialDownloadCleanupRow: View {
     let onToggle: () -> Void
 
     @Environment(\.koduTheme) private var T
+    @ObservedObject private var loc = LocalizationService.shared
 
     var body: some View {
         Button(action: onToggle) {
@@ -340,10 +395,10 @@ private struct ModelPartialDownloadCleanupRow: View {
                     .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                         .fill(T.warn.opacity(0.10)))
                 VStack(alignment: .leading, spacing: Space.xxs) {
-                    Text("Partial downloads")
+                    Text(loc.t("Partial downloads"))
                         .font(T.sans(14, .semibold))
                         .foregroundColor(T.ink)
-                    Text("Cancelled files and resumable transfer cache · \(bytes.formattedBytes)")
+                    Text(loc.t("Cancelled files and resumable transfer cache · \(bytes.formattedBytes)"))
                         .font(T.mono(9.5))
                         .foregroundColor(T.ink3)
                         .fixedSize(horizontal: false, vertical: true)
@@ -364,33 +419,30 @@ private struct ModelStorageCleanupActionBar: View {
     let removalCount: Int
     let reclaimableBytes: Int64
     let enabled: Bool
+    let isCleaning: Bool
     let onRemove: () -> Void
 
     var body: some View {
-        Button(action: onRemove) {
-            HStack {
-                Image(systemName: "trash")
-                Text(removalCount > 0 ? "Remove \(removalCount) models" : "Clear partial downloads")
-                Spacer()
-                Text(reclaimableBytes.formattedBytes)
-            }
-            .font(.headline)
-            .foregroundStyle(.white)
-            .padding(.horizontal, Space.m)
-            .frame(maxWidth: .infinity, minHeight: 50)
-            .background(enabled ? Color.accentColor : Color.secondary, in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
+        KPrimaryButton(
+            label: isCleaning
+                ? "Finishing model cleanup…"
+                : (removalCount > 0 ? "Remove \(removalCount) models" : "Clear partial downloads"),
+            systemImage: isCleaning ? "hourglass" : "trash",
+            trailing: reclaimableBytes.formattedBytes,
+            action: onRemove,
+            disabled: !enabled || isCleaning
+        )
     }
 }
 
 private struct ModelStorageCleanupEmptyState: View {
+    @ObservedObject private var loc = LocalizationService.shared
+
     var body: some View {
         ContentUnavailableView(
-            "No downloaded models",
+            loc.t("No downloaded models"),
             systemImage: "externaldrive",
-            description: Text("Downloaded models will appear here when there is storage to manage.")
+            description: Text(loc.t("Downloaded models will appear here when there is storage to manage."))
         )
         .padding(.vertical, Space.xl)
     }

@@ -98,6 +98,27 @@ final class SharedContentInboxTests: XCTestCase {
         XCTAssertEqual(bridge.requestedTab, AppBridge.Tab.assistant.rawValue)
     }
 
+    func testSavePrunesExpiredEnvelopesAndMarksFilesExcludedFromBackup() throws {
+        let container = try makeContainer()
+        defer { try? FileManager.default.removeItem(at: container) }
+        let now = Date()
+        let oldURL = try SharedContentInbox.handOffURL(queryName: "text", value: "Stale")
+        let expiredFile = try SharedContentInbox.save(oldURL, in: container, now: now.addingTimeInterval(-90_000))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: expiredFile.path))
+
+        let freshURL = try SharedContentInbox.handOffURL(queryName: "text", value: "Fresh")
+        let freshFile = try SharedContentInbox.save(freshURL, in: container, now: now)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expiredFile.path), "save() must prune expired envelopes")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: freshFile.path))
+
+        let directory = container.appendingPathComponent(SharedContentInbox.directoryName, isDirectory: true)
+        let dirValues = try directory.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        let fileValues = try freshFile.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(dirValues.isExcludedFromBackup, true)
+        XCTAssertEqual(fileValues.isExcludedFromBackup, true)
+    }
+
     private func makeContainer() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

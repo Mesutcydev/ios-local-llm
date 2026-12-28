@@ -816,19 +816,14 @@ enum LocalAPIToolCalling {
     /// calls, and returns `nil` while a `<think>` block is still open so calls
     /// drafted inside reasoning (Qwen 4 / Qwen 3.5 / LFM3) are never executed.
     static func outsideReasoning(_ output: String) -> String? {
-        guard output.contains("<think>") else { return output }
-        var remaining = output
         var outside = ""
-        while let open = remaining.range(of: "<think>") {
-            outside += remaining[..<open.lowerBound]
-            let afterOpen = remaining[open.upperBound...]
-            guard let close = afterOpen.range(of: "</think>") else {
-                return nil
-            }
-            remaining = String(afterOpen[close.upperBound...])
+        var start = output.startIndex
+        while let open = output.rangeOfMarker("<think>", from: start) {
+            outside += output[start..<open.lowerBound]
+            guard let close = output.rangeOfMarker("</think>", from: open.upperBound) else { return nil }
+            start = close.upperBound
         }
-        outside += remaining
-        return outside
+        return outside + output[start...]
     }
 
     static func parse(
@@ -1314,6 +1309,7 @@ enum LocalAPIEmbeddings {
         let embedder = OnDeviceEmbedder()
         guard embedder.isAvailable else { throw Unavailable() }
         return try inputs.map {
+            try Task.checkCancellation()
             guard let vector = embedder.embed($0) else {
                 throw LocalAPIProtocolError.malformed("Input could not be embedded")
             }
@@ -1357,6 +1353,7 @@ actor LocalAPIServer {
     private struct ActiveInference {
         let id: UUID
         let signal: LocalAPIInferenceSignal
+        let connection: NWConnection
         var timedOut = false
     }
     private var activeInference: ActiveInference?
@@ -1370,6 +1367,73 @@ actor LocalAPIServer {
     /// connections are dropped instead of each holding a request buffer.
     private let maxConcurrentConnections = 32
     private let requestTimeout: TimeInterval = 15
+    private let writeTimeout: TimeInterval = 15
+    private let embedTimeout: Duration = .seconds(30)
+
+    private enum ReadRequestError: Error {
+        case malformed(String)
+        case unsupportedTransferEncoding
+        case dropped
+    }
+
+    struct SSEWrite: Equatable {
+        let data: Data
+        let isFinal: Bool
+    }
+
+    static func openAIToolAwareDeltaWrite(
+        requestID: String,
+        model: String,
+        text: String,
+        startsStream: Bool
+    ) -> SSEWrite {
+        let data = Data("data: ".utf8)
+            + LocalAPIResponse.openAIChunk(
+                id: requestID,
+                model: model,
+                text: text,
+                role: startsStream ? "assistant" : nil
+            )
+            + Data("\n\n".utf8)
+        return SSEWrite(data: data, isFinal: false)
+    }
+
+    static func openAITerminalWrites(
+        requestID: String,
+        model: String,
+        finishReason: String,
+        usage: (input: Int, output: Int)?
+    ) -> [SSEWrite] {
+        var writes: [SSEWrite] = [
+            SSEWrite(
+                data: Data("data: ".utf8)
+                    + LocalAPIResponse.openAIChunk(
+                        id: requestID,
+                        model: model,
+                        text: "",
+                        finishReason: finishReason
+                    )
+                    + Data("\n\n".utf8),
+                isFinal: false
+            )
+        ]
+        if let usage {
+            writes.append(
+                SSEWrite(
+                    data: Data("data: ".utf8)
+                        + LocalAPIResponse.openAIUsageChunk(
+                            id: requestID,
+                            model: model,
+                            usage: usage
+                        )
+                        + Data("\n\n".utf8),
+                    isFinal: false
+                )
+            )
+        }
+        writes.append(SSEWrite(data: Data("data: [DONE]\n\n".utf8), isFinal: true))
+        return writes
+    }
 
     /// Brute-force guard on bearer authentication. Tracked per remote
     /// endpoint so an unauthenticated prober cannot lock out every other
@@ -1479,6 +1543,10 @@ actor LocalAPIServer {
         do {
             let request = try await readRequest(connection)
             await route(request, connection: connection)
+        } catch ReadRequestError.unsupportedTransferEncoding {
+            await error(connection, status: 501, message: "Transfer-Encoding is not supported", dialect: .openAIChat)
+        } catch ReadRequestError.malformed(let reason) {
+            await error(connection, status: 400, message: reason, dialect: .openAIChat)
         } catch {
             connection.cancel()
         }
@@ -1490,27 +1558,36 @@ actor LocalAPIServer {
         let deadline = Date().addingTimeInterval(requestTimeout)
         while true {
             let remaining = deadline.timeIntervalSinceNow
-            guard remaining > 0 else { throw LocalAPIProtocolError.malformed("Request timed out") }
+            guard remaining > 0 else { throw ReadRequestError.dropped }
             let chunk = try await receive(connection, timeout: remaining)
-            guard !chunk.isEmpty else { throw LocalAPIProtocolError.malformed("Connection closed") }
+            guard !chunk.isEmpty else { throw ReadRequestError.dropped }
             buffer.append(chunk)
             guard buffer.count <= maxRequestBytes else {
-                throw LocalAPIProtocolError.malformed("Request too large")
+                throw ReadRequestError.dropped
             }
             // Large bodies (images, long chats) are fine, but only for callers
             // that already sent the key in the headers; check once.
             if !keyChecked, buffer.count > maxUnauthenticatedRequestBytes {
                 let source = Self.sourceKey(for: connection)
                 if let lockedUntil = authLockedUntil[source], lockedUntil > Date() {
-                    throw LocalAPIProtocolError.malformed("Too many failed authentication attempts")
+                    throw ReadRequestError.dropped
                 }
                 guard Self.requestPresentsKey(buffer, key: LocalAPIKeyStore.key()) else {
                     recordFailedAuthAttempt(for: source)
-                    throw LocalAPIProtocolError.malformed("Request too large before authentication")
+                    throw ReadRequestError.dropped
                 }
                 keyChecked = true
             }
-            if let request = HTTPRequest(data: buffer) { return request }
+            switch HTTPRequest.parse(buffer) {
+            case .complete(let request):
+                return request
+            case .incomplete:
+                continue
+            case .unsupportedTransferEncoding:
+                throw ReadRequestError.unsupportedTransferEncoding
+            case .malformed(let reason):
+                throw ReadRequestError.malformed(reason)
+            }
         }
     }
 
@@ -1518,17 +1595,10 @@ actor LocalAPIServer {
     /// carry the API key as `Authorization: Bearer` or `X-API-Key`. Mirrors
     /// the check in `route`; the body is never inspected.
     static func requestPresentsKey(_ data: Data, key: String) -> Bool {
-        guard let end = data.range(of: Data("\r\n\r\n".utf8)),
-              let head = String(data: data[data.startIndex..<end.lowerBound], encoding: .utf8)
-        else { return false }
-        for line in head.components(separatedBy: "\r\n").dropFirst() {
-            guard let colon = line.range(of: ": ") else { continue }
-            let name = line[..<colon.lowerBound].lowercased()
-            let value = String(line[colon.upperBound...])
-            if name == "x-api-key", tokensMatch(value, key) { return true }
-            if name == "authorization", value.hasPrefix("Bearer "),
-               tokensMatch(String(value.dropFirst(7)), key) { return true }
-        }
+        guard let headers = HTTPRequest.parseHeaders(data) else { return false }
+        if let apiKey = headers["x-api-key"], tokensMatch(apiKey, key) { return true }
+        if let auth = headers["authorization"], auth.hasPrefix("Bearer "),
+           tokensMatch(String(auth.dropFirst(7)), key) { return true }
         return false
     }
 
@@ -1738,7 +1808,7 @@ actor LocalAPIServer {
         let inferenceID = UUID()
         let inferenceSignal = LocalAPIInferenceSignal()
         let streamBudget = LocalAPIStreamBudget(limit: 4096)
-        activeInference = ActiveInference(id: inferenceID, signal: inferenceSignal)
+        activeInference = ActiveInference(id: inferenceID, signal: inferenceSignal, connection: connection)
         let disconnectTask = Task { [weak self] in
             await self?.monitorDisconnect(connection, inferenceID: inferenceID)
         }
@@ -1798,7 +1868,8 @@ actor LocalAPIServer {
             topP: topP,
             signal: inferenceSignal,
             inferenceID: inferenceID,
-            budget: streamBudget
+            budget: streamBudget,
+            connection: connection
         )
 
         if decoded.stream {
@@ -2017,7 +2088,7 @@ actor LocalAPIServer {
                 ))
             }
             var streamedOutput = ""
-            var sentLength = 0
+            var stopFilter = LocalAPIStopSequenceFilter(stopSequences: decoded.stopSequences)
             var stopTriggered = false
             var emittedReasoningPrefix = reasoningPrefix.isEmpty
             func payload(for text: String) -> Data {
@@ -2053,30 +2124,25 @@ actor LocalAPIServer {
                 } else {
                     chunk = token
                 }
-                streamedOutput += chunk
-                if let cut = Self.stopCutIndex(in: streamedOutput, sequences: decoded.stopSequences) {
-                    // Emit only the text before the stop sequence, then end
-                    // the turn without the delimiter, mirroring hosted APIs.
-                    streamedOutput = String(streamedOutput[..<cut])
+                let step = stopFilter.append(chunk)
+                if !step.emit.isEmpty {
+                    streamedOutput += step.emit
+                    do { try await send(connection, payload(for: step.emit)) }
+                    catch { await cancelInference(); connection.cancel(); return }
+                }
+                if step.stopped {
                     stopTriggered = true
                     await cancelInference()
-                    if streamedOutput.count > sentLength {
-                        do {
-                            try await send(
-                                connection,
-                                payload(for: String(streamedOutput.dropFirst(sentLength)))
-                            )
-                        } catch {
-                            connection.cancel()
-                            return
-                        }
-                        sentLength = streamedOutput.count
-                    }
                     break
                 }
-                do { try await send(connection, payload(for: chunk)) }
-                catch { await cancelInference(); connection.cancel(); return }
-                sentLength += chunk.count
+            }
+            if !stopTriggered, inferenceSignal.failure == nil {
+                let tail = stopFilter.finish()
+                if !tail.isEmpty {
+                    streamedOutput += tail
+                    do { try await send(connection, payload(for: tail)) }
+                    catch { connection.cancel(); return }
+                }
             }
             if let failure = inferenceSignal.failure {
                 try? await sendFinal(
@@ -2092,20 +2158,19 @@ actor LocalAPIServer {
             let truncation = inferenceSignal.didHitTokenLimit || deadlineHit
             switch dialect {
             case .openAIChat:
-                try? await sendFinal(connection, Data("data: ".utf8) + LocalAPIResponse.openAIChunk(id: requestID, model: snapshot.0, text: "", finishReason: truncation ? "length" : "stop") + Data("\n\n".utf8))
-                if decoded.includeUsage {
-                    try? await sendFinal(
-                        connection,
-                        Data("data: ".utf8)
-                            + LocalAPIResponse.openAIUsageChunk(
-                                id: requestID,
-                                model: snapshot.0,
-                                usage: inferenceSignal.usage
-                            )
-                            + Data("\n\n".utf8)
-                    )
+                let terminalWrites = Self.openAITerminalWrites(
+                    requestID: requestID,
+                    model: snapshot.0,
+                    finishReason: truncation ? "length" : "stop",
+                    usage: decoded.includeUsage ? inferenceSignal.usage : nil
+                )
+                for write in terminalWrites {
+                    if write.isFinal {
+                        try? await sendFinal(connection, write.data)
+                    } else {
+                        try? await send(connection, write.data)
+                    }
                 }
-                try? await sendFinal(connection, Data("data: [DONE]\n\n".utf8))
             case .openAIResponses:
                 try? await send(connection, LocalAPIResponse.openAIResponseEvent("response.output_text.done", fields: [
                     "response_id": requestID,
@@ -2297,7 +2362,8 @@ actor LocalAPIServer {
         topP: Double?,
         signal: LocalAPIInferenceSignal,
         inferenceID: UUID,
-        budget: LocalAPIStreamBudget
+        budget: LocalAPIStreamBudget,
+        connection: NWConnection
     ) async -> AsyncStream<String> {
         AsyncStream { continuation in
             signal.attach(continuation)
@@ -2312,9 +2378,14 @@ actor LocalAPIServer {
                         if budget.isOverflowed { return }
                         if budget.noteYield() {
                             // The consumer stopped draining the stream (a
-                            // stalled or malicious client). End the turn
-                            // instead of buffering tokens without bound.
+                            // stalled or malicious client). Fail the stream,
+                            // cancel the socket so any blocked write unblocks,
+                            // and stop generation immediately.
                             signal.fail("The client stopped reading; streaming was cancelled.")
+                            connection.cancel()
+                            Task { @MainActor in
+                                CodingAssistantService.shared.stopGeneration()
+                            }
                             return
                         }
                         continuation.yield(token)
@@ -2410,6 +2481,13 @@ actor LocalAPIServer {
         // decode has fully unwound, which previously left clients generating
         // indefinitely after their deadline.
         activeInference?.signal.finish()
+        // On client disconnect or backpressure overflow, cancel the socket too
+        // so any blocked `send()` unblocks immediately. On deadline timeout,
+        // keep the socket open so the handler can deliver 504 / truncated frame
+        // (still bounded by `writeTimeout`).
+        if !timedOut {
+            activeInference?.connection.cancel()
+        }
         await cancelInference()
     }
 
@@ -2486,11 +2564,53 @@ actor LocalAPIServer {
         }
         activeEmbedRequests += 1
         defer { activeEmbedRequests = max(0, activeEmbedRequests - 1) }
+        let timedOut = BridgeFlag()
         do {
             let decoded = try LocalAPIEmbeddings.decode(request.body ?? Data())
-            let vectors = try await Task.detached { try LocalAPIEmbeddings.embed(decoded.inputs) }.value
+            let inputs = decoded.inputs
+            let embedTask = Task.detached { try LocalAPIEmbeddings.embed(inputs) }
+            let disconnectTask = Task {
+                while !Task.isCancelled {
+                    let disconnected = await withCheckedContinuation {
+                        (continuation: CheckedContinuation<Bool, Never>) in
+                        connection.receive(minimumIncompleteLength: 1, maximumLength: 1_024) {
+                            data, _, isComplete, error in
+                            continuation.resume(
+                                returning: error != nil
+                                    || isComplete
+                                    || (data?.isEmpty == true)
+                            )
+                        }
+                    }
+                    if disconnected {
+                        embedTask.cancel()
+                        connection.cancel()
+                        return
+                    }
+                }
+            }
+            let timeout = embedTimeout
+            let timeoutTask = Task {
+                do {
+                    try await Task.sleep(for: timeout)
+                    timedOut.set()
+                    embedTask.cancel()
+                } catch {}
+            }
+            defer {
+                disconnectTask.cancel()
+                timeoutTask.cancel()
+                embedTask.cancel()
+            }
+            let vectors = try await embedTask.value
             await respond(connection, status: 200, contentType: "application/json",
                           data: LocalAPIEmbeddings.response(vectors, for: decoded, path: request.path), corsOrigin: corsOrigin)
+        } catch is CancellationError {
+            if timedOut.value {
+                await error(connection, status: 504, message: "Embedding request timed out", dialect: dialect, corsOrigin: corsOrigin)
+            } else {
+                connection.cancel()
+            }
         } catch is LocalAPIEmbeddings.Unavailable {
             await error(connection, status: 503, message: "On-device embeddings are unavailable on this device", dialect: dialect, corsOrigin: corsOrigin)
         } catch LocalAPIProtocolError.malformed(let message), LocalAPIProtocolError.unsupported(let message) {
@@ -2542,17 +2662,17 @@ actor LocalAPIServer {
     ) async throws {
         switch dialect {
         case .openAIChat:
-            try await sendFinal(
-                connection,
-                Data("data: ".utf8)
-                    + LocalAPIResponse.openAIChunk(
-                        id: requestID,
-                        model: model,
-                        text: text,
-                        role: startsStream ? "assistant" : nil
-                    )
-                    + Data("\n\n".utf8)
+            let write = Self.openAIToolAwareDeltaWrite(
+                requestID: requestID,
+                model: model,
+                text: text,
+                startsStream: startsStream
             )
+            if write.isFinal {
+                try await sendFinal(connection, write.data)
+            } else {
+                try await send(connection, write.data)
+            }
         case .anthropic:
             if startsStream {
                 try await send(connection, LocalAPIResponse.anthropicEvent(
@@ -2791,7 +2911,9 @@ actor LocalAPIServer {
         case 404: reason = "Not Found"
         case 415: reason = "Unsupported Media Type"
         case 429: reason = "Too Many Requests"
+        case 501: reason = "Not Implemented"
         case 503: reason = "Service Unavailable"
+        case 504: reason = "Gateway Timeout"
         default: reason = "Internal Server Error"
         }
         var header = "HTTP/1.1 \(status) \(reason)\r\n"
@@ -2811,12 +2933,7 @@ actor LocalAPIServer {
     }
 
     private func send(_ connection: NWConnection, _ data: Data) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            connection.send(content: data, completion: .contentProcessed { error in
-                if let error { continuation.resume(throwing: error) }
-                else { continuation.resume() }
-            })
-        }
+        try await send(connection, data, context: .defaultMessage, isComplete: true)
     }
 
     /// Finish the HTTP response with a graceful write-side close. Calling
@@ -2824,36 +2941,53 @@ actor LocalAPIServer {
     /// command-line clients often tolerate that, while browser fetch/SSE
     /// stacks keep waiting for a clean end-of-stream.
     private func sendFinal(_ connection: NWConnection, _ data: Data) async throws {
-        try await withCheckedThrowingContinuation {
-            (continuation: CheckedContinuation<Void, Error>) in
+        try await send(connection, data, context: .finalMessage, isComplete: true)
+    }
+
+    private func send(
+        _ connection: NWConnection,
+        _ data: Data,
+        context: NWConnection.ContentContext,
+        isComplete: Bool
+    ) async throws {
+        let timeout = writeTimeout
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let once = LocalAPIResumeOnce(continuation)
+            let timeoutTask = Task {
+                try? await Task.sleep(for: .seconds(timeout))
+                if once.resume(throwing: LocalAPIProtocolError.malformed("Write timed out")) {
+                    connection.cancel()
+                }
+            }
             connection.send(
                 content: data,
-                contentContext: .finalMessage,
-                isComplete: true,
+                contentContext: context,
+                isComplete: isComplete,
                 completion: .contentProcessed { error in
-                    if let error { continuation.resume(throwing: error) }
-                    else { continuation.resume() }
+                    timeoutTask.cancel()
+                    if let error { once.resume(throwing: error) }
+                    else { once.resume(returning: ()) }
                 }
             )
         }
     }
 }
 
-private final class LocalAPIResumeOnce: @unchecked Sendable {
+private final class LocalAPIResumeOnce<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
-    private var continuation: CheckedContinuation<Data, Error>?
+    private var continuation: CheckedContinuation<Value, Error>?
 
-    init(_ continuation: CheckedContinuation<Data, Error>) {
+    init(_ continuation: CheckedContinuation<Value, Error>) {
         self.continuation = continuation
     }
 
     @discardableResult
-    func resume(returning data: Data) -> Bool {
+    func resume(returning value: Value) -> Bool {
         lock.lock()
         let pending = continuation
         continuation = nil
         lock.unlock()
-        pending?.resume(returning: data)
+        pending?.resume(returning: value)
         return pending != nil
     }
 
@@ -2868,9 +3002,50 @@ private final class LocalAPIResumeOnce: @unchecked Sendable {
     }
 }
 
+/// Holds back up to `maxStopSeqLen - 1` characters while streaming so a stop
+/// sequence split across consecutive token chunks is never partially leaked.
+struct LocalAPIStopSequenceFilter {
+    private let stopSequences: [String]
+    private let holdback: Int
+    private var pending = ""
+
+    init(stopSequences: [String]) {
+        self.stopSequences = stopSequences.filter { !$0.isEmpty }
+        let longest = self.stopSequences.map(\.count).max() ?? 0
+        self.holdback = max(0, longest - 1)
+    }
+
+    mutating func append(_ chunk: String) -> (emit: String, stopped: Bool) {
+        guard !chunk.isEmpty else { return ("", false) }
+        pending += chunk
+        if let cut = LocalAPIServer.stopCutIndex(in: pending, sequences: stopSequences) {
+            let beforeStop = String(pending[..<cut])
+            pending = ""
+            return (beforeStop, true)
+        }
+        if holdback == 0 {
+            let toEmit = pending
+            pending = ""
+            return (toEmit, false)
+        }
+        guard pending.count > holdback else { return ("", false) }
+        let emitCount = pending.count - holdback
+        let splitIndex = pending.index(pending.startIndex, offsetBy: emitCount)
+        let toEmit = String(pending[..<splitIndex])
+        pending = String(pending[splitIndex...])
+        return (toEmit, false)
+    }
+
+    mutating func finish() -> String {
+        let remaining = pending
+        pending = ""
+        return remaining
+    }
+}
+
 /// Bounds how many produced-but-unconsumed tokens may queue when a client
 /// stops reading, so a slow reader cannot grow memory while generation runs.
-private final class LocalAPIStreamBudget: @unchecked Sendable {
+final class LocalAPIStreamBudget: @unchecked Sendable {
     private let lock = NSLock()
     private let limit: Int
     private var outstanding = 0

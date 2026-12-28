@@ -4032,7 +4032,7 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ========================================================================
-Liquid AI LFM3 optional model weights
+Liquid AI LFM3 optional model weights and lfm3-metal engine (modified)
 Source: LICENSES/LFM-Open-License-v1.0.txt
 ========================================================================
 

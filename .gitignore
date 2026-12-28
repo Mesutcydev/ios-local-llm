@@ -21,6 +21,8 @@ xcuserdata/
 # Swift Package Manager
 .build/
 .swiftpm/
+# Written by a standalone `swift build`; the app lockfiles are authoritative.
+/Packages/*/Package.resolved
 
 # CocoaPods and Ruby tooling
 Pods/

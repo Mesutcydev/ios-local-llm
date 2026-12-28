@@ -243,11 +243,7 @@ final class BridgePairingStore {
                 }
                 .first
             for row in group where row.token != keep?.token {
-                SecItemDelete([
-                    kSecClass:       kSecClassGenericPassword,
-                    kSecAttrService: BridgePairingStore.service,
-                    kSecAttrAccount: row.token
-                ] as CFDictionary)
+                remove(token: row.token)
             }
         }
     }
@@ -255,10 +251,38 @@ final class BridgePairingStore {
     // MARK: - Delete
 
     func deleteAll() {
+        for client in clients() {
+            remove(token: client.token)
+        }
+        // Enumerate any remaining raw Keychain entries under this service
+        // (including undecodable rows) and delete each explicitly, since
+        // macOS/Catalyst SecItemDelete may remove only a single match.
+        let query: [CFString: Any] = [
+            kSecClass:            kSecClassGenericPassword,
+            kSecAttrService:      BridgePairingStore.service,
+            kSecReturnAttributes: true,
+            kSecMatchLimit:       kSecMatchLimitAll
+        ]
+        var result: AnyObject?
+        if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+           let rows = result as? [[CFString: Any]] {
+            for row in rows {
+                if let account = row[kSecAttrAccount] as? String {
+                    SecItemDelete([
+                        kSecClass:       kSecClassGenericPassword,
+                        kSecAttrService: BridgePairingStore.service,
+                        kSecAttrAccount: account
+                    ] as CFDictionary)
+                }
+            }
+        }
         SecItemDelete([
             kSecClass:       kSecClassGenericPassword,
             kSecAttrService: BridgePairingStore.service
         ] as CFDictionary)
+        touchLock.lock()
+        lastTouchWrite.removeAll()
+        touchLock.unlock()
     }
 
     // MARK: - Errors

@@ -4,7 +4,48 @@ import os
 
 final class Metal4LFM3IntegrationTests: XCTestCase {
 
+    // MARK: - Streamed text batching
+
+    func test_streamBatcherJoinsPiecesWithoutLosingTextOrDelayingToolCalls() {
+        let sent = OSAllocatedUnfairLock(initialState: [String]())
+        let batched = Metal4StreamBatcher(interval: .seconds(60)) { text in sent.withLock { $0.append(text) } }
+        batched.add("a")            // the first piece is shown at once
+        batched.add("b")
+        batched.add("c")
+        batched.add("}")            // may end a tool call
+        batched.add("d")
+        batched.flush()
+        batched.flush()             // nothing left
+        XCTAssertEqual(sent.withLock { $0 }, ["a", "bc}", "d"])
+
+        sent.withLock { $0 = [] }
+        let direct = Metal4StreamBatcher(interval: .zero) { text in sent.withLock { $0.append(text) } }
+        ["a", "b", "c"].forEach(direct.add)
+        direct.flush()
+        XCTAssertEqual(sent.withLock { $0 }, ["a", "b", "c"], "callers that count pieces get every one")
+    }
+
     // MARK: - 1. Capability Detection & llama.cpp Fallback Routing
+
+    /// The system prompt is read before the first message. That only helps if
+    /// a real turn starts with the same text, up to the reply's cue; the
+    /// engine drops the last 32 tokens, which must cover that cue.
+    @MainActor
+    func test_warmedSystemPromptIsTheStartOfEveryTurn() {
+        let system = ChatMessage(role: .system, content: "You are a concise local assistant.")
+        var withCards = system
+        withCards.content += "\n\n" + AnswerComponents.deviceInstructions
+        let user = ChatMessage(role: .user, content: "Compare three phones in a table")
+        let warmed = ChatTemplate.lfm3.format(messages: [system])
+        for thinking in [false, true] {
+            let turn = ChatTemplate.lfm3.format(messages: [system, user], enableThinking: thinking)
+            let shared = warmed.commonPrefix(with: turn)
+            XCTAssertTrue(shared.contains(system.content))
+            XCTAssertLessThan(warmed.count - shared.count, 32)
+        }
+        let cards = ChatTemplate.lfm3.format(messages: [withCards, user])
+        XCTAssertTrue(warmed.commonPrefix(with: cards).hasSuffix(system.content))
+    }
 
     func test_routingSelectsMetal4OnlyWhenApple10AndOS27AndProviderAndLibraryPresent() {
         let apple10OS27 = Metal4AcceleratorCapability.Snapshot(

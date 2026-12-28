@@ -208,6 +208,8 @@ public enum JSONRPCMessage: Equatable, Sendable {
     case notification(JSONRPCNotification)
     case response(JSONRPCResponse)
 
+    public static let maxBatchSize = 64
+
     /// Decodes a single JSON-RPC object or a JSON-RPC batch array.
     public static func decodePayload(_ data: Data) throws -> [JSONRPCMessage] {
         let trimmed = data.drop(while: { $0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D })
@@ -219,6 +221,12 @@ public enum JSONRPCMessage: Equatable, Sendable {
             let items = try decoder.decode([MCPJSONValue].self, from: data)
             guard !items.isEmpty else {
                 throw JSONRPCError(code: JSONRPCErrorCode.invalidRequest, message: "Empty JSON-RPC batch")
+            }
+            guard items.count <= maxBatchSize else {
+                throw JSONRPCError(
+                    code: JSONRPCErrorCode.invalidRequest,
+                    message: "JSON-RPC batch size exceeds limit of \(maxBatchSize) items"
+                )
             }
             return try items.map(decodeSingle(from:))
         }

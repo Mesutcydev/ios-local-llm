@@ -236,7 +236,7 @@ public final class VoiceOrbAnimationCoordinator: ObservableObject {
             breathingScale = 1 + config.breathingAmplitude * sin(now * 2 * .pi / 5.5)
         }
 
-        let rotation = now * VoiceOrbEnergyField.baseSpeed * config.rotationSpeed
+        let rotation = reducedMotion ? 0 : now * VoiceOrbEnergyField.baseSpeed * config.rotationSpeed
 
         // Audio reactivity is gated by the state's configuration, so e.g.
         // transcribing barely reacts to the microphone.

@@ -24,9 +24,11 @@ struct CompareView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject private var assistant = CodingAssistantService.shared
     @ObservedObject private var center = ModelDownloadCenter.shared
     @ObservedObject private var settings = AppSettings.shared
+    @ObservedObject private var loc = LocalizationService.shared
 
     @State private var prompt: String = ""
     @State private var modelAID: String = AssistantModelCatalog.presets[0].id
@@ -37,6 +39,7 @@ struct CompareView: View {
     @State private var resultB: RunResult?
     @State private var isRunning = false
     @State private var runLabel: String = ""
+    @State private var compareTask: Task<Void, Never>?
 
     /// Hide model identity while judging. When on, panels read "Model A" /
     /// "Model B" and the two picks are randomly assigned to the slots.
@@ -74,14 +77,37 @@ struct CompareView: View {
                 }
                 .padding(.bottom, Space.l)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(LiquidPinkBackdrop())
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done", systemImage: "checkmark") { dismiss() }.foregroundColor(T.ink)
+                    Button(loc.t("Done"), systemImage: "checkmark") { dismiss() }.foregroundColor(T.ink)
                 }
             }
+            .onAppear {
+                seedEligibleModelsIfNeeded()
+            }
+            .onDisappear {
+                compareTask?.cancel()
+                compareTask = nil
+                if isRunning {
+                    assistant.stopGeneration()
+                    isRunning = false
+                }
+            }
+        }
+    }
+
+    private func seedEligibleModelsIfNeeded() {
+        let eligible = eligibleModels
+        guard !eligible.isEmpty else { return }
+        if !eligible.contains(where: { $0.id == modelAID }) {
+            modelAID = eligible[0].id
+        }
+        if !eligible.contains(where: { $0.id == modelBID }) || modelBID == modelAID {
+            modelBID = eligible.first(where: { $0.id != modelAID })?.id ?? eligible[0].id
         }
     }
 
@@ -139,13 +165,26 @@ struct CompareView: View {
 
     private var promptCard: some View {
         KSection(title: "prompt") {
-            TextEditor(text: $prompt)
-                .font(T.mono(12))
-                .frame(minHeight: 80, maxHeight: 180)
-                .padding(Space.s)
-                .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.surface2))
-                .overlay(RoundedRectangle(cornerRadius: Radius.inner).stroke(T.rule, lineWidth: 1))
-                .padding(Space.s)
+            ZStack(alignment: .topLeading) {
+                if prompt.isEmpty {
+                    Text(loc.t("Enter a prompt to compare both models…"))
+                        .font(T.mono(12))
+                        .foregroundColor(T.ink3)
+                        .padding(.horizontal, Space.s)
+                        .padding(.vertical, Space.s)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                TextEditor(text: $prompt)
+                    .font(T.mono(12))
+                    .scrollContentBackground(.hidden)
+                    .frame(minHeight: 80, maxHeight: 180)
+                    .padding(Space.xs)
+                    .accessibilityLabel(loc.t("Comparison prompt"))
+            }
+            .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.surface2))
+            .overlay(RoundedRectangle(cornerRadius: Radius.inner).stroke(T.rule, lineWidth: 1))
+            .padding(Space.s)
         }
     }
 
@@ -161,9 +200,12 @@ struct CompareView: View {
 
     @ViewBuilder
     private func modelPickerRow(label: String, binding: Binding<String>) -> some View {
-        HStack {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.xs))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: Space.s))
+        layout {
             KMono(text: label, size: 11, color: T.ink3)
-                .frame(width: 70, alignment: .leading)
+                .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: false)
             Menu {
                 ForEach(eligibleModels, id: \.id) { m in
                     Button(m.displayName) { binding.wrappedValue = m.id }
@@ -173,12 +215,13 @@ struct CompareView: View {
                     Text(displayName(for: binding.wrappedValue))
                         .font(T.mono(12, .semibold))
                         .foregroundColor(T.ink)
-                        .lineLimit(1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                         .truncationMode(.middle)
                     Spacer()
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(.caption2))
                         .foregroundColor(T.ink3)
+                        .accessibilityHidden(true)
                 }
                 .padding(.horizontal, Space.s).padding(.vertical, Space.s)
                 .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.surface2))
@@ -211,7 +254,8 @@ struct CompareView: View {
     private var runButton: some View {
         VStack(spacing: Space.s) {
             Button {
-                Task { await runCompare() }
+                compareTask?.cancel()
+                compareTask = Task { await runCompare() }
                 HapticManager.impact(.medium)
             } label: {
                 HStack(spacing: Space.xs) {
@@ -220,7 +264,8 @@ struct CompareView: View {
                     } else {
                         Image(systemName: "play.fill").font(.system(.caption2))
                     }
-                    Text(isRunning ? "running \(runLabel)…" : "run both")
+                    Text(LocalizationService.shared.t(isRunning ? "Running {{0}}" : "run both")
+                        .replacingOccurrences(of: "{{0}}", with: LocalizationService.shared.t(runLabel)))
                         .font(T.mono(12, .semibold))
                 }
             }
@@ -328,9 +373,9 @@ struct CompareView: View {
                           size: 10, color: T.ink3)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     HStack(spacing: Space.s) {
-                        voteButton(title: blindMode ? "A wins" : "← A wins", outcome: .aWins)
-                        voteButton(title: "tie", outcome: .tie)
-                        voteButton(title: blindMode ? "B wins" : "B wins →", outcome: .bWins)
+                        voteButton(title: loc.t("A wins"), outcome: .aWins)
+                        voteButton(title: loc.t("tie"), outcome: .tie)
+                        voteButton(title: loc.t("B wins"), outcome: .bWins)
                     }
                 }
             }
@@ -398,45 +443,81 @@ struct CompareView: View {
         // Remember chat model so we restore after.
         let original = assistant.activeModel
 
+        guard !Task.isCancelled else { return }
         runLabel = "model a"
         await assistant.switchTo(slotA, persistAsDefault: false)
+        guard !Task.isCancelled else { return }
         if case .ready = assistant.state {
             resultA = await runOne(model: slotA)
+        } else {
+            reportLoadFailure()
         }
+
+        guard !Task.isCancelled else { return }
         runLabel = "model b"
         await assistant.switchTo(slotB, persistAsDefault: false)
+        guard !Task.isCancelled else { return }
         if case .ready = assistant.state {
             resultB = await runOne(model: slotB)
+        } else {
+            reportLoadFailure()
         }
-        // Restore — best effort.
+
+        // Restore — best effort, skipped if the sheet was dismissed mid-run
+        // so Compare never mutates the active chat runtime behind the user.
+        guard !Task.isCancelled else { return }
         await assistant.switchTo(original, persistAsDefault: false)
     }
 
-    private func runOne(model: AssistantModel) async -> RunResult {
+    /// Doesn't name the model: in blind mode that would give the answer away.
+    private func reportLoadFailure() {
+        var reason: String?
+        if case .failed(let message) = assistant.state { reason = message }
+        ToastCenter.shared.error(
+            LocalizationService.shared.t("One of the models couldn't be loaded."),
+            detail: blindMode ? nil : reason
+        )
+    }
+
+    private func runOne(model: AssistantModel) async -> RunResult? {
+        guard !Task.isCancelled else { return nil }
         let start = Date()
         // Use a reference box so concurrent closures can mutate safely.
         final class Box: @unchecked Sendable {
             var ttft: Double = 0
             var rate: Double = 0
             var text: String = ""
+            var error: String?
         }
         let b = Box()
         let messages: [ChatMessage] = [
             ChatMessage(role: .system, content: "You are concise. No filler."),
             ChatMessage(role: .user, content: prompt)
         ]
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            assistant.generate(
-                messages: messages,
-                onToken: { token in
-                    if b.ttft == 0 { b.ttft = Date().timeIntervalSince(start) * 1000 }
-                    b.text += token
-                },
-                onComplete: { r in
-                    b.rate = r
-                    cont.resume()
-                }
-            )
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                assistant.generate(
+                    messages: messages,
+                    onToken: { token in
+                        if b.ttft == 0 { b.ttft = Date().timeIntervalSince(start) * 1000 }
+                        b.text += token
+                    },
+                    onComplete: { r in
+                        b.rate = r
+                        cont.resume()
+                    },
+                    onError: { b.error = $0 }
+                )
+            }
+        } onCancel: {
+            Task { @MainActor in
+                CodingAssistantService.shared.stopGeneration()
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        if b.text.isEmpty, let error = b.error {
+            ToastCenter.shared.error(error)
+            return nil
         }
         let wall = Date().timeIntervalSince(start) * 1000
         return RunResult(

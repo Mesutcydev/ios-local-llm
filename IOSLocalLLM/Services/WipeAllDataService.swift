@@ -1,6 +1,12 @@
 import Foundation
 import CoreSpotlight
 
+extension Notification.Name {
+    /// Posted on the main actor after `WipeAllDataService.wipeAll()` finishes
+    /// clearing on-device state so mounted views (e.g. VM previews) can reset.
+    static let appDidWipeAllData = Notification.Name("com.codelens.appDidWipeAllData")
+}
+
 // MARK: - WipeAllDataService
 // Single button: clear every piece of user data the app has stored locally.
 // Used for testing AND for privacy-conscious users who want to start over
@@ -43,20 +49,32 @@ enum WipeAllDataService {
         }
 
         // Stop consumers before removing their data. Disabling iCloud first
-        // makes in-flight sync abort before it can merge old history locally.
+        // and cancelling any active sync task ensures an in-flight push cannot
+        // merge old history locally or re-upload after remote deletion.
         let hadCloudSync = AppSettings.shared.iCloudSyncEnabled
+        let knownCloudIDs = Array(
+            Set(ConversationStore.shared.conversations.map(\.id))
+                .union(CloudSyncTombstones.markedIDs)
+        )
         AppSettings.shared.iCloudSyncEnabled = false
-        // iCloud keeps its own copy of every synced conversation. Delete it
-        // now when possible. Otherwise keep deletion markers (stamped again
-        // after the settings reset below) so the next sync removes the copies
-        // instead of pulling the wiped chats back.
+        await CloudSyncService.shared.cancelAndWaitForWipe()
+
+        // iCloud keeps its own copy of every synced conversation. Attempt to
+        // delete remote copies whenever iCloud is reachable (even if sync was
+        // previously toggled off). Otherwise preserve deletion markers for all
+        // wiped conversations + prior tombstones regardless of `hadCloudSync`
+        // so re-enabling sync later removes them instead of resurrecting them.
         var cloudMarkers: [UUID] = []
-        if hadCloudSync {
+        if await CloudSyncService.shared.iCloudAvailable() {
             do {
                 try await CloudSyncService.shared.deleteAllRemoteConversations()
             } catch {
-                cloudMarkers = ConversationStore.shared.conversations.map(\.id)
-                    + CloudSyncTombstones.markedIDs
+                cloudMarkers = knownCloudIDs
+                r.failures.append("iCloud copies of your conversations could not be deleted now. They are removed the next time iCloud sync runs.")
+            }
+        } else {
+            cloudMarkers = knownCloudIDs
+            if hadCloudSync {
                 r.failures.append("iCloud copies of your conversations could not be deleted now. They are removed the next time iCloud sync runs.")
             }
         }
@@ -72,7 +90,7 @@ enum WipeAllDataService {
         await BackgroundDownloadCoordinator.shared.cancelAllForWipe()
         defer { BackgroundDownloadCoordinator.shared.finishWipe() }
         BenchmarkService.shared.cancel()
-        ImageGenerationService.shared.cancel()
+        ImageGenerationService.shared.clearForWipe()
         LensInferenceLoop.shared.suspendNewRequests()
         await CodingAssistantService.shared.cancelAndDrainInference()
         // Measure MCP disk usage BEFORE clearAllForWipe() removes servers.json/activity.json,
@@ -127,6 +145,28 @@ enum WipeAllDataService {
             remove(root)
         }
 
+        // 2b. Purge temporary directory (exported .md/.json transcripts, temp
+        //     .caf speech audio, staged CloudKit assets, etc.) without removing
+        //     the system-owned tmp/ directory itself.
+        if let tmpItems = try? fm.contentsOfDirectory(
+            at: fm.temporaryDirectory,
+            includingPropertiesForKeys: nil
+        ) {
+            for item in tmpItems where !item.lastPathComponent.hasPrefix(".com.apple.") {
+                r.bytesFreed += itemSize(at: item)
+                do {
+                    try fm.removeItem(at: item)
+                } catch {
+                    if fm.fileExists(atPath: item.path) {
+                        Diagnostics.shared.warning(
+                            "temporary item could not be removed during wipe",
+                            category: "wipe"
+                        )
+                    }
+                }
+            }
+        }
+
         // 3. Conversations (current location in Application Support + legacy Documents copy)
         let appSupportRoot = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let convLocations = [
@@ -164,21 +204,29 @@ enum WipeAllDataService {
         BenchmarkService.shared.clearHistory()
         MetricKitHandler.shared.clear()
         ModelArenaStore.shared.reset()
+        ModelUsageTracker.shared.clearForWipe()
+        ModelQualityEval.shared.clearForWipe()
+        LoRAAdapterStore.shared.clearForWipe()
+        AssistantModelSettingsStore.shared.clearForWipe()
+        VoiceSettingsStore.shared.resetForWipe()
         URLCache.shared.removeAllCachedResponses()
 
-        // 5. Remove this app's preferences, including prompts, selections,
-        // legal acknowledgements and legacy keys. Do not modify other apps.
+        // 5. Remove this app's preferences (standard and shared App Group suite),
+        // including prompts, selections, legal acknowledgements and legacy keys.
+        // Do not modify other apps.
         if let domain = Bundle.main.bundleIdentifier {
             UserDefaults.standard.removePersistentDomain(forName: domain)
         }
+        UserDefaults(suiteName: AppBridge.appGroupID)?
+            .removePersistentDomain(forName: AppBridge.appGroupID)
         r.settingsCleared = true
         cloudMarkers.forEach(CloudSyncTombstones.mark)
 
         // 6. CoreSpotlight index. Chats were indexed (title + first ~200 chars
-        //    of the first message). Deleting conversations.json does NOT remove
-        //    them from system Spotlight, so wiped chats stayed searchable from
-        //    the home screen — defeating the privacy purpose of this button.
-        do { try await CSSearchableIndex.default().deleteAllSearchableItems() }
+        //    of the first message). Cancel pending indexing and drain the
+        //    serial Spotlight queue before deleting so pre-wipe callbacks
+        //    cannot re-index wiped conversations.
+        do { try await SpotlightIndexer.cancelAndDeleteAll() }
         catch { r.failures.append("The search index could not be cleared. Retry the reset to remove searchable history.") }
 
         // 7. App Group staged share files (SharedImages / SharedText) the share
@@ -221,28 +269,50 @@ enum WipeAllDataService {
         CrashReporter.shared.clearCrashArtifacts()
         KnowledgeBaseService.shared.wipeFromDisk()
 
-        // 9. Keychain credentials — HF token, web search API keys, Mac Bridge
-        //    bearer tokens. These survive a file-only wipe unless cleared here.
+        // 9. Keychain credentials — HF token, web search API keys, Local API
+        //    bearer key, Mac Bridge bearer tokens. These survive a file-only
+        //    wipe unless cleared here.
         if HFTokenStore.shared.clear() { r.keychainItemsCleared += 1 }
-        let webKeysBefore = ["brave.apiKey", "tavily.apiKey", "exa.apiKey"]
+        let webKeysBefore = ["brave.apiKey", "tavily.apiKey", "exa.apiKey", "localAPI.bearerKey"]
             .filter { KeychainStore.has(account: $0) }.count
         KeychainStore.deleteAll()
         LocalAPIManager.shared.clearCachedCredentialsForWipe()
         r.keychainItemsCleared += webKeysBefore
         let bridgeClients = BridgePairingStore.shared.clients().count
         BridgePairingStore.shared.deleteAll()
+        BridgeManager.shared.refreshPairedClients()
         BridgeIdentity.shared.resetIdentity()
         r.keychainItemsCleared += bridgeClients + 1 + mcpCredentialsCleared
 
         // Refresh in-memory caches that mirror disk state
+        ToolBridge.shared.lastImage = nil
+        ToolBridge.shared.pendingWebSearchURL = nil
+        ToolBridge.shared.pendingFileReadPrompt = nil
+        AppBridge.shared.pendingSharedImage = nil
+        AppBridge.shared.pendingSharedText = nil
+        AppBridge.shared.pendingCode = nil
         ModelDownloadCenter.shared.removeAllNonCuratedModels()
         ModelDownloadCenter.shared.refreshAllStates()
+        NotificationCenter.default.post(name: .appDidWipeAllData, object: nil)
 
         return r
     }
 
-    /// Allocated size of a directory in bytes, or 0 on failure.
+    /// Allocated size of a directory in bytes, or 0 on failure. Hidden entries
+    /// count too: the Metal 4 engine's `.metal4-packed` cache is hidden and is
+    /// removed with its model folder, so skipping it under-reports freed space.
     private static func dirSize(at url: URL) -> Int64 {
-        (try? FileManager.default.allocatedSizeOfDirectory(at: url)) ?? 0
+        (try? FileManager.default.allocatedSizeOfDirectoryIncludingHidden(at: url)) ?? 0
+    }
+
+    /// Allocated size of a file or directory in bytes, or 0 on failure.
+    private static func itemSize(at url: URL) -> Int64 {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
+        if isDir.boolValue {
+            return dirSize(at: url)
+        }
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+        return Int64(values?.fileSize ?? 0)
     }
 }

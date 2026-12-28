@@ -13,6 +13,7 @@
 "Done" = "Făcut";
 "Empty text" = "Text gol";
 "No content to share" = "Nu există conținut de partajat";
+"Only http and https links can be shared." = "Pot fi partajate doar linkuri http și https.";
 "Open OnDevice LLM to use your shared content. It is saved on this device." = "Deschideți OnDevice LLM pentru a utiliza conținutul dvs. partajat. Este salvat pe acest dispozitiv.";
 "Saved to OnDevice LLM" = "Salvat în OnDevice LLM";
 "Shared storage is unavailable. Try opening OnDevice LLM first." = "Spațiul de stocare partajat nu este disponibil. Încercați mai întâi să deschideți OnDevice LLM.";

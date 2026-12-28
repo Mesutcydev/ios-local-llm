@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import Speech
 
 // MARK: - VoiceConversationView
 // Hands-free conversation surface: audio-reactive orb, karaoke transcript,
@@ -130,9 +131,19 @@ struct VoiceConversationView: View {
                 case .idle, .failed:
                     break
                 }
-            case .active where resumeOnActive:
-                resumeOnActive = false
-                Task { _ = await conv.start() }
+            case .active:
+                if resumeOnActive {
+                    resumeOnActive = false
+                    Task { _ = await conv.start() }
+                } else if case .failed(let msg) = conv.phase,
+                          msg.localizedCaseInsensitiveContains("permission") {
+                    // User may have just granted mic/speech access in Settings.
+                    let micGranted = AVAudioApplication.shared.recordPermission == .granted
+                    let speechGranted = SFSpeechRecognizer.authorizationStatus() == .authorized
+                    if micGranted && speechGranted {
+                        Task { _ = await conv.start() }
+                    }
+                }
             default:
                 break
             }
@@ -199,19 +210,7 @@ struct VoiceConversationView: View {
 
     @ViewBuilder
     private var backdrop: some View {
-        if T.isOLED {
-            T.bg
-        } else {
-            LinearGradient(
-                colors: [
-                    T.bg,
-                    T.bg,
-                    orbAccent.opacity(0.07)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        }
+        T.bg
     }
 
     // MARK: - Top bar
@@ -243,7 +242,6 @@ struct VoiceConversationView: View {
                 Circle()
                     .fill(assistantStatusColor)
                     .frame(width: 7, height: 7)
-                    .shadow(color: assistantStatusColor.opacity(0.5), radius: 3)
                 Text("Conversation")
                     .font(T.mono(9, .semibold))
                     .foregroundColor(T.ink3)
@@ -719,17 +717,6 @@ struct VoiceConversationView: View {
         return !assistant.activeModel.supportsNativeAudio && voiceControls.isFallbackEngine ? "Fallback active" : nil
     }
 
-    private var orbAccent: Color {
-        switch uiPhase {
-        case .idle: return T.ink3
-        case .listening, .speechDetected: return T.accent
-        case .thinking, .preparingSpeech: return T.warn
-        case .speaking: return T.good
-        case .paused, .interrupted: return T.warn
-        case .failed: return T.bad
-        }
-    }
-
     // MARK: - Transcript
 
     private var transcriptArea: some View {
@@ -827,14 +814,25 @@ struct VoiceConversationView: View {
                 .foregroundColor(T.bad)
                 .multilineTextAlignment(.center)
             if msg.localizedCaseInsensitiveContains("permission") {
-                // Retry can't fix a denied permission — only Settings can.
-                Button(loc.t("Open Settings")) {
-                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                HStack(spacing: Space.s) {
+                    Button(loc.t("Open Settings")) {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    }
+                    .font(T.mono(11, .semibold))
+                    .foregroundStyle(T.accent)
+                    .padding(.horizontal, Space.m).padding(.vertical, Space.s)
+                    .frame(minHeight: Size.control)
+                    .contentShape(Rectangle())
+
+                    Button(loc.t("Retry")) {
+                        Task { _ = await conv.start() }
+                    }
+                    .font(T.mono(11, .semibold))
+                    .foregroundStyle(T.ink2)
+                    .padding(.horizontal, Space.m).padding(.vertical, Space.s)
+                    .frame(minHeight: Size.control)
+                    .contentShape(Rectangle())
                 }
-                .font(T.mono(11, .semibold))
-                .foregroundStyle(T.accent)
-                .padding(.horizontal, Space.m).padding(.vertical, Space.s)
-                .contentShape(Rectangle())
             } else {
                 Button(loc.t("Retry")) {
                     Task { _ = await conv.start() }
@@ -842,6 +840,7 @@ struct VoiceConversationView: View {
                 .font(T.mono(11, .semibold))
                 .foregroundStyle(T.accent)
                 .padding(.horizontal, Space.m).padding(.vertical, Space.s)
+                .frame(minHeight: Size.control)
                 .contentShape(Rectangle())
             }
         }
@@ -994,31 +993,42 @@ struct VoiceConversationView: View {
         playbackCoord.setMuted(!voiceAnswerEnabled)
     }
 
+    private func waitForOneShotPlayback(maxDuration: TimeInterval) async {
+        // Wait briefly for playback or engine loading to become observable
+        // instead of relying on a fixed 250ms sleep.
+        let startupDeadline = Date().addingTimeInterval(3.0)
+        while !Task.isCancelled && !isDismissed
+                && !voice.isPlaying && !voice.isLoadingEngine
+                && Date() < startupDeadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let hardDeadline = Date().addingTimeInterval(maxDuration)
+        while !Task.isCancelled && !isDismissed
+                && (voice.isPlaying || voice.isLoadingEngine)
+                && Date() < hardDeadline {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
     private func runAudioTest() {
-        let convPhase = VoiceConversationService.shared.phase
+        let convPhase = conv.phase
         guard convPhase != .thinking, convPhase != .speaking else {
             ToastCenter.shared.info("Finish the current reply first")
             return
         }
         HapticManager.impact(.light)
-        testTTSInFlight = true
-        VoiceConversationService.shared.prepareForTTSPlayback()
-        let phrase = loc.t("Audio test. If you hear this, voice replies will play.")
-        VoiceService.shared.speak(phrase)
+        replayTask?.cancel()
+        replayTask = nil
         audioTestTask?.cancel()
+        testTTSInFlight = true
+        conv.prepareForTTSPlayback()
+        let phrase = loc.t("Audio test. If you hear this, voice replies will play.")
+        voice.speak(phrase)
         audioTestTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            let deadline = Date().addingTimeInterval(8)
-            while !Task.isCancelled && !isDismissed && VoiceService.shared.isPlaying && Date() < deadline {
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
-            testTTSInFlight = false
+            defer { testTTSInFlight = false }
+            await waitForOneShotPlayback(maxDuration: 30)
             guard !Task.isCancelled, !isDismissed else { return }
-            // Ensure we never leave the orb stuck in speaking after a test.
-            if VoiceConversationService.shared.phase == .listening {
-                SpeechPlaybackCoordinator.shared.bindSessionPhase(.listening)
-            }
-            VoiceConversationService.shared.restoreListeningAfterTTS()
+            conv.restoreListeningAfterTTS()
         }
     }
 
@@ -1027,15 +1037,14 @@ struct VoiceConversationView: View {
         guard !text.isEmpty else { return }
         let convPhase = conv.phase
         guard convPhase != .thinking, convPhase != .speaking else { return }
+        audioTestTask?.cancel()
+        audioTestTask = nil
+        testTTSInFlight = false
+        replayTask?.cancel()
         conv.prepareForTTSPlayback()
         voice.speak(text)
-        replayTask?.cancel()
         replayTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            let deadline = Date().addingTimeInterval(60)
-            while !Task.isCancelled && !isDismissed && voice.isPlaying && Date() < deadline {
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
+            await waitForOneShotPlayback(maxDuration: 120)
             guard !Task.isCancelled, !isDismissed else { return }
             conv.restoreListeningAfterTTS()
         }

@@ -72,45 +72,65 @@ struct WebSourceRowView: View {
     @Environment(\.koduTheme) private var T
     let citation: WebSourceCitation
 
+    private var safeWebURL: URL? {
+        guard let scheme = citation.url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = citation.url.host, !host.isEmpty else {
+            return nil
+        }
+        return citation.url
+    }
+
+    @ViewBuilder
     var body: some View {
-        Link(destination: citation.url) {
-            HStack(alignment: .top, spacing: Space.s) {
-                Text("[\(citation.index)]")
-                    .font(T.mono(11, .semibold))
-                    .foregroundColor(T.accent)
-                    .frame(width: 22, alignment: .leading)
-                VStack(alignment: .leading, spacing: Space.hair) {
-                    Text(citation.title)
-                        .font(T.mono(12, .semibold))
-                        .foregroundColor(T.ink)
-                        .lineLimit(2)
-                    HStack(spacing: Space.xs) {
-                        Text(citation.siteName)
-                            .font(T.mono(10))
-                            .foregroundColor(T.ink3)
-                            .lineLimit(1)
-                        Text("·")
-                            .foregroundColor(T.ink3)
-                        Text(relativeFetched)
-                            .font(T.mono(10))
-                            .foregroundColor(T.ink3)
-                    }
+        if let destination = safeWebURL {
+            Link(destination: destination) {
+                rowContent(showArrow: true)
+            }
+            .accessibilityLabel("Source \(citation.index): \(citation.title), from \(citation.siteName)")
+        } else {
+            rowContent(showArrow: false)
+                .accessibilityLabel("Source \(citation.index): \(citation.title), from \(citation.siteName)")
+        }
+    }
+
+    private func rowContent(showArrow: Bool) -> some View {
+        HStack(alignment: .top, spacing: Space.s) {
+            Text("[\(citation.index)]")
+                .font(T.mono(11, .semibold))
+                .foregroundColor(T.accent)
+                .frame(width: 22, alignment: .leading)
+            VStack(alignment: .leading, spacing: Space.hair) {
+                Text(citation.title)
+                    .font(T.mono(12, .semibold))
+                    .foregroundColor(T.ink)
+                    .lineLimit(2)
+                HStack(spacing: Space.xs) {
+                    Text(citation.siteName)
+                        .font(T.mono(10))
+                        .foregroundColor(T.ink3)
+                        .lineLimit(1)
+                    Text("·")
+                        .foregroundColor(T.ink3)
+                    Text(relativeFetched)
+                        .font(T.mono(10))
+                        .foregroundColor(T.ink3)
                 }
-                Spacer()
+            }
+            Spacer()
+            if showArrow {
                 Image(systemName: "arrow.up.right")
                     .font(.system(.caption2))
                     .foregroundColor(T.ink3)
             }
-            .padding(.vertical, Space.xs)
         }
-        .accessibilityLabel("Source \(citation.index): \(citation.title), from \(citation.siteName)")
+        .padding(.vertical, Space.xs)
     }
 
     private var relativeFetched: String {
-        let secs = Int(Date().timeIntervalSince(citation.fetchedAt))
-        if secs < 60 { return "just now" }
-        if secs < 3600 { return "\(secs / 60)m ago" }
-        if secs < 86400 { return "\(secs / 3600)h ago" }
-        return "\(secs / 86400)d ago"
+        citation.fetchedAt.formatted(
+            .relative(presentation: .named, unitsStyle: .abbreviated)
+                .locale(LocalizationService.shared.resolvedLocale)
+        )
     }
 }

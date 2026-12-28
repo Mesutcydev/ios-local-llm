@@ -24,22 +24,63 @@ public actor WebSearchService {
         cfg.httpAdditionalHeaders = [
             "User-Agent": "ios-local-llm/1.0 (Web Tool; +on-device)"
         ]
-        let redirectGuard = WebRedirectGuard(validator: validator)
+        cfg.urlCache = nil
+        let redirectGuard = WebRedirectGuard(validator: validator, recordsRemoteAddresses: true)
         self.redirectGuard = redirectGuard
         self.session = URLSession(configuration: cfg, delegate: redirectGuard, delegateQueue: nil)
+    }
+
+    static func isValidWebURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else {
+            return false
+        }
+        return true
     }
 
     /// Streams the body with a hard byte cap instead of buffering first.
     private func boundedData(
         for request: URLRequest,
+        allowOnCellular: Bool = false,
         maxBytes: Int = WebSearchService.maxResponseBytes
     ) async throws -> (Data, URLResponse) {
-        let (bytes, response) = try await session.bytes(for: request)
-        defer { bytes.task.cancel() }
+        var req = request
+        req.allowsCellularAccess = allowOnCellular
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(for: req)
+        } catch let urlError as URLError {
+            if urlError.networkUnavailableReason == .cellular {
+                throw WebToolError.cellularBlocked
+            }
+            if urlError.code == .notConnectedToInternet {
+                if !allowOnCellular, await WebNetworkPathCheck.isCellularOnly() {
+                    throw WebToolError.cellularBlocked
+                }
+                throw WebToolError.offline
+            }
+            if urlError.code == .timedOut {
+                throw WebToolError.timeout
+            }
+            throw urlError
+        }
+        defer {
+            bytes.task.cancel()
+            redirectGuard.discardRemoteAddresses(for: bytes.task)
+        }
         if response.expectedContentLength > Int64(maxBytes) {
             throw WebToolError.tooLarge(bytes: Int(clamping: response.expectedContentLength))
         }
         let data = try await WebPageFetchService.collectBounded(bytes, maximumBytes: maxBytes)
+        let remoteOutcome = await redirectGuard.awaitRemoteAddresses(for: bytes.task)
+        if let ip = remoteOutcome.addresses.first(where: URLSafetyValidator.isPrivateOrReserved) {
+            throw WebToolError.blockedByURLValidator(reason: "connected to private/reserved IP \(ip)")
+        }
+        if !remoteOutcome.metricsVerified {
+            throw WebToolError.blockedByURLValidator(reason: "could not verify remote server IP address")
+        }
         if let finalURL = response.url {
             let verdict = await validator.validateStable(finalURL)
             guard verdict.isSafe else {
@@ -50,33 +91,34 @@ public actor WebSearchService {
     }
 
     public func search(query: String, settings: WebToolSettings) async throws -> [WebSearchResult] {
+        let allowCellular = settings.allowOnCellular
         switch settings.provider {
         case .directURLOnly:
             return []
         case .duckduckgoHTML:
-            return try await searchDuckDuckGoHTML(query: query, max: settings.maxSearchResults)
+            return try await searchDuckDuckGoHTML(query: query, max: settings.maxSearchResults, allowOnCellular: allowCellular)
         case .brave:
-            return try await searchBrave(query: query, max: settings.maxSearchResults)
+            return try await searchBrave(query: query, max: settings.maxSearchResults, allowOnCellular: allowCellular)
         case .tavily:
-            return try await searchTavily(query: query, max: settings.maxSearchResults)
+            return try await searchTavily(query: query, max: settings.maxSearchResults, allowOnCellular: allowCellular)
         case .exa:
-            return try await searchExa(query: query, max: settings.maxSearchResults)
+            return try await searchExa(query: query, max: settings.maxSearchResults, allowOnCellular: allowCellular)
         case .searxng:
             guard let endpoint = settings.searxngEndpoint else {
                 throw WebToolError.providerEndpointMissing
             }
-            return try await searchSearXNG(endpoint: endpoint, query: query, max: settings.maxSearchResults)
+            return try await searchSearXNG(endpoint: endpoint, query: query, max: settings.maxSearchResults, allowOnCellular: allowCellular)
         case .custom:
             guard let endpoint = settings.customSearchEndpoint else {
                 throw WebToolError.providerEndpointMissing
             }
-            return try await searchCustom(endpoint: endpoint, query: query, max: settings.maxSearchResults)
+            return try await searchCustom(endpoint: endpoint, query: query, max: settings.maxSearchResults, allowOnCellular: allowCellular)
         }
     }
 
     // MARK: - DuckDuckGo (HTML scrape — experimental)
 
-    private func searchDuckDuckGoHTML(query: String, max: Int) async throws -> [WebSearchResult] {
+    private func searchDuckDuckGoHTML(query: String, max: Int, allowOnCellular: Bool) async throws -> [WebSearchResult] {
         var comps = URLComponents()
         comps.scheme = "https"
         comps.host = "html.duckduckgo.com"
@@ -85,7 +127,7 @@ public actor WebSearchService {
         guard let url = comps.url else {
             throw WebToolError.providerEndpointMissing
         }
-        let (data, response) = try await boundedData(for: URLRequest(url: url))
+        let (data, response) = try await boundedData(for: URLRequest(url: url), allowOnCellular: allowOnCellular)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               let html = String(data: data, encoding: .utf8) else {
             throw WebToolError.searchParsingFailed
@@ -97,7 +139,7 @@ public actor WebSearchService {
 
     // MARK: - Brave
 
-    private func searchBrave(query: String, max: Int) async throws -> [WebSearchResult] {
+    private func searchBrave(query: String, max: Int, allowOnCellular: Bool) async throws -> [WebSearchResult] {
         guard let key = KeychainStore.get(account: "brave.apiKey") else {
             throw WebToolError.providerAuthFailed
         }
@@ -117,7 +159,7 @@ public actor WebSearchService {
         var req = URLRequest(url: url)
         req.setValue(key, forHTTPHeaderField: "X-Subscription-Token")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await boundedData(for: req)
+        let (data, response) = try await boundedData(for: req, allowOnCellular: allowOnCellular)
         guard let http = response as? HTTPURLResponse else { throw WebToolError.searchParsingFailed }
         if http.statusCode == 401 || http.statusCode == 403 { throw WebToolError.providerAuthFailed }
         guard http.statusCode == 200 else { throw WebToolError.searchParsingFailed }
@@ -138,7 +180,7 @@ public actor WebSearchService {
             throw WebToolError.searchParsingFailed
         }
         return results.prefix(max).compactMap { r in
-            guard let u = URL(string: r.url) else { return nil }
+            guard let u = URL(string: r.url), Self.isValidWebURL(u) else { return nil }
             return WebSearchResult(title: r.title, url: u,
                                    snippet: r.description ?? "",
                                    provider: .brave)
@@ -147,15 +189,17 @@ public actor WebSearchService {
 
     // MARK: - Tavily
 
-    private func searchTavily(query: String, max: Int) async throws -> [WebSearchResult] {
+    private func searchTavily(query: String, max: Int, allowOnCellular: Bool) async throws -> [WebSearchResult] {
         guard let key = KeychainStore.get(account: "tavily.apiKey") else {
             throw WebToolError.providerAuthFailed
         }
         guard let url = URL(string: "https://api.tavily.com/search") else {
             throw WebToolError.providerEndpointMissing
         }
+        // Pass Tavily's key via Authorization header rather than JSON body so
+        // WebRedirectGuard strips it on cross-host redirects and it never sits
+        // inside serialized request payloads.
         let body: [String: Any] = [
-            "api_key": key,
             "query": query,
             "max_results": max,
             "include_raw_content": true
@@ -163,8 +207,9 @@ public actor WebSearchService {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await boundedData(for: req)
+        let (data, response) = try await boundedData(for: req, allowOnCellular: allowOnCellular)
         guard let http = response as? HTTPURLResponse else { throw WebToolError.searchParsingFailed }
         if http.statusCode == 401 || http.statusCode == 403 { throw WebToolError.providerAuthFailed }
         guard http.statusCode == 200 else { throw WebToolError.searchParsingFailed }
@@ -182,7 +227,7 @@ public actor WebSearchService {
             throw WebToolError.searchParsingFailed
         }
         return decoded.results.prefix(max).compactMap { r in
-            guard let u = URL(string: r.url) else { return nil }
+            guard let u = URL(string: r.url), Self.isValidWebURL(u) else { return nil }
             return WebSearchResult(
                 title: r.title, url: u,
                 snippet: r.content ?? "",
@@ -194,7 +239,7 @@ public actor WebSearchService {
 
     // MARK: - Exa
 
-    private func searchExa(query: String, max: Int) async throws -> [WebSearchResult] {
+    private func searchExa(query: String, max: Int, allowOnCellular: Bool) async throws -> [WebSearchResult] {
         guard let key = KeychainStore.get(account: "exa.apiKey") else {
             throw WebToolError.providerAuthFailed
         }
@@ -211,7 +256,7 @@ public actor WebSearchService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(key, forHTTPHeaderField: "x-api-key")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await boundedData(for: req)
+        let (data, response) = try await boundedData(for: req, allowOnCellular: allowOnCellular)
         guard let http = response as? HTTPURLResponse else { throw WebToolError.searchParsingFailed }
         if http.statusCode == 401 || http.statusCode == 403 { throw WebToolError.providerAuthFailed }
         guard http.statusCode == 200 else { throw WebToolError.searchParsingFailed }
@@ -228,7 +273,7 @@ public actor WebSearchService {
             throw WebToolError.searchParsingFailed
         }
         return decoded.results.prefix(max).compactMap { r in
-            guard let u = URL(string: r.url) else { return nil }
+            guard let u = URL(string: r.url), Self.isValidWebURL(u) else { return nil }
             return WebSearchResult(
                 title: r.title ?? u.host ?? "",
                 url: u,
@@ -241,7 +286,7 @@ public actor WebSearchService {
 
     // MARK: - SearXNG (user-hosted)
 
-    private func searchSearXNG(endpoint: URL, query: String, max: Int) async throws -> [WebSearchResult] {
+    private func searchSearXNG(endpoint: URL, query: String, max: Int, allowOnCellular: Bool) async throws -> [WebSearchResult] {
         let verdict = await validator.validateStable(endpoint)
         if !verdict.isSafe { throw WebToolError.blockedByURLValidator(reason: verdict.reason) }
         guard var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
@@ -252,7 +297,7 @@ public actor WebSearchService {
         comps.queryItems = [URLQueryItem(name: "q", value: query),
                             URLQueryItem(name: "format", value: "json")]
         guard let url = comps.url else { throw WebToolError.providerEndpointMissing }
-        let (data, response) = try await boundedData(for: URLRequest(url: url))
+        let (data, response) = try await boundedData(for: URLRequest(url: url), allowOnCellular: allowOnCellular)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw WebToolError.searchParsingFailed
         }
@@ -264,7 +309,7 @@ public actor WebSearchService {
             throw WebToolError.searchParsingFailed
         }
         return decoded.results.prefix(max).compactMap { r in
-            guard let u = URL(string: r.url) else { return nil }
+            guard let u = URL(string: r.url), Self.isValidWebURL(u) else { return nil }
             return WebSearchResult(title: r.title ?? u.host ?? "", url: u,
                                    snippet: r.content ?? "", provider: .searxng)
         }
@@ -272,7 +317,7 @@ public actor WebSearchService {
 
     // MARK: - Custom
     /// Expected JSON: `{ "results": [{ "title", "url", "snippet" }] }`.
-    private func searchCustom(endpoint: URL, query: String, max: Int) async throws -> [WebSearchResult] {
+    private func searchCustom(endpoint: URL, query: String, max: Int, allowOnCellular: Bool) async throws -> [WebSearchResult] {
         let verdict = await validator.validateStable(endpoint)
         if !verdict.isSafe { throw WebToolError.blockedByURLValidator(reason: verdict.reason) }
         var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
@@ -280,7 +325,7 @@ public actor WebSearchService {
         items.append(URLQueryItem(name: "q", value: query))
         comps?.queryItems = items
         guard let url = comps?.url else { throw WebToolError.providerEndpointMissing }
-        let (data, response) = try await boundedData(for: URLRequest(url: url))
+        let (data, response) = try await boundedData(for: URLRequest(url: url), allowOnCellular: allowOnCellular)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw WebToolError.searchParsingFailed
         }
@@ -292,7 +337,7 @@ public actor WebSearchService {
             throw WebToolError.searchParsingFailed
         }
         return decoded.results.prefix(max).compactMap { r in
-            guard let u = URL(string: r.url) else { return nil }
+            guard let u = URL(string: r.url), Self.isValidWebURL(u) else { return nil }
             return WebSearchResult(title: r.title ?? u.host ?? "", url: u,
                                    snippet: r.snippet ?? "", provider: .custom)
         }
@@ -312,7 +357,8 @@ public actor WebSearchService {
         var out: [WebSearchResult] = []
         for (i, t) in titles.enumerated() where i < max {
             guard t.count >= 3,
-                  let u = normalizedDuckDuckGoResultURL(t[1]) else { continue }
+                  let u = normalizedDuckDuckGoResultURL(t[1]),
+                  Self.isValidWebURL(u) else { continue }
             let title = decodeEntities(stripTags(t[2]))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let snippet = i < snippets.count

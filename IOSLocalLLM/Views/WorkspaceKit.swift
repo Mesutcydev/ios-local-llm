@@ -25,10 +25,13 @@ enum WS {
     /// (#000000) when the user switches between them without a trait change.
     static func bg(oled: Bool) -> Color {
         Color(UIColor { trait in
+            let highContrast = trait.accessibilityContrast == .high
             guard trait.userInterfaceStyle == .dark else {
-                return UIColor(red: 0.961, green: 0.961, blue: 0.969, alpha: 1)
+                return highContrast
+                    ? UIColor(red: 0.945, green: 0.945, blue: 0.955, alpha: 1)
+                    : UIColor(red: 0.961, green: 0.961, blue: 0.969, alpha: 1)
             }
-            if oled || UserDefaults.standard.string(forKey: "appearance") == "oled" {
+            if oled || highContrast || UserDefaults.standard.string(forKey: "appearance") == "oled" {
                 return .black
             }
             return UIColor(red: 0.075, green: 0.075, blue: 0.075, alpha: 1)  // #131313
@@ -36,49 +39,88 @@ enum WS {
     }
 
     /// Card / control fill: white in light, an elevated surface in dark.
-    static let surface = Color(UIColor { $0.userInterfaceStyle == .dark
-        ? .secondarySystemGroupedBackground
-        : .white })
+    static let surface = Color(UIColor { trait in
+        guard trait.userInterfaceStyle == .dark else { return .white }
+        return trait.accessibilityContrast == .high
+            ? UIColor(white: 0.14, alpha: 1)
+            : .secondarySystemGroupedBackground
+    })
 
     /// Primary text and filled controls: #111111 in light, label in dark.
-    static let ink = Color(UIColor { $0.userInterfaceStyle == .dark
-        ? UIColor.label
-        : UIColor(red: 0.0667, green: 0.0667, blue: 0.0667, alpha: 1) })
+    static let ink = Color(UIColor { trait in
+        let highContrast = trait.accessibilityContrast == .high
+        if trait.userInterfaceStyle == .dark {
+            return highContrast ? .white : UIColor.label
+        }
+        return highContrast
+            ? .black
+            : UIColor(red: 0.0667, green: 0.0667, blue: 0.0667, alpha: 1)
+    })
 
     /// Secondary text: #6E6E73 in light, secondaryLabel in dark.
-    static let secondary = Color(UIColor { $0.userInterfaceStyle == .dark
-        ? UIColor.secondaryLabel
-        : UIColor(red: 0.4314, green: 0.4314, blue: 0.4510, alpha: 1) })
+    static let secondary = Color(UIColor { trait in
+        let highContrast = trait.accessibilityContrast == .high
+        if trait.userInterfaceStyle == .dark {
+            return highContrast ? UIColor(white: 0.82, alpha: 1) : UIColor.secondaryLabel
+        }
+        return highContrast
+            ? UIColor(red: 0.24, green: 0.24, blue: 0.26, alpha: 1)
+            : UIColor(red: 0.4314, green: 0.4314, blue: 0.4510, alpha: 1)
+    })
 
     /// Hairline separators: rgba(0,0,0,0.10) in light, separator in dark.
-    static let hairline = Color(UIColor { $0.userInterfaceStyle == .dark
-        ? UIColor.separator
-        : UIColor.black.withAlphaComponent(0.10) })
+    static let hairline = Color(UIColor { trait in
+        let highContrast = trait.accessibilityContrast == .high
+        if trait.userInterfaceStyle == .dark {
+            return highContrast ? UIColor.white.withAlphaComponent(0.36) : UIColor.separator
+        }
+        return UIColor.black.withAlphaComponent(highContrast ? 0.32 : 0.10)
+    })
 
     /// Card borders: rgba(0,0,0,0.14) in light, separator in dark.
-    static let cardBorder = Color(UIColor { $0.userInterfaceStyle == .dark
-        ? UIColor.separator
-        : UIColor.black.withAlphaComponent(0.14) })
+    static let cardBorder = Color(UIColor { trait in
+        let highContrast = trait.accessibilityContrast == .high
+        if trait.userInterfaceStyle == .dark {
+            return highContrast ? UIColor.white.withAlphaComponent(0.45) : UIColor.separator
+        }
+        return UIColor.black.withAlphaComponent(highContrast ? 0.40 : 0.14)
+    })
 
     /// Secondary-button border: rgba(0,0,0,0.2) in light.
-    static let buttonBorder = Color(UIColor { $0.userInterfaceStyle == .dark
-        ? UIColor.white.withAlphaComponent(0.25)
-        : UIColor.black.withAlphaComponent(0.2) })
+    static let buttonBorder = Color(UIColor { trait in
+        let highContrast = trait.accessibilityContrast == .high
+        if trait.userInterfaceStyle == .dark {
+            return UIColor.white.withAlphaComponent(highContrast ? 0.55 : 0.25)
+        }
+        return UIColor.black.withAlphaComponent(highContrast ? 0.50 : 0.2)
+    })
 
     /// Quaternary fill (slim bars): rgba(118,118,128,0.10), the standard
     /// system fill — works on both light and dark backgrounds.
-    static let fill = Color(UIColor(red: 118.0 / 255.0, green: 118.0 / 255.0,
-                                    blue: 128.0 / 255.0, alpha: 0.10))
+    static let fill = Color(UIColor { trait in
+        UIColor(red: 118.0 / 255.0, green: 118.0 / 255.0,
+                blue: 128.0 / 255.0,
+                alpha: trait.accessibilityContrast == .high ? 0.22 : 0.10)
+    })
 
     /// Progress-track fill: #EDEDF0 in light, a faint white wash in dark.
-    static let track = Color(UIColor { $0.userInterfaceStyle == .dark
-        ? UIColor.white.withAlphaComponent(0.12)
-        : UIColor(red: 0.9294, green: 0.9294, blue: 0.9412, alpha: 1) })
+    static let track = Color(UIColor { trait in
+        let highContrast = trait.accessibilityContrast == .high
+        if trait.userInterfaceStyle == .dark {
+            return UIColor.white.withAlphaComponent(highContrast ? 0.28 : 0.12)
+        }
+        return highContrast
+            ? UIColor.black.withAlphaComponent(0.22)
+            : UIColor(red: 0.9294, green: 0.9294, blue: 0.9412, alpha: 1)
+    })
 
     /// Text and glyphs on a filled-ink control: white in light, black in dark.
-    static let onInk = Color(UIColor { $0.userInterfaceStyle == .dark
-        ? .systemBackground
-        : .white })
+    static let onInk = Color(UIColor { trait in
+        if trait.userInterfaceStyle == .dark {
+            return trait.accessibilityContrast == .high ? .black : .systemBackground
+        }
+        return .white
+    })
 
     // MARK: Metrics
     //
@@ -179,16 +221,8 @@ extension View {
 
 // MARK: - Button style
 
-/// Uniform pressed feedback: slight dim + scale (respects Reduce Motion).
-struct WSPressStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.55 : 1)
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
-    }
-}
+/// The one press feedback of the app: a dim and a slight scale.
+typealias WSPressStyle = KTactileButtonStyle
 
 // MARK: - IconButton
 
@@ -206,6 +240,7 @@ struct WSIconButton: View {
         } label: {
             Image(systemName: systemName)
                 .wsFont(WS.iconGlyphSize, .medium)
+                .tileIcon()
                 .foregroundStyle(WS.ink)
                 .frame(width: WS.iconSize, height: WS.iconSize)
                 .background(WS.surface,
@@ -219,6 +254,9 @@ struct WSIconButton: View {
         }
         .buttonStyle(WSPressStyle())
         .accessibilityLabel(accessibilityLabel)
+        .accessibilityShowsLargeContentViewer {
+            Label(accessibilityLabel, systemImage: systemName)
+        }
         .if(!accessibilityIdentifier.isEmpty) {
             $0.accessibilityIdentifier(accessibilityIdentifier)
         }
@@ -240,6 +278,7 @@ struct WSPrimaryButton: View {
     let title: String
     var systemImage: String? = nil
     let action: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         Button {
@@ -253,9 +292,10 @@ struct WSPrimaryButton: View {
                 }
                 Text(title)
                     .wsFont(WS.buttonLabelSize, .semibold)
-                    .lineLimit(1)
+                    .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                     .minimumScaleFactor(0.7)
             }
+            .padding(.horizontal, Space.xs)
             .foregroundStyle(WS.onInk)
             .frame(maxWidth: .infinity)
             .frame(minHeight: WS.primaryHeight)
@@ -274,6 +314,7 @@ struct WSSecondaryButton: View {
     let title: String
     var systemImage: String? = nil
     let action: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         Button {
@@ -287,9 +328,10 @@ struct WSSecondaryButton: View {
                 }
                 Text(title)
                     .wsFont(WS.buttonLabelSize, .semibold)
-                    .lineLimit(1)
+                    .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                     .minimumScaleFactor(0.7)
             }
+            .padding(.horizontal, Space.xs)
             .foregroundStyle(WS.ink)
             .frame(maxWidth: .infinity)
             .frame(minHeight: WS.primaryHeight)
@@ -342,12 +384,13 @@ struct WSMiniButton: View {
 
 /// Caption-2 semibold UPPERCASE with caps tracking, secondary color.
 struct WSSectionLabel: View {
+    @ObservedObject private var loc = LocalizationService.shared
     let text: String
 
     init(_ text: String) { self.text = text }
 
     var body: some View {
-        Text(text.uppercased(with: LocalizationService.shared.resolvedLocale))
+        Text(text.uppercased(with: loc.resolvedLocale))
             .wsFont(WS.sectionLabelSize, .semibold, tracking: WS.capsKerning)
             .foregroundStyle(WS.secondary)
             .accessibilityAddTraits(.isHeader)
@@ -360,6 +403,7 @@ struct WSSectionLabel: View {
 /// + trailing state; the name truncates first, the spec never wraps, and the
 /// bar grows with Dynamic Type instead of clipping.
 struct WSModelStatusBar: View {
+    @ObservedObject private var loc = LocalizationService.shared
     let name: String
     let spec: String
     let state: String
@@ -401,7 +445,7 @@ struct WSModelStatusBar: View {
         }
         .buttonStyle(WSPressStyle())
         .accessibilityLabel(Text("\(name), \(spec), \(state)"))
-        .accessibilityHint(Text("Opens the model picker"))
+        .accessibilityHint(Text(loc.t("Opens the model picker")))
     }
 }
 
@@ -508,7 +552,7 @@ struct WSSegmented: View {
         }
         .padding(WS.hairGap)
         .frame(minWidth: dynamicTypeSize.isAccessibilitySize ? nil : WS.segmentWidth,
-               maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : WS.segmentWidth,
+               maxWidth: .infinity,
                minHeight: WS.barHeight)
         .background(WS.surface,
                     in: RoundedRectangle(cornerRadius: WS.segmentRadius,
@@ -602,6 +646,7 @@ struct WSSpecCard<Trailing: View>: View {
     var onTap: (() -> Void)? = nil
     @ViewBuilder var trailing: Trailing
 
+    @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
@@ -730,7 +775,7 @@ struct WSSpecCard<Trailing: View>: View {
 
     private func specCell(_ spec: WSSpec) -> some View {
         VStack(alignment: .leading, spacing: WS.hairGap) {
-            Text(spec.label.uppercased(with: LocalizationService.shared.resolvedLocale))
+            Text(loc.t(spec.label).uppercased(with: loc.resolvedLocale))
                 .wsFont(WS.specLabelSize, .semibold, tracking: WS.capsKerning)
                 .foregroundStyle(WS.secondary)
                 .lineLimit(1)
@@ -760,6 +805,7 @@ struct WSTalkControl: View {
     var accessibilityLabelOn: String = "Stop listening"
     var accessibilityLabelOff: String = "Start listening"
 
+    @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Ring radii and stroke opacities, outer → inner.
@@ -779,7 +825,7 @@ struct WSTalkControl: View {
             .contentShape(Circle())
         }
         .buttonStyle(WSPressStyle())
-        .accessibilityLabel(Text(LocalizationService.shared.t(
+        .accessibilityLabel(Text(loc.t(
             listening ? accessibilityLabelOn : accessibilityLabelOff)))
         .accessibilityAddTraits(.isButton)
     }

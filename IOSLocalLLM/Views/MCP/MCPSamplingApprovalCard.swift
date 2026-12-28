@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MCPSamplingApprovalCard: View {
     let request: PendingMCPSampling
+    let isRunning: Bool
     let onAllow: () -> Void
     let onDecline: () -> Void
 
@@ -11,6 +12,10 @@ struct MCPSamplingApprovalCard: View {
     @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.koduTheme) private var T
     @State private var hasSubmitted = false
+
+    private var prepared: MCPSamplingPreparedPayload {
+        MCPSamplingPreparedPayload.prepare(from: request.params)
+    }
 
     private var canApprove: Bool {
         assistant.activeExecutionLocation == .localDownloaded
@@ -61,20 +66,50 @@ struct MCPSamplingApprovalCard: View {
                             )
                             .font(T.mono(11))
                             .foregroundColor(T.ink3)
-                            if let blockedReason {
+                            if isRunning {
+                                HStack(spacing: Space.xs) {
+                                    ProgressView().controlSize(.small)
+                                    Text(loc.t("Generating…"))
+                                        .font(T.sans(12))
+                                        .foregroundColor(T.ink2)
+                                }
+                                .accessibilityElement(children: .combine)
+                            } else if let blockedReason {
                                 Text(blockedReason)
                                     .font(T.sans(12))
                                     .foregroundColor(T.warn)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(Space.m)
                     }
 
-                    if let systemPrompt = request.params.systemPrompt, !systemPrompt.isEmpty {
+                    if prepared.hasAnyTruncation {
+                        KSection(title: "notice") {
+                            VStack(alignment: .leading, spacing: Space.xxs) {
+                                Text(loc.t("Part of this sampling prompt was truncated to stay within safety limits. Only the text shown below will be sent to the local model."))
+                                    .font(T.sans(12, .medium))
+                                    .foregroundColor(T.warn)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if prepared.omittedMessageCount > 0 {
+                                    Text(
+                                        loc.t("{{0}} additional message(s) omitted.")
+                                            .replacingOccurrences(of: "{{0}}", with: "\(prepared.omittedMessageCount)")
+                                    )
+                                    .font(T.mono(10))
+                                    .foregroundColor(T.ink3)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(Space.m)
+                        }
+                    }
+
+                    if let systemPrompt = prepared.systemPrompt, !systemPrompt.isEmpty {
                         KSection(title: "system prompt") {
                             ScrollView(.vertical) {
-                                Text(verbatim: String(systemPrompt.prefix(2_000)))
+                                Text(verbatim: systemPrompt)
                                     .font(T.mono(11))
                                     .foregroundColor(T.ink)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -87,22 +122,22 @@ struct MCPSamplingApprovalCard: View {
                     KSection(title: "messages") {
                         ScrollView(.vertical) {
                             VStack(alignment: .leading, spacing: Space.s) {
-                                ForEach(Array(request.params.messages.prefix(20).enumerated()), id: \.offset) { _, msg in
+                                ForEach(Array(prepared.messages.enumerated()), id: \.offset) { _, msg in
                                     VStack(alignment: .leading, spacing: Space.hair) {
                                         Text(verbatim: msg.role.uppercased())
                                             .font(T.mono(10, .semibold))
                                             .tracking(TextScale.capsTracking)
                                             .foregroundColor(T.accent)
-                                        Text(verbatim: String(msg.content.renderedText.prefix(2_000)))
+                                        Text(verbatim: msg.text)
                                             .font(T.sans(12))
                                             .foregroundColor(T.ink)
                                             .textSelection(.enabled)
                                     }
                                 }
-                                if request.params.messages.count > 20 {
+                                if prepared.omittedMessageCount > 0 {
                                     Text(
-                                        loc.t("… and {{0}} more message(s)")
-                                            .replacingOccurrences(of: "{{0}}", with: "\(request.params.messages.count - 20)")
+                                        loc.t("… {{0}} more message(s) omitted")
+                                            .replacingOccurrences(of: "{{0}}", with: "\(prepared.omittedMessageCount)")
                                     )
                                     .font(T.mono(10))
                                     .foregroundColor(T.ink3)
@@ -115,31 +150,42 @@ struct MCPSamplingApprovalCard: View {
                     }
 
                     VStack(spacing: Space.s) {
-                        Button {
-                            guard canApprove else { return }
-                            hasSubmitted = true
-                            onAllow()
-                        } label: {
-                            Text(loc.t("Allow Once"))
-                                .font(T.sans(14, .semibold))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .glassButton(prominent: true)
-                        .controlSize(.large)
-                        .disabled(!canApprove)
+                        if isRunning {
+                            Button(action: onDecline) {
+                                Text(loc.t("Stop"))
+                                    .font(T.sans(14, .semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .glassButton()
+                            .controlSize(.large)
+                            .accessibilityIdentifier("mcp.sampling.stop")
+                        } else {
+                            Button {
+                                guard canApprove else { return }
+                                hasSubmitted = true
+                                onAllow()
+                            } label: {
+                                Text(loc.t("Allow Once"))
+                                    .font(T.sans(14, .semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .glassButton(prominent: true)
+                            .controlSize(.large)
+                            .disabled(!canApprove)
 
-                        Button {
-                            guard !hasSubmitted else { return }
-                            hasSubmitted = true
-                            onDecline()
-                        } label: {
-                            Text(loc.t("Decline"))
-                                .font(T.sans(14))
-                                .frame(maxWidth: .infinity, minHeight: Size.control)
-                                .foregroundColor(T.ink3)
+                            Button {
+                                guard !hasSubmitted else { return }
+                                hasSubmitted = true
+                                onDecline()
+                            } label: {
+                                Text(loc.t("Decline"))
+                                    .font(T.sans(14))
+                                    .frame(maxWidth: .infinity, minHeight: Size.control)
+                                    .foregroundColor(T.ink3)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(hasSubmitted)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(hasSubmitted)
                     }
                     .padding(.horizontal, Space.m)
                 }
@@ -150,6 +196,9 @@ struct MCPSamplingApprovalCard: View {
             .background(LiquidPinkBackdrop())
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
+            .onChange(of: request.id) { _, _ in
+                hasSubmitted = false
+            }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)

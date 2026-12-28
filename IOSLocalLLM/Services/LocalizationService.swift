@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import Combine
+import os
 
 // MARK: - LocalizationService
 //
@@ -103,6 +104,8 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
 
     static let shared = LocalizationService()
 
+    private let languageLock: OSAllocatedUnfairLock<AppLanguage>
+
     /// Drives all reactive view re-renders when the user picks a new
     /// language. Backed by AppSettings.uiLanguage so the choice persists
     /// across launches.
@@ -110,8 +113,14 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
 
     private init() {
         let raw = UserDefaults.standard.string(forKey: "uiLanguage") ?? AppLanguage.system.rawValue
-        self.language = AppLanguage(rawValue: raw) ?? .system
-        UserDefaults(suiteName: "group.com.codelens.shared")?.set(self.language.rawValue, forKey: "uiLanguage")
+        let initial = AppLanguage(rawValue: raw) ?? .system
+        self.languageLock = OSAllocatedUnfairLock(initialState: initial)
+        self.language = initial
+        UserDefaults(suiteName: "group.com.codelens.shared")?.set(initial.rawValue, forKey: "uiLanguage")
+    }
+
+    private var currentLanguage: AppLanguage {
+        languageLock.withLock { $0 }
     }
 
     /// Programmatically change the active language. Persists to
@@ -120,14 +129,23 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
     /// hopped onto the main actor so SwiftUI's observation pipeline
     /// receives the change on the thread it expects.
     func setLanguage(_ new: AppLanguage) {
-        guard new != language else { return }
+        let changed = languageLock.withLock { current -> Bool in
+            guard current != new else { return false }
+            current = new
+            return true
+        }
+        guard changed else { return }
         UserDefaults.standard.set(new.rawValue, forKey: "uiLanguage")
         UserDefaults(suiteName: "group.com.codelens.shared")?.set(new.rawValue, forKey: "uiLanguage")
         if Thread.isMainThread {
             language = new
         } else {
             DispatchQueue.main.async { [weak self] in
-                self?.language = new
+                guard let self else { return }
+                let latest = self.languageLock.withLock { $0 }
+                if self.language != latest {
+                    self.language = latest
+                }
             }
         }
     }
@@ -135,10 +153,29 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
     /// A shared locale drives native SwiftUI text, dates, and system controls.
     /// Changing it does not replace the view tree or discard drafts.
     var effectiveLanguage: AppLanguage {
-        language == .system ? Self.resolve(preferredLanguages: Locale.preferredLanguages) : language
+        let current = currentLanguage
+        return current == .system ? Self.resolve(preferredLanguages: Locale.preferredLanguages) : current
     }
 
-    var resolvedLocale: Locale { Locale(identifier: effectiveLanguage.rawValue) }
+    static func resolvedLocale(
+        for language: AppLanguage,
+        preferredLanguages: [String] = Locale.preferredLanguages,
+        currentLocale: Locale = .current
+    ) -> Locale {
+        let effective = language == .system
+            ? resolve(preferredLanguages: preferredLanguages)
+            : language
+        if language == .system, let region = currentLocale.region {
+            var components = Locale.Components(identifier: effective.rawValue)
+            components.region = region
+            return Locale(components: components)
+        }
+        return Locale(identifier: effective.rawValue)
+    }
+
+    var resolvedLocale: Locale {
+        Self.resolvedLocale(for: currentLanguage)
+    }
     var resolvedLayoutDirection: LayoutDirection { effectiveLanguage == .arabic ? .rightToLeft : .leftToRight }
 
     static func resolve(preferredLanguages: [String]) -> AppLanguage {
@@ -169,14 +206,42 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
             guard key.hasPrefix(template.prefix),
                   let match = template.expression.firstMatch(in: key, range: NSRange(key.startIndex..., in: key)),
                   let translated = table[template.key] else { continue }
-            var result = translated
-            for index in (1..<match.numberOfRanges).reversed() {
-                guard let range = Range(match.range(at: index), in: key) else { continue }
-                result = result.replacingOccurrences(of: "{{\(index - 1)}}", with: String(key[range]))
+            var captures: [String] = []
+            captures.reserveCapacity(max(0, match.numberOfRanges - 1))
+            for index in 1..<match.numberOfRanges {
+                if let range = Range(match.range(at: index), in: key) {
+                    captures.append(String(key[range]))
+                } else {
+                    captures.append("")
+                }
             }
-            return result
+            return Self.substitutePlaceholders(in: translated, values: captures)
         }
         return Self.legacyTable(for: selected)[key] ?? key
+    }
+
+    /// Single-pass `{{n}}` substitution so an interpolated value that itself
+    /// contains `{{0}}` is never re-expanded by a later pass.
+    static func substitutePlaceholders(in template: String, values: [String]) -> String {
+        let matches = placeholderToken.matches(in: template, range: NSRange(template.startIndex..., in: template))
+        guard !matches.isEmpty else { return template }
+        var result = ""
+        result.reserveCapacity(template.count + values.reduce(0) { $0 + $1.count })
+        var cursor = template.startIndex
+        for match in matches {
+            guard let fullRange = Range(match.range, in: template) else { continue }
+            result.append(contentsOf: template[cursor..<fullRange.lowerBound])
+            let digitsStart = template.index(fullRange.lowerBound, offsetBy: 2)
+            let digitsEnd = template.index(fullRange.upperBound, offsetBy: -2)
+            if let idx = Int(template[digitsStart..<digitsEnd]), idx >= 0, idx < values.count {
+                result.append(values[idx])
+            } else {
+                result.append(contentsOf: template[fullRange])
+            }
+            cursor = fullRange.upperBound
+        }
+        result.append(contentsOf: template[cursor...])
+        return result
     }
 
     private static func normalized(_ value: String) -> String {
@@ -232,11 +297,29 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         let expression: NSRegularExpression
     }
 
+    private static let placeholderToken = try! NSRegularExpression(pattern: #"\{\{\d+\}\}"#)
+
+    /// Single-placeholder templates consisting solely of `{{0}}` followed by a
+    /// compact unit suffix (`ms`, `B`, `K`, `M`, `%`, etc.) must only match
+    /// numeric prefixes so arbitrary English words like `"items"` or `"systems"`
+    /// are never corrupted by a Russian `"{{0}}ms" = "{{0}}мс"` template.
+    private static func isShortNumericUnitSuffix(_ suffix: String) -> Bool {
+        guard !suffix.isEmpty, suffix.count <= 4 else { return false }
+        return suffix == "%" || suffix.allSatisfy(\.isLetter)
+    }
+
     private static let interfaceTemplates: [InterfaceTemplate] = {
-        let token = try! NSRegularExpression(pattern: #"\{\{\d+\}\}"#)
+        let token = placeholderToken
         return interfaceKeys.sorted { $0.count > $1.count }.compactMap { key in
             let matches = token.matches(in: key, range: NSRange(key.startIndex..., in: key))
             guard !matches.isEmpty else { return nil }
+            let isNumericUnitTemplate: Bool = {
+                guard matches.count == 1,
+                      let firstRange = Range(matches[0].range, in: key),
+                      firstRange.lowerBound == key.startIndex else { return false }
+                let trailing = String(key[firstRange.upperBound...])
+                return isShortNumericUnitSuffix(trailing)
+            }()
             var pattern = "^"
             var cursor = key.startIndex
             var prefix = ""
@@ -244,7 +327,8 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
                 guard let range = Range(match.range, in: key) else { return nil }
                 let literal = String(key[cursor..<range.lowerBound])
                 if index == 0 { prefix = literal }
-                pattern += NSRegularExpression.escapedPattern(for: literal) + "(.*?)"
+                let capture = (index == 0 && isNumericUnitTemplate) ? "([0-9][0-9.,]*)" : "(.*?)"
+                pattern += NSRegularExpression.escapedPattern(for: literal) + capture
                 cursor = range.upperBound
             }
             pattern += NSRegularExpression.escapedPattern(for: String(key[cursor...])) + "$"

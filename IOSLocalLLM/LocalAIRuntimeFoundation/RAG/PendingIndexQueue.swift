@@ -195,12 +195,22 @@ public actor PendingIndexQueue {
     }
 
     private func persist() throws {
+        let parent = storeURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(
-            at: storeURL.deletingLastPathComponent(),
+            at: parent,
             withIntermediateDirectories: true
         )
+        Self.excludeFromBackup(parent)
         let data = try encoder.encode(jobs)
         try data.write(to: storeURL, options: [.atomic, .completeFileProtectionUnlessOpen])
+        Self.excludeFromBackup(storeURL)
+    }
+
+    private static func excludeFromBackup(_ url: URL) {
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
     }
 
     public static func defaultStoreURL() -> URL {

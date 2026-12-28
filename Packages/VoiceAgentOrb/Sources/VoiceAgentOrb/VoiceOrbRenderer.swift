@@ -37,7 +37,7 @@ public struct VoiceOrbPaletteCache: Sendable {
     }
 
     private var resolvedTheme: ResolvedTheme?
-    private var resolvedThemeID: Int?
+    private var cachedTheme: VoiceAgentOrbTheme?
     private var resolvedScheme: ColorScheme?
 
     public init() {}
@@ -51,10 +51,10 @@ public struct VoiceOrbPaletteCache: Sendable {
         theme: VoiceAgentOrbTheme,
         colorScheme: ColorScheme
     ) -> VoiceOrbBlendedPalette {
-        if resolvedScheme != colorScheme || resolvedThemeID != theme.identity {
+        if resolvedScheme != colorScheme || cachedTheme != theme {
             resolvedTheme = Self.resolve(theme: theme, colorScheme: colorScheme)
             resolvedScheme = colorScheme
-            resolvedThemeID = theme.identity
+            cachedTheme = theme
         }
         guard let resolved = resolvedTheme,
               let fromPalette = resolved.palettes[from],
@@ -120,27 +120,6 @@ public struct VoiceOrbPaletteCache: Sendable {
             glassHighlight: theme.glassHighlight.resolve(in: colorScheme),
             contactShadow: theme.contactShadow.resolve(in: colorScheme)
         )
-    }
-}
-
-private extension VoiceAgentOrbTheme {
-    /// Identity for cache invalidation. Themes are value types compared by
-    /// the view on change; a cheap identity avoids deep comparison per frame.
-    var identity: Int {
-        var hasher = Hasher()
-        hasher.combine(self)
-        return hasher.finalize()
-    }
-}
-
-extension VoiceAgentOrbTheme: Hashable {
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(idle.core.light)
-        hasher.combine(listening.energy.light)
-        hasher.combine(speaking.energy.light)
-        hasher.combine(thinking.energy.light)
-        hasher.combine(error.energy.light)
-        hasher.combine(disabled.energy.light)
     }
 }
 
@@ -226,7 +205,8 @@ public enum VoiceOrbRenderer {
                 level: level,
                 deformation: config.deformation * (1 + snapshot.speechActivity * 0.5),
                 inwardPull: inwardPull,
-                wave: wavePush
+                wave: wavePush,
+                reducedMotion: snapshot.reducedMotion
             )
             let fieldGradient = Gradient(stops: [
                 .init(color: color.opacity(min(fieldAlpha * 0.15, 1)), location: 0),
@@ -516,10 +496,11 @@ public enum VoiceOrbRenderer {
         level: Double,
         deformation: Double,
         inwardPull: Double,
-        wave: Double
+        wave: Double,
+        reducedMotion: Bool
     ) -> Path {
         let steps = 72
-        let fieldRotation = time * field.rotationSpeed
+        let fieldRotation = reducedMotion ? 0 : time * field.rotationSpeed
         let baseR = radius * field.baseRadius
 
         var path = Path()
@@ -528,7 +509,8 @@ public enum VoiceOrbRenderer {
             let offset = field.radiusOffset(
                 theta: theta, t: time,
                 level: level, deformation: deformation,
-                inwardPull: inwardPull, wave: wave
+                inwardPull: inwardPull, wave: wave,
+                reducedMotion: reducedMotion
             )
             let r = baseR * (1 + offset)
             let point = CGPoint(

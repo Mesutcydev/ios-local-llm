@@ -55,9 +55,14 @@ struct CompletedDownloadRow: View {
                 .frame(width: Size.control, height: Size.control)
                 .background(Circle().fill(T.good.opacity(0.12)))
             VStack(alignment: .leading, spacing: Space.xxs) {
-                Text(model.displayName)
-                    .font(T.sans(14, .semibold))
-                    .foregroundColor(T.ink)
+                HStack(alignment: .center, spacing: Space.xs) {
+                    Text(model.displayName)
+                        .font(T.sans(14, .semibold))
+                        .foregroundColor(T.ink)
+                    if model.isDFlash2 {
+                        KDFlash2Pill()
+                    }
+                }
                 Text("Ready to use · \(model.sizeLabel)")
                     .font(T.mono(9.5))
                     .foregroundColor(T.ink3)
@@ -164,11 +169,16 @@ struct InstallingRow: View {
 
             VStack(alignment: .leading, spacing: Space.xxs) {
                 KCaption(text: categoryEyebrow, color: T.ink3)
-                Text(model.displayName)
-                    .font(T.display(17, .semibold))
-                    .foregroundColor(T.ink)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .center, spacing: Space.xs) {
+                    Text(model.displayName)
+                        .font(T.display(17, .semibold))
+                        .foregroundColor(T.ink)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if model.isDFlash2 {
+                        KDFlash2Pill()
+                    }
+                }
                 Text(LocalizedStringKey(model.subtitle))
                     .font(T.mono(9.5))
                     .foregroundColor(T.ink3.opacity(0.82))
@@ -437,7 +447,9 @@ struct SwipeToDeleteContainer<Content: View>: View {
     let onDelete: () -> Void
     @ViewBuilder var content: Content
 
+    @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.koduTheme) private var T
+    @Environment(\.layoutDirection) private var layoutDirection
     @State private var isOpen: Bool = false
     /// Direction lock for the active touch. nil until the finger has
     /// moved enough to reveal its intent. A touch locked `.vertical`
@@ -458,30 +470,39 @@ struct SwipeToDeleteContainer<Content: View>: View {
     private let revealWidth: CGFloat = 92
     private let openSnapThreshold: CGFloat = 46
 
-    private var baseOffset: CGFloat { isOpen ? -revealWidth : 0 }
+    /// Physical direction sign that reveals the trailing delete button:
+    /// LTR places `.trailing` on the right (swipe left, negative offset);
+    /// RTL mirrors `.trailing` to the left (swipe right, positive offset).
+    private var revealSign: CGFloat { layoutDirection == .rightToLeft ? 1 : -1 }
 
-    /// Rendered offset, derived live from the gesture state. Only a
-    /// horizontally-locked touch moves the row.
-    private var currentOffset: CGFloat {
+    private var baseRevealed: CGFloat { isOpen ? revealWidth : 0 }
+
+    /// Unsigned distance (0…revealWidth+) the delete button is revealed.
+    /// Only a horizontally-locked touch moves the row.
+    private var revealedAmount: CGFloat {
         guard dragDirection == .horizontal, let t = dragTranslation else {
-            return baseOffset
+            return baseRevealed
         }
-        let candidate = baseOffset + t.width
-        // Clamp: card can move from 0 (closed) past -revealWidth, with
+        let candidate = baseRevealed + t.width * revealSign
+        // Clamp: card can move from 0 (closed) past revealWidth, with
         // light resistance past the reveal width so the user feels the
         // limit without a hard stop.
-        if candidate >= 0 { return 0 }
-        if candidate < -revealWidth {
-            let overshoot = candidate + revealWidth
-            return -revealWidth + overshoot * 0.45
+        if candidate <= 0 { return 0 }
+        if candidate > revealWidth {
+            let overshoot = candidate - revealWidth
+            return revealWidth + overshoot * 0.45
         }
         return candidate
+    }
+
+    private var currentOffset: CGFloat {
+        revealedAmount * revealSign
     }
 
     var body: some View {
         ZStack(alignment: .trailing) {
             deleteAffordance
-                .opacity(min(1, -currentOffset / revealWidth))
+                .opacity(min(1, revealedAmount / revealWidth))
                 .accessibilityHidden(!isOpen)
 
             content
@@ -510,12 +531,12 @@ struct SwipeToDeleteContainer<Content: View>: View {
         .onChange(of: dragTranslation) { _, translation in
             // When the parent ScrollView claims a touch and cancels the
             // simultaneous DragGesture, `.onEnded` does not run; `@GestureState`
-            // resets `dragTranslation` to `.zero`, so clear the lock here too.
-            if translation == .zero {
+            // resets `dragTranslation` to `nil` (or `.zero`), so clear the lock here too.
+            if translation == nil || translation == .zero {
                 dragDirection = nil
             }
         }
-        .accessibilityAction(named: LocalizationService.shared.t("Delete")) {
+        .accessibilityAction(named: loc.t("Delete")) {
             performDelete()
         }
     }
@@ -527,7 +548,7 @@ struct SwipeToDeleteContainer<Content: View>: View {
             VStack(spacing: Space.xxs) {
                 Image(systemName: "trash.fill")
                     .font(.system(.callout, weight: .semibold))
-                Text("Delete")
+                Text(loc.t("Delete"))
                     .scaledFont(size: 11, weight: .semibold)
             }
             .foregroundColor(.white)
@@ -573,10 +594,10 @@ struct SwipeToDeleteContainer<Content: View>: View {
                 // a strong flick just latches the row open so the Delete
                 // button is where the user expects it; deletion is a
                 // deliberate tap on that button (still alert-confirmed).
-                let settled = baseOffset + value.translation.width
-                let predicted = baseOffset + value.predictedEndTranslation.width
+                let settled = baseRevealed + value.translation.width * revealSign
+                let predicted = baseRevealed + value.predictedEndTranslation.width * revealSign
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                    if settled < -openSnapThreshold || predicted < -openSnapThreshold * 3 {
+                    if settled > openSnapThreshold || predicted > openSnapThreshold * 3 {
                         isOpen = true
                     } else {
                         isOpen = false

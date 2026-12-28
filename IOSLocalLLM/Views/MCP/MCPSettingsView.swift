@@ -6,6 +6,7 @@ struct MCPSettingsView: View {
     @ObservedObject private var activityLog = MCPActivityLogger.shared
     @ObservedObject private var appSettings = AppSettings.shared
     @ObservedObject private var loc = LocalizationService.shared
+    @State private var ageAssurance = AgeAssuranceService.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
 
@@ -43,11 +44,15 @@ struct MCPSettingsView: View {
             ScrollView {
                 VStack(spacing: 0) {
                     header
+                    if !ageAssurance.allowsExternalMCPServers {
+                        localSafeModeSection
+                    }
                     if !manager.settings.hasAcceptedPrivacyDisclosure {
                         privacySection
                     }
                     statusSection
                     serversSection
+                    VzrmcpLinkSection()
                     actionsSection
                     activitySection
                     if manager.settings.hasAcceptedPrivacyDisclosure {
@@ -71,6 +76,7 @@ struct MCPSettingsView: View {
                     }
                     .accessibilityLabel(loc.t("Add MCP server"))
                     .accessibilityIdentifier("mcp.add")
+                    .disabled(!ageAssurance.allowsExternalMCPServers)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(loc.t("Done"), systemImage: "checkmark") { dismiss() }
@@ -129,6 +135,16 @@ struct MCPSettingsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, Space.m)
         .padding(.top, Space.xxs)
+    }
+
+    private var localSafeModeSection: some View {
+        KSection(title: "local_safe_mode") {
+            Label("External MCP servers are paused in Local Safe Mode.", systemImage: "shield.lefthalf.filled")
+                .font(.footnote)
+                .foregroundStyle(T.ink2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(Space.m)
+        }
     }
 
     private var privacySection: some View {
@@ -242,6 +258,7 @@ struct MCPSettingsView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(!ageAssurance.allowsExternalMCPServers)
                 .accessibilityIdentifier("mcp.servers.add")
 
                 Rectangle().fill(T.rule).frame(height: 1)
@@ -267,6 +284,7 @@ struct MCPSettingsView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(!ageAssurance.allowsExternalMCPServers)
                 .accessibilityIdentifier("mcp.servers.pair")
             }
         }
@@ -390,7 +408,7 @@ struct MCPSettingsView: View {
                 }
             }
             .glassButton()
-            .disabled(state == .connecting || !server.enabled)
+            .disabled(state == .connecting || !server.enabled || (!state.isConnected && !ageAssurance.allowsExternalMCPServers))
             .accessibilityLabel(loc.t(state.isConnected ? "Disconnect" : "Connect"))
         }
         .padding(Space.m)
@@ -407,7 +425,7 @@ struct MCPSettingsView: View {
                     Label(loc.t("Refresh"), systemImage: "arrow.clockwise")
                 }
             }
-            if server.enabled {
+            if server.enabled && (state.isConnected || ageAssurance.allowsExternalMCPServers) {
                 let actionSymbol = state.isConnected ? "xmark.circle" : "bolt"
                 Button {
                     Task {
@@ -464,13 +482,21 @@ struct MCPQRScannerSheet: View {
     @Binding var isPresented: Bool
     let onScanned: (String) -> Void
     @ObservedObject private var loc = LocalizationService.shared
+    @State private var ageAssurance = AgeAssuranceService.shared
     @Environment(\.koduTheme) private var T
     @State private var cameraReady = false
     @State private var scannerStatusMessage: String?
 
     var body: some View {
         ZStack(alignment: .top) {
-            if !BridgeQRScannerView.isAvailable {
+            if !ageAssurance.allowsExternalMCPServers {
+                LiquidPinkBackdrop()
+                Text("External MCP servers are paused in Local Safe Mode.")
+                    .font(T.mono(14))
+                    .foregroundColor(T.ink2)
+                    .multilineTextAlignment(.center)
+                    .padding(Space.m)
+            } else if !BridgeQRScannerView.isAvailable {
                 LiquidPinkBackdrop()
                 Text("Camera scanner not available on this device.")
                     .font(T.mono(14))

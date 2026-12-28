@@ -38,12 +38,26 @@ final class BridgeManager: ObservableObject {
 
     /// Pairing QR nonces expire after this many seconds.
     private static let nonceTTL: TimeInterval = 120
+    private static let bridgeDeviceIDKey = "codelens.bridge.deviceId.v1"
 
     private init() {}
 
+    /// Locally generated random bridge identifier persisted in UserDefaults so
+    /// it rotates on Wipe All Data and never broadcasts `identifierForVendor`
+    /// unauthenticated over mDNS on the LAN.
+    var bridgeDeviceID: String {
+        if let existing = UserDefaults.standard.string(forKey: Self.bridgeDeviceIDKey),
+           !existing.isEmpty {
+            return existing
+        }
+        let generated = UUID().uuidString
+        UserDefaults.standard.set(generated, forKey: Self.bridgeDeviceIDKey)
+        return generated
+    }
+
     // MARK: - Lifecycle
 
-    func start() async {
+    func start(armPairingNonce: Bool = false) async {
         guard serverState == .stopped else { return }
         serverState = .starting
 
@@ -61,10 +75,14 @@ final class BridgeManager: ObservableObject {
 
             let port = BridgeServer.port.rawValue
             serverState = .running(host: host, port: port)
-            refreshNonce()
+            if armPairingNonce {
+                refreshNonce()
+            } else {
+                clearNonce()
+            }
 
             let modelName = CodingAssistantService.shared.activeModel.displayName
-            let deviceId  = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+            let deviceId  = bridgeDeviceID
             bonjour.publish(
                 port:            port,
                 deviceId:        deviceId,
@@ -78,6 +96,7 @@ final class BridgeManager: ObservableObject {
     }
 
     func stop() async {
+        clearNonce()
         await server.stop()
         bonjour.stop()
         serverState = .stopped
@@ -89,6 +108,11 @@ final class BridgeManager: ObservableObject {
         currentNonce = UUID().uuidString
         nonceIssuedAt = Date()
         rebuildQRJSON()
+    }
+
+    func clearNonce() {
+        currentNonce = ""
+        nonceIssuedAt = nil
     }
 
     /// Called by BridgeServer on the main actor during /v1/pair.
@@ -116,7 +140,7 @@ final class BridgeManager: ObservableObject {
     // MARK: - Pairing Callback
 
     func onPaired(clientName: String) {
-        refreshNonce()           // new nonce for next pairing
+        clearNonce()
         refreshPairedClients()
         ToastCenter.shared.success("\(clientName) paired", detail: "Mac can now send inference requests.")
     }
@@ -126,7 +150,7 @@ final class BridgeManager: ObservableObject {
     func deviceInfoResponse() -> DeviceInfoResponseDTO {
         let model = CodingAssistantService.shared.activeModel
         return DeviceInfoResponseDTO(
-            deviceId:         UIDevice.current.identifierForVendor?.uuidString ?? "",
+            deviceId:         bridgeDeviceID,
             deviceName:       UIDevice.current.name,
             modelId:          model.id,
             modelDisplayName: model.displayName,
@@ -169,7 +193,7 @@ final class BridgeManager: ObservableObject {
         guard case .running(let host, let port) = serverState else { return }
         let payload: [String: Any] = [
             "v":               1,
-            "deviceId":        UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString,
+            "deviceId":        bridgeDeviceID,
             "deviceName":      UIDevice.current.name,
             "host":            host,
             "port":            port,
@@ -241,11 +265,14 @@ final class BridgeManager: ObservableObject {
             let ok = (resp as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } ?? false
             if ok {
                 // Parse the Mac's response to pick up the agent bearer
-                // it minted for us. Falls back to nil for legacy Macs
-                // that still return bare `{"ok":true}` — pairing still
-                // succeeds, the iPhone just can't initiate /v1/agent
-                // calls until that Mac updates.
+                // it minted for us. Legacy Macs that return bare `{"ok":true}`
+                // still decode cleanly; any explicit `ok == false` or malformed
+                // non-empty body is rejected.
                 let resp = (try? JSONDecoder().decode(MacPairResponse.self, from: data))
+                guard data.isEmpty || resp?.ok == true else {
+                    pairingPhase = .failed("Mac rejected the pairing request.")
+                    return
+                }
                 let validatedAgentPort: UInt16
                 if let rawPort = resp?.agentPort,
                    let exactPort = UInt16(exactly: rawPort),

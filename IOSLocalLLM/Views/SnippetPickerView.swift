@@ -13,6 +13,7 @@ struct SnippetPickerView: View {
 
     @State private var showEditor = false
     @State private var editing: PromptSnippet?
+    @State private var pendingDeleteSnippet: PromptSnippet?
 
     var body: some View {
         NavigationStack {
@@ -24,6 +25,7 @@ struct SnippetPickerView: View {
                 }
                 .padding(.bottom, Space.l)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(LiquidPinkBackdrop())
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
@@ -35,6 +37,24 @@ struct SnippetPickerView: View {
             .sheet(isPresented: $showEditor) {
                 SnippetEditorView(snippet: editing)
                     .onDisappear { editing = nil }
+            }
+            .confirmationDialog(
+                "Delete \(pendingDeleteSnippet?.title ?? "snippet")?",
+                isPresented: Binding(
+                    get: { pendingDeleteSnippet != nil },
+                    set: { if !$0 { pendingDeleteSnippet = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Delete", role: .destructive) {
+                    if let snippet = pendingDeleteSnippet {
+                        store.delete(snippet.id)
+                        HapticManager.impact(.light)
+                    }
+                    pendingDeleteSnippet = nil
+                }
+            } message: {
+                Text("This prompt snippet is permanently removed from this device.")
             }
         }
     }
@@ -58,8 +78,8 @@ struct SnippetPickerView: View {
             emptyState
         } else {
             KSection(title: "saved") {
-                ForEach(Array(store.snippets.enumerated()), id: \.offset) { i, s in
-                    if i > 0 { Rectangle().fill(T.rule).frame(height: 1) }
+                ForEach(store.snippets) { s in
+                    if s.id != store.snippets.first?.id { Rectangle().fill(T.rule).frame(height: 1) }
                     row(for: s)
                         .contextMenu {
                             Button {
@@ -67,7 +87,7 @@ struct SnippetPickerView: View {
                                 showEditor = true
                             } label: { Label("Edit", systemImage: "pencil") }
                             Button(role: .destructive) {
-                                store.delete(s.id)
+                                pendingDeleteSnippet = s
                             } label: { Label("Delete", systemImage: "trash") }
                         }
                 }
@@ -190,6 +210,7 @@ struct SnippetEditorView: View {
                 }
                 .padding(.bottom, Space.l)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(LiquidPinkBackdrop())
             .navigationTitle(isNew ? "new snippet" : "edit snippet")
             .navigationBarTitleDisplayMode(.inline)

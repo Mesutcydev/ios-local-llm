@@ -258,7 +258,7 @@ struct HomeView: View {
             }
         } else {
             VStack(spacing: WS.cardSpacing) {
-                HStack(alignment: .top, spacing: WS.cardSpacing) {
+                HStack(spacing: WS.cardSpacing) {
                     shortcutTile(icon: "camera.viewfinder", title: loc.t("Lens"),
                                  subtitle: loc.t("Ask about a photo"),
                                  identifier: "home.lens.open", action: onOpenLens)
@@ -266,6 +266,7 @@ struct HomeView: View {
                                  subtitle: loc.t("Talk hands-free"),
                                  identifier: "home.voice.open", action: onOpenVoice)
                 }
+                .fixedSize(horizontal: false, vertical: true)   // both tiles as tall as the taller one
                 serverRow
             }
         }
@@ -297,7 +298,7 @@ struct HomeView: View {
                 Spacer(minLength: 0)
             }
             .padding(WS.tilePadding)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .background(WS.surface,
                         in: RoundedRectangle(cornerRadius: WS.tileRadius,
                                              style: .continuous))
@@ -422,7 +423,7 @@ struct HomeView: View {
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: WS.hairGap) {
-                    Text("Generate an Image")
+                    Text(loc.t("Generate an Image"))
                         .wsFont(WS.rowTextSize, .semibold)
                         .foregroundStyle(WS.ink)
                     // Non-breaking hyphen: "on-device" never splits across lines.
@@ -446,7 +447,8 @@ struct HomeView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(WSPressStyle())
-        .accessibilityHint("Opens the on-device image generation studio")
+        .accessibilityHint(loc.t("Opens the on-device image generation studio"))
+        .accessibilityIdentifier("home.imageGeneration")
     }
 
     // MARK: Recent
@@ -556,7 +558,7 @@ struct HomeView: View {
         }
         .buttonStyle(WSPressStyle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("\(loc.t("Private by design")), \(readyCount) \(loc.t("models")), \(Self.bytes(center.totalStorageUsed))"))
+        .accessibilityLabel(Text("\(loc.t("Private by design")), \(readyCount) \(loc.t("models")), \(Self.bytes(totalBytes))"))
         .accessibilityHint(Text(loc.t("Opens the Models screen")))
         .accessibilityIdentifier("home.manage")
     }

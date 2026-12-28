@@ -9,7 +9,7 @@ import Combine
 // Records:
 //   • Type: "Conversation"
 //   • Fields: id (string), title (string), createdAt (date), updatedAt (date),
-//             jsonBlob (string)   ← entire StoredConversation encoded as JSON
+//             jsonPayload (CKAsset, UTF-8 JSON), legacy jsonBlob (string read fallback)
 //
 // On sync: pull all records, merge by updatedAt (last-write-wins), then push
 // local changes. Tiny payload so even slow connections finish quickly.
@@ -29,6 +29,7 @@ final class CloudSyncService: ObservableObject {
     private let availability: (() async -> Bool)?
     private let synchronize: (() async throws -> Void)?
     private let isEnabled: () -> Bool
+    private var syncTask: Task<Void, Never>?
 
     init(availability: (() async -> Bool)? = nil,
          synchronize: (() async throws -> Void)? = nil,
@@ -53,8 +54,32 @@ final class CloudSyncService: ObservableObject {
         guard !isSyncing, isEnabled() else { return }
         isSyncing = true
         lastError = nil
-        defer { isSyncing = false }
 
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isSyncing = false
+                self.syncTask = nil
+            }
+            await self.performSync()
+        }
+        syncTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    /// Cancels any active sync and waits for it to finish before a privacy wipe
+    /// removes remote records so an in-flight `save` cannot resurrect deleted data.
+    func cancelAndWaitForWipe() async {
+        guard let task = syncTask else { return }
+        task.cancel()
+        await task.value
+    }
+
+    private func performSync() async {
         let available: Bool
         if let availability { available = await availability() }
         else { available = await iCloudAvailable() }
@@ -105,7 +130,13 @@ final class CloudSyncService: ObservableObject {
         let query = CKQuery(recordType: "Conversation", predicate: NSPredicate(value: true))
         query.sortDescriptors = [NSSortDescriptor(key: "updatedAt", ascending: false)]
         var ids: [CKRecord.ID] = []
-        var page = try await privateDB.records(matching: query, desiredKeys: [], resultsLimit: 200)
+        var page: (matchResults: [(CKRecord.ID, Result<CKRecord, Error>)], queryCursor: CKQueryOperation.Cursor?)
+        do {
+            page = try await privateDB.records(matching: query, desiredKeys: [], resultsLimit: 200)
+        } catch let ckError as CKError where ckError.code == .unknownItem {
+            // Record type has never been created in this private database.
+            return
+        }
         while true {
             ids += page.matchResults.map { $0.0 }
             guard let cursor = page.queryCursor else { break }
@@ -114,39 +145,118 @@ final class CloudSyncService: ObservableObject {
         for start in stride(from: 0, to: ids.count, by: 200) {
             let batch = Array(ids[start..<min(start + 200, ids.count)])
             let result = try await privateDB.modifyRecords(saving: [], deleting: batch, atomically: false)
-            for (_, outcome) in result.deleteResults { try outcome.get() }
+            for (_, outcome) in result.deleteResults {
+                do {
+                    try outcome.get()
+                } catch let ckError as CKError where ckError.code == .unknownItem {
+                    continue
+                }
+            }
         }
+    }
+
+    // MARK: - Record payload helpers
+
+    /// Decodes a `StoredConversation` from a `CKRecord`, preferring the
+    /// `CKAsset` field (`jsonPayload`) and falling back to the legacy inline
+    /// `String` field (`jsonBlob`) written by earlier builds.
+    static func decodeConversation(from record: CKRecord) -> StoredConversation? {
+        let data: Data?
+        if let asset = (record["jsonPayload"] as? CKAsset) ?? (record["jsonBlob"] as? CKAsset),
+           let fileURL = asset.fileURL {
+            data = try? Data(contentsOf: fileURL)
+        } else if let blob = record["jsonBlob"] as? String {
+            data = blob.data(using: .utf8)
+        } else {
+            data = nil
+        }
+        guard let payload = data else { return nil }
+        return try? makeISO8601Decoder().decode(StoredConversation.self, from: payload)
+    }
+
+    /// Encodes a `StoredConversation` into a temporary file suitable for a
+    /// `CKAsset`. Callers must delete the returned URL after CloudKit saves it.
+    static func writeConversationAssetFile(_ conv: StoredConversation) throws -> URL {
+        let data = try makeISO8601Encoder().encode(conv)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cloudsync-\(conv.id.uuidString)-\(UUID().uuidString).json")
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+        return url
+    }
+
+    /// ISO8601 JSON encoder that preserves fractional seconds so LWW timestamp
+    /// comparisons match in-memory `Date` and `CKRecord["updatedAt"]` precision.
+    static func makeISO8601Encoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            var container = encoder.singleValueContainer()
+            try container.encode(formatter.string(from: date))
+        }
+        return encoder
+    }
+
+    /// ISO8601 JSON decoder accepting both fractional-second timestamps and
+    /// legacy whole-second ISO8601 strings written by earlier app versions.
+    static func makeISO8601Decoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let string = try container.decode(String.self)
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = fractional.date(from: string) {
+                return date
+            }
+            let whole = ISO8601DateFormatter()
+            whole.formatOptions = [.withInternetDateTime]
+            if let date = whole.date(from: string) {
+                return date
+            }
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Invalid ISO8601 date string"
+            )
+        }
+        return decoder
     }
 
     // MARK: - Internals
 
     private func pullThenPush() async throws {
-        // Keep deletion markers until reconciliation. Age alone cannot prove
-        // every device has synced and pruning can resurrect deleted history.
-
         let query = CKQuery(recordType: "Conversation",
                             predicate: NSPredicate(value: true))
         query.sortDescriptors = [NSSortDescriptor(key: "updatedAt", ascending: false)]
 
-        let records: [CKRecord] = try await Self.collectPages { (cursor: CKQueryOperation.Cursor?) in
-            try self.checkEnabled()
-            let page: (matchResults: [(CKRecord.ID, Result<CKRecord, Error>)], queryCursor: CKQueryOperation.Cursor?)
-            if let cursor {
-                page = try await self.privateDB.records(continuingMatchFrom: cursor, resultsLimit: 500)
-            } else {
-                page = try await self.privateDB.records(matching: query, resultsLimit: 500)
+        let records: [CKRecord]
+        do {
+            records = try await Self.collectPages { (cursor: CKQueryOperation.Cursor?) in
+                try self.checkEnabled()
+                let page: (matchResults: [(CKRecord.ID, Result<CKRecord, Error>)], queryCursor: CKQueryOperation.Cursor?)
+                if let cursor {
+                    page = try await self.privateDB.records(continuingMatchFrom: cursor, resultsLimit: 500)
+                } else {
+                    page = try await self.privateDB.records(matching: query, resultsLimit: 500)
+                }
+                // A missing/failed record must not be mistaken for an absent
+                // conversation and overwritten during push.
+                return (try page.matchResults.map { try $0.1.get() }, page.queryCursor)
             }
-            // A missing/failed record must not be mistaken for an absent
-            // conversation and overwritten during push.
-            return (try page.matchResults.map { try $0.1.get() }, page.queryCursor)
+        } catch let ckError as CKError where ckError.code == .unknownItem {
+            records = []
         }
         try checkEnabled()
         var remoteByID: [String: (record: CKRecord, conv: StoredConversation)] = [:]
+        var skippedMalformed = 0
         for record in records {
-            guard let blob = record["jsonBlob"] as? String,
-                  let data = blob.data(using: .utf8),
-                  let conv = try? JSONDecoder.iso8601.decode(StoredConversation.self, from: data) else {
-                throw CloudSyncError.invalidRemotePayload
+            guard let conv = Self.decodeConversation(from: record) else {
+                skippedMalformed += 1
+                Diagnostics.shared.warning(
+                    "cloud sync skipped malformed remote conversation record",
+                    category: "cloudSync"
+                )
+                continue
             }
             remoteByID[conv.id.uuidString] = (record, conv)
         }
@@ -169,6 +279,9 @@ final class CloudSyncService: ObservableObject {
                remote.conv.updatedAt <= deletedAt {
                 do {
                     _ = try await privateDB.deleteRecord(withID: remote.record.recordID)
+                    CloudSyncTombstones.clear(id)
+                } catch let ckError as CKError where ckError.code == .unknownItem {
+                    CloudSyncTombstones.clear(id)
                 } catch {
                     deleteFailures += 1
                     Diagnostics.shared.warning(
@@ -179,6 +292,10 @@ final class CloudSyncService: ObservableObject {
                 continue
             }
         }
+        // Prune aged tombstones whose remote copies no longer exist so
+        // UserDefaults does not grow unboundedly.
+        CloudSyncTombstones.pruneOlderThan(days: 30)
+
         try checkEnabled()
         var localByID = Dictionary(uniqueKeysWithValues:
             store.conversations.map { ($0.id.uuidString, $0) })
@@ -218,12 +335,9 @@ final class CloudSyncService: ObservableObject {
             record["title"] = conv.title as CKRecordValue
             record["createdAt"] = conv.createdAt as CKRecordValue
             record["updatedAt"] = conv.updatedAt as CKRecordValue
+            let assetURL: URL
             do {
-                let data = try JSONEncoder.iso8601.encode(conv)
-                guard let blob = String(data: data, encoding: .utf8) else {
-                    throw CloudSyncError.invalidEncodedPayload
-                }
-                record["jsonBlob"] = blob as CKRecordValue
+                assetURL = try Self.writeConversationAssetFile(conv)
             } catch {
                 pushFailures += 1
                 Diagnostics.shared.error(
@@ -232,6 +346,9 @@ final class CloudSyncService: ObservableObject {
                 )
                 continue
             }
+            defer { try? FileManager.default.removeItem(at: assetURL) }
+            record["jsonPayload"] = CKAsset(fileURL: assetURL)
+            record["jsonBlob"] = nil
             do {
                 _ = try await privateDB.save(record)
             } catch {
@@ -246,6 +363,9 @@ final class CloudSyncService: ObservableObject {
         if pushFailures > 0 {
             throw CloudSyncError.partialPush(failed: pushFailures, total: pushTotal)
         }
+        if skippedMalformed > 0 {
+            throw CloudSyncError.skippedRemoteRecords(count: skippedMalformed)
+        }
     }
 }
 
@@ -256,6 +376,7 @@ enum CloudSyncError: LocalizedError {
     case invalidEncodedPayload
     case invalidRemotePayload
     case partialDelete(failed: Int)
+    case skippedRemoteRecords(count: Int)
 
     var errorDescription: String? {
         switch self {
@@ -267,24 +388,10 @@ enum CloudSyncError: LocalizedError {
             return "iCloud contains an unreadable conversation. No conversations were merged or uploaded."
         case .invalidEncodedPayload:
             return "Conversation payload couldn't be encoded as UTF-8."
+        case .skippedRemoteRecords(let count):
+            let noun = count == 1 ? "conversation was" : "conversations were"
+            return "iCloud sync completed, but \(count) unreadable remote \(noun) skipped."
         }
-    }
-}
-
-// MARK: - JSON helpers
-
-private extension JSONDecoder {
-    static var iso8601: JSONDecoder {
-        let d = JSONDecoder()
-        d.dateDecodingStrategy = .iso8601
-        return d
-    }
-}
-private extension JSONEncoder {
-    static var iso8601: JSONEncoder {
-        let e = JSONEncoder()
-        e.dateEncodingStrategy = .iso8601
-        return e
     }
 }
 

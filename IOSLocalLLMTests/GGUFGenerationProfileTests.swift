@@ -362,7 +362,7 @@ final class GGUFGenerationProfileTests: XCTestCase {
         XCTAssertEqual(b1.tokens, [12, 22, 32])
         XCTAssertNil(q2_0)
 
-        // Case 4: Same uncertain 50/50 lattice in sampled mode -> stays on full 7-token chain.
+        // Case 4: Same uncertain 50/50 lattice in high-temp sampled mode (0.6 > 0.4) -> stays on full 7-token chain.
         var sampledRNG: DFlash2RNG? = DFlash2RNG(seed: 42)
         let sampledPlan = lattice.withUnsafeBufferPointer { buf in
             DFlash2Selector.planVerification(
@@ -374,6 +374,34 @@ final class GGUFGenerationProfileTests: XCTestCase {
             return XCTFail("expected .chain in sampled mode even on uncertain lattice, got \(sampledPlan)")
         }
         XCTAssertEqual(sampledChain.tokens.count, 7)
+
+        // Case 5: Same uncertain 50/50 lattice at low sampled temperature (0.2 <= 0.4) -> lossless .twoBranch(forkDepth: 0).
+        var lowTempRNG: DFlash2RNG? = DFlash2RNG(seed: 42)
+        let lowTempPlan = lattice.withUnsafeBufferPointer { buf in
+            DFlash2Selector.planVerification(
+                lattice: buf.baseAddress!, nBlockTokens: nBlock, embedDim: embedDim,
+                topK: topK, temperature: 0.2, maxDraftTokens: 7, allowTwoBranch: true,
+                topP: 0.95, repetitionPenalty: 1.05, recentTokenCounts: [:], rng: &lowTempRNG
+            )
+        }
+        guard case .twoBranch(let sd0, let sb0, let sb1, let sq2) = lowTempPlan else {
+            return XCTFail("expected .twoBranch(forkDepth: 0) at temp=0.2, got \(lowTempPlan)")
+        }
+        XCTAssertEqual(sd0, 0)
+        XCTAssertEqual(sb0.tokens.count, 3)
+        XCTAssertEqual(sb1.tokens.count, 3)
+        XCTAssertNotEqual(sb0.tokens[0], sb1.tokens[0])
+        XCTAssertEqual(sb0.distributions?.count, 3)
+        XCTAssertEqual(sb1.distributions?.count, 3)
+        for dist in (sb0.distributions ?? []) + (sb1.distributions ?? []) {
+            let sum = dist.reduce(Float(0)) { $0 + $1.probability }
+            XCTAssertEqual(sum, 1.0, accuracy: 1e-4)
+        }
+        guard let forkQ2 = sq2 else {
+            return XCTFail("expected non-nil forkSecondaryDistribution for sampled twoBranch")
+        }
+        XCTAssertEqual(forkQ2.reduce(Float(0)) { $0 + $1.probability }, 1.0, accuracy: 1e-4)
+        XCTAssertFalse(forkQ2.contains(where: { $0.token == sb0.tokens[0] && $0.probability > 0 }))
 
         // Case 3: Confident pos 1 (id 11), uncertain pos 2 (50/50 between 21 & 22), confident pos 3 -> depth-2 fork (forkDepth == 1).
         lattice = [Float](repeating: 0, count: nBlock * embedDim)
@@ -531,10 +559,266 @@ final class GGUFGenerationProfileTests: XCTestCase {
         )
         XCTAssertEqual(
             GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 7, frontier: 1150, isSampled: true, lastAcceptedDrafts: 0, ewmaAcceptedDrafts: 1.0,
+                preferFullBlock: true
+            ),
+            7
+        )
+        // FP16 single-tile rounds keep full maxDraft (7) even on cold streaks because
+        // 4..7 drafts share the same 8-row rt=1 Metal mul_mv_mma tile.
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 7, frontier: 1150, isSampled: true, lastAcceptedDrafts: 0, ewmaAcceptedDrafts: 0.5,
+                preferFullBlock: true
+            ),
+            7
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 7, frontier: 1150, isSampled: true, lastAcceptedDrafts: 1, ewmaAcceptedDrafts: 0.74,
+                preferFullBlock: true
+            ),
+            7
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 7, frontier: 1150, isSampled: true, lastAcceptedDrafts: 2, ewmaAcceptedDrafts: 0.5,
+                preferFullBlock: true
+            ),
+            7
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 7, frontier: 1150, isSampled: true, lastAcceptedDrafts: 0, ewmaAcceptedDrafts: 0.75,
+                preferFullBlock: true
+            ),
+            7
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
                 maxDraft: 3, frontier: 42, isSampled: true, lastAcceptedDrafts: 5, ewmaAcceptedDrafts: 3.0
             ),
             3
         )
+        // SSD-streamed MoE scales conservatively 2 -> 3 -> 4 -> 5 to avoid expert cache thrashing.
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 5, frontier: 800, isSampled: true, lastAcceptedDrafts: 0, ewmaAcceptedDrafts: 0.8,
+                streamMoEExpertsFromStorage: true
+            ),
+            2
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 5, frontier: 800, isSampled: true, lastAcceptedDrafts: 2, ewmaAcceptedDrafts: 1.0,
+                streamMoEExpertsFromStorage: true
+            ),
+            3
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 5, frontier: 800, isSampled: true, lastAcceptedDrafts: 0, ewmaAcceptedDrafts: 1.5,
+                streamMoEExpertsFromStorage: true
+            ),
+            3
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 5, frontier: 800, isSampled: true, lastAcceptedDrafts: 3, ewmaAcceptedDrafts: 1.0,
+                streamMoEExpertsFromStorage: true
+            ),
+            4
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 5, frontier: 800, isSampled: true, lastAcceptedDrafts: 0, ewmaAcceptedDrafts: 2.2,
+                streamMoEExpertsFromStorage: true
+            ),
+            4
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 5, frontier: 800, isSampled: true, lastAcceptedDrafts: 4, ewmaAcceptedDrafts: 1.0,
+                streamMoEExpertsFromStorage: true
+            ),
+            5
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 5, frontier: 800, isSampled: true, lastAcceptedDrafts: 0, ewmaAcceptedDrafts: 2.9,
+                streamMoEExpertsFromStorage: true
+            ),
+            5
+        )
+    }
+
+    func test_dflash2WalkLatticePrunesByStepAndCumulativeProbability() {
+        let topK = 2
+        let nBlock = 4
+        let embedDim = topK * (topK + 1) // 6
+        var lattice = [Float](repeating: 0, count: nBlock * embedDim)
+
+        // Step 1: high confidence (logits [2.0, 0.0] -> p ≈ 0.8808)
+        lattice[1 * embedDim + 0] = 10
+        lattice[1 * embedDim + 1] = 11
+        lattice[1 * embedDim + 2] = 2.0
+        lattice[1 * embedDim + 3] = 0.0
+        // Step 2: moderate confidence (logits [0.4055, 0.0] -> p ≈ 0.60)
+        lattice[2 * embedDim + 0] = 20
+        lattice[2 * embedDim + 1] = 21
+        lattice[2 * embedDim + 2] = 0.4055
+        lattice[2 * embedDim + 3] = 0.0
+        // Step 3: moderate confidence (logits [0.4055, 0.0] -> p ≈ 0.60; cum ≈ 0.8808*0.60*0.60 ≈ 0.317)
+        lattice[3 * embedDim + 0] = 30
+        lattice[3 * embedDim + 1] = 31
+        lattice[3 * embedDim + 2] = 0.4055
+        lattice[3 * embedDim + 3] = 0.0
+
+        var nilRNG: DFlash2RNG? = nil
+        // No pruning returns all 3 greedy steps.
+        let unpruned = DFlash2Selector.walkLattice(
+            lattice: lattice, nBlockTokens: nBlock, embedDim: embedDim, topK: topK,
+            temperature: 0.0, pMin: 0.0, minCumulativeProbability: 0.0, rng: &nilRNG
+        )
+        XCTAssertEqual(unpruned.tokens, [10, 20, 30])
+
+        // Cumulative floor 0.40 keeps steps 1–2 (cum ≈ 0.528 >= 0.40) and drops step 3 (cum ≈ 0.317 < 0.40).
+        let cumPruned = DFlash2Selector.walkLattice(
+            lattice: lattice, nBlockTokens: nBlock, embedDim: embedDim, topK: topK,
+            temperature: 0.0, pMin: 0.40, minCumulativeProbability: 0.40, rng: &nilRNG
+        )
+        XCTAssertEqual(cumPruned.tokens, [10, 20])
+
+        // Step floor 0.90 drops step 1 itself (p ≈ 0.8808 < 0.90).
+        let stepPruned = DFlash2Selector.walkLattice(
+            lattice: lattice, nBlockTokens: nBlock, embedDim: embedDim, topK: topK,
+            temperature: 0.0, pMin: 0.90, minCumulativeProbability: 0.0, rng: &nilRNG
+        )
+        XCTAssertTrue(stepPruned.tokens.isEmpty)
+
+        // Sampled pruning keeps distributions array aligned with kept tokens.
+        var rng: DFlash2RNG? = DFlash2RNG(seed: 7)
+        let sampledPruned = DFlash2Selector.walkLattice(
+            lattice: lattice, nBlockTokens: nBlock, embedDim: embedDim, topK: topK,
+            temperature: 1.0, pMin: 0.40, minCumulativeProbability: 0.40, rng: &rng
+        )
+        XCTAssertEqual(sampledPruned.tokens.count, sampledPruned.distributions?.count)
+        XCTAssertLessThanOrEqual(sampledPruned.tokens.count, 2)
+    }
+
+    func test_dflash2SamplerAlignedWalkMatchesTargetAndBoostsAcceptance() {
+        let topK = 4
+        let nBlock = 3
+        let embedDim = 32
+        var lattice = [Float](repeating: 0, count: nBlock * embedDim)
+
+        func setRow(_ pos: Int, ids: [Int32], scores: [[Float]]) {
+            let base = pos * embedDim
+            for k in 0..<topK { lattice[base + k] = Float(ids[k]) }
+            for pred in 0..<topK {
+                for succ in 0..<topK {
+                    lattice[base + topK + pred * topK + succ] = scores[pred][succ]
+                }
+            }
+        }
+
+        // Token 10 has raw logit 15.0 (penalized by 1.15 -> 13.04), below token 11 (14.0).
+        // Token 13 has a tiny tail logit (-5.0) outside topP = 0.90.
+        setRow(1, ids: [10, 11, 12, 13], scores: [
+            [15.0, 14.0, 13.0, -5.0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ])
+        // Pos 2 repeats token 11 (drafted at pos 1), so in-block repetition penalty lowers it.
+        setRow(2, ids: [11, 21, 22, 23], scores: [
+            [14.5, 13.8, 10.0, 0.0],
+            [14.5, 13.8, 10.0, 0.0],
+            [14.5, 13.8, 10.0, 0.0],
+            [14.5, 13.8, 10.0, 0.0],
+        ])
+
+        // Greedy with repetitionPenalty=1.15: token 10 is in recentTokenCounts -> picks 11 at pos 1,
+        // and then token 11 is in-block repeated -> 14.5 / 1.15 = 12.61 < 13.8 -> picks 21 at pos 2.
+        var noRNG: DFlash2RNG? = nil
+        let greedyAligned = lattice.withUnsafeBufferPointer { buf in
+            DFlash2Selector.walkLattice(
+                lattice: buf.baseAddress!, nBlockTokens: nBlock, embedDim: embedDim,
+                topK: topK, temperature: 0, pMin: 0, topP: 0.90,
+                repetitionPenalty: 1.15, recentTokenCounts: [10: 1], rng: &noRNG
+            )
+        }
+        XCTAssertEqual(greedyAligned.tokens, [11, 21])
+
+        // Sampled rejection verification against the exact target distribution with
+        // repetitionPenalty=1.15, topP=0.90, temperature=0.6:
+        //  1) Aligned walkLattice + verifyRejectionStep preserves exact target p.
+        //  2) Aligned walkLattice achieves strictly higher acceptance than unaligned walkLattice.
+        var targetLogits = [Float](repeating: -20.0, count: 32)
+        targetLogits[10] = 15.0
+        targetLogits[11] = 14.0
+        targetLogits[12] = 13.0
+        targetLogits[13] = -5.0
+        let recent: [Int32: Int] = [10: 1]
+        let targetProbs = targetLogits.withUnsafeBufferPointer { buf in
+            DFlash2Selector.fastTargetDistribution(
+                logits: buf.baseAddress!, vocabSize: targetLogits.count,
+                recentTokenCounts: recent, repetitionPenalty: 1.15,
+                topK: 4, topP: 0.90, temperature: 0.6
+            )
+        }
+
+        let trials = 25_000
+        var alignedCounts: [Int32: Int] = [:]
+        var alignedAccepted = 0
+        var unalignedAccepted = 0
+        var rngAligned: DFlash2RNG? = DFlash2RNG(seed: 101)
+        var rngUnaligned: DFlash2RNG? = DFlash2RNG(seed: 101)
+        var verifyRNGAligned = DFlash2RNG(seed: 202)
+        var verifyRNGUnaligned = DFlash2RNG(seed: 202)
+
+        for _ in 0..<trials {
+            let aligned = lattice.withUnsafeBufferPointer { buf in
+                DFlash2Selector.walkLattice(
+                    lattice: buf.baseAddress!, nBlockTokens: 2, embedDim: embedDim,
+                    topK: topK, temperature: 0.6, pMin: 0, topP: 0.90,
+                    repetitionPenalty: 1.15, recentTokenCounts: recent, rng: &rngAligned
+                )
+            }
+            let stepA = DFlash2Selector.verifyRejectionStep(
+                draftToken: aligned.tokens[0],
+                draftDistribution: aligned.distributions![0],
+                targetCandidates: targetProbs,
+                uniformDraw: verifyRNGAligned.nextUnitFloat(),
+                residualDraw: verifyRNGAligned.nextUnitFloat()
+            )
+            if stepA.accepted { alignedAccepted += 1 }
+            alignedCounts[stepA.chosenToken, default: 0] += 1
+
+            let unaligned = lattice.withUnsafeBufferPointer { buf in
+                DFlash2Selector.walkLattice(
+                    lattice: buf.baseAddress!, nBlockTokens: 2, embedDim: embedDim,
+                    topK: topK, temperature: 0.6, pMin: 0, rng: &rngUnaligned
+                )
+            }
+            let stepU = DFlash2Selector.verifyRejectionStep(
+                draftToken: unaligned.tokens[0],
+                draftDistribution: unaligned.distributions![0],
+                targetCandidates: targetProbs,
+                uniformDraw: verifyRNGUnaligned.nextUnitFloat(),
+                residualDraw: verifyRNGUnaligned.nextUnitFloat()
+            )
+            if stepU.accepted { unalignedAccepted += 1 }
+        }
+
+        for entry in targetProbs {
+            let empirical = Double(alignedCounts[entry.token, default: 0]) / Double(trials)
+            XCTAssertEqual(empirical, Double(entry.probability), accuracy: 0.015,
+                           "aligned rejection sampling distorted token \(entry.token)")
+        }
+        XCTAssertGreaterThan(alignedAccepted, unalignedAccepted,
+                             "sampler-aligned DFlash2 proposal should improve acceptance on penalized/nucleus tokens")
+        XCTAssertGreaterThan(Double(alignedAccepted) / Double(trials), 0.95)
     }
 
     func test_dflash2LatticeWalkGreedyAndSampled() {
@@ -1116,11 +1400,40 @@ final class GGUFGenerationProfileTests: XCTestCase {
 
         let iosThreads = GGUFLoadPolicy.threadCounts(activeProcessors: 6, performanceCores: 2, isMacCatalyst: false)
         XCTAssertEqual(iosThreads.decode, 4)
-        XCTAssertEqual(iosThreads.batch, 4)
+        XCTAssertEqual(iosThreads.batch, 6)
 
         let macThreads = GGUFLoadPolicy.threadCounts(activeProcessors: 10, performanceCores: 8, isMacCatalyst: true)
         XCTAssertEqual(macThreads.decode, 8)
         XCTAssertEqual(macThreads.batch, 8)
+    }
+
+    /// Free memory before and after seven Qwen 4 loads on a 12 GB iPhone, all
+    /// with the full 3.54 GB expert cache: after − before − cache = −0.37…−0.44 GB.
+    func test_moeCacheLeavesRoomForMTPOnA12GBPhone() {
+        let fullCache: Int64 = 3_536_055_474
+        let kvBudget: Int64 = 589_342_579
+        for (available, overhead) in [(6_235_000_000, 376_000_000), (6_392_000_000, 436_000_000)] as [(Int64, Int64)] {
+            XCTAssertEqual(GGUFLoadPolicy.mtpDraftDepth(
+                nLayerNextN: 1, usesGPU: true,
+                spareMemoryBytes: available - fullCache - overhead - GGUFLoadPolicy.mtpRuntimeReserveBytes - 40_000_000), 0)
+
+            let cache = GGUFLoadPolicy.moeCacheLeavingRoomForMTP(fullCache, availableBytes: available)
+            XCTAssertLessThan(cache, fullCache)
+            XCTAssertLessThanOrEqual(fullCache - cache, 268_435_456)
+            XCTAssertEqual(GGUFLoadPolicy.mtpDraftDepth(
+                nLayerNextN: 1, usesGPU: true,
+                spareMemoryBytes: available - cache - overhead - GGUFLoadPolicy.mtpRuntimeReserveBytes), 1)
+            // The freed memory must not buy the 1,024 batch that ran a phone out of memory.
+            XCTAssertEqual(GGUFLoadPolicy.preferredBatchSize(
+                contextSize: 16_384, streamMoEExpertsFromStorage: true,
+                spareMemoryBytes: GGUFLoadPolicy.postAllocationSpareMemory(
+                    availableBytes: available, moeCacheBytes: cache, kvBudgetBytes: kvBudget),
+                isMacCatalyst: false), 512)
+        }
+        // Enough room already, too little to be worth it, and no cache at all.
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheLeavingRoomForMTP(fullCache, availableBytes: 9_000_000_000), fullCache)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheLeavingRoomForMTP(fullCache, availableBytes: 5_500_000_000), fullCache)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheLeavingRoomForMTP(0, availableBytes: 2_800_000_000), 0)
     }
 
     func test_postAllocationSpareMemoryAndPrewarmPolicies() {
@@ -1164,7 +1477,7 @@ final class GGUFGenerationProfileTests: XCTestCase {
                 streamMoEExpertsFromStorage: true,
                 isMacCatalyst: false
             ),
-            256
+            512
         )
         XCTAssertEqual(
             GGUFLoadPolicy.prewarmChunkSize(
@@ -1172,7 +1485,7 @@ final class GGUFGenerationProfileTests: XCTestCase {
                 streamMoEExpertsFromStorage: true,
                 isMacCatalyst: false
             ),
-            256
+            1_024
         )
         XCTAssertEqual(
             GGUFLoadPolicy.prewarmChunkSize(
@@ -1238,6 +1551,48 @@ final class GGUFGenerationProfileTests: XCTestCase {
         XCTAssertTrue(GGUFLoadPolicy.prefersQ4KV(streamMoEExpertsFromStorage: true, quantizedKV: true))
         XCTAssertFalse(GGUFLoadPolicy.prefersQ4KV(streamMoEExpertsFromStorage: false, quantizedKV: true))
         XCTAssertFalse(GGUFLoadPolicy.prefersQ4KV(streamMoEExpertsFromStorage: true, quantizedKV: false))
+
+        // FP16 K/V for GPU DFlash2 targets when target + draft KV fit in budget
+        // (unlocks Metal 4 Tensor Flash Attention on A19/M5).
+        let lfm3Q8KVPerToken = LlamaCppVLM.kvBytesPerToken(
+            kvHeadsPerLayer: [0, 0, 8, 0, 0, 8, 0, 0, 8, 0, 8, 0, 8, 0, 8, 0],
+            keyLength: 128,
+            valueLength: 128
+        )
+        XCTAssertTrue(GGUFLoadPolicy.prefersFP16KV(
+            hasDFlashDraft: true,
+            usesGPU: true,
+            streamMoEExpertsFromStorage: false,
+            kvBudgetBytes: 3_009_947_324,
+            kvBytesPerTokenQ8: lfm3Q8KVPerToken,
+            targetContext: 16_384
+        ))
+        // Tight KV budget falls back to quantized KV.
+        XCTAssertFalse(GGUFLoadPolicy.prefersFP16KV(
+            hasDFlashDraft: true,
+            usesGPU: true,
+            streamMoEExpertsFromStorage: false,
+            kvBudgetBytes: 300_000_000,
+            kvBytesPerTokenQ8: lfm3Q8KVPerToken,
+            targetContext: 16_384
+        ))
+        // Non-DFlash or MoE-streaming models stay on quantized KV.
+        XCTAssertFalse(GGUFLoadPolicy.prefersFP16KV(
+            hasDFlashDraft: false,
+            usesGPU: true,
+            streamMoEExpertsFromStorage: false,
+            kvBudgetBytes: 3_009_947_324,
+            kvBytesPerTokenQ8: lfm3Q8KVPerToken,
+            targetContext: 16_384
+        ))
+        XCTAssertFalse(GGUFLoadPolicy.prefersFP16KV(
+            hasDFlashDraft: true,
+            usesGPU: true,
+            streamMoEExpertsFromStorage: true,
+            kvBudgetBytes: 3_009_947_324,
+            kvBytesPerTokenQ8: lfm3Q8KVPerToken,
+            targetContext: 16_384
+        ))
     }
 
     func test_qwen4SystemPrefixMatchesFormattedPromptLeadingBytes() {

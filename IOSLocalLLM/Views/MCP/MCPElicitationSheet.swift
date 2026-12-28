@@ -17,6 +17,7 @@ struct MCPElicitationSheet: View {
     @State private var touchedBoolKeys: Set<String> = []
     @State private var validationError: String?
     @State private var hasSubmitted = false
+    @State private var isValidatingURL = false
     @State private var didSeedDefaults = false
     @State private var safariURL: URL?
 
@@ -72,16 +73,16 @@ struct MCPElicitationSheet: View {
                         Button {
                             submitAccept()
                         } label: {
-                            Text(loc.t(request.params.effectiveMode == .url ? "Open Link" : "Submit"))
+                            Text(loc.t(request.params.effectiveMode == .url ? (isValidatingURL ? "Validating…" : "Open Link") : "Submit"))
                                 .font(T.sans(14, .semibold))
                                 .frame(maxWidth: .infinity)
                         }
                         .glassButton(prominent: true)
                         .controlSize(.large)
-                        .disabled(hasSubmitted)
+                        .disabled(hasSubmitted || isValidatingURL)
 
                         Button {
-                            guard !hasSubmitted else { return }
+                            guard !hasSubmitted, !isValidatingURL else { return }
                             hasSubmitted = true
                             onSubmit(.decline, nil)
                         } label: {
@@ -91,10 +92,10 @@ struct MCPElicitationSheet: View {
                                 .foregroundColor(T.ink2)
                         }
                         .buttonStyle(.plain)
-                        .disabled(hasSubmitted)
+                        .disabled(hasSubmitted || isValidatingURL)
 
                         Button {
-                            guard !hasSubmitted else { return }
+                            guard !hasSubmitted, !isValidatingURL else { return }
                             hasSubmitted = true
                             onSubmit(.cancel, nil)
                         } label: {
@@ -104,7 +105,7 @@ struct MCPElicitationSheet: View {
                                 .foregroundColor(T.ink3)
                         }
                         .buttonStyle(.plain)
-                        .disabled(hasSubmitted)
+                        .disabled(hasSubmitted || isValidatingURL)
                     }
                     .padding(.horizontal, Space.m)
                 }
@@ -116,6 +117,18 @@ struct MCPElicitationSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
             .onAppear { seedDefaultsIfNeeded() }
+            .onChange(of: request.id) { _, _ in
+                stringValues = [:]
+                boolValues = [:]
+                multiValues = [:]
+                touchedBoolKeys = []
+                validationError = nil
+                hasSubmitted = false
+                isValidatingURL = false
+                didSeedDefaults = false
+                safariURL = nil
+                seedDefaultsIfNeeded()
+            }
             #if os(iOS) && !targetEnvironment(macCatalyst)
             .sheet(item: Binding<IdentifiableURL?>(
                 get: { safariURL.map(IdentifiableURL.init(url:)) },
@@ -124,6 +137,8 @@ struct MCPElicitationSheet: View {
                 if !hasSubmitted {
                     hasSubmitted = true
                     onSubmit(.accept, nil)
+                } else {
+                    MCPManager.shared.resumeInteractiveTimeout(for: request.id)
                 }
             }) { item in
                 MCPSafariView(url: item.url)
@@ -286,24 +301,30 @@ struct MCPElicitationSheet: View {
     }
 
     private func submitAccept() {
-        guard !hasSubmitted else { return }
+        guard !hasSubmitted, !isValidatingURL else { return }
         if request.params.effectiveMode == .url {
             guard let raw = request.params.url, let url = URL(string: raw) else {
                 validationError = loc.t("Only http(s) links can be opened.")
                 return
             }
+            isValidatingURL = true
+            validationError = nil
+            let requestID = request.id
             let allowLAN = MCPManager.shared.server(for: request.serverID)?.allowInsecureLANHTTP ?? false
             Task {
+                defer { isValidatingURL = false }
                 let verdict = await MCPURLPolicy.validateBrowserURL(
                     url,
                     allowInsecureLANHTTP: allowLAN,
                     serverIsLocal: request.serverIsLocal
                 )
+                guard request.id == requestID, !hasSubmitted else { return }
                 guard verdict.isAllowed else {
                     validationError = verdict.reason
                     return
                 }
                 #if os(iOS) && !targetEnvironment(macCatalyst)
+                MCPManager.shared.pauseInteractiveTimeout(for: requestID)
                 safariURL = url
                 #else
                 hasSubmitted = true

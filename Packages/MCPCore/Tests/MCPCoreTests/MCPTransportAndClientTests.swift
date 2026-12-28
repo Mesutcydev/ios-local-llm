@@ -198,7 +198,10 @@ struct MCPTransportAndClientTests {
 
         let delegate = TestMCPDelegate()
         let client = MCPClient(
-            configuration: MCPClientConfiguration(endpointURL: URL(string: "https://mcp.example.com/mcp")!),
+            configuration: MCPClientConfiguration(
+                endpointURL: URL(string: "https://mcp.example.com/mcp")!,
+                capabilities: MCPClientCapabilities(roots: .init(), sampling: .init(), elicitation: .init())
+            ),
             delegate: delegate,
             sessionConfiguration: MockURLProtocol.makeSessionConfiguration(id: testID),
             authHeaderProvider: { ["Authorization": "Bearer secret-tok"] }
@@ -520,6 +523,76 @@ struct MCPTransportAndClientTests {
         #expect(seenSessions == ["sess-1", "sess-2"])
     }
 
+    @Test func sessionExpiryRetriesWaitingReadsButNeverRepeatsToolCalls() async throws {
+        actor SessionTransport: MCPTransport {
+            let messages: AsyncThrowingStream<JSONRPCMessage, Error>
+            private let continuation: AsyncThrowingStream<JSONRPCMessage, Error>.Continuation
+            private let expired: Bool
+            private(set) var methods: [String] = []
+            init(expired: Bool) {
+                let (s, c) = AsyncThrowingStream.makeStream(of: JSONRPCMessage.self)
+                messages = s; continuation = c
+                self.expired = expired
+            }
+            func currentSessionID() async -> String? { nil }
+            func start() async throws {}
+            func startInboundStreamIfSupported() async {}
+            func updateProtocolVersion(_ version: String) async {}
+            func send(_ payload: Data) async throws {
+                for case .request(let req) in try JSONRPCMessage.decodePayload(payload) {
+                    methods.append(req.method)
+                    var result: MCPJSONValue = .object([:])
+                    if req.method == "initialize" {
+                        result = .object([
+                            "protocolVersion": .string("2025-11-25"),
+                            "capabilities": .object(["tools": .object([:])]),
+                            "serverInfo": .object(["name": .string("Expiring"), "version": .string("1.0")])
+                        ])
+                    } else if expired {
+                        if req.method == "ping" { throw MCPTransportError.sessionExpired }
+                        continue
+                    } else if req.method == "tools/list" {
+                        result = .object(["tools": .array([.object([
+                            "name": .string("after_reset"),
+                            "inputSchema": .object(["type": .string("object")])
+                        ])])])
+                    }
+                    continuation.yield(.response(JSONRPCResponse(id: req.id, result: result)))
+                }
+            }
+            func close() async { continuation.finish() }
+        }
+        final class Transports: @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var all: [SessionTransport] = []
+            func next() -> SessionTransport {
+                lock.withLock {
+                    all.append(SessionTransport(expired: all.isEmpty))
+                    return all[all.count - 1]
+                }
+            }
+        }
+        let transports = Transports()
+        let client = MCPClient(
+            configuration: MCPClientConfiguration(endpointURL: URL(string: "https://mcp.example.com/mcp")!),
+            customTransportFactory: { _ in transports.next() }
+        )
+        _ = try await client.connect()
+
+        let list = Task { try await client.listTools() }
+        let call = Task { try await client.callTool(name: "send_mail") }
+        while await !Set(transports.all[0].methods).isSuperset(of: ["tools/list", "tools/call"]) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try await client.ping()
+
+        #expect(try await list.value.map(\.name) == ["after_reset"])
+        await #expect(throws: MCPTransportError.self) { try await call.value }
+        #expect(transports.all.count == 2)
+        #expect(await !transports.all[1].methods.contains("tools/call"))
+        await client.disconnect()
+    }
+
     @Test func unauthorized401RefreshesTokenOnceAndRetries() async throws {
         let testID = UUID().uuidString
         defer { MockURLProtocol.unregister(id: testID) }
@@ -689,7 +762,10 @@ struct MCPTransportAndClientTests {
 
         let delegate = TestMCPDelegate()
         let client = MCPClient(
-            configuration: MCPClientConfiguration(endpointURL: URL(string: "https://mcp.example.com/mcp")!),
+            configuration: MCPClientConfiguration(
+                endpointURL: URL(string: "https://mcp.example.com/mcp")!,
+                capabilities: MCPClientCapabilities(roots: .init(), sampling: .init(), elicitation: .init())
+            ),
             delegate: delegate,
             sessionConfiguration: MockURLProtocol.makeSessionConfiguration(id: testID)
         )
@@ -850,6 +926,104 @@ struct MCPTransportAndClientTests {
         await eofClient.disconnect()
     }
 
+    /// Answers `initialize`; plays a tool that reports progress and then either
+    /// finishes or stays silent.
+    private actor SlowToolTransport: MCPTransport {
+        let messages: AsyncThrowingStream<JSONRPCMessage, Error>
+        private let continuation: AsyncThrowingStream<JSONRPCMessage, Error>.Continuation
+        private let finishes: Bool
+        private(set) var sentMethods: [String] = []
+
+        init(finishes: Bool) {
+            self.finishes = finishes
+            (messages, continuation) = AsyncThrowingStream.makeStream(of: JSONRPCMessage.self)
+        }
+        func currentSessionID() async -> String? { nil }
+        func start() async throws {}
+        func startInboundStreamIfSupported() async {}
+        func updateProtocolVersion(_ version: String) async {}
+        func close() async { continuation.finish() }
+        func dropConnection() { continuation.finish() }
+
+        func send(_ payload: Data) async throws {
+            for message in try JSONRPCMessage.decodePayload(payload) {
+                if case .notification(let note) = message { sentMethods.append(note.method) }
+                guard case .request(let request) = message else { continue }
+                if request.method == "initialize" {
+                    continuation.yield(.response(JSONRPCResponse(id: request.id, result: .object([
+                        "protocolVersion": .string("2025-11-25"),
+                        "capabilities": .object(["tools": .object([:])]),
+                        "serverInfo": .object(["name": .string("Slow"), "version": .string("1.0")])
+                    ]))))
+                } else if request.method == "tools/call", finishes {
+                    let token = request.params?["_meta"]?["progressToken"] ?? .null
+                    Task {
+                        for step in 1...4 {
+                            try? await Task.sleep(for: .milliseconds(500))
+                            continuation.yield(.notification(JSONRPCNotification(
+                                method: "notifications/progress",
+                                params: .object(["progressToken": token, "progress": .int(Int64(step))])
+                            )))
+                        }
+                        continuation.yield(.response(JSONRPCResponse(id: request.id, result: .object([
+                            "content": .array([.object(["type": .string("text"), "text": .string("done")])])
+                        ]))))
+                    }
+                }
+            }
+        }
+    }
+
+    private func slowToolClient(_ transport: SlowToolTransport, delegate: MCPClientDelegate? = nil) -> MCPClient {
+        MCPClient(
+            configuration: MCPClientConfiguration(
+                endpointURL: URL(string: "https://mcp.example.com/mcp")!, requestTimeout: 1, toolCallTimeout: 1),
+            delegate: delegate,
+            customTransportFactory: { _ in transport }
+        )
+    }
+
+    @Test func progressKeepsALongToolCallAlive() async throws {
+        let client = slowToolClient(SlowToolTransport(finishes: true))
+        _ = try await client.connect()
+        // Two seconds of work under a one-second silence limit.
+        let result = try await client.callTool(name: "build", arguments: .object([:]), onProgress: { _ in })
+        #expect(result.renderedText == "done")
+        await client.disconnect()
+    }
+
+    @Test func silentToolCallTimesOutAndTellsTheServer() async throws {
+        let transport = SlowToolTransport(finishes: false)
+        let client = slowToolClient(transport)
+        _ = try await client.connect()
+        await #expect(throws: MCPTransportError.timeout) {
+            _ = try await client.callTool(name: "build", arguments: .object([:]), onProgress: { _ in })
+        }
+        #expect(await transport.sentMethods.contains("notifications/cancelled"))
+        await client.disconnect()
+    }
+
+    private actor LossRecorder: MCPClientDelegate {
+        private(set) var losses = 0
+        func mcpDidLoseConnection() async { losses += 1 }
+    }
+
+    @Test func delegateHearsAboutALostConnectionButNotADisconnect() async throws {
+        let recorder = LossRecorder()
+        let dropped = SlowToolTransport(finishes: false)
+        let client = slowToolClient(dropped, delegate: recorder)
+        _ = try await client.connect()
+        await dropped.dropConnection()
+        for _ in 0..<50 where await recorder.losses == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(await recorder.losses == 1)
+
+        let closed = slowToolClient(SlowToolTransport(finishes: false), delegate: recorder)
+        _ = try await closed.connect()
+        await closed.disconnect()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await recorder.losses == 1)
+    }
+
     @Test func schemaCompactorInlinesDefsSanitizesDescriptionsAndPreservesGitignore() {
         let schema = MCPJSONValue.object([
             "$defs": .object([
@@ -883,5 +1057,177 @@ struct MCPTransportAndClientTests {
         #expect(!outcome.sanitized.contains("</tools>"))
         #expect(!outcome.sanitized.contains("~~~tool"))
         #expect(outcome.sanitized.contains("[redacted: possible injection attempt]"))
+    }
+
+    @Test func serverRequestsRespectAdvertisedCapabilitiesAndConcurrencyCap() async throws {
+        actor CapTransport: MCPTransport {
+            let messages: AsyncThrowingStream<JSONRPCMessage, Error>
+            private let continuation: AsyncThrowingStream<JSONRPCMessage, Error>.Continuation
+            private(set) var responses: [JSONRPCResponse] = []
+
+            init() {
+                (messages, continuation) = AsyncThrowingStream.makeStream(of: JSONRPCMessage.self)
+            }
+            func currentSessionID() async -> String? { nil }
+            func start() async throws {}
+            func startInboundStreamIfSupported() async {}
+            func updateProtocolVersion(_ version: String) async {}
+            func close() async { continuation.finish() }
+            func inject(_ msg: JSONRPCMessage) { continuation.yield(msg) }
+
+            func send(_ payload: Data) async throws {
+                for msg in try JSONRPCMessage.decodePayload(payload) {
+                    if case .request(let req) = msg, req.method == "initialize" {
+                        continuation.yield(.response(JSONRPCResponse(id: req.id, result: .object([
+                            "protocolVersion": .string("2025-11-25"),
+                            "capabilities": .object([:]),
+                            "serverInfo": .object(["name": .string("Cap"), "version": .string("1.0")])
+                        ]))))
+                    } else if case .response(let resp) = msg {
+                        responses.append(resp)
+                    }
+                }
+            }
+        }
+
+        // Empty capabilities must reject roots/list, sampling/createMessage, elicitation/create with -32601
+        let transport = CapTransport()
+        let delegate = TestMCPDelegate()
+        let client = MCPClient(
+            configuration: MCPClientConfiguration(
+                endpointURL: URL(string: "https://mcp.example.com/mcp")!,
+                capabilities: MCPClientCapabilities()
+            ),
+            delegate: delegate,
+            customTransportFactory: { _ in transport }
+        )
+        _ = try await client.connect()
+        await transport.inject(.request(JSONRPCRequest(id: .string("r1"), method: "roots/list")))
+        await transport.inject(.request(JSONRPCRequest(id: .string("s1"), method: "sampling/createMessage", params: .object(["messages": .array([]), "maxTokens": .int(16)]))))
+        await transport.inject(.request(JSONRPCRequest(id: .string("e1"), method: "elicitation/create", params: .object(["message": .string("hi")]))))
+
+        for _ in 0..<50 {
+            if await transport.responses.count >= 3 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let replies = await transport.responses
+        #expect(replies.count == 3)
+        for reply in replies {
+            #expect(reply.error?.code == JSONRPCErrorCode.methodNotFound)
+        }
+        await client.disconnect()
+    }
+
+    @Test func initialize401RefreshesTokenOnceAndRetries() async throws {
+        let testID = UUID().uuidString
+        defer { MockURLProtocol.unregister(id: testID) }
+
+        final class InitAuthDelegate: MCPClientDelegate, @unchecked Sendable {
+            private let lock = NSLock()
+            private var token = "stale"
+            private var refreshes = 0
+            func currentToken() -> String { lock.withLock { token } }
+            func refreshCount() -> Int { lock.withLock { refreshes } }
+            func mcpRefreshAuthorization(challenge: MCPWWWAuthenticateChallenge?) async throws -> Bool {
+                lock.withLock {
+                    refreshes += 1
+                    token = "fresh"
+                    return true
+                }
+            }
+        }
+        let auth = InitAuthDelegate()
+
+        MockURLProtocol.register(id: testID) { request in
+            let url = request.url!
+            if request.httpMethod == "GET" {
+                return (HTTPURLResponse(url: url, statusCode: 405, httpVersion: "HTTP/1.1", headerFields: nil)!, [])
+            }
+            if request.httpMethod == "DELETE" {
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: "HTTP/1.1", headerFields: nil)!, [])
+            }
+            if request.value(forHTTPHeaderField: "Authorization") != "Bearer fresh" {
+                return (HTTPURLResponse(url: url, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: ["WWW-Authenticate": #"Bearer scope="mcp:read""#])!, [])
+            }
+            let body = MockURLProtocol.readBody(from: request)
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            if (json["method"] as? String) == "notifications/initialized" {
+                return (HTTPURLResponse(url: url, statusCode: 202, httpVersion: "HTTP/1.1", headerFields: nil)!, [])
+            }
+            let reply: [String: Any] = [
+                "jsonrpc": "2.0",
+                "id": json["id"]!,
+                "result": [
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": [:],
+                    "serverInfo": ["name": "InitAuthServer", "version": "1.0"]
+                ]
+            ]
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!,
+                [try! JSONSerialization.data(withJSONObject: reply)]
+            )
+        }
+
+        let client = MCPClient(
+            configuration: MCPClientConfiguration(endpointURL: URL(string: "https://mcp.example.com/mcp")!),
+            delegate: auth,
+            sessionConfiguration: MockURLProtocol.makeSessionConfiguration(id: testID),
+            authHeaderProvider: { ["Authorization": "Bearer \(auth.currentToken())"] }
+        )
+        let initResult = try await client.connect()
+        #expect(initResult.serverInfo.name == "InitAuthServer")
+        #expect(auth.refreshCount() == 1)
+        await client.disconnect()
+    }
+
+    @Test func streamableHTTPPostSSEEarlyEOFFailsPendingRequestPromptly() async throws {
+        let testID = UUID().uuidString
+        defer { MockURLProtocol.unregister(id: testID) }
+
+        MockURLProtocol.register(id: testID) { request in
+            let url = request.url!
+            if request.httpMethod == "GET" {
+                return (HTTPURLResponse(url: url, statusCode: 405, httpVersion: "HTTP/1.1", headerFields: nil)!, [])
+            }
+            if request.httpMethod == "DELETE" {
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: "HTTP/1.1", headerFields: nil)!, [])
+            }
+            let body = MockURLProtocol.readBody(from: request)
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let method = json["method"] as? String
+            if method == "initialize" {
+                let data = try! JSONSerialization.data(withJSONObject: [
+                    "jsonrpc": "2.0",
+                    "id": json["id"]!,
+                    "result": [
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": ["tools": [:]],
+                        "serverInfo": ["name": "EarlyEOF", "version": "1.0"]
+                    ]
+                ])
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!, [data])
+            }
+            if method == "notifications/initialized" {
+                return (HTTPURLResponse(url: url, statusCode: 202, httpVersion: "HTTP/1.1", headerFields: nil)!, [])
+            }
+            // Return an SSE stream that sends only a comment/progress and hits EOF with no response!
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!
+            return (resp, [Data(": keepalive\n\n".utf8)])
+        }
+
+        let client = MCPClient(
+            configuration: MCPClientConfiguration(
+                endpointURL: URL(string: "https://mcp.example.com/mcp")!,
+                requestTimeout: 30,
+                toolCallTimeout: 30
+            ),
+            sessionConfiguration: MockURLProtocol.makeSessionConfiguration(id: testID)
+        )
+        _ = try await client.connect()
+        await #expect(throws: MCPTransportError.disconnected) {
+            try await client.ping()
+        }
+        await client.disconnect()
     }
 }

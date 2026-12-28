@@ -319,7 +319,7 @@ enum GuidanceCatalog {
             topic: .models,
             eyebrow: "MODEL MANAGEMENT",
             title: "Finding, importing & managing models",
-            summary: "Installed tracks what is on disk; Catalog browses curated picks, recommended setups, and Hugging Face.",
+            summary: "Installed shows what is on this device. Catalog lists the newest models first and searches Hugging Face.",
             imageNames: [],
             points: [
                 GuidancePoint(

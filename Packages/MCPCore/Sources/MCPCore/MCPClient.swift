@@ -8,9 +8,12 @@ public protocol MCPClientDelegate: AnyObject, Sendable {
     func mcpHandleElicitation(_ params: MCPElicitationCreateParams) async throws -> MCPElicitationResult
     func mcpDidReceiveNotification(method: String, params: MCPJSONValue?) async
     func mcpRefreshAuthorization(challenge: MCPWWWAuthenticateChallenge?) async throws -> Bool
+    /// The server closed the session. Not called for `disconnect()`.
+    func mcpDidLoseConnection() async
 }
 
 public extension MCPClientDelegate {
+    func mcpDidLoseConnection() async {}
     func mcpListRoots() async -> [MCPRoot] { [] }
     func mcpHandleSampling(_ params: MCPSamplingCreateMessageParams) async throws -> MCPSamplingCreateMessageResult {
         throw JSONRPCError(code: JSONRPCErrorCode.userRejected, message: "Sampling is not enabled.")
@@ -50,6 +53,10 @@ public struct MCPClientConfiguration: Sendable {
     public let clientInfo: MCPImplementation
     public let capabilities: MCPClientCapabilities
     public let requestTimeout: TimeInterval
+    /// How long a tool may stay silent. Every progress notification restarts
+    /// it, up to `maxToolCallDuration` in total.
+    public let toolCallTimeout: TimeInterval
+    public let maxToolCallDuration: TimeInterval
     public let maxPages: Int
     public let maxPaginatedItems: Int
 
@@ -61,6 +68,8 @@ public struct MCPClientConfiguration: Sendable {
         clientInfo: MCPImplementation = MCPImplementation(name: "MCPCoreClient", title: "MCP Client", version: "1.0.0"),
         capabilities: MCPClientCapabilities = MCPClientCapabilities(),
         requestTimeout: TimeInterval = 60,
+        toolCallTimeout: TimeInterval = 300,
+        maxToolCallDuration: TimeInterval = 1_800,
         maxPages: Int = 20,
         maxPaginatedItems: Int = 1_000
     ) {
@@ -71,6 +80,8 @@ public struct MCPClientConfiguration: Sendable {
         self.clientInfo = clientInfo
         self.capabilities = capabilities
         self.requestTimeout = requestTimeout
+        self.toolCallTimeout = toolCallTimeout
+        self.maxToolCallDuration = maxToolCallDuration
         self.maxPages = maxPages
         self.maxPaginatedItems = maxPaginatedItems
     }
@@ -92,9 +103,11 @@ public actor MCPClient {
     private weak var delegate: (any MCPClientDelegate)?
 
     private struct PendingRequest {
+        let method: String
         let continuation: CheckedContinuation<JSONRPCResponse, Error>
         var sendTask: Task<Void, Never>?
         var timeoutTask: Task<Void, Never>?
+        let started = Date()
     }
 
     private final class AttemptIDBox: @unchecked Sendable {
@@ -105,13 +118,19 @@ public actor MCPClient {
         func get() -> JSONRPCID { lock.withLock { current } }
     }
 
+    private static let maxConcurrentServerRequests = 8
+    private static let maxPendingNotifications = 64
+
     private var transport: (any MCPTransport)?
     private var readerTask: Task<Void, Never>?
     private var nextRequestID: Int64 = 1
     private var pendingRequests: [JSONRPCID: PendingRequest] = [:]
     private var progressHandlers: [MCPProgressToken: @Sendable (MCPProgressNotification) -> Void] = [:]
+    private var toolCallProgressTokens: [MCPProgressToken: JSONRPCID] = [:]
     private var serverRequestTasks: [JSONRPCID: Task<Void, Never>] = [:]
-    private var notificationTasks: [UUID: Task<Void, Never>] = [:]
+    private var overflowReplyCount = 0
+    private var notificationQueue: [(method: String, params: MCPJSONValue?)] = []
+    private var notificationDrainTask: Task<Void, Never>?
     private var connectTask: Task<MCPInitializeResult, Error>?
     private var reconnectTask: Task<Void, Error>?
     private var authRefreshTask: Task<Bool, Error>?
@@ -208,14 +227,17 @@ public actor MCPClient {
         readerTask = nil
         for (_, task) in serverRequestTasks { task.cancel() }
         serverRequestTasks.removeAll()
-        for (_, task) in notificationTasks { task.cancel() }
-        notificationTasks.removeAll()
+        overflowReplyCount = 0
+        notificationDrainTask?.cancel()
+        notificationDrainTask = nil
+        notificationQueue.removeAll()
 
         let active = transport
         transport = nil
         failAllPending(with: MCPTransportError.disconnected)
         if clearProgressHandlers {
             progressHandlers.removeAll()
+            toolCallProgressTokens.removeAll()
             serverInfo = nil
             serverCapabilities = nil
             negotiatedProtocolVersion = nil
@@ -251,6 +273,7 @@ public actor MCPClient {
         defer {
             for token in activeTokens.drain() {
                 progressHandlers[token] = nil
+                toolCallProgressTokens[token] = nil
             }
         }
         return try await withTaskCancellationHandler {
@@ -299,6 +322,7 @@ public actor MCPClient {
         if let token, let onProgress {
             activeTokens.add(token)
             progressHandlers[token] = onProgress
+            toolCallProgressTokens[token] = attemptID
         }
         guard isConnected || reconnectTask != nil else {
             throw MCPClientError.notConnected
@@ -314,10 +338,15 @@ public actor MCPClient {
                 id: attemptID,
                 method: "tools/call",
                 params: try MCPJSONValue.encodeValue(params),
-                transport: activeTransport
+                transport: activeTransport,
+                timeout: configuration.toolCallTimeout
             )
+        } catch MCPTransportError.timeout {
+            // Tell the server, or it keeps working on something nobody waits for.
+            await sendCancellation(for: attemptID, reason: "Timed out")
+            throw MCPTransportError.timeout
         } catch MCPTransportError.sessionExpired where allowRetry {
-            try await coalesceReconnect()
+            try await coalesceReconnect(replacing: activeTransport)
             return try await executeToolCall(
                 name: name,
                 arguments: arguments,
@@ -411,20 +440,27 @@ public actor MCPClient {
 
     // MARK: - Internal connection & transport plumbing
 
-    private func connectUsing(mode: MCPTransportMode) async throws -> MCPInitializeResult {
+    private func connectUsing(mode: MCPTransportMode, allowAuthRetry: Bool = true) async throws -> MCPInitializeResult {
         let newTransport: any MCPTransport
         if let customTransportFactory {
             newTransport = customTransportFactory(mode)
         } else {
             switch mode {
             case .streamableHTTP, .auto:
+                // The reply to tools/call arrives on its own POST, which stays
+                // silent while the tool runs. Each request has its own shorter
+                // deadline in sendRawRequest.
                 newTransport = StreamableHTTPTransport(
                     endpointURL: configuration.endpointURL,
                     allowInsecureLANHTTP: configuration.allowInsecureLANHTTP,
                     pinnedFingerprint: configuration.pinnedFingerprint,
-                    requestTimeout: configuration.requestTimeout,
+                    requestTimeout: max(configuration.requestTimeout, configuration.toolCallTimeout),
                     sessionConfiguration: sessionConfiguration,
-                    authHeaderProvider: authHeaderProvider
+                    authHeaderProvider: authHeaderProvider,
+                    onInboundUnauthorized: { [weak self] challenge in
+                        guard let self else { return false }
+                        return try await self.coalesceAuthRefresh(challenge: challenge)
+                    }
                 )
             case .legacySSE:
                 newTransport = LegacySSETransport(
@@ -441,19 +477,29 @@ public actor MCPClient {
         transport = newTransport
         activeTransportKind = mode
         startReader(for: newTransport)
-        try await newTransport.start()
 
-        let initParams = MCPInitializeParams(
-            protocolVersion: MCPProtocolVersion.latest,
-            capabilities: configuration.capabilities,
-            clientInfo: configuration.clientInfo
-        )
-        let initResult: MCPInitializeResult = try await sendRawRequest(
-            id: allocateID(),
-            method: "initialize",
-            params: try MCPJSONValue.encodeValue(initParams),
-            transport: newTransport
-        )
+        let initResult: MCPInitializeResult
+        do {
+            try await newTransport.start()
+
+            let initParams = MCPInitializeParams(
+                protocolVersion: MCPProtocolVersion.latest,
+                capabilities: configuration.capabilities,
+                clientInfo: configuration.clientInfo
+            )
+            initResult = try await sendRawRequest(
+                id: allocateID(),
+                method: "initialize",
+                params: try MCPJSONValue.encodeValue(initParams),
+                transport: newTransport
+            )
+        } catch MCPTransportError.unauthorized(let challenge) where allowAuthRetry {
+            if try await coalesceAuthRefresh(challenge: challenge) {
+                await disconnect(clearProgressHandlers: false)
+                return try await connectUsing(mode: mode, allowAuthRetry: false)
+            }
+            throw MCPTransportError.unauthorized(challenge)
+        }
         guard MCPProtocolVersion.isSupported(initResult.protocolVersion) else {
             throw MCPClientError.unsupportedProtocolVersion(initResult.protocolVersion)
         }
@@ -489,9 +535,11 @@ public actor MCPClient {
         }
     }
 
-    private func handleTransportEOF(with error: Error) {
+    private func handleTransportEOF(with error: Error) async {
+        let wasConnected = isConnected
         isConnected = false
         failAllPending(with: error)
+        if wasConnected { await delegate?.mcpDidLoseConnection() }
     }
 
     private func allocateID() -> JSONRPCID {
@@ -525,12 +573,19 @@ public actor MCPClient {
         throw MCPClientError.paginationLimitExceeded
     }
 
-    private func coalesceReconnect() async throws {
+    private func coalesceReconnect(replacing expired: any MCPTransport) async throws {
         if let existing = reconnectTask {
             try await existing.value
             return
         }
+        // Another request already replaced the expired session.
+        if let transport, (transport as AnyObject) !== (expired as AnyObject) { return }
         let task = Task<Void, Error> { [self] in
+            // Reads waiting on the old session join this reconnect and run
+            // again. A tool call may already have run, so it fails instead.
+            for (id, pending) in self.pendingRequests where pending.method != "tools/call" {
+                self.failPending(id: id, with: MCPTransportError.sessionExpired)
+            }
             await self.disconnect(clearProgressHandlers: false)
             _ = try await self.performConnect()
         }
@@ -574,7 +629,7 @@ public actor MCPClient {
         do {
             return try await sendRawRequest(id: id, method: method, params: params, transport: activeTransport)
         } catch MCPTransportError.sessionExpired where allowRetry {
-            try await coalesceReconnect()
+            try await coalesceReconnect(replacing: activeTransport)
             return try await requestWithID(id: allocateID(), method: method, params: params, allowRetry: false)
         } catch MCPTransportError.unauthorized(let challenge) where allowRetry {
             if try await coalesceAuthRefresh(challenge: challenge) {
@@ -588,11 +643,12 @@ public actor MCPClient {
         id: JSONRPCID,
         method: String,
         params: MCPJSONValue?,
-        transport activeTransport: any MCPTransport
+        transport activeTransport: any MCPTransport,
+        timeout: TimeInterval? = nil
     ) async throws -> Result {
         let requestObject = JSONRPCRequest(id: id, method: method, params: params)
         let data = try JSONRPCMessage.request(requestObject).encode()
-        let timeoutSeconds = max(1, configuration.requestTimeout)
+        let timeoutSeconds = max(1, timeout ?? configuration.requestTimeout)
 
         let response: JSONRPCResponse = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -609,16 +665,11 @@ public actor MCPClient {
                         }
                     }
                 }
-                let timeoutTask = Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(timeoutSeconds))
-                    if !Task.isCancelled {
-                        await self?.failPending(id: id, with: MCPTransportError.timeout)
-                    }
-                }
                 pendingRequests[id] = PendingRequest(
+                    method: method,
                     continuation: continuation,
                     sendTask: sendTask,
-                    timeoutTask: timeoutTask
+                    timeoutTask: timeoutTask(for: id, after: timeoutSeconds)
                 )
             }
         } onCancel: {
@@ -636,6 +687,28 @@ public actor MCPClient {
         } catch {
             throw MCPClientError.invalidResponse(error.localizedDescription)
         }
+    }
+
+    private func timeoutTask(for id: JSONRPCID, after seconds: TimeInterval) -> Task<Void, Never> {
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            if !Task.isCancelled {
+                await self?.failPending(id: id, with: MCPTransportError.timeout)
+            }
+        }
+    }
+
+    /// A tool that reports progress is alive: restart its silence deadline.
+    /// Restricted to tracked `tools/call` progress tokens.
+    private func extendDeadline(for token: MCPProgressToken) {
+        guard let id = toolCallProgressTokens[token],
+              let pending = pendingRequests[id],
+              pending.method == "tools/call" else { return }
+        let remaining = configuration.maxToolCallDuration - Date().timeIntervalSince(pending.started)
+        guard remaining > 0 else { return }
+        pending.timeoutTask?.cancel()
+        pendingRequests[id]?.timeoutTask = timeoutTask(
+            for: id, after: max(1, min(configuration.toolCallTimeout, remaining)))
     }
 
     private func sendNotification(
@@ -673,6 +746,25 @@ public actor MCPClient {
         case .request(let request):
             // Dispatch server-initiated requests off the reader loop so interactive
             // prompts (sampling/elicitation) and re-entrant client calls never deadlock.
+            if serverRequestTasks[request.id] == nil && serverRequestTasks.count >= Self.maxConcurrentServerRequests {
+                if overflowReplyCount < Self.maxConcurrentServerRequests, let activeTransport = transport {
+                    overflowReplyCount += 1
+                    let response = JSONRPCResponse(
+                        id: request.id,
+                        error: JSONRPCError(
+                            code: JSONRPCErrorCode.userRejected,
+                            message: "Too many concurrent server requests."
+                        )
+                    )
+                    Task<Void, Never> { [weak self] in
+                        if let data = try? JSONRPCMessage.response(response).encode() {
+                            try? await activeTransport.send(data)
+                        }
+                        await self?.finishOverflowReply()
+                    }
+                }
+                return
+            }
             serverRequestTasks[request.id]?.cancel()
             let task = Task<Void, Never> { [weak self] in
                 await self?.handleServerRequest(request)
@@ -681,27 +773,53 @@ public actor MCPClient {
         }
     }
 
+    private func finishOverflowReply() {
+        overflowReplyCount = max(0, overflowReplyCount - 1)
+    }
+
+    private static let coalescedNotificationMethods: Set<String> = [
+        "notifications/tools/list_changed",
+        "notifications/resources/list_changed",
+        "notifications/prompts/list_changed"
+    ]
+
     private func handleNotification(_ notification: JSONRPCNotification) {
         if notification.method == "notifications/progress",
            let decoded = try? notification.params?.decodeValue(MCPProgressNotification.self) {
             progressHandlers[decoded.progressToken]?(decoded)
+            extendDeadline(for: decoded.progressToken)
         }
         if notification.method == "notifications/cancelled",
            let decoded = try? notification.params?.decodeValue(MCPCancellableNotification.self) {
             serverRequestTasks[decoded.requestId]?.cancel()
             serverRequestTasks[decoded.requestId] = nil
         }
-        guard let delegate else { return }
-        let noteID = UUID()
-        let task = Task { [weak self, weak delegate] in
-            await delegate?.mcpDidReceiveNotification(method: notification.method, params: notification.params)
-            await self?.removeNotificationTask(id: noteID)
+        guard delegate != nil else { return }
+        if Self.coalescedNotificationMethods.contains(notification.method),
+           notificationQueue.contains(where: { $0.method == notification.method }) {
+            return
         }
-        notificationTasks[noteID] = task
+        if notificationQueue.count >= Self.maxPendingNotifications {
+            notificationQueue.removeFirst()
+        }
+        notificationQueue.append((method: notification.method, params: notification.params))
+        if notificationDrainTask == nil {
+            notificationDrainTask = Task { [weak self] in
+                await self?.drainNotifications()
+            }
+        }
     }
 
-    private func removeNotificationTask(id: UUID) {
-        notificationTasks[id] = nil
+    private func drainNotifications() async {
+        defer { notificationDrainTask = nil }
+        while !Task.isCancelled, !notificationQueue.isEmpty {
+            let next = notificationQueue.removeFirst()
+            guard let delegate else {
+                notificationQueue.removeAll()
+                return
+            }
+            await delegate.mcpDidReceiveNotification(method: next.method, params: next.params)
+        }
     }
 
     private func handleServerRequest(_ request: JSONRPCRequest) async {
@@ -713,11 +831,14 @@ public actor MCPClient {
             case "ping":
                 response = JSONRPCResponse(id: request.id, result: .object([:]))
             case "roots/list":
+                guard configuration.capabilities.roots != nil else {
+                    throw JSONRPCError(code: JSONRPCErrorCode.methodNotFound, message: "Roots capability not enabled.")
+                }
                 let roots = await delegate?.mcpListRoots() ?? []
                 let payload = try MCPJSONValue.encodeValue(MCPListRootsResult(roots: roots))
                 response = JSONRPCResponse(id: request.id, result: payload)
             case "sampling/createMessage":
-                guard let delegate else {
+                guard configuration.capabilities.sampling != nil, let delegate else {
                     throw JSONRPCError(code: JSONRPCErrorCode.methodNotFound, message: "Sampling unavailable.")
                 }
                 guard let params = try request.params?.decodeValue(MCPSamplingCreateMessageParams.self) else {
@@ -726,11 +847,21 @@ public actor MCPClient {
                 let result = try await delegate.mcpHandleSampling(params)
                 response = JSONRPCResponse(id: request.id, result: try MCPJSONValue.encodeValue(result))
             case "elicitation/create":
-                guard let delegate else {
+                guard let elicitationCap = configuration.capabilities.elicitation, let delegate else {
                     throw JSONRPCError(code: JSONRPCErrorCode.methodNotFound, message: "Elicitation unavailable.")
                 }
                 guard let params = try request.params?.decodeValue(MCPElicitationCreateParams.self) else {
                     throw JSONRPCError(code: JSONRPCErrorCode.invalidParams, message: "Invalid elicitation parameters.")
+                }
+                switch params.effectiveMode {
+                case .url:
+                    guard elicitationCap.url != nil else {
+                        throw JSONRPCError(code: JSONRPCErrorCode.methodNotFound, message: "URL elicitation capability not enabled.")
+                    }
+                case .form:
+                    guard elicitationCap.form != nil else {
+                        throw JSONRPCError(code: JSONRPCErrorCode.methodNotFound, message: "Form elicitation capability not enabled.")
+                    }
                 }
                 let result = try await delegate.mcpHandleElicitation(params)
                 response = JSONRPCResponse(id: request.id, result: try MCPJSONValue.encodeValue(result))

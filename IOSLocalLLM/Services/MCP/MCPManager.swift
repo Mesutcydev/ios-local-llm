@@ -11,6 +11,72 @@ struct PendingMCPSampling: Identifiable, Equatable, Sendable {
     let params: MCPSamplingCreateMessageParams
 }
 
+struct MCPSamplingPreparedMessage: Equatable, Sendable {
+    let role: String
+    let text: String
+    let wasTruncated: Bool
+}
+
+/// Shared sanitization & truncation pipeline for MCP sampling so the approval
+/// UI and `generateSamplingResult` operate on the exact same bounded payload.
+struct MCPSamplingPreparedPayload: Equatable, Sendable {
+    static let maxSystemPromptChars = 2_000
+    static let maxMessageCount = 20
+    static let maxMessageChars = 2_000
+
+    let systemPrompt: String?
+    let systemPromptTruncated: Bool
+    let messages: [MCPSamplingPreparedMessage]
+    let omittedMessageCount: Int
+    let anyMessageTruncated: Bool
+    let didRedact: Bool
+
+    var hasAnyTruncation: Bool {
+        systemPromptTruncated || omittedMessageCount > 0 || anyMessageTruncated
+    }
+
+    static func prepare(from params: MCPSamplingCreateMessageParams) -> MCPSamplingPreparedPayload {
+        var didRedact = false
+
+        var preparedSystem: String?
+        var systemTruncated = false
+        if let rawSys = params.systemPrompt, !rawSys.isEmpty {
+            let stripped = ToolPromptBuilder.strippingToolAddendum(from: rawSys)
+                .replacingOccurrences(of: ToolPromptBuilder.startMarker, with: "")
+                .replacingOccurrences(of: ToolPromptBuilder.endMarker, with: "")
+            let sanitized = MCPContentSanitizer.sanitize(stripped, maxChars: maxSystemPromptChars)
+            if sanitized.didRedact { didRedact = true }
+            systemTruncated = sanitized.wasTruncated
+            let trimmed = sanitized.sanitized.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                preparedSystem = trimmed
+            }
+        }
+
+        let omittedCount = max(0, params.messages.count - maxMessageCount)
+        var anyMsgTruncated = false
+        let preparedMessages: [MCPSamplingPreparedMessage] = params.messages.prefix(maxMessageCount).map { msg in
+            let sanitized = MCPContentSanitizer.sanitize(msg.content.renderedText, maxChars: maxMessageChars)
+            if sanitized.didRedact { didRedact = true }
+            if sanitized.wasTruncated { anyMsgTruncated = true }
+            return MCPSamplingPreparedMessage(
+                role: msg.role,
+                text: sanitized.sanitized,
+                wasTruncated: sanitized.wasTruncated
+            )
+        }
+
+        return MCPSamplingPreparedPayload(
+            systemPrompt: preparedSystem,
+            systemPromptTruncated: systemTruncated,
+            messages: preparedMessages,
+            omittedMessageCount: omittedCount,
+            anyMessageTruncated: anyMsgTruncated,
+            didRedact: didRedact
+        )
+    }
+}
+
 struct PendingMCPElicitation: Identifiable, Equatable, Sendable {
     let id: UUID
     let serverID: UUID
@@ -94,6 +160,10 @@ private final class MCPManagerClientDelegate: MCPClientDelegate, @unchecked Send
         }
     }
 
+    func mcpDidLoseConnection() async {
+        await manager?.connectionLost(serverID: serverID, delegate: self)
+    }
+
     func mcpRefreshAuthorization(challenge: MCPWWWAuthenticateChallenge?) async throws -> Bool {
         guard let manager else { return false }
         return try await manager.refreshOAuthTokensIfPossible(serverID: serverID, challenge: challenge)
@@ -130,6 +200,8 @@ final class MCPManager: ObservableObject {
     @Published private(set) var rugPulledTools: [UUID: Set<String>] = [:]
     @Published private(set) var updatedResourceURIs: [UUID: Set<String>] = [:]
     @Published private(set) var activeInteractiveRequest: MCPInteractiveRequest?
+    /// The approved sampling request the local model is answering right now.
+    @Published private(set) var runningSamplingID: UUID?
     @Published private(set) var credentialsRevision: Int = 0
     @Published private(set) var registryRevision: Int = 0
     @Published private(set) var loggingLevels: [UUID: MCPLogLevel] = [:]
@@ -137,6 +209,7 @@ final class MCPManager: ObservableObject {
     @Published private(set) var serverInstructions: [UUID: String] = [:]
 
     private let store = MCPServerStore()
+    private let allowsExternalMCPServers: @MainActor () -> Bool
     private var clients: [UUID: MCPClient] = [:]
     private var delegates: [UUID: MCPManagerClientDelegate] = [:]
     private let webSession = MCPOAuthWebSession()
@@ -149,11 +222,14 @@ final class MCPManager: ObservableObject {
     private var inFlightRefreshTasks: [UUID: Task<Bool, Error>] = [:]
     private var lastWWWAuthenticateChallenge: [UUID: MCPWWWAuthenticateChallenge] = [:]
     private var interactiveQueue: [MCPInteractiveRequest] = []
+    private var connectedBeforeBackground: Set<UUID> = []
     private var samplingContinuations: [UUID: CheckedContinuation<MCPSamplingCreateMessageResult, Error>] = [:]
+    private var samplingTask: Task<Void, Never>?
     private var elicitationContinuations: [UUID: CheckedContinuation<MCPElicitationResult, Error>] = [:]
     private var interactiveTimeoutTasks: [UUID: Task<Void, Never>] = [:]
 
-    private init() {
+    private init(allowsExternalMCPServers: @escaping @MainActor () -> Bool = { AgeAssuranceService.shared.allowsExternalMCPServers }) {
+        self.allowsExternalMCPServers = allowsExternalMCPServers
         let loaded = store.load()
         self.settings = loaded.settings
         self.servers = loaded.servers
@@ -360,6 +436,7 @@ final class MCPManager: ObservableObject {
             next.oauthTokenEndpoint = ""
             next.oauthResourceURI = ""
             next.pinnedToolHashes = [:]
+            next.hasCompletedInitialToolPin = false
             rugPulledTools[config.id] = nil
             lastWWWAuthenticateChallenge[config.id] = nil
             credentialsRevision += 1
@@ -445,6 +522,17 @@ final class MCPManager: ObservableObject {
         }
     }
 
+    func setLivePreview(serverID: UUID, shown: Bool) {
+        guard let index = servers.firstIndex(where: { $0.id == serverID }) else { return }
+        servers[index].showsLivePreview = shown
+        persist()
+    }
+
+    /// Whether this server's tools drive a Linux VM the app can preview.
+    func hostsLinuxVM(serverID: UUID) -> Bool {
+        LinuxVMTool.serverHostsVM(toolNames: (toolsByServer[serverID] ?? []).map(\.name))
+    }
+
     func toggleTool(serverID: UUID, toolName: String, enabled: Bool) {
         guard let index = servers.firstIndex(where: { $0.id == serverID }) else { return }
         if enabled {
@@ -468,13 +556,27 @@ final class MCPManager: ObservableObject {
         persist()
     }
 
-    func acknowledgeRugPull(serverID: UUID, toolName: String) {
-        guard let index = servers.firstIndex(where: { $0.id == serverID }),
-              let tool = toolsByServer[serverID]?.first(where: { $0.name == toolName }) else {
-            return
+    /// New or changed tools waiting for the user's review.
+    func pausedTools(serverID: UUID) -> [MCPTool] {
+        (toolsByServer[serverID] ?? []).filter { isRugPulled(serverID: serverID, toolName: $0.name) }
+    }
+
+    /// True for a tool the server added after it was first trusted.
+    func isNewTool(serverID: UUID, toolName: String) -> Bool {
+        server(for: serverID)?.pinnedToolHashes[toolName] == nil
+    }
+
+    /// Trusts tools exactly as the user saw them. One that changed again while
+    /// it was on screen stays paused.
+    func trustTools(_ reviewed: [MCPTool], serverID: UUID) {
+        guard let index = servers.firstIndex(where: { $0.id == serverID }) else { return }
+        for tool in reviewed {
+            let hash = MCPToolSchemaHasher.sha256Hex(for: tool)
+            guard let current = toolsByServer[serverID]?.first(where: { $0.name == tool.name }),
+                  MCPToolSchemaHasher.sha256Hex(for: current) == hash else { continue }
+            servers[index].pinnedToolHashes[tool.name] = hash
+            rugPulledTools[serverID]?.remove(tool.name)
         }
-        servers[index].pinnedToolHashes[toolName] = MCPToolSchemaHasher.sha256Hex(for: tool)
-        rugPulledTools[serverID]?.remove(toolName)
         persist()
         syncToolRegistry()
     }
@@ -490,12 +592,17 @@ final class MCPManager: ObservableObject {
             await self?.performConnect(serverID: serverID)
         }
         connectTasks[serverID] = task
-        defer { connectTasks[serverID] = nil }
+        // A newer connect may own the slot by the time this one returns.
+        defer { if connectTasks[serverID] == task { connectTasks[serverID] = nil } }
         await task.value
     }
 
     private func performConnect(serverID: UUID) async {
         let epoch = wipeEpoch
+        guard allowsExternalMCPServers() else {
+            connectionStates[serverID] = .disconnected
+            return
+        }
         guard let config = server(for: serverID) else { return }
         guard config.enabled else {
             connectionStates[serverID] = .disconnected
@@ -506,8 +613,19 @@ final class MCPManager: ObservableObject {
             return
         }
 
+        // The server can be edited, turned off or left behind by the app going
+        // to the background during each wait below.
+        func isStillWanted() -> Bool {
+            guard epoch == wipeEpoch, let current = server(for: serverID) else { return false }
+            if !Task.isCancelled, current.enabled, current.endpointURL == url, current.authMode == config.authMode {
+                return true
+            }
+            connectionStates[serverID] = .disconnected
+            return false
+        }
+
         let verdict = await MCPURLPolicy.validate(url, allowInsecureLANHTTP: config.allowInsecureLANHTTP)
-        guard epoch == wipeEpoch, server(for: serverID) != nil else { return }
+        guard isStillWanted() else { return }
         guard verdict.isAllowed else {
             connectionStates[serverID] = .error(verdict.reason)
             return
@@ -518,11 +636,11 @@ final class MCPManager: ObservableObject {
            let tokens = MCPCredentialStore.oauthTokens(for: serverID),
            tokens.isExpired() {
             _ = try? await refreshOAuthTokensIfPossible(serverID: serverID, challenge: lastWWWAuthenticateChallenge[serverID])
-            guard epoch == wipeEpoch, server(for: serverID) != nil else { return }
+            guard isStillWanted() else { return }
         }
 
         await disconnect(serverID: serverID)
-        guard epoch == wipeEpoch, server(for: serverID) != nil else { return }
+        guard isStillWanted() else { return }
         connectionStates[serverID] = .connecting
 
         let delegate = MCPManagerClientDelegate(serverID: serverID, manager: self)
@@ -641,9 +759,24 @@ final class MCPManager: ObservableObject {
         syncToolRegistry(shouldRewarm: shouldRewarm)
     }
 
-    func connectAllEnabledDisconnected() async {
+    /// The server ended the session. Show that instead of a stale "Connected".
+    fileprivate func connectionLost(serverID: UUID, delegate: MCPManagerClientDelegate) async {
+        guard delegates[serverID] === delegate else { return }
+        await disconnect(serverID: serverID)
+    }
+
+    /// Restores the sessions the app closed when it went to the background.
+    /// Only servers the person had connected come back.
+    func reconnectAfterBackground() async {
+        let targets = connectedBeforeBackground
+        connectedBeforeBackground = []
+        await connectAllEnabledDisconnected(among: targets)
+    }
+
+    func connectAllEnabledDisconnected(among wanted: Set<UUID>? = nil) async {
         let targets = servers.compactMap { config -> UUID? in
             guard config.enabled,
+                  wanted?.contains(config.id) ?? true,
                   !state(for: config.id).isConnected,
                   state(for: config.id) != .connecting else {
                 return nil
@@ -661,6 +794,9 @@ final class MCPManager: ObservableObject {
     }
 
     func ping(serverID: UUID) async throws -> Int {
+        guard allowsExternalMCPServers() else {
+            throw MCPTransportError.invalidURL("External MCP servers are unavailable in Local Safe Mode.")
+        }
         guard let client = clients[serverID] else {
             throw MCPClientError.notConnected
         }
@@ -669,14 +805,25 @@ final class MCPManager: ObservableObject {
         return max(1, Int(Date().timeIntervalSince(started) * 1000))
     }
 
-    func disconnectAllForBackground(shouldRewarm: Bool = false) async {
-        cancelAllPendingRequests(message: "App moved to background.")
+    func enforceAgeRestriction() async {
+        guard !allowsExternalMCPServers() else { return }
+        await disconnectAllForBackground(shouldRewarm: false, reason: "Local Safe Mode is on.")
+        connectedBeforeBackground.removeAll()
+        syncToolRegistry(shouldRewarm: false)
+    }
+
+    func disconnectAllForBackground(
+        shouldRewarm: Bool = false,
+        reason: String = "App moved to background."
+    ) async {
+        cancelAllPendingRequests(message: reason)
         for (_, task) in connectTasks { task.cancel() }
         connectTasks.removeAll()
         for (_, task) in refreshTasks { task.cancel() }
         refreshTasks.removeAll()
         webSession.cancel()
 
+        connectedBeforeBackground.formUnion(clients.keys)
         let activeClients = Array(clients)
         clients.removeAll()
         delegates.removeAll()
@@ -710,8 +857,7 @@ final class MCPManager: ObservableObject {
             do {
                 let tools = try await client.listTools()
                 guard epoch == wipeEpoch, clients[serverID] === client else { return }
-                toolsByServer[serverID] = tools
-                evaluateToolHashes(serverID: serverID, tools: tools)
+                receiveTools(tools, serverID: serverID)
                 MCPActivityLogger.shared.record(MCPActivityEntry(
                     serverID: serverID,
                     serverName: config.name,
@@ -759,6 +905,9 @@ final class MCPManager: ObservableObject {
         bearerToken: String?,
         customHeaders: [String: String]?
     ) async throws -> MCPConnectionTestResult {
+        guard allowsExternalMCPServers() else {
+            throw MCPTransportError.invalidURL("External MCP servers are unavailable in Local Safe Mode.")
+        }
         guard let url = config.endpointURL else {
             throw MCPTransportError.invalidURL("Enter a valid server URL.")
         }
@@ -807,6 +956,9 @@ final class MCPManager: ObservableObject {
     // MARK: - OAuth 2.1 + PKCE
 
     func authenticateOAuth(serverID: UUID) async throws {
+        guard allowsExternalMCPServers() else {
+            throw MCPOAuthError.insecureEndpoint("External MCP servers are unavailable in Local Safe Mode.")
+        }
         let epoch = wipeEpoch
         guard let config = server(for: serverID),
               let resourceURL = config.endpointURL else {
@@ -821,15 +973,31 @@ final class MCPManager: ObservableObject {
             allowInsecureLANHTTP: config.allowInsecureLANHTTP,
             pinnedFingerprint: pin
         )
-        guard epoch == wipeEpoch, server(for: serverID) != nil else { throw CancellationError() }
+        guard epoch == wipeEpoch,
+              let postDiscover = server(for: serverID),
+              postDiscover.authMode == .oauth2,
+              let postDiscoverURL = postDiscover.endpointURL,
+              MCPURLPolicy.isSameOrigin(postDiscoverURL, resourceURL) else {
+            throw CancellationError()
+        }
 
-        let storedClient = MCPCredentialStore.oauthClient(for: serverID)
-        let manualClientID = config.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedIssuer = Self.normalizedOAuthIssuer(discovery.authorizationServer.issuer)
+        let rawStoredClient = MCPCredentialStore.oauthClient(for: serverID)
+        let storedClient: MCPOAuthClientRegistration? = {
+            guard let rawStoredClient,
+                  let storedIssuer = rawStoredClient.issuer,
+                  !storedIssuer.isEmpty,
+                  Self.normalizedOAuthIssuer(storedIssuer) == normalizedIssuer else {
+                return nil
+            }
+            return rawStoredClient
+        }()
+        let manualClientID = postDiscover.oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
         let clientID: String
         let clientSecret: String?
         if !manualClientID.isEmpty {
             clientID = manualClientID
-            // Preserve stored secret for confidential dynamic clients matching the same client_id.
+            // Preserve stored secret only when both client_id and issuer match.
             clientSecret = (storedClient?.clientID == manualClientID) ? storedClient?.clientSecret : nil
         } else if let existing = storedClient {
             clientID = existing.clientID
@@ -840,10 +1008,17 @@ final class MCPManager: ObservableObject {
                 clientName: appClientInfo().title ?? "OnDevice LLM",
                 redirectURI: MCPOAuthWebSession.redirectURI,
                 allowInsecureLANHTTP: config.allowInsecureLANHTTP,
+                serverIsLocal: discovery.serverIsLocal,
                 pinnedFingerprint: pin,
                 pinnedOrigin: resourceURL
             )
-            guard epoch == wipeEpoch, server(for: serverID) != nil else { throw CancellationError() }
+            guard epoch == wipeEpoch,
+                  let postReg = server(for: serverID),
+                  postReg.authMode == .oauth2,
+                  let postRegURL = postReg.endpointURL,
+                  MCPURLPolicy.isSameOrigin(postRegURL, resourceURL) else {
+                throw CancellationError()
+            }
             guard MCPCredentialStore.setOAuthClient(registered, for: serverID) else {
                 throw MCPOAuthError.registrationFailed("Could not save OAuth client registration in Keychain.")
             }
@@ -858,16 +1033,25 @@ final class MCPManager: ObservableObject {
             clientID: clientID,
             redirectURI: MCPOAuthWebSession.redirectURI,
             pkce: pkce,
-            scope: config.oauthScopes
+            scope: config.oauthScopes,
+            allowInsecureLANHTTP: config.allowInsecureLANHTTP
         )
 
         let callbackURL = try await webSession.authorize(url: authURL, ephemeral: true)
-        guard epoch == wipeEpoch, server(for: serverID) != nil else { throw CancellationError() }
+        guard epoch == wipeEpoch,
+              let postCallback = server(for: serverID),
+              postCallback.authMode == .oauth2,
+              let postCallbackURL = postCallback.endpointURL,
+              MCPURLPolicy.isSameOrigin(postCallbackURL, resourceURL) else {
+            throw CancellationError()
+        }
 
         let code = try MCPOAuthClient.parseCallbackURL(
             callbackURL,
             expectedState: pkce.state,
-            expectedIssuer: discovery.authorizationServer.issuer
+            expectedIssuer: discovery.authorizationServer.issuer,
+            requireIssuerParameter: discovery.authorizationServer.authorizationResponseIssParameterSupported == true,
+            expectedRedirectURI: MCPOAuthWebSession.redirectURI
         )
         let tokens = try await MCPOAuthClient.exchangeAuthorizationCode(
             code: code,
@@ -880,7 +1064,11 @@ final class MCPManager: ObservableObject {
             pinnedFingerprint: pin,
             pinnedOrigin: resourceURL
         )
-        guard epoch == wipeEpoch, let latestIndex = servers.firstIndex(where: { $0.id == serverID }) else {
+        guard epoch == wipeEpoch,
+              let latestIndex = servers.firstIndex(where: { $0.id == serverID }),
+              servers[latestIndex].authMode == .oauth2,
+              let latestURL = servers[latestIndex].endpointURL,
+              MCPURLPolicy.isSameOrigin(latestURL, resourceURL) else {
             throw CancellationError()
         }
         guard MCPCredentialStore.setOAuthTokens(tokens, for: serverID) else {
@@ -903,6 +1091,12 @@ final class MCPManager: ObservableObject {
         ))
     }
 
+    private static func normalizedOAuthIssuer(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while value.hasSuffix("/") { value.removeLast() }
+        return value
+    }
+
     func signOutOAuth(serverID: UUID) {
         MCPCredentialStore.deleteOAuthTokens(for: serverID)
         credentialsRevision += 1
@@ -922,6 +1116,9 @@ final class MCPManager: ObservableObject {
         serverID: UUID,
         challenge: MCPWWWAuthenticateChallenge? = nil
     ) async throws -> Bool {
+        guard allowsExternalMCPServers() else {
+            return false
+        }
         if let challenge {
             lastWWWAuthenticateChallenge[serverID] = challenge
         }
@@ -933,6 +1130,7 @@ final class MCPManager: ObservableObject {
             guard let self else { return false }
             guard let config = self.server(for: serverID),
                   config.authMode == .oauth2,
+                  let resourceURL = config.endpointURL,
                   let existing = MCPCredentialStore.oauthTokens(for: serverID),
                   let refreshToken = existing.refreshToken,
                   !refreshToken.isEmpty,
@@ -945,18 +1143,31 @@ final class MCPManager: ObservableObject {
             guard !clientID.isEmpty else { return false }
             let clientSecret = (storedClient?.clientID == clientID) ? storedClient?.clientSecret : nil
 
+            let effectiveScope: String? = {
+                if let challengeScope = challenge?.scope?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !challengeScope.isEmpty {
+                    return challengeScope
+                }
+                let configured = config.oauthScopes.trimmingCharacters(in: .whitespacesAndNewlines)
+                return configured.isEmpty ? nil : configured
+            }()
+
             let refreshed = try await MCPOAuthClient.refreshToken(
                 refreshToken: refreshToken,
                 tokenEndpoint: tokenEndpoint,
                 resourceURI: config.oauthResourceURI,
                 clientID: clientID,
                 clientSecret: clientSecret,
-                scope: config.oauthScopes.isEmpty ? nil : config.oauthScopes,
+                scope: effectiveScope,
                 allowInsecureLANHTTP: config.allowInsecureLANHTTP,
                 pinnedFingerprint: config.tlsPinSHA256.isEmpty ? nil : config.tlsPinSHA256,
-                pinnedOrigin: config.endpointURL
+                pinnedOrigin: resourceURL
             )
-            guard epoch == self.wipeEpoch, self.server(for: serverID) != nil else {
+            guard epoch == self.wipeEpoch,
+                  let current = self.server(for: serverID),
+                  current.authMode == .oauth2,
+                  let currentURL = current.endpointURL,
+                  MCPURLPolicy.isSameOrigin(currentURL, resourceURL) else {
                 return false
             }
             guard MCPCredentialStore.setOAuthTokens(refreshed, for: serverID) else {
@@ -966,7 +1177,7 @@ final class MCPManager: ObservableObject {
             return true
         }
         inFlightRefreshTasks[serverID] = task
-        defer { inFlightRefreshTasks[serverID] = nil }
+        defer { if inFlightRefreshTasks[serverID] == task { inFlightRefreshTasks[serverID] = nil } }
         return try await task.value
     }
 
@@ -1006,6 +1217,16 @@ final class MCPManager: ObservableObject {
         onProgress: (@MainActor (String) -> Void)? = nil
     ) async -> MCPToolExecutionOutcome {
         let epoch = wipeEpoch
+        guard allowsExternalMCPServers() else {
+            return MCPToolExecutionOutcome(
+                text: "Error: external MCP servers are unavailable in Local Safe Mode.",
+                isError: true,
+                serverName: server(for: serverID)?.name ?? "MCP",
+                serverHost: server(for: serverID)?.hostDisplay ?? "",
+                originalToolName: originalToolName,
+                didRedact: false
+            )
+        }
         guard settings.globalEnabled,
               let config = server(for: serverID),
               config.enabled,
@@ -1061,6 +1282,16 @@ final class MCPManager: ObservableObject {
         toolName: String,
         arguments: [String: Any]
     ) async -> MCPToolExecutionOutcome {
+        guard allowsExternalMCPServers() else {
+            return MCPToolExecutionOutcome(
+                text: "Error: external MCP servers are unavailable in Local Safe Mode.",
+                isError: true,
+                serverName: server(for: serverID)?.name ?? "MCP",
+                serverHost: server(for: serverID)?.hostDisplay ?? "",
+                originalToolName: toolName,
+                didRedact: false
+            )
+        }
         guard let config = server(for: serverID),
               let client = clients[serverID] else {
             return MCPToolExecutionOutcome(
@@ -1158,7 +1389,10 @@ final class MCPManager: ObservableObject {
             ))
 
             return MCPToolExecutionOutcome(
-                text: mcpClean.sanitized,
+                // Say so, or the model reports a failed call as a success.
+                text: result.isError == true
+                    ? "The tool reported an error:\n" + mcpClean.sanitized
+                    : mcpClean.sanitized,
                 isError: result.isError == true,
                 serverName: config.name,
                 serverHost: config.hostDisplay,
@@ -1188,18 +1422,22 @@ final class MCPManager: ObservableObject {
                     note: summary.summary
                 ))
             }
+            let cleanError = MCPContentSanitizer.sanitize(error.localizedDescription, maxChars: 500)
             return MCPToolExecutionOutcome(
-                text: "Error calling MCP tool '\(originalToolName)': \(error.localizedDescription)",
+                text: "Error calling MCP tool '\(originalToolName)': \(cleanError.sanitized)",
                 isError: true,
                 serverName: config.name,
                 serverHost: config.hostDisplay,
                 originalToolName: originalToolName,
-                didRedact: false
+                didRedact: cleanError.didRedact
             )
         }
     }
 
     func readResource(serverID: UUID, uri: String) async throws -> MCPReadResourceResult {
+        guard allowsExternalMCPServers() else {
+            throw MCPTransportError.invalidURL("External MCP servers are unavailable in Local Safe Mode.")
+        }
         let epoch = wipeEpoch
         guard let config = server(for: serverID), let client = clients[serverID] else {
             throw MCPClientError.notConnected
@@ -1228,6 +1466,9 @@ final class MCPManager: ObservableObject {
     }
 
     func getPrompt(serverID: UUID, name: String, arguments: [String: String]) async throws -> String {
+        guard allowsExternalMCPServers() else {
+            throw MCPTransportError.invalidURL("External MCP servers are unavailable in Local Safe Mode.")
+        }
         let epoch = wipeEpoch
         guard let config = server(for: serverID), let client = clients[serverID] else {
             throw MCPClientError.notConnected
@@ -1256,7 +1497,8 @@ final class MCPManager: ObservableObject {
         argument: MCPCompletionArgument,
         context: MCPCompletionContext? = nil
     ) async -> [String] {
-        guard let client = clients[serverID],
+        guard allowsExternalMCPServers(),
+              let client = clients[serverID],
               serverCapabilities[serverID]?.supportsCompletions == true else {
             return []
         }
@@ -1265,6 +1507,9 @@ final class MCPManager: ObservableObject {
     }
 
     func subscribeResource(serverID: UUID, uri: String) async throws {
+        guard allowsExternalMCPServers() else {
+            throw MCPTransportError.invalidURL("External MCP servers are unavailable in Local Safe Mode.")
+        }
         guard let client = clients[serverID] else { throw MCPClientError.notConnected }
         try await client.subscribeResource(uri: uri)
         subscribedResourceURIs[serverID, default: []].insert(uri)
@@ -1285,17 +1530,45 @@ final class MCPManager: ObservableObject {
 
     // MARK: - Unified Interactive Request Queue (Sampling & Elicitation)
 
+    static let maxInteractiveQueuePerServer = 3
+    static let maxInteractiveQueueTotal = 5
+    private static let interactiveTimeoutSeconds: Int = 120
+
+    private func canAcceptInteractiveRequest(for serverID: UUID) -> Bool {
+        let total = (activeInteractiveRequest != nil ? 1 : 0) + interactiveQueue.count
+        guard total < Self.maxInteractiveQueueTotal else { return false }
+        let perServer = (activeInteractiveRequest?.serverID == serverID ? 1 : 0)
+            + interactiveQueue.filter { $0.serverID == serverID }.count
+        return perServer < Self.maxInteractiveQueuePerServer
+    }
+
+    private func startInteractiveTimeout(for request: MCPInteractiveRequest) {
+        let id = request.id
+        interactiveTimeoutTasks[id]?.cancel()
+        interactiveTimeoutTasks[id] = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.interactiveTimeoutSeconds))
+            guard !Task.isCancelled else { return }
+            self?.timeoutInteractiveRequest(id: id)
+        }
+    }
+
+    /// Pauses the 120s interactive timeout while an in-app browser sheet (URL elicitation) is open.
+    func pauseInteractiveTimeout(for id: UUID) {
+        interactiveTimeoutTasks.removeValue(forKey: id)?.cancel()
+    }
+
+    /// Restarts a fresh 120s timeout if the request is still active after returning from the browser.
+    func resumeInteractiveTimeout(for id: UUID) {
+        guard let current = activeInteractiveRequest, current.id == id else { return }
+        startInteractiveTimeout(for: current)
+    }
+
     private func enqueueInteractive(_ request: MCPInteractiveRequest) {
         if activeInteractiveRequest == nil {
             activeInteractiveRequest = request
+            startInteractiveTimeout(for: request)
         } else {
             interactiveQueue.append(request)
-        }
-        let id = request.id
-        interactiveTimeoutTasks[id] = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(120))
-            guard !Task.isCancelled else { return }
-            self?.timeoutInteractiveRequest(id: id)
         }
     }
 
@@ -1303,7 +1576,9 @@ final class MCPManager: ObservableObject {
         if interactiveQueue.isEmpty {
             activeInteractiveRequest = nil
         } else {
-            activeInteractiveRequest = interactiveQueue.removeFirst()
+            let next = interactiveQueue.removeFirst()
+            activeInteractiveRequest = next
+            startInteractiveTimeout(for: next)
         }
     }
 
@@ -1317,8 +1592,20 @@ final class MCPManager: ObservableObject {
         }
     }
 
+    /// Whoever takes the continuation answers the server, so a request that is
+    /// already running stops here.
+    private func takeSamplingContinuation(
+        _ id: UUID
+    ) -> CheckedContinuation<MCPSamplingCreateMessageResult, Error>? {
+        if runningSamplingID == id {
+            runningSamplingID = nil
+            samplingTask?.cancel()
+        }
+        return samplingContinuations.removeValue(forKey: id)
+    }
+
     private func timeoutInteractiveRequest(id: UUID) {
-        if let cont = samplingContinuations.removeValue(forKey: id) {
+        if let cont = takeSamplingContinuation(id) {
             removeInteractiveFromQueue(id: id)
             cont.resume(throwing: JSONRPCError(code: JSONRPCErrorCode.requestCancelled, message: "Request timed out."))
         } else if let cont = elicitationContinuations.removeValue(forKey: id) {
@@ -1344,7 +1631,7 @@ final class MCPManager: ObservableObject {
                 || interactiveQueue.contains { $0.id == id && $0.serverID == serverID }
         }
         for id in samplingIDs {
-            if let cont = samplingContinuations.removeValue(forKey: id) {
+            if let cont = takeSamplingContinuation(id) {
                 removeInteractiveFromQueue(id: id)
                 cont.resume(throwing: JSONRPCError(code: JSONRPCErrorCode.requestCancelled, message: message))
             }
@@ -1367,8 +1654,7 @@ final class MCPManager: ObservableObject {
         interactiveQueue.removeAll()
         activeInteractiveRequest = nil
 
-        let sampling = Array(samplingContinuations.values)
-        samplingContinuations.removeAll()
+        let sampling = Array(samplingContinuations.keys).compactMap(takeSamplingContinuation)
         for cont in sampling {
             cont.resume(throwing: JSONRPCError(code: JSONRPCErrorCode.requestCancelled, message: message))
         }
@@ -1385,6 +1671,9 @@ final class MCPManager: ObservableObject {
     ) async throws -> MCPSamplingCreateMessageResult {
         guard let config = server(for: serverID) else {
             throw JSONRPCError(code: JSONRPCErrorCode.userRejected, message: "Unknown MCP server.")
+        }
+        guard canAcceptInteractiveRequest(for: serverID) else {
+            throw JSONRPCError(code: JSONRPCErrorCode.userRejected, message: "Too many pending interactive requests.")
         }
         let reqID = UUID()
         return try await withTaskCancellationHandler {
@@ -1405,43 +1694,63 @@ final class MCPManager: ObservableObject {
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                guard let self, let cont = self.samplingContinuations.removeValue(forKey: reqID) else { return }
+                guard let self, let cont = self.takeSamplingContinuation(reqID) else { return }
                 self.removeInteractiveFromQueue(id: reqID)
                 cont.resume(throwing: JSONRPCError(code: JSONRPCErrorCode.requestCancelled, message: "Cancelled."))
             }
         }
     }
 
-    func approveSamplingRequest() async {
+    /// Runs the active request. The card stays up, with a Stop button, until
+    /// the model is done.
+    func approveSamplingRequest() {
         guard case .sampling(let pending) = activeInteractiveRequest,
-              let continuation = samplingContinuations.removeValue(forKey: pending.id) else {
-            return
+              runningSamplingID == nil, samplingContinuations[pending.id] != nil else { return }
+        interactiveTimeoutTasks.removeValue(forKey: pending.id)?.cancel()
+        runningSamplingID = pending.id
+        let previous = samplingTask
+        samplingTask = Task {
+            await previous?.value   // a stopped request may still be winding down
+            let result: Result<MCPSamplingCreateMessageResult, Error>
+            do {
+                result = .success(try await generateSamplingResult(for: pending))
+            } catch {
+                result = .failure(error as? JSONRPCError ?? JSONRPCError(
+                    code: JSONRPCErrorCode.internalError, message: error.localizedDescription))
+            }
+            // Stop, a disconnect and a wipe have already answered the server.
+            guard runningSamplingID == pending.id else { return }
+            runningSamplingID = nil
+            let continuation = samplingContinuations.removeValue(forKey: pending.id)
+            removeInteractiveFromQueue(id: pending.id)
+            continuation?.resume(with: result)
         }
+    }
+
+    private func generateSamplingResult(
+        for pending: PendingMCPSampling
+    ) async throws -> MCPSamplingCreateMessageResult {
         let epoch = wipeEpoch
-        removeInteractiveFromQueue(id: pending.id)
         let config = server(for: pending.serverID)
 
         let assistant = CodingAssistantService.shared
         guard assistant.activeExecutionLocation == .localDownloaded else {
-            continuation.resume(throwing: JSONRPCError(
+            throw JSONRPCError(
                 code: JSONRPCErrorCode.userRejected,
                 message: "Sampling requires a local downloaded model (Apple Private Cloud is not used for MCP sampling)."
-            ))
-            return
+            )
         }
         if let stopReason = DeviceSafetyMonitor.shared.stopReason {
-            continuation.resume(throwing: JSONRPCError(
+            throw JSONRPCError(
                 code: JSONRPCErrorCode.internalError,
                 message: "\(stopReason.title): \(stopReason.detail)"
-            ))
-            return
+            )
         }
         guard let lease = await RemoteInferenceGate.shared.acquire() else {
-            continuation.resume(throwing: JSONRPCError(
+            throw JSONRPCError(
                 code: JSONRPCErrorCode.internalError,
                 message: "The local model is busy."
-            ))
-            return
+            )
         }
         defer { Task { await RemoteInferenceGate.shared.release(lease) } }
 
@@ -1450,62 +1759,53 @@ final class MCPManager: ObservableObject {
               assistant.activeExecutionLocation == .localDownloaded,
               assistant.state == .ready,
               DeviceSafetyMonitor.shared.stopReason == nil else {
-            continuation.resume(throwing: JSONRPCError(
+            throw JSONRPCError(
                 code: JSONRPCErrorCode.userRejected,
                 message: "Local model is no longer ready for sampling."
-            ))
-            return
+            )
         }
 
+        let prepared = MCPSamplingPreparedPayload.prepare(from: pending.params)
         var chatMessages: [ChatMessage] = []
-        if let sys = pending.params.systemPrompt, !sys.isEmpty {
-            let safeSys = ToolPromptBuilder.strippingToolAddendum(from: sys)
-                .replacingOccurrences(of: ToolPromptBuilder.startMarker, with: "")
-                .replacingOccurrences(of: ToolPromptBuilder.endMarker, with: "")
-            if !safeSys.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                chatMessages.append(ChatMessage(role: .system, content: safeSys))
-            }
+        if let safeSys = prepared.systemPrompt, !safeSys.isEmpty {
+            chatMessages.append(ChatMessage(role: .system, content: safeSys))
         }
-        for msg in pending.params.messages {
+        for msg in prepared.messages {
             let role: ChatMessage.Role = (msg.role == "assistant") ? .assistant : .user
-            let safeBody = MCPContentSanitizer.sanitize(msg.content.renderedText, maxChars: 16_000).sanitized
-            chatMessages.append(ChatMessage(role: role, content: safeBody))
+            chatMessages.append(ChatMessage(role: role, content: msg.text))
         }
 
         let maxTokens = max(1, min(pending.params.maxTokens, 512))
-        do {
-            let generatedText = try await runBoundedLocalGeneration(
-                assistant: assistant,
-                messages: chatMessages,
-                maxTokens: maxTokens,
-                temperature: pending.params.temperature
-            )
-            if epoch == wipeEpoch {
-                MCPActivityLogger.shared.record(MCPActivityEntry(
-                    serverID: pending.serverID,
-                    serverName: pending.serverName,
-                    host: config?.hostDisplay ?? pending.serverHost,
-                    kind: .sampling,
-                    note: "Approved local sampling (\(maxTokens) max tokens)"
-                ))
-            }
-            continuation.resume(returning: MCPSamplingCreateMessageResult(
-                role: "assistant",
-                content: .text(generatedText),
-                model: assistant.activeModel.id,
-                stopReason: "endTurn"
-            ))
-        } catch {
-            continuation.resume(throwing: JSONRPCError(
-                code: JSONRPCErrorCode.internalError,
-                message: error.localizedDescription
+        try Task.checkCancellation()
+        let generatedText = try await runBoundedLocalGeneration(
+            assistant: assistant,
+            messages: chatMessages,
+            maxTokens: maxTokens,
+            temperature: pending.params.temperature
+        )
+        // A stopped generation returns what it had so far. That isn't an answer.
+        try Task.checkCancellation()
+        if epoch == wipeEpoch {
+            MCPActivityLogger.shared.record(MCPActivityEntry(
+                serverID: pending.serverID,
+                serverName: pending.serverName,
+                host: config?.hostDisplay ?? pending.serverHost,
+                kind: .sampling,
+                note: "Approved local sampling (\(maxTokens) max tokens)"
             ))
         }
+        return MCPSamplingCreateMessageResult(
+            role: "assistant",
+            content: .text(generatedText),
+            model: assistant.activeModel.id,
+            stopReason: "endTurn"
+        )
     }
 
+    /// Also stops a request that is already running.
     func declineSamplingRequest() {
         guard case .sampling(let pending) = activeInteractiveRequest,
-              let continuation = samplingContinuations.removeValue(forKey: pending.id) else {
+              let continuation = takeSamplingContinuation(pending.id) else {
             return
         }
         removeInteractiveFromQueue(id: pending.id)
@@ -1543,6 +1843,9 @@ final class MCPManager: ObservableObject {
             guard let serverURL = config.endpointURL else { return false }
             return MCPURLPolicy.validateSync(serverURL, allowInsecureLANHTTP: config.allowInsecureLANHTTP).isLocalNetwork
         }()
+        guard canAcceptInteractiveRequest(for: serverID) else {
+            throw JSONRPCError(code: JSONRPCErrorCode.userRejected, message: "Too many pending interactive requests.")
+        }
         let reqID = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -1630,6 +1933,7 @@ final class MCPManager: ObservableObject {
         for (_, task) in inFlightRefreshTasks { task.cancel() }
         inFlightRefreshTasks.removeAll()
         await disconnectAllForBackground(shouldRewarm: false)
+        connectedBeforeBackground = []
         let cleared = MCPCredentialStore.deleteAll()
         servers = []
         settings = MCPSettings()
@@ -1654,11 +1958,17 @@ final class MCPManager: ObservableObject {
 
     // MARK: - Internal helpers
 
+    /// Stores a server's tool list and pauses what is new or changed.
+    func receiveTools(_ tools: [MCPTool], serverID: UUID) {
+        toolsByServer[serverID] = tools
+        evaluateToolHashes(serverID: serverID, tools: tools)
+    }
+
     private func evaluateToolHashes(serverID: UUID, tools: [MCPTool]) {
         guard let index = servers.firstIndex(where: { $0.id == serverID }) else { return }
-        let hadExistingPins = !servers[index].pinnedToolHashes.isEmpty
+        let hadCompletedInitialPin = servers[index].hasCompletedInitialToolPin
         var changed = Set<String>()
-        var didPinNew = false
+        var didUpdatePinState = false
 
         for tool in tools {
             let hash = MCPToolSchemaHasher.sha256Hex(for: tool)
@@ -1674,7 +1984,7 @@ final class MCPManager: ObservableObject {
                         note: "Tool schema/description changed since last approval"
                     ))
                 }
-            } else if hadExistingPins {
+            } else if hadCompletedInitialPin {
                 // Mid-session newly added tool: require explicit user review before exposing it.
                 changed.insert(tool.name)
                 MCPActivityLogger.shared.record(MCPActivityEntry(
@@ -1687,11 +1997,15 @@ final class MCPManager: ObservableObject {
                 ))
             } else {
                 servers[index].pinnedToolHashes[tool.name] = hash
-                didPinNew = true
+                didUpdatePinState = true
             }
         }
+        if !hadCompletedInitialPin {
+            servers[index].hasCompletedInitialToolPin = true
+            didUpdatePinState = true
+        }
         rugPulledTools[serverID] = changed
-        if didPinNew {
+        if didUpdatePinState {
             persist()
         }
     }
@@ -1714,10 +2028,11 @@ final class MCPManager: ObservableObject {
 
         for config in servers where config.enabled {
             guard state(for: config.id).isConnected else { continue }
-            let tools = toolsByServer[config.id] ?? []
-            for tool in tools {
+            let paused = pausedTools(serverID: config.id)
+            let trusted = (toolsByServer[config.id] ?? []).filter { !isRugPulled(serverID: config.id, toolName: $0.name) }
+            // Paused last, so one can never take a trusted tool's alias.
+            for tool in trusted + paused {
                 if config.disabledToolNames.contains(tool.name) { continue }
-                if isRugPulled(serverID: config.id, toolName: tool.name) { continue }
                 let alias = MCPNamespace.makeAlias(
                     serverSlug: config.slug,
                     toolName: tool.name,
@@ -1741,7 +2056,7 @@ final class MCPManager: ObservableObject {
                     parametersJSON: paramsJSON,
                     inputSchema: compacted,
                     annotations: tool.annotations,
-                    rugPulled: false,
+                    rugPulled: isRugPulled(serverID: config.id, toolName: tool.name),
                     estimatedTokens: estimated,
                     pinnedHash: pinnedHash
                 ))
@@ -1750,7 +2065,7 @@ final class MCPManager: ObservableObject {
 
         ToolRegistry.shared.replaceMCPTools(registered)
         registryRevision &+= 1
-        let digest = registered.map {
+        let digest = registered.filter { !$0.rugPulled }.map {
             "\($0.alias)|\($0.serverID)|\($0.serverName)|\($0.description)|\($0.parametersJSON)|\($0.pinnedHash)"
         }.joined(separator: "\n")
         if digest != lastSyncedDigest {

@@ -26,6 +26,8 @@ final class ShareViewController: UIViewController {
     /// filename to the main app instead of inlining via URL query.
     /// Keep inline encoding work and envelope size small.
     private static let inlineTextLimit = 1500
+    /// Hard cap on staged shared text files (matches `AppBridge.handleIncomingTextFile`).
+    private static let maxStagedTextBytes = 512 * 1024
     /// Bound decoded image memory inside the extension. A 2,048² BGRA
     /// thumbnail is ~16 MB versus ~190 MB for a decoded 48 MP source.
     private static let sharedImageMaxPixelSize = 2_048
@@ -100,15 +102,15 @@ final class ShareViewController: UIViewController {
 
     private func loadImageData(from attachment: NSItemProvider) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
-            // Request the encoded representation instead of `loadItem`, which
-            // commonly returns a full-resolution UIImage and eagerly decodes
-            // hundreds of MB inside the extension's ~120 MB memory budget.
-            attachment.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, error in
+            // Request a file URL via `loadFileRepresentation` and downsample via
+            // `CGImageSourceCreateWithURL` with caching disabled so huge images
+            // never buffer their full raw bytes inside the 120 MB extension.
+            attachment.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, error in
                 if let error {
                     continuation.resume(throwing: error)
                     return
                 }
-                guard let data else {
+                guard let url else {
                     continuation.resume(throwing: Self.shareError(
                         code: -2,
                         description: "Couldn't read image"
@@ -116,7 +118,7 @@ final class ShareViewController: UIViewController {
                     return
                 }
                 do {
-                    continuation.resume(returning: try Self.downsampledJPEG(from: data))
+                    continuation.resume(returning: try Self.downsampledJPEG(fromFileURL: url))
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -124,8 +126,9 @@ final class ShareViewController: UIViewController {
         }
     }
 
-    private static func downsampledJPEG(from sourceData: Data) throws -> Data {
-        guard let source = CGImageSourceCreateWithData(sourceData as CFData, nil) else {
+    private static func downsampledJPEG(fromFileURL fileURL: URL) throws -> Data {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, sourceOptions as CFDictionary) else {
             throw shareError(code: -2, description: "Couldn't decode image")
         }
         let options: [CFString: Any] = [
@@ -211,10 +214,21 @@ final class ShareViewController: UIViewController {
             return
         }
 
-        // Too long — stage to a file and hand off the name. The main app
-        // reads it back from the App Group container.
+        // Too long — stage to a file (capped at 512 KB on a UTF-8 scalar
+        // boundary) and hand off the name. The main app reads it back from
+        // the App Group container.
         do {
-            let data = Data(trimmed.utf8)
+            let rawData = Data(trimmed.utf8)
+            let data: Data
+            if rawData.count > Self.maxStagedTextBytes {
+                var end = Self.maxStagedTextBytes
+                while end > 0 && (rawData[end] & 0xC0) == 0x80 {
+                    end -= 1
+                }
+                data = rawData.prefix(end)
+            } else {
+                data = rawData
+            }
             let stagedURL = try writeToAppGroup(data,
                                                 subdir: "SharedText",
                                                 ext: "txt")
@@ -234,6 +248,12 @@ final class ShareViewController: UIViewController {
     }
 
     private func handOffURL(_ url: URL) async {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else {
+            await dismiss(success: false, error: "Only http and https links can be shared.")
+            return
+        }
         guard let openURL = try? handOffURL(queryName: "url", value: url.absoluteString) else {
             await dismiss(success: false, error: "Couldn't save the shared link")
             return
@@ -263,10 +283,19 @@ final class ShareViewController: UIViewController {
         }
         let stagingDir = containerURL.appendingPathComponent(subdir, isDirectory: true)
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        Self.excludeFromBackup(stagingDir)
         removeExpiredStagedFiles(in: stagingDir)
         let fileURL = stagingDir.appendingPathComponent("share-\(UUID().uuidString).\(ext)")
         try data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        Self.excludeFromBackup(fileURL)
         return fileURL
+    }
+
+    private static func excludeFromBackup(_ url: URL) {
+        var mutable = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutable.setResourceValues(values)
     }
 
     private func removeExpiredStagedFiles(in directory: URL) {

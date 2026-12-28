@@ -188,6 +188,7 @@ public struct MCPOAuthAuthorizationServerMetadata: Codable, Equatable, Sendable 
     public let responseTypesSupported: [String]?
     public let grantTypesSupported: [String]?
     public let codeChallengeMethodsSupported: [String]?
+    public let authorizationResponseIssParameterSupported: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case issuer
@@ -199,6 +200,7 @@ public struct MCPOAuthAuthorizationServerMetadata: Codable, Equatable, Sendable 
         case responseTypesSupported = "response_types_supported"
         case grantTypesSupported = "grant_types_supported"
         case codeChallengeMethodsSupported = "code_challenge_methods_supported"
+        case authorizationResponseIssParameterSupported = "authorization_response_iss_parameter_supported"
     }
 }
 
@@ -207,17 +209,20 @@ public struct MCPOAuthDiscoveryResult: Equatable, Sendable {
     public let protectedResource: MCPOAuthProtectedResourceMetadata?
     public let authorizationServer: MCPOAuthAuthorizationServerMetadata
     public let recommendedScope: String?
+    public let serverIsLocal: Bool
 
     public init(
         resourceURI: String,
         protectedResource: MCPOAuthProtectedResourceMetadata?,
         authorizationServer: MCPOAuthAuthorizationServerMetadata,
-        recommendedScope: String?
+        recommendedScope: String?,
+        serverIsLocal: Bool = false
     ) {
         self.resourceURI = resourceURI
         self.protectedResource = protectedResource
         self.authorizationServer = authorizationServer
         self.recommendedScope = recommendedScope
+        self.serverIsLocal = serverIsLocal
     }
 }
 
@@ -225,17 +230,25 @@ public struct MCPOAuthClientRegistration: Codable, Equatable, Sendable {
     public let clientID: String
     public let clientSecret: String?
     public let redirectURIs: [String]?
+    public let issuer: String?
 
     private enum CodingKeys: String, CodingKey {
         case clientID = "client_id"
         case clientSecret = "client_secret"
         case redirectURIs = "redirect_uris"
+        case issuer
     }
 
-    public init(clientID: String, clientSecret: String? = nil, redirectURIs: [String]? = nil) {
+    public init(
+        clientID: String,
+        clientSecret: String? = nil,
+        redirectURIs: [String]? = nil,
+        issuer: String? = nil
+    ) {
         self.clientID = clientID
         self.clientSecret = clientSecret
         self.redirectURIs = redirectURIs
+        self.issuer = issuer
     }
 }
 
@@ -368,11 +381,18 @@ public enum MCPOAuthClient {
         pinnedFingerprint: String? = nil,
         sessionConfiguration: URLSessionConfiguration = .ephemeral
     ) async throws -> MCPOAuthDiscoveryResult {
+        let resourceVerdict = await MCPURLPolicy.validate(resourceURL, allowInsecureLANHTTP: allowInsecureLANHTTP)
+        guard resourceVerdict.isAllowed else {
+            throw MCPOAuthError.insecureEndpoint(resourceVerdict.reason)
+        }
+        let serverIsLocal = resourceVerdict.isLocalNetwork
+
         let delegate = MCPURLSessionDelegate(
             pinnedFingerprint: pinnedFingerprint,
             pinnedOrigin: resourceURL,
             allowInsecureLANHTTP: allowInsecureLANHTTP,
-            enforceSameOriginRedirects: false
+            enforceSameOriginRedirects: false,
+            blockLocalNetworkTargets: !serverIsLocal
         )
         let session = URLSession(configuration: sessionConfiguration, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
@@ -380,7 +400,11 @@ public enum MCPOAuthClient {
         let prmCandidates = protectedResourceMetadataURLs(for: resourceURL, challenge: challenge)
         var protectedMetadata: MCPOAuthProtectedResourceMetadata?
         for candidate in prmCandidates {
-            let verdict = await MCPURLPolicy.validate(candidate, allowInsecureLANHTTP: allowInsecureLANHTTP)
+            let verdict = await MCPURLPolicy.validate(
+                candidate,
+                allowInsecureLANHTTP: allowInsecureLANHTTP,
+                serverIsLocal: serverIsLocal
+            )
             guard verdict.isAllowed else { continue }
             do {
                 let fetched: MCPOAuthProtectedResourceMetadata = try await fetchJSON(from: candidate, session: session, delegate: delegate)
@@ -413,10 +437,18 @@ public enum MCPOAuthClient {
 
         var authMetadata: MCPOAuthAuthorizationServerMetadata?
         for issuerURL in authServerBaseURLs {
-            let issuerVerdict = await MCPURLPolicy.validate(issuerURL, allowInsecureLANHTTP: allowInsecureLANHTTP)
+            let issuerVerdict = await MCPURLPolicy.validate(
+                issuerURL,
+                allowInsecureLANHTTP: allowInsecureLANHTTP,
+                serverIsLocal: serverIsLocal
+            )
             guard issuerVerdict.isAllowed else { continue }
             for candidate in authorizationServerMetadataURLs(for: issuerURL) {
-                let verdict = await MCPURLPolicy.validate(candidate, allowInsecureLANHTTP: allowInsecureLANHTTP)
+                let verdict = await MCPURLPolicy.validate(
+                    candidate,
+                    allowInsecureLANHTTP: allowInsecureLANHTTP,
+                    serverIsLocal: serverIsLocal
+                )
                 guard verdict.isAllowed else { continue }
                 do {
                     let fetched: MCPOAuthAuthorizationServerMetadata = try await fetchJSON(from: candidate, session: session, delegate: delegate)
@@ -447,12 +479,24 @@ public enum MCPOAuthClient {
             throw MCPOAuthError.discoveryFailed("Authorization server does not advertise mandatory PKCE S256 support.")
         }
 
-        let authCheck = await MCPURLPolicy.validate(authMetadata.authorizationEndpoint, allowInsecureLANHTTP: allowInsecureLANHTTP)
+        let authCheck = await MCPURLPolicy.validateBrowserURL(
+            authMetadata.authorizationEndpoint,
+            allowInsecureLANHTTP: allowInsecureLANHTTP,
+            serverIsLocal: serverIsLocal
+        )
         guard authCheck.isAllowed else { throw MCPOAuthError.insecureEndpoint(authCheck.reason) }
-        let tokenCheck = await MCPURLPolicy.validate(authMetadata.tokenEndpoint, allowInsecureLANHTTP: allowInsecureLANHTTP)
+        let tokenCheck = await MCPURLPolicy.validate(
+            authMetadata.tokenEndpoint,
+            allowInsecureLANHTTP: allowInsecureLANHTTP,
+            serverIsLocal: serverIsLocal
+        )
         guard tokenCheck.isAllowed else { throw MCPOAuthError.insecureEndpoint(tokenCheck.reason) }
         if let regEndpoint = authMetadata.registrationEndpoint {
-            let regCheck = await MCPURLPolicy.validate(regEndpoint, allowInsecureLANHTTP: allowInsecureLANHTTP)
+            let regCheck = await MCPURLPolicy.validate(
+                regEndpoint,
+                allowInsecureLANHTTP: allowInsecureLANHTTP,
+                serverIsLocal: serverIsLocal
+            )
             guard regCheck.isAllowed else { throw MCPOAuthError.insecureEndpoint(regCheck.reason) }
         }
 
@@ -463,7 +507,8 @@ public enum MCPOAuthClient {
             resourceURI: resourceURI,
             protectedResource: protectedMetadata,
             authorizationServer: authMetadata,
-            recommendedScope: recommendedScope
+            recommendedScope: recommendedScope,
+            serverIsLocal: serverIsLocal
         )
     }
 
@@ -473,6 +518,7 @@ public enum MCPOAuthClient {
         clientName: String = "MCP Client",
         redirectURI: String,
         allowInsecureLANHTTP: Bool = false,
+        serverIsLocal: Bool? = nil,
         pinnedFingerprint: String? = nil,
         pinnedOrigin: URL? = nil,
         sessionConfiguration: URLSessionConfiguration = .ephemeral
@@ -480,7 +526,22 @@ public enum MCPOAuthClient {
         guard let endpoint = metadata.registrationEndpoint else {
             throw MCPOAuthError.dynamicRegistrationUnavailable
         }
-        let verdict = await MCPURLPolicy.validate(endpoint, allowInsecureLANHTTP: allowInsecureLANHTTP)
+        let effectiveServerIsLocal: Bool
+        if let serverIsLocal {
+            effectiveServerIsLocal = serverIsLocal
+        } else if let pinnedOrigin {
+            effectiveServerIsLocal = await MCPURLPolicy.validate(
+                pinnedOrigin,
+                allowInsecureLANHTTP: allowInsecureLANHTTP
+            ).isLocalNetwork
+        } else {
+            effectiveServerIsLocal = allowInsecureLANHTTP
+        }
+        let verdict = await MCPURLPolicy.validate(
+            endpoint,
+            allowInsecureLANHTTP: allowInsecureLANHTTP,
+            serverIsLocal: effectiveServerIsLocal
+        )
         guard verdict.isAllowed else {
             throw MCPOAuthError.insecureEndpoint(verdict.reason)
         }
@@ -489,7 +550,8 @@ public enum MCPOAuthClient {
             pinnedFingerprint: pinnedFingerprint,
             pinnedOrigin: pinnedOrigin,
             allowInsecureLANHTTP: allowInsecureLANHTTP,
-            enforceSameOriginRedirects: true
+            enforceSameOriginRedirects: true,
+            blockLocalNetworkTargets: !effectiveServerIsLocal
         )
         let session = URLSession(configuration: sessionConfiguration, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
@@ -528,7 +590,12 @@ public enum MCPOAuthClient {
             guard !reg.clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw MCPOAuthError.registrationFailed("Server returned an empty client_id.")
             }
-            return reg
+            return MCPOAuthClientRegistration(
+                clientID: reg.clientID,
+                clientSecret: reg.clientSecret,
+                redirectURIs: reg.redirectURIs,
+                issuer: metadata.issuer
+            )
         } catch let oauthErr as MCPOAuthError {
             throw oauthErr
         } catch {
@@ -541,9 +608,18 @@ public enum MCPOAuthClient {
         clientID: String,
         redirectURI: String,
         pkce: MCPOAuthPKCE,
-        scope: String? = nil
+        scope: String? = nil,
+        allowInsecureLANHTTP: Bool = false
     ) throws -> URL {
-        guard var components = URLComponents(url: discovery.authorizationServer.authorizationEndpoint, resolvingAgainstBaseURL: false) else {
+        let authEndpoint = discovery.authorizationServer.authorizationEndpoint
+        let syncVerdict = MCPURLPolicy.validateSync(authEndpoint, allowInsecureLANHTTP: allowInsecureLANHTTP)
+        guard syncVerdict.isAllowed else {
+            throw MCPOAuthError.insecureEndpoint(syncVerdict.reason)
+        }
+        if !discovery.serverIsLocal && syncVerdict.isLocalNetwork {
+            throw MCPOAuthError.insecureEndpoint("A public MCP server cannot direct OAuth authorization to a local network address.")
+        }
+        guard var components = URLComponents(url: authEndpoint, resolvingAgainstBaseURL: false) else {
             throw MCPOAuthError.invalidAuthorizationURL
         }
         var items: [URLQueryItem] = [
@@ -574,7 +650,9 @@ public enum MCPOAuthClient {
     public static func parseCallbackURL(
         _ callbackURL: URL,
         expectedState: String,
-        expectedIssuer: String? = nil
+        expectedIssuer: String? = nil,
+        requireIssuerParameter: Bool = false,
+        expectedRedirectURI: String? = nil
     ) throws -> String {
         guard !expectedState.isEmpty else {
             throw MCPOAuthError.stateMismatch
@@ -582,6 +660,25 @@ public enum MCPOAuthClient {
         guard let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
             throw MCPOAuthError.missingAuthorizationCode
         }
+        // Validate callback host/path (and scheme when expectedRedirectURI is provided).
+        let normalizedCallbackPath = normalizeCallbackPath(components.path)
+        let callbackHost = components.host?.lowercased() ?? ""
+        if let expectedRedirectURI, let expectedURL = URL(string: expectedRedirectURI),
+           let expectedComps = URLComponents(url: expectedURL, resolvingAgainstBaseURL: false) {
+            let expectedScheme = expectedComps.scheme?.lowercased() ?? ""
+            let expectedHost = expectedComps.host?.lowercased() ?? ""
+            let expectedPath = normalizeCallbackPath(expectedComps.path)
+            guard (components.scheme?.lowercased() ?? "") == expectedScheme,
+                  callbackHost == expectedHost,
+                  normalizedCallbackPath == expectedPath else {
+                throw MCPOAuthError.stateMismatch
+            }
+        } else {
+            guard callbackHost == "mcp-oauth", normalizedCallbackPath == "/callback" else {
+                throw MCPOAuthError.stateMismatch
+            }
+        }
+
         let params = Dictionary(
             (components.queryItems ?? []).compactMap { item in item.value.map { (item.name, $0) } },
             uniquingKeysWith: { first, _ in first }
@@ -590,9 +687,13 @@ public enum MCPOAuthClient {
         guard let receivedState = params["state"], constantTimeEqual(receivedState, expectedState) else {
             throw MCPOAuthError.stateMismatch
         }
-        if let expectedIssuer, let receivedIss = params["iss"], !receivedIss.isEmpty {
-            guard normalizeIssuerString(receivedIss) == normalizeIssuerString(expectedIssuer) else {
-                throw MCPOAuthError.discoveryFailed("Authorization callback 'iss' does not match expected issuer.")
+        if let expectedIssuer {
+            if let receivedIss = params["iss"], !receivedIss.isEmpty {
+                guard normalizeIssuerString(receivedIss) == normalizeIssuerString(expectedIssuer) else {
+                    throw MCPOAuthError.discoveryFailed("Authorization callback 'iss' does not match expected issuer.")
+                }
+            } else if requireIssuerParameter {
+                throw MCPOAuthError.discoveryFailed("Authorization callback missing required 'iss' parameter.")
             }
         }
         if let error = params["error"] {
@@ -632,6 +733,7 @@ public enum MCPOAuthClient {
             form: form,
             existingRefreshToken: nil,
             allowInsecureLANHTTP: allowInsecureLANHTTP,
+            serverIsLocal: discovery.serverIsLocal,
             pinnedFingerprint: pinnedFingerprint,
             pinnedOrigin: pinnedOrigin,
             sessionConfiguration: sessionConfiguration
@@ -646,6 +748,7 @@ public enum MCPOAuthClient {
         clientSecret: String? = nil,
         scope: String? = nil,
         allowInsecureLANHTTP: Bool = false,
+        serverIsLocal: Bool? = nil,
         pinnedFingerprint: String? = nil,
         pinnedOrigin: URL? = nil,
         sessionConfiguration: URLSessionConfiguration = .ephemeral
@@ -662,11 +765,23 @@ public enum MCPOAuthClient {
         if let scope, !scope.isEmpty {
             form["scope"] = scope
         }
+        let effectiveServerIsLocal: Bool
+        if let serverIsLocal {
+            effectiveServerIsLocal = serverIsLocal
+        } else if let originURL = pinnedOrigin ?? URL(string: resourceURI) {
+            effectiveServerIsLocal = await MCPURLPolicy.validate(
+                originURL,
+                allowInsecureLANHTTP: allowInsecureLANHTTP
+            ).isLocalNetwork
+        } else {
+            effectiveServerIsLocal = false
+        }
         return try await postTokenRequest(
             endpoint: tokenEndpoint,
             form: form,
             existingRefreshToken: refreshToken,
             allowInsecureLANHTTP: allowInsecureLANHTTP,
+            serverIsLocal: effectiveServerIsLocal,
             pinnedFingerprint: pinnedFingerprint,
             pinnedOrigin: pinnedOrigin,
             sessionConfiguration: sessionConfiguration
@@ -680,7 +795,9 @@ public enum MCPOAuthClient {
         challenge: MCPWWWAuthenticateChallenge?
     ) -> [URL] {
         var urls: [URL] = []
-        if let hinted = challenge?.resourceMetadataURL {
+        // RFC 9728: restrict WWW-Authenticate resource_metadata to same origin as resourceURL.
+        if let hinted = challenge?.resourceMetadataURL,
+           MCPURLPolicy.isSameOrigin(hinted, resourceURL) {
             urls.append(hinted)
         }
         if let origin = originURL(for: resourceURL) {
@@ -724,6 +841,14 @@ public enum MCPOAuthClient {
         if canonicalAdvertised == canonicalServer { return true }
         // RFC 9728 allows parent-path resource URIs on the exact same origin.
         return canonicalServer.hasPrefix(canonicalAdvertised + "/")
+    }
+
+    private static func normalizeCallbackPath(_ raw: String) -> String {
+        var path = raw
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
     }
 
     private static func normalizeIssuerString(_ raw: String) -> String {
@@ -781,11 +906,16 @@ public enum MCPOAuthClient {
         form: [String: String],
         existingRefreshToken: String?,
         allowInsecureLANHTTP: Bool,
+        serverIsLocal: Bool,
         pinnedFingerprint: String?,
         pinnedOrigin: URL?,
         sessionConfiguration: URLSessionConfiguration
     ) async throws -> MCPOAuthTokenSet {
-        let verdict = await MCPURLPolicy.validate(endpoint, allowInsecureLANHTTP: allowInsecureLANHTTP)
+        let verdict = await MCPURLPolicy.validate(
+            endpoint,
+            allowInsecureLANHTTP: allowInsecureLANHTTP,
+            serverIsLocal: serverIsLocal
+        )
         guard verdict.isAllowed else {
             throw MCPOAuthError.insecureEndpoint(verdict.reason)
         }
@@ -793,7 +923,8 @@ public enum MCPOAuthClient {
             pinnedFingerprint: pinnedFingerprint,
             pinnedOrigin: pinnedOrigin,
             allowInsecureLANHTTP: allowInsecureLANHTTP,
-            enforceSameOriginRedirects: true
+            enforceSameOriginRedirects: true,
+            blockLocalNetworkTargets: !serverIsLocal
         )
         let session = URLSession(configuration: sessionConfiguration, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }

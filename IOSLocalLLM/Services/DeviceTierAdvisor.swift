@@ -51,8 +51,9 @@ enum DeviceTierAdvisor {
         switch current {
         case .lite, .entry: return "qwen2.5-coder-1.5b"  // 900 MB · safe everywhere
         case .mid:          return "llama-3.2-3b"        // 1.8 GB · sweet spot
-        case .pro:          return "qwen3-4b-2507"       // 2.3 GB · refreshed flagship
-        case .max:          return "qwen2.5-7b"          // 4.2 GB · best quality
+        // Also on 12 GB: it scores higher than the 7B models that fit, at half
+        // the download and with four times the context.
+        case .pro, .max:    return "qwen3-4b-2507"       // 2.3 GB · refreshed flagship
         }
     }
 
@@ -65,10 +66,8 @@ enum DeviceTierAdvisor {
             return "Picked a coder-tuned 1.5B model — fast and reliable on this device."
         case .mid:
             return "Llama 3.2 3B fits comfortably here and gives richer answers."
-        case .pro:
+        case .pro, .max:
             return "Qwen3-4B 2507 — refreshed flagship, high quality and runs well here."
-        case .max:
-            return "Qwen2.5 7B — top quality. Plenty of RAM headroom on this device."
         }
     }
 
@@ -214,7 +213,10 @@ enum DeviceTierAdvisor {
         // `hasPickedAssistantModel` is the explicit "user touched the model
         // picker" flag. Without it we'd never auto-tune on devices where
         // assistantModelID was set by a stale default.
-        if !s.hasPickedAssistantModel {
+        // A default from an earlier build stays when it is already downloaded.
+        let installed = AssistantModelCatalog.model(forID: s.assistantModelID)
+            .map(CodingAssistantService.isInstalled) ?? false
+        if !s.hasPickedAssistantModel, !installed {
             s.assistantModelID = recommendedModelID
         }
         // Set a tier-appropriate token cap once per device unless the user

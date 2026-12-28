@@ -10,9 +10,18 @@ struct SettingsView: View {
     @ObservedObject private var voiceServiceObs = VoiceService.shared
     @ObservedObject private var loc        = LocalizationService.shared
     @ObservedObject private var hfToken    = HFTokenStore.shared
+    @ObservedObject private var personaStore = PersonaStore.shared
+    @ObservedObject private var downloadCenter = ModelDownloadCenter.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.koduTheme) private var T
+
+    /// Optional callback invoked when the user taps "Show onboarding again".
+    /// Lets the presenting host defer flipping `hasSeenOnboarding = false`
+    /// until the Settings sheet finishes dismissing so the sheet and the
+    /// `.fullScreenCover` never collide in the same frame.
+    var onShowOnboardingAgain: (() -> Void)? = nil
 
     @State private var settingsSearch = ""
     @State private var showingHFTokenSheet: Bool = false
@@ -42,8 +51,12 @@ struct SettingsView: View {
     private static let sourceCloneCommand = "$ git clone " + sourceRepository // shell text, not translated
     private static let sourceLicenseName = "MIT" // license name, not translated
 
-    init(assistant: CodingAssistantService) {
+    init(
+        assistant: CodingAssistantService,
+        onShowOnboardingAgain: (() -> Void)? = nil
+    ) {
         self.assistant = assistant
+        self.onShowOnboardingAgain = onShowOnboardingAgain
     }
 
     var body: some View {
@@ -271,6 +284,7 @@ struct SettingsView: View {
                     EmptyView()
                 case .capture:
                     analysisModeSection
+                    fastvlmPipelineSection
                 case .modelsAI:
                     modelsSection
                     assistantSection
@@ -289,6 +303,7 @@ struct SettingsView: View {
                 case .privacyLegal:
                     privacyHero.padding(Space.m)
                     CloudSyncSettingsSection()
+                    AgeAssuranceSettingsView()
                     ImageParentalControlsView()
                     privacyResetSection
                     legalSection
@@ -428,9 +443,18 @@ struct SettingsView: View {
                 KRow(label: "Expert cache", trailing: {
                     Picker("", selection: $settings.moeCacheOverrideGiB) {
                         Text("Auto").tag(0)
-                        ForEach([2, 3, 4], id: \.self) { gib in
+                        ForEach(GGUFLoadPolicy.expertCacheOverrideOptionsGiB(selectedGiB: settings.moeCacheOverrideGiB), id: \.self) { gib in
                             Text("\(gib) GiB").tag(gib)
                         }
+                    }
+                    .labelsHidden()
+                })
+                KRow(label: "Cache-biased routing", trailing: {
+                    Picker("", selection: $settings.moeRoutingBiasLevel) {
+                        Text("Off").tag(0)
+                        Text("Gentle").tag(1)
+                        Text("Balanced").tag(2)
+                        Text("Fast").tag(3)
                     }
                     .labelsHidden()
                 })
@@ -473,7 +497,7 @@ struct SettingsView: View {
                             // (Recommended / Best / New) — guidance that
                             // otherwise only appears inside the picker sheet.
                             if let marker = [ModelCapability.recommended, .best, .newRelease]
-                                .first(where: { AssistantModelCatalog.currentSelection().capabilities.contains($0) }) {
+                                .first(where: { AssistantModelCatalog.currentSelection().displayCapabilities.contains($0) }) {
                                 KCapabilityPill(capability: marker, size: .compact)
                             }
                         }
@@ -542,15 +566,15 @@ struct SettingsView: View {
                 HapticManager.impact(.light)
             } label: {
                 HStack(spacing: Space.s) {
-                    Image(systemName: PersonaStore.shared.active.icon)
+                    Image(systemName: personaStore.active.icon)
                         .font(.system(.footnote))
-                        .foregroundColor(PersonaStore.shared.active.accent)
+                        .foregroundColor(personaStore.active.accent)
                         .frame(width: Size.tile, height: Size.tile)
                         .background(RoundedRectangle(cornerRadius: Radius.inner)
-                            .fill(PersonaStore.shared.active.accent.opacity(0.12)))
+                            .fill(personaStore.active.accent.opacity(0.12)))
                     VStack(alignment: .leading, spacing: Space.hair) {
                         KMono(text: "Persona", size: 11, color: T.ink3, mono: false)
-                        KMono(text: PersonaStore.shared.active.name,
+                        KMono(text: personaStore.active.name,
                                size: 13, weight: .semibold, color: T.ink, mono: false)
                     }
                     Spacer()
@@ -590,10 +614,6 @@ struct SettingsView: View {
                     .padding(Space.s)
                 }
             }
-        }
-        .sheet(isPresented: $showAssistantModelPicker) {
-            AssistantModelPickerView()
-                .preferredColorScheme(settings.resolvedColorScheme)
         }
         .sheet(isPresented: $showVoiceModelPicker) {
             VoiceModelPickerView()
@@ -649,10 +669,9 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var downloadStatusBadge: some View {
-        let center = ModelDownloadCenter.shared
-        let readyCount = center.models.filter { $0.isReady }.count
-        let total = center.models.count
-        let anyActive = center.models.contains { $0.state.isActive }
+        let readyCount = downloadCenter.models.filter { $0.isReady }.count
+        let total = downloadCenter.models.count
+        let anyActive = downloadCenter.models.contains { $0.state.isActive }
 
         if anyActive {
             KStatusBadge(glyph: .download, label: "downloading", color: T.warn)
@@ -666,10 +685,8 @@ struct SettingsView: View {
     // MARK: - System Status Section
 
     @State private var showSystemStatus = false
-    @State private var showAssistantModelPicker = false
     @State private var showVoiceModelPicker = false
     @State private var showPersonaPicker = false
-    @State private var showSnippetEditor = false
 
     private var systemStatusSection: some View {
         KCollapsibleSection(title: "system_status", defaultExpanded: false) {
@@ -834,6 +851,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: Space.xxs) {
                 Slider(value: $settings.fastvlmTemperature, in: 0.0...1.0, step: 0.05)
                     .tint(T.accent)
+                    .accessibilityLabel("Temperature")
                 KMono(text: "0 = greedy. Recommended 0.2 for extraction.",
                        size: 10, color: T.ink3, mono: false)
             }
@@ -1257,7 +1275,10 @@ struct SettingsView: View {
 
     private var uiSection: some View {
         KSection(title: "INTERFACE", tinted: true) {
-            KRow(label: "appearance", trailing: {
+            VStack(alignment: .leading, spacing: Space.xs) {
+                Text(loc.t("appearance").sentenceCased)
+                    .font(T.sans(15))
+                    .foregroundColor(T.ink)
                 Picker("", selection: $settings.appearance) {
                     Text(loc.t("system").sentenceCased).tag("system")
                     Text(loc.t("light").sentenceCased).tag("light")
@@ -1265,8 +1286,11 @@ struct SettingsView: View {
                     Text(loc.t("OLED")).tag("oled")
                 }
                 .pickerStyle(.segmented)
-                .frame(minWidth: 220, maxWidth: 260)
-            })
+                .accessibilityLabel(loc.t("appearance").sentenceCased)
+            }
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.s)
+            .overlay(alignment: .bottom) { Rectangle().fill(T.rule).frame(height: 1) }
             #if !targetEnvironment(macCatalyst)
             if UIApplication.shared.supportsAlternateIcons {
                 appIconPickerRow
@@ -1295,8 +1319,15 @@ struct SettingsView: View {
                 KToggle(isOn: $settings.showFPSCounter)
             })
             Button {
-                settings.hasSeenOnboarding = false
-                dismiss()
+                if let onShowOnboardingAgain {
+                    onShowOnboardingAgain()
+                    dismiss()
+                } else {
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        settings.hasSeenOnboarding = false
+                    }
+                }
             } label: {
                 HStack {
                     Image(systemName: "arrow.counterclockwise")
@@ -1479,41 +1510,50 @@ struct SettingsView: View {
     @State private var showDeviceSafety = false
 
     private var legalSection: some View {
-        KSection(title: "legal") {
+        let acceptedWhen = LegalAcceptanceManager.shared.acceptedAtDescription
+        let supportURL = URL(string: LegalDocuments.supportURL)
+        return KSection(title: "legal") {
             legalRow(icon: "lock.shield", label: "privacy policy") { showPrivacy = true }
             legalRow(icon: "doc.text", label: "open-source license & safety") { showEULA = true }
             legalRow(icon: "exclamationmark.triangle", label: "AI output disclaimer") { showDisclaimer = true }
             legalRow(icon: "thermometer.medium", label: "device safety notice") { showDeviceSafety = true }
             legalRow(icon: "heart.text.square", label: "open-source & attributions",
-                     last: URL(string: LegalDocuments.supportURL) == nil) {
+                     last: acceptedWhen == nil && supportURL == nil) {
                 showAttributions = true
             }
             // Acceptance audit row — small, ink3 — so users (and us) can see
             // when they accepted.
-            if let when = LegalAcceptanceManager.shared.acceptedAtDescription {
-                Rectangle().fill(T.rule).frame(height: 1)
+            if let when = acceptedWhen {
                 HStack {
                     Image(systemName: "checkmark.seal")
                         .font(.system(.caption2))
                         .foregroundColor(T.ink3)
+                        .accessibilityHidden(true)
                     KMono(text: "accepted v\(LegalDocuments.currentVersion) on \(when)",
                           size: 10, color: T.ink3)
                     Spacer()
                 }
                 .padding(.horizontal, Space.m)
                 .padding(.vertical, Space.s)
+                .overlay(alignment: .bottom) {
+                    if supportURL != nil {
+                        Rectangle().fill(T.rule).frame(height: 1)
+                    }
+                }
             }
-            if let supportURL = URL(string: LegalDocuments.supportURL) {
+            if let supportURL {
                 Link(destination: supportURL) {
                     HStack {
                         Image(systemName: "questionmark.circle")
                             .font(.system(.caption))
                             .foregroundColor(T.accent)
+                            .accessibilityHidden(true)
                         KMono(text: "Support", size: 11.5, color: T.accent, mono: false)
                         Spacer()
                         Image(systemName: "arrow.up.right")
                             .font(.system(.caption2))
                             .foregroundColor(T.accent)
+                            .accessibilityHidden(true)
                     }
                     .padding(.horizontal, Space.m)
                     .padding(.vertical, Space.s)
@@ -1596,8 +1636,9 @@ struct SettingsView: View {
                         Text("OnDevice: AI Image Studio")
                             .font(T.sans(18, .bold))
                             .foregroundColor(T.ink)
-                            .lineLimit(1)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                             .minimumScaleFactor(0.82)
+                            .fixedSize(horizontal: false, vertical: true)
                         Text("Create private AI images on-device, even when you're offline.")
                             .font(T.sans(12.5))
                             .foregroundColor(T.ink2)
@@ -1621,13 +1662,19 @@ struct SettingsView: View {
                         .overlay(Capsule().stroke(T.warn.opacity(0.32), lineWidth: 0.5))
                 }
 
-                HStack(spacing: Space.s) {
+                let footerLayout = dynamicTypeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.xs))
+                    : AnyLayout(HStackLayout(spacing: Space.s))
+                footerLayout {
                     Text("See the preview and follow launch updates.")
                         .font(T.sans(11.5))
                         .foregroundColor(T.ink3)
-                        .lineLimit(1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                         .minimumScaleFactor(0.8)
-                    Spacer(minLength: 8)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        Spacer(minLength: 8)
+                    }
                     HStack(spacing: Space.xs) {
                         Text("Website")
                             .font(T.mono(11, .semibold))
@@ -1734,12 +1781,14 @@ struct SettingsView: View {
                 Text(verbatim: Self.vampAppName)
                     .font(.headline)
                     .foregroundStyle(T.ink)
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                     .minimumScaleFactor(0.82)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(loc.t("Your Mac, within reach"))
                     .font(.subheadline)
                     .foregroundStyle(T.ink2)
-                    .lineLimit(2)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .layoutPriority(1)
 
@@ -1786,9 +1835,9 @@ struct SettingsView: View {
             .padding(.bottom, Space.s)
             KSpecTable(rows: [
                 ("version",   appVersionLabel),
-                ("models",    "apple vision · fastvit-hd · qwen2.5"),
-                ("framework", "core ml · mlx swift · vision"),
-                ("runtime",   "mlx-swift-examples 2.21"),
+                ("models",    assistant.activeDisplayName),
+                ("framework", "Core ML · MLX Swift · llama.cpp · Vision"),
+                ("runtime",   assistant.activeModel.runtime.label),
                 ("ios",       "18.0+"),
                 ("privacy",   "Local by default"),
             ], keyWidth: 80)
@@ -2059,6 +2108,9 @@ private struct WhisperSTTBlock: View {
 private struct CloudSyncSettingsSection: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var sync = CloudSyncService.shared
+    @ObservedObject private var loc = LocalizationService.shared
+    @State private var showDeleteCloudConfirm = false
+    @State private var isDeletingCloud = false
 
     var body: some View {
         KSection(title: "optional_icloud_sync") {
@@ -2074,10 +2126,47 @@ private struct CloudSyncSettingsSection: View {
                     Text("No successful sync in this session").font(.footnote)
                 }
                 if let error = sync.lastError { Text(error).foregroundStyle(.red).font(.footnote) }
-                Button(sync.isSyncing ? "Syncing…" : "Sync Now") { Task { await sync.syncNow() } }
-                    .disabled(!settings.iCloudSyncEnabled || sync.isSyncing)
+                HStack(spacing: Space.m) {
+                    Button(sync.isSyncing ? loc.t("Syncing…") : loc.t("Sync Now")) {
+                        Task { await sync.syncNow() }
+                    }
+                    .disabled(!settings.iCloudSyncEnabled || sync.isSyncing || isDeletingCloud)
+
+                    Button(
+                        isDeletingCloud ? loc.t("Deleting…") : loc.t("Delete iCloud Copies"),
+                        role: .destructive
+                    ) {
+                        showDeleteCloudConfirm = true
+                        HapticManager.impact(.medium)
+                    }
+                    .disabled(sync.isSyncing || isDeletingCloud)
+                }
             }
             .padding(Space.m)
+        }
+        .confirmationDialog(
+            loc.t("Delete iCloud copies?"),
+            isPresented: $showDeleteCloudConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(loc.t("Delete iCloud Copies"), role: .destructive) {
+                Task { @MainActor in
+                    isDeletingCloud = true
+                    defer { isDeletingCloud = false }
+                    do {
+                        try await sync.deleteAllRemoteConversations()
+                        ToastCenter.shared.success(loc.t("iCloud copies deleted"))
+                    } catch {
+                        ToastCenter.shared.error(
+                            loc.t("Couldn't delete iCloud copies"),
+                            detail: error.localizedDescription
+                        )
+                    }
+                }
+            }
+            Button(loc.t("Cancel"), role: .cancel) {}
+        } message: {
+            Text(loc.t("Removes all conversation copies stored in your private iCloud database. Conversations on this device stay intact."))
         }
     }
 }
@@ -2092,6 +2181,7 @@ struct SettingsNavigationRow: View {
         HStack(spacing: Space.s) {
             Image(systemName: icon)
                 .font(.system(.title3))
+                .tileIcon()
                 .foregroundStyle(theme.accent)
                 .frame(width: Size.control, height: Size.control)
             VStack(alignment: .leading, spacing: Space.xxs) {

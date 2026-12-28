@@ -34,13 +34,12 @@ struct CameraRootView: View {
     // after — well worth the trade for a strip-free lens tab.
 
     @State private var showAnalysisPanel = false
-    @State private var panelDetent: PresentationDetent = .fraction(0.55)
+    @State private var panelDetent: PresentationDetent = .fraction(0.45)
     @State private var captureButtonScale: CGFloat = 1.0
     @State private var showHistory = false
     @State private var showDocumentScanner = false
     @State private var showVisualModelPicker = false
     @State private var showQuickHelp = false
-    @State private var didCopyCaption = false
     @State private var presetPickerSheet = false
     /// Redesigned Code Mode: tap-to-capture still → faithful OCR → code LLM.
     /// Owns its own flow independent of the VLM-based AnalysisService.
@@ -272,15 +271,6 @@ struct CameraRootView: View {
         }
     }
 
-    /// Trimmed activity string for the top strip. Empty when the analysis
-    /// pipeline isn't doing anything noteworthy so the line stays short.
-    private var lensTopStripActivity: String {
-        let msg = analysis.statusMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !msg.isEmpty else { return "" }
-        // Cap at ~16 chars so the strip never overflows on narrow devices.
-        return String(msg.prefix(18))
-    }
-
     /// Colour for the lens pill's status dot. Matches the assistant's
     /// good/warn/bad palette so the two indicators feel consistent.
     private var cameraModelStatusColor: Color {
@@ -331,9 +321,64 @@ struct CameraRootView: View {
             // black-fallback bleeding through from the parent ZStack.
             // Removing the GeometryReader + explicitly forcing a maxFrame
             // is what finally clears the residual strip.
-            CameraPreviewView(session: camera.captureSession)
+            CameraPreviewView(session: camera.captureSession) { layer in
+                camera.attachPreviewLayer(layer)
+            }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea(.all)
+
+            // Transparent gesture overlay — mounted only when no camera error
+            // is showing and stacked below the error/interruption panels so
+            // buttons like "Open Settings" remain directly hittable.
+            if camera.error == nil {
+                GeometryReader { geo in
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(
+                            SpatialTapGesture()
+                                .onEnded { event in
+                                    if lensPromptFocused || lensPanelState == .composing {
+                                        lensPromptFocused = false
+                                        KeyboardDismiss.now()
+                                        withAnimation(AppAnimation.state) {
+                                            lensPanelState = .collapsed
+                                        }
+                                        return
+                                    }
+                                    let p = CGPoint(
+                                        x: event.location.x / geo.size.width,
+                                        y: event.location.y / geo.size.height
+                                    )
+                                    camera.focus(at: p)
+                                    HapticManager.impact(.light)
+                                }
+                        )
+                        .gesture(
+                            MagnificationGesture()
+                                .onChanged { scale in
+                                    let base = pinchInitialZoom ?? camera.zoomFactor
+                                    if pinchInitialZoom == nil { pinchInitialZoom = base }
+                                    camera.setZoom(base * scale)
+                                }
+                                .onEnded { _ in pinchInitialZoom = nil }
+                        )
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 20)
+                                .onEnded { value in
+                                    guard value.translation.height > 24 else { return }
+                                    lensPromptFocused = false
+                                    KeyboardDismiss.now()
+                                    if lensPanelState == .composing {
+                                        withAnimation(AppAnimation.state) {
+                                            lensPanelState = .collapsed
+                                        }
+                                    }
+                                }
+                        )
+                        .lensDebugOverlay()
+                }
+                .ignoresSafeArea(.all)
+            }
 
             if camera.error == nil, let paused = camera.interruptionMessage {
                 Label(paused, systemImage: "pause.circle.fill")
@@ -349,6 +394,7 @@ struct CameraRootView: View {
                 VStack(spacing: Space.s) {
                     Image(systemName: "camera.fill")
                         .font(.largeTitle)
+                        .accessibilityHidden(true)
                     Text("Camera unavailable")
                         .font(.title2.weight(.semibold))
                     Text(cameraError.localizedDescription)
@@ -368,61 +414,8 @@ struct CameraRootView: View {
                 .appPanel(cameraSafe: true)
                 .environment(\.colorScheme, .dark)
                 .padding(Space.l)
-                .accessibilityElement(children: .combine)
+                .accessibilityElement(children: .contain)
             }
-
-            // Transparent gesture overlay — separate from the preview so
-            // gesture sizing can't influence the preview layer's bounds.
-            // Also the right attach point for `.lensDebugOverlay()`: it's
-            // the topmost touch surface, so a long-press registered here
-            // doesn't get swallowed by anything stacked above.
-            GeometryReader { geo in
-                Color.clear
-                    .contentShape(Rectangle())
-                    .gesture(
-                        SpatialTapGesture()
-                            .onEnded { event in
-                                if lensPromptFocused || lensPanelState == .composing {
-                                    lensPromptFocused = false
-                                    KeyboardDismiss.now()
-                                    withAnimation(AppAnimation.state) {
-                                        lensPanelState = .collapsed
-                                    }
-                                    return
-                                }
-                                let p = CGPoint(
-                                    x: event.location.x / geo.size.width,
-                                    y: event.location.y / geo.size.height
-                                )
-                                camera.focus(at: p)
-                                HapticManager.impact(.light)
-                            }
-                    )
-                    .gesture(
-                        MagnificationGesture()
-                            .onChanged { scale in
-                                let base = pinchInitialZoom ?? camera.zoomFactor
-                                if pinchInitialZoom == nil { pinchInitialZoom = base }
-                                camera.setZoom(base * scale)
-                            }
-                            .onEnded { _ in pinchInitialZoom = nil }
-                    )
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 20)
-                            .onEnded { value in
-                                guard value.translation.height > 24 else { return }
-                                lensPromptFocused = false
-                                KeyboardDismiss.now()
-                                if lensPanelState == .composing {
-                                    withAnimation(AppAnimation.state) {
-                                        lensPanelState = .collapsed
-                                    }
-                                }
-                            }
-                    )
-                    .lensDebugOverlay()
-            }
-            .ignoresSafeArea(.all)
 
             GeometryReader { geo in
                 // Code Mode is now tap-to-capture-still: the user frames the
@@ -515,7 +508,7 @@ struct CameraRootView: View {
         }
         .sheet(isPresented: $showAnalysisPanel, onDismiss: {
             // Reset detent so the next presentation starts at the comfy size
-            panelDetent = .fraction(0.55)
+            panelDetent = .fraction(0.45)
         }) {
             if let result = analysis.activeResult {
                 AnalysisPanelView(result: result,
@@ -747,12 +740,15 @@ struct CameraRootView: View {
                 return
             }
             guard activeMode == .visual else { return }
+            // Only transition to result/error when the panel is still awaiting
+            // this run; a user cancel/retake already collapsed the panel.
+            guard lensPanelState == .analyzing || lensPanelState == .captured else { return }
             if lensErrorText != nil, lensResultText.isEmpty {
                 withAnimation(AppAnimation.state) { lensPanelState = .error }
             } else if !lensResultText.isEmpty {
                 withAnimation(AppAnimation.state) { lensPanelState = .result }
                 HapticManager.analysisComplete()
-            } else if lensPanelState == .analyzing || lensPanelState == .captured {
+            } else {
                 withAnimation(AppAnimation.state) { lensPanelState = .error }
             }
         }
@@ -767,23 +763,49 @@ struct CameraRootView: View {
         .onChange(of: photoItem) { _, item in
             guard let item else { return }
             Task {
-                // Decode off the main thread and downsampled: a full-size
-                // 48 MP decode here froze the UI and cost ~190 MB per copy.
-                if let data = try? await item.loadTransferable(type: Data.self),
-                   let img = await Task.detached(priority: .userInitiated, operation: {
-                       AnalysisService.downsampledImage(from: data)
-                   }).value {
+                defer {
+                    Task { @MainActor in photoItem = nil }
+                }
+                do {
+                    guard let data = try await item.loadTransferable(type: Data.self) else {
+                        await MainActor.run {
+                            ToastCenter.shared.error("Couldn't import photo",
+                                                     detail: "The selected photo couldn't be loaded.")
+                        }
+                        return
+                    }
+                    // Decode off the main thread and downsampled: a full-size
+                    // 48 MP decode here froze the UI and cost ~190 MB per copy.
+                    guard let img = await Task.detached(priority: .userInitiated, operation: {
+                        AnalysisService.downsampledImage(from: data)
+                    }).value else {
+                        await MainActor.run {
+                            ToastCenter.shared.error("Couldn't decode photo")
+                        }
+                        return
+                    }
                     await MainActor.run {
                         if activeMode != .visual {
                             settings.analysisMode = AnalysisMode.visual.rawValue
+                        }
+                        if visualModelMissing {
+                            ToastCenter.shared.info(
+                                "Choose a vision model first",
+                                detail: "Install or select a vision model to analyze photos."
+                            )
+                            return
                         }
                         lensPromptFocused = false
                         KeyboardDismiss.now()
                         lensPanelState = .analyzing
                         analysis.analyzeImportedImage(img)
                     }
+                } catch {
+                    await MainActor.run {
+                        ToastCenter.shared.error("Couldn't import photo",
+                                                 detail: error.localizedDescription)
+                    }
                 }
-                await MainActor.run { photoItem = nil }
             }
         }
     }
@@ -906,66 +928,6 @@ struct CameraRootView: View {
         withAnimation(AppAnimation.state) { lensPanelState = .collapsed }
     }
 
-    /// Full-card empty state shown when the visual model isn't ready.
-    /// Replaces the old "tap to install model" pinned warning that the
-    /// toolbar partially occluded. Same dark glass surface as the live
-    /// caption pill so the bottom of the screen still reads as one panel.
-    private var noVisionModelCard: some View {
-        let hasSelection = !LocalModelRegistry.isDefaultVisionSelection(
-            LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-        )
-        return VStack(alignment: .leading, spacing: Space.s) {
-            HStack(spacing: Space.s) {
-                Image(systemName: "eye.slash")
-                    .font(.system(.footnote, weight: .medium))
-                    .foregroundColor(.white.opacity(0.65))
-                Text(loc.t(hasSelection
-                           ? "vision model not loaded"
-                           : "no vision model loaded"))
-                    .font(T.mono(11, .semibold))
-                    .foregroundColor(.white.opacity(0.92))
-                Spacer()
-            }
-            Text(loc.t(hasSelection
-                       ? "the selected model failed to load. open the models tab to fix it."
-                       : "install a vision model to caption what the camera sees."))
-                .font(T.sans(13))
-                .foregroundColor(.white.opacity(0.7))
-                .fixedSize(horizontal: false, vertical: true)
-            Button {
-                HapticManager.impact(.medium)
-                handleMissingVisionModelAction(hasSelection: hasSelection)
-            } label: {
-                HStack(spacing: Space.xs) {
-                    Image(systemName: hasSelection
-                          ? "arrow.triangle.2.circlepath"
-                          : "arrow.down.circle")
-                        .font(.system(.caption, weight: .semibold))
-                    Text(loc.t(missingVisionModelButtonLabel(hasSelection: hasSelection)))
-                        .font(T.mono(11, .semibold))
-                }
-            }
-            .glassButton(prominent: true)
-        }
-        .padding(.horizontal, Space.m)
-        .padding(.vertical, Space.m)
-        .background(Color.black.opacity(0.72))
-        .environment(\.colorScheme, .dark)
-        .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-                .stroke(.white.opacity(0.16), lineWidth: 1)
-        )
-    }
-
-    private func missingVisionModelButtonLabel(hasSelection: Bool) -> String {
-        "open models"
-    }
-
-    private func handleMissingVisionModelAction(hasSelection: Bool) {
-        AppBridge.shared.requestModels(.lens)
-    }
-
     /// Hands `text` to the system share sheet. The camera tab is presented
     /// edge-to-edge with no NavigationStack, so we resolve the topmost
     /// view controller directly.
@@ -988,18 +950,17 @@ struct CameraRootView: View {
         while let presented = top.presentedViewController { top = presented }
         let av = UIActivityViewController(activityItems: [text],
                                           applicationActivities: nil)
-        av.popoverPresentationController?.sourceView = top.view
+        if let popover = av.popoverPresentationController {
+            popover.sourceView = top.view
+            popover.sourceRect = CGRect(
+                x: top.view.bounds.midX,
+                y: top.view.bounds.midY,
+                width: 0,
+                height: 0
+            )
+            popover.permittedArrowDirections = []
+        }
         top.present(av, animated: true)
-    }
-
-    /// True when the active VLM can take natural-language prompts (basically:
-    /// an explicitly selected vision model). OCR-only
-    /// fallback paths get hidden chips since the model can't actually obey.
-    private var supportsPromptPresets: Bool {
-        if !LocalModelRegistry.isDefaultVisionSelection(
-            LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-        ) { return true }
-        return false
     }
 
     /// True when the active visual model has no inference path available
@@ -1278,121 +1239,7 @@ struct CameraRootView: View {
         withAnimation(AppAnimation.state) { lensPanelState = .collapsed }
     }
 
-    private func submitCustomLensPrompt() {
-        let trimmed = settings.lensCustomPrompt
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !analysis.isAnalyzing, !visualModelMissing else { return }
-        settings.lensCustomPrompt = String(trimmed.prefix(240))
-        if activeMode != .visual { settings.analysisMode = AnalysisMode.visual.rawValue }
-        HapticManager.impact(.medium)
-        analysis.captureAndAnalyzeBest()
-        hasStartedLiveLoop = true
-    }
-
-    private func clearCustomLensPrompt() {
-        settings.lensCustomPrompt = ""
-        HapticManager.impact(.light)
-    }
-
-    private var modeSwitcher: some View {
-        HStack(spacing: Space.xs) {
-            ForEach(LensMode.allCases) { m in
-                let on = currentLensMode == m
-                Button { selectLensMode(m) } label: {
-                    Text(loc.t(m.label))
-                        .font(T.sans(13, on ? .semibold : .medium))
-                        .foregroundColor(.white.opacity(on ? 0.96 : 0.72))
-                        .padding(.horizontal, on ? Space.m : Space.s)
-                        .padding(.vertical, Space.s)
-                        .background(
-                            ZStack {
-                                Capsule().fill(Color.black.opacity(on ? 0.78 : 0.44))
-                                if on {
-                                    Capsule().stroke(.white.opacity(0.22), lineWidth: 1)
-                                }
-                            }
-                        )
-                        .overlay(Capsule().stroke(.white.opacity(on ? 0.22 : 0.12), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .animation(.easeInOut(duration: 0.18), value: currentLensMode)
-    }
-
     // MARK: Answer card (white, design 03)
-
-    private var cardInk: Color { Color(red: 0.110, green: 0.110, blue: 0.118) }
-    private var cardInk2: Color { Color(red: 0.42, green: 0.42, blue: 0.45) }
-
-    private var answerCard: some View {
-        let mode = currentLensMode
-        let result = analysis.activeResult
-        let answer: String = {
-            if let r = result, r.mode == .visual, !r.extractedCode.isEmpty { return r.extractedCode }
-            if !lastCaption.isEmpty { return lastCaption }
-            return ""
-        }()
-        let streaming = (result?.isStreaming ?? false)
-        let capped = answer.count > Self.captionMaxChars ? String(answer.suffix(Self.captionMaxChars)) : answer
-        return VStack(alignment: .leading, spacing: Space.xs) {
-            Text("\(loc.t(mode.label).uppercased()) · \(loc.t("ON-DEVICE"))")
-                .font(T.sans(11, .bold)).tracking(TextScale.capsTracking)
-                .foregroundColor(T.accentStrong)
-            Text(settings.lensCustomPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                 ? loc.t(mode.question)
-                 : settings.lensCustomPrompt)
-                .font(T.sans(17, .semibold)).foregroundColor(cardInk)
-            if streaming && capped.isEmpty {
-                HStack(spacing: Space.s) {
-                    ProgressView().tint(T.accent).scaleEffect(0.8)
-                    Text(loc.t("Looking…")).font(T.sans(14)).foregroundColor(cardInk2)
-                }
-            } else if !capped.isEmpty {
-                Text(capped)
-                    .font(T.sans(14.5)).foregroundColor(cardInk2).lineSpacing(2)
-                    .lineLimit(6).truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .modifier(StreamSafeTextSelection(streaming: streaming))
-            } else {
-                Text(loc.t("Point at something and tap the shutter."))
-                    .font(T.sans(14)).foregroundColor(cardInk2)
-            }
-            HStack(spacing: Space.s) {
-                RoundedRectangle(cornerRadius: Radius.inner, style: .continuous)
-                    .fill(Color.black.opacity(0.10))
-                    .frame(width: Size.glyph, height: Size.glyph)
-                Text(streaming ? loc.t("Identifying on-device…") : loc.t("Identified on-device"))
-                    .font(T.sans(12)).foregroundColor(cardInk2)
-                Spacer(minLength: 0)
-                if !capped.isEmpty && !streaming {
-                    Button {
-                        UIPasteboard.general.string = capped; HapticManager.impact(.medium)
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(.footnote, weight: .semibold)).foregroundColor(cardInk2)
-                            .frame(width: Size.control, height: Size.control)
-                            .background(Circle().fill(Color.black.opacity(0.06)))
-                    }.buttonStyle(.plain)
-                }
-            }
-            .padding(.top, Space.hair)
-        }
-        .padding(Space.m)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        // ponytail: opaque white card, not glass — clear glass renders the
-        // dark ink text unreadable over the live camera feed. Matches the
-        // `fallbackFill: .white` the design already asked for.
-        .background(
-            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-                .fill(Color.white)
-                .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-                .stroke(.black.opacity(streaming ? 0.20 : 0.08), lineWidth: 1)
-        )
-    }
 
     // MARK: Shutter row
 
@@ -1476,10 +1323,6 @@ struct CameraRootView: View {
         .disabled(analysis.isAnalyzing && !missing)
         .accessibilityLabel(missing ? "Vision model unavailable" : "Capture frame")
         .accessibilityHint(missing ? "Opens Models so you can install a vision model" : "Captures and analyzes the current camera frame on device")
-        // The missing-model hint is now carried by `noVisionModelCard`
-        // above (full-card empty state) per README §Lens. Capture button
-        // stays unlabelled in both states so the merged toolbar below
-        // doesn't fight a small red label for attention.
     }
 }
 
@@ -1545,85 +1388,6 @@ private struct LensScanFrame: View {
 }
 
 // MARK: - Live Lens question composer
-
-/// A compact, camera-safe prompt surface for VLMs that accept natural-language
-/// instructions. It stays separate from `CameraRootView` so typing only
-/// invalidates this small subtree rather than the full preview hierarchy.
-private struct LensPromptComposer: View {
-    @Binding var prompt: String
-    let isBusy: Bool
-    let onAsk: () -> Void
-    let onClear: () -> Void
-
-    @FocusState private var isFocused: Bool
-
-    private var trimmedPrompt: String {
-        prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    var body: some View {
-        HStack(spacing: Space.s) {
-            Image(systemName: "text.bubble")
-                .font(.system(.footnote, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.72))
-
-            TextField("Ask about what the camera sees…", text: $prompt, axis: .vertical)
-                .font(.subheadline)
-                .foregroundStyle(.white)
-                .tint(.white)
-                .focused($isFocused)
-                .lineLimit(1...3)
-                .submitLabel(.go)
-                .onSubmit(onAsk)
-                .onChange(of: prompt) { _, newValue in
-                    if newValue.count > 240 {
-                        prompt = String(newValue.prefix(240))
-                    }
-                }
-
-            if !trimmedPrompt.isEmpty {
-                Button(action: onClear) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(.subheadline, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.62))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear Lens question")
-            }
-
-            Button(action: onAsk) {
-                ZStack {
-                    Circle()
-                        .fill(trimmedPrompt.isEmpty || isBusy
-                              ? Color.white.opacity(0.12)
-                              : Color.white)
-                        .frame(width: Size.control, height: Size.control)
-                    if isBusy {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(.white)
-                    } else {
-                        Image(systemName: "arrow.up")
-                            .font(.system(.footnote, weight: .bold))
-                            .foregroundStyle(trimmedPrompt.isEmpty ? .white.opacity(0.45) : .black)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-            .disabled(trimmedPrompt.isEmpty || isBusy)
-            .accessibilityLabel("Ask Lens")
-        }
-        .padding(.leading, Space.m)
-        .padding(.trailing, Space.s)
-        .padding(.vertical, Space.s)
-        .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-                .stroke(.white.opacity(isFocused ? 0.34 : 0.16), lineWidth: 1)
-        }
-        .animation(.easeOut(duration: 0.16), value: isFocused)
-    }
-}
 
 // MARK: - LensMode (design-03 mode switcher)
 // The four camera "modes" map onto LensPromptPreset values so the existing
@@ -1696,125 +1460,6 @@ struct ScanCornersShape: Shape {
         return p
     }
 }
-
-// MARK: - CaptureAura
-//
-// Pulsing concentric rings behind the capture disc while inference is in
-// flight. Each ring scales 0.85 → 1.45 and fades to zero opacity over its
-// cycle, staggered so the eye reads a continuous outward sonar wave.
-//
-// Lives in its own subview so the repeat-forever animation isolates from
-// the parent's redraw cycle — otherwise every analysis-state change in
-// CameraRootView would reinstall the animation and the rings would jitter.
-
-private struct CaptureAura: View {
-    let color: Color
-    var diameter: CGFloat = 68
-
-    @State private var phase: CGFloat = 0
-
-    var body: some View {
-        ZStack {
-            ForEach(0..<2, id: \.self) { i in
-                Circle()
-                    .stroke(color.opacity(0.55), lineWidth: 2)
-                    .frame(width: diameter, height: diameter)
-                    .scaleEffect(0.85 + (phase * 0.6))
-                    .opacity(Double(1.0 - phase))
-                    .animation(
-                        .easeOut(duration: 1.6)
-                            .repeatForever(autoreverses: false)
-                            .delay(Double(i) * 0.8),
-                        value: phase
-                    )
-            }
-        }
-        .onAppear { phase = 1 }
-    }
-}
-
-// MARK: - StreamingGradientEdge
-//
-// 1px conic-gradient edge that rotates around the host card while the
-// VLM is streaming. Animating the AngularGradient's `angle` parameter
-// re-rasterizes the gradient texture every frame, which jittered when
-// stacked on top of the live camera + token-stream redraws. Instead,
-// the gradient is built once and rotated via `.rotationEffect`, which
-// the render server handles as a transform on the cached layer. No
-// `.drawingGroup()` — the offscreen Metal pass that forces crashes
-// the app if the gradient is still animating while the app drops to
-// the background (Metal won't accept GPU submissions from a
-// background process).
-
-private struct StreamingGradientEdge: View {
-    let cornerRadius: CGFloat
-    let color: Color
-    let active: Bool
-
-    @State private var rotation: Double = 0
-
-    var body: some View {
-        AngularGradient(
-            gradient: Gradient(colors: [
-                color.opacity(0.0),
-                color.opacity(0.85),
-                color.opacity(0.35),
-                color.opacity(0.85),
-                color.opacity(0.0),
-            ]),
-            center: .center
-        )
-        .rotationEffect(.degrees(rotation))
-        .mask(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(Color.black, lineWidth: 1)
-        )
-        .opacity(active ? 1 : 0)
-        .animation(.easeInOut(duration: 0.25), value: active)
-        .onAppear { startIfNeeded() }
-        .onChange(of: active) { _, _ in startIfNeeded() }
-        .allowsHitTesting(false)
-    }
-
-    private func startIfNeeded() {
-        guard active else { return }
-        rotation = 0
-        withAnimation(.linear(duration: 2.4).repeatForever(autoreverses: false)) {
-            rotation = 360
-        }
-    }
-}
-
-// MARK: - CaptionSkeleton
-//
-// Three pulsing skeleton lines, used as the empty-streaming state of the
-// caption pill. Each line pulses on a staggered delay so the eye reads a
-// rolling "still working" rhythm rather than three lines breathing in
-// unison.
-
-private struct CaptionSkeleton: View {
-    @State private var phase: Bool = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Space.s) {
-            ForEach(0..<3, id: \.self) { i in
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(Color.white.opacity(0.10))
-                    .frame(maxWidth: i == 2 ? 180 : .infinity)
-                    .frame(height: 10)
-                    .opacity(phase ? 1.0 : 0.35)
-                    .animation(
-                        .easeInOut(duration: 1.2)
-                            .repeatForever(autoreverses: true)
-                            .delay(Double(i) * 0.18),
-                        value: phase
-                    )
-            }
-        }
-        .onAppear { phase = true }
-    }
-}
-
 
 // MARK: - StreamSafeTextSelection
 // Toggles `.textSelection(.enabled)` only when the stream has settled.

@@ -195,7 +195,11 @@ struct KnowledgeBaseView: View {
             Button {
                 pendingDelete = doc
             } label: {
-                Image(systemName: "trash").font(.system(.footnote)).foregroundColor(T.bad)
+                Image(systemName: "trash")
+                    .font(.system(.footnote))
+                    .foregroundColor(T.bad)
+                    .minimumInteractiveSize()
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Remove \(doc.name)")

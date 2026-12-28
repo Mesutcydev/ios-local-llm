@@ -1093,6 +1093,11 @@ struct Metal4PackedWeightCache: Sendable {
 
         let cacheDir = modelDirectory.appendingPathComponent(Self.cacheSubdirectoryName, isDirectory: true)
         try fileManager.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        // A conversion the system ended midway leaves its temporary files behind.
+        for leftover in (try? fileManager.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil)) ?? []
+        where leftover.pathExtension == "tmp" {
+            try? fileManager.removeItem(at: leftover)
+        }
 
         let runID = UUID().uuidString
         let targetFinalName = packedFilename(for: targetGGUF)

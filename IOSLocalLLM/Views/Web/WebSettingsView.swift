@@ -8,6 +8,7 @@ struct WebSettingsView: View {
 
     @ObservedObject private var webTool = WebToolService.shared
     @ObservedObject private var log = WebActivityLogger.shared
+    @State private var ageAssurance = AgeAssuranceService.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
 
@@ -20,6 +21,9 @@ struct WebSettingsView: View {
             ScrollView {
                 VStack(spacing: 0) {
                     header
+                    if !ageAssurance.allowsExternalWebAccess {
+                        localSafeModeSection
+                    }
                     modeSection
                     providerSection
                     limitsSection
@@ -86,8 +90,20 @@ struct WebSettingsView: View {
                         .padding(.vertical, Space.s)
                     }
                     .buttonStyle(.plain)
+                    .disabled(!ageAssurance.allowsExternalWebAccess && mode != .off)
+                    .opacity(!ageAssurance.allowsExternalWebAccess && mode != .off ? 0.5 : 1)
                 }
             }
+        }
+    }
+
+    private var localSafeModeSection: some View {
+        KSection(title: "local_safe_mode") {
+            Label("Web Access is paused in Local Safe Mode.", systemImage: "shield.lefthalf.filled")
+                .font(.footnote)
+                .foregroundStyle(T.ink2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(Space.m)
         }
     }
 

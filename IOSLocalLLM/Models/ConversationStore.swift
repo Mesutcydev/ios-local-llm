@@ -5,6 +5,7 @@ import UIKit
 // Saves to ~/Documents/conversations.json via Codable.
 // Each conversation is a named list of messages.
 
+@MainActor
 final class ConversationStore: ObservableObject {
     static let shared = ConversationStore()
 
@@ -18,10 +19,10 @@ final class ConversationStore: ObservableObject {
     private let decoder = JSONDecoder()
     private let ioQueue = DispatchQueue(label: "com.codelens.conversation-store.io", qos: .utility)
     private let stateLock = NSLock()
-    private var saveGeneration: UInt64 = 0
-    private var saveTask: Task<Void, Never>?
-    private var persistRetryCount = 0
-    private var observerTokens: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var saveGeneration: UInt64 = 0
+    nonisolated(unsafe) private var saveTask: Task<Void, Never>?
+    nonisolated(unsafe) private var persistRetryCount = 0
+    nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
 
     private static var defaultFileURL: URL {
         let appSupport = FileManager.default
@@ -53,8 +54,10 @@ final class ConversationStore: ObservableObject {
         for name in [UIApplication.protectedDataDidBecomeAvailableNotification,
                      UIApplication.didBecomeActiveNotification] {
             let token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                guard let self, self.loadBlocked else { return }
-                self.load()
+                MainActor.assumeIsolated {
+                    guard let self, self.loadBlocked else { return }
+                    self.load()
+                }
             }
             observerTokens.append(token)
         }
@@ -214,14 +217,14 @@ final class ConversationStore: ObservableObject {
         return s.isEmpty ? "Chat" : String(s.prefix(60))
     }
 
-    private func nextSaveGeneration() -> UInt64 {
+    nonisolated private func nextSaveGeneration() -> UInt64 {
         stateLock.lock()
         defer { stateLock.unlock() }
         saveGeneration &+= 1
         return saveGeneration
     }
 
-    private func isCurrentGeneration(_ gen: UInt64) -> Bool {
+    nonisolated private func isCurrentGeneration(_ gen: UInt64) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         return saveGeneration == gen
@@ -239,13 +242,13 @@ final class ConversationStore: ObservableObject {
         }
     }
 
-    private func enqueuePersist(_ snapshot: [StoredConversation], generation: UInt64) {
+    nonisolated private func enqueuePersist(_ snapshot: [StoredConversation], generation: UInt64) {
         ioQueue.async { [weak self] in
             self?.persistLocked(snapshot, generation: generation)
         }
     }
 
-    private func persistLocked(_ snapshot: [StoredConversation], generation: UInt64) {
+    nonisolated private func persistLocked(_ snapshot: [StoredConversation], generation: UInt64) {
         // Discard stale writes or writes superseded by `flush()` / `clearAllForWipe()`.
         guard isCurrentGeneration(generation) else { return }
         do {
@@ -282,7 +285,7 @@ final class ConversationStore: ObservableObject {
                     self.enqueuePersist(snapshot, generation: generation)
                 }
             } else {
-                DispatchQueue.main.async {
+                Task { @MainActor in
                     ToastCenter.shared.error(
                         "Couldn't save conversations",
                         detail: "Your latest changes may be lost if the app closes. Try again."
@@ -307,10 +310,13 @@ final class ConversationStore: ObservableObject {
     }
 
     /// Clear all in-memory conversations for a privacy wipe. Advances the
-    /// generation counter and drains the serial I/O queue so no in-flight
-    /// debounced save can rewrite conversations.json or rebuild Spotlight
-    /// after WipeAllDataService deletes them.
+    /// generation counter, clears `loadBlocked`, invalidates pending Spotlight
+    /// work, and drains the serial I/O queue so no in-flight debounced save
+    /// can rewrite conversations.json or rebuild Spotlight after
+    /// WipeAllDataService deletes them.
     func clearAllForWipe() {
+        loadBlocked = false
+        SpotlightIndexer.cancelPendingForWipe()
         _ = nextSaveGeneration()
         saveTask?.cancel()
         saveTask = nil
@@ -367,7 +373,7 @@ final class ConversationStore: ObservableObject {
 
 // MARK: - Codable models
 
-struct StoredConversation: Identifiable, Codable {
+struct StoredConversation: Identifiable, Codable, Sendable {
     var id: UUID
     var title: String
     var messages: [StoredMessage]
@@ -422,14 +428,13 @@ struct StoredConversation: Identifiable, Codable {
     /// True when any message body matches `query` (case-insensitive),
     /// or when the title matches. Empty query returns true.
     func matches(_ query: String) -> Bool {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty { return true }
-        if title.lowercased().contains(q) { return true }
-        return messages.contains { $0.content.lowercased().contains(q) }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return q.isEmpty || title.localizedStandardContains(q)
+            || messages.contains { $0.content.localizedStandardContains(q) }
     }
 }
 
-struct StoredMessage: Codable {
+struct StoredMessage: Codable, Sendable {
     var id: UUID
     var role: String        // "user" | "assistant" | "system"
     var content: String
@@ -530,7 +535,7 @@ enum ConversationShareFormatter {
 /// Persistent, model-facing memory for the part of a transcript that no
 /// longer fits verbatim. `compactedThroughMessageID` makes compaction
 /// incremental: later sends summarize only newly-expired turns.
-struct ConversationContextMemory: Codable, Equatable {
+struct ConversationContextMemory: Codable, Equatable, Sendable {
     var summary: String
     var compactedThroughMessageID: UUID
     var updatedAt: Date

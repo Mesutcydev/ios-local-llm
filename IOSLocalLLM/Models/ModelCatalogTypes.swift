@@ -358,38 +358,7 @@ enum ModelVendor: String, Codable, Hashable {
         }
     }
 
-    /// Single character/short string drawn on fallback tiles without a bundled SVG.
-    var monogram: String {
-        switch self {
-        case .apple:        return ""    // SF Symbol used instead
-        case .google:       return "G"
-        case .mistral:      return "M"
-        case .qwen:         return "Q"
-        case .deepseek:     return "DS"
-        case .microsoft:    return "Φ"
-        case .ibm:          return "IBM"
-        case .meta:         return "M"
-        case .huggingFace:  return "🤗"
-        case .ggmlOrg:      return "g"
-        case .mlxCommunity: return "x"
-        case .liquid:       return "L"
-        case .prism:        return "P"
-        case .nvidia:       return "N"
-        case .openai:       return "O"
-        case .anthropic:    return "A"
-        case .xai:          return "X"
-        case .stability:    return "S"
-        case .tencent:      return "T"
-        case .openbmb:      return "M"
-        case .cohere:       return "C"
-        case .zhipu:        return "Z"
-        case .kimi:         return "K"
-        case .minimax:      return "M"
-        case .generic:      return "•"
-        }
-    }
-
-    /// SF Symbol to draw instead of `monogram`, when one fits better (Apple).
+    /// SF Symbol to draw when there is no logo asset (Apple).
     var systemSymbol: String? {
         switch self {
         case .apple: return "apple.logo"
@@ -873,6 +842,8 @@ enum LocalModelRegistry {
             docs.appendingPathComponent("HFModels", isDirectory: true).appendingPathComponent(repoID, isDirectory: true),
             docs.appendingPathComponent("HFModels", isDirectory: true).appendingPathComponent(flattened, isDirectory: true),
             docs.appendingPathComponent("HFModels", isDirectory: true).appendingPathComponent(tail, isDirectory: true),
+            docs.appendingPathComponent("GGUFModels", isDirectory: true).appendingPathComponent(flattened, isDirectory: true),
+            docs.appendingPathComponent("GGUFModels", isDirectory: true).appendingPathComponent(tail, isDirectory: true),
             docs.appendingPathComponent("LLMModels", isDirectory: true).appendingPathComponent(flattened, isDirectory: true),
             docs.appendingPathComponent("LLMModels", isDirectory: true).appendingPathComponent(tail, isDirectory: true),
         ]
@@ -1469,6 +1440,7 @@ final class InstalledModelRegistry: ObservableObject {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Registry", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        FileManager.excludeFromBackup(dir)
         return dir.appendingPathComponent("installed-models.json")
     }()
 
@@ -1479,6 +1451,21 @@ final class InstalledModelRegistry: ObservableObject {
     // MARK: - CRUD
 
     func register(_ record: InstalledModelRecord) {
+        let targetPath = record.localURL.standardizedFileURL.path
+        if let existing = records.first(where: {
+            $0.repoID.caseInsensitiveCompare(record.repoID) == .orderedSame
+        }),
+           existing.localURL.standardizedFileURL.path == targetPath,
+           existing.engine == record.engine,
+           existing.validationState == record.validationState,
+           existing.capabilities == record.capabilities,
+           existing.displayName == record.displayName,
+           existing.architecture == record.architecture,
+           existing.quantization == record.quantization,
+           existing.parameterCount == record.parameterCount,
+           existing.downloadBytes == record.downloadBytes {
+            return
+        }
         // Upsert: replace any existing record with the same repoID.
         records.removeAll { $0.repoID.caseInsensitiveCompare(record.repoID) == .orderedSame }
         records.append(record)
@@ -1522,6 +1509,10 @@ final class InstalledModelRegistry: ObservableObject {
         // 2. Rescan HFModels directory (custom downloads)
         let hfRoot = docs.appendingPathComponent("HFModels")
         reconcileDirectory(hfRoot, existing: existingByRepo, into: &updated, fm: fm)
+
+        // 2b. Rescan GGUFModels directory (manual GGUF folders)
+        let ggufRoot = docs.appendingPathComponent("GGUFModels")
+        reconcileDirectory(ggufRoot, existing: existingByRepo, into: &updated, fm: fm)
 
         // 3. Drop records whose files or weights are gone — a model deleted
         //    from disk (app delete, Files app, or an iCloud/Quick Start phone
@@ -1739,6 +1730,10 @@ final class InstalledModelRegistry: ObservableObject {
 
     private func saveToDisk() {
         guard let data = try? JSONEncoder().encode(records) else { return }
+        let dir = storageURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        FileManager.excludeFromBackup(dir)
         try? data.write(to: storageURL, options: [.atomic, .completeFileProtectionUnlessOpen])
+        FileManager.excludeFromBackup(storageURL)
     }
 }
