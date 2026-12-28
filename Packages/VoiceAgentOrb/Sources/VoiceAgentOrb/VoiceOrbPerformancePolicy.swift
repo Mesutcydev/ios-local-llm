@@ -91,7 +91,7 @@ public struct VoiceOrbQualityController: Sendable, Equatable {
         }
     }
 
-    public private(set) var quality: VoiceOrbRenderQuality = .balanced
+    public private(set) var quality: VoiceOrbRenderQuality = .full
 
     /// How long conditions must stay favorable before upgrading.
     public var upgradeHoldDuration: TimeInterval = 12
@@ -112,7 +112,7 @@ public struct VoiceOrbQualityController: Sendable, Equatable {
         case .critical: return .reduced
         case .serious: return .reduced
         case .fair: return .balanced
-        case .nominal: return .balanced
+        case .nominal: return .full
         @unknown default: return .balanced
         }
     }
@@ -152,7 +152,7 @@ public struct VoiceOrbQualityController: Sendable, Equatable {
 @MainActor
 public final class VoiceOrbPerformancePolicy: ObservableObject {
 
-    @Published public private(set) var quality: VoiceOrbRenderQuality = .balanced
+    @Published public private(set) var quality: VoiceOrbRenderQuality = .full
 
     /// Set from the view's `accessibilityReduceMotion` environment value.
     public var reduceMotion: Bool = false {
@@ -175,6 +175,7 @@ public final class VoiceOrbPerformancePolicy: ObservableObject {
     public init() {
         NotificationCenter.default
             .publisher(for: ProcessInfo.thermalStateDidChangeNotification)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 MainActor.assumeIsolated { self?.refresh() }
             }
@@ -182,6 +183,7 @@ public final class VoiceOrbPerformancePolicy: ObservableObject {
 
         NotificationCenter.default
             .publisher(for: .NSProcessInfoPowerStateDidChange)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 MainActor.assumeIsolated { self?.refresh() }
             }

@@ -2,19 +2,9 @@ import SwiftUI
 
 // MARK: - ModelsManagerView
 //
-// Unified replacement for the formerly fragmented model-management UI
-// (download center + assistant picker + visual picker + HF search + fix
-// repo sheet). One page, one search bar, four sections:
-//
-//   • Active     — what the lens and the assistant are currently set to
-//   • Installed  — every model whose weights are on disk and usable
-//   • Catalog    — curated entries from ModelDownloadCenter (FastVLM,
-//                  KittenTTS, every AssistantModelCatalog preset)
-//   • Discover   — live Hugging Face search, inline (no sheet hop)
-//
-// Reuses ModelDownloadCenter / CodingAssistantService / MLXVisionService /
-// HFSearchService — this view is pure composition over services that
-// already exist. Nothing here owns model state.
+// My Models contains the local inventory; Discover contains catalogs and online
+// search. Compact rows open the existing model actions in a detail sheet.
+// Import, downloads, and storage remain available above either destination.
 
 struct ModelsManagerView: View {
 
@@ -22,13 +12,7 @@ struct ModelsManagerView: View {
     /// Models-only navigation in response to downloads started elsewhere.
     var isActive: Bool = true
 
-    // Category-first navigation. The Models hub is organised around the four
-    // roles a model can play — Assistant (chat/code), Lens (vision/camera),
-    // Voice (TTS), Image (text-to-image) — rather than the old function-first
-    // split (Active / Installing / Installed / Catalog / Images / Discover).
-    // Each category page is self-contained: what's active, what's installed,
-    // compatible suggestions ranked for this device, and an inline HF search
-    // scoped to the category. One concept per tab; nothing to hunt across six.
+    // Shared role filters for local inventory and discovery.
     enum Section: String, CaseIterable, Identifiable {
         case assistant = "Assistant"
         case lens      = "Lens"
@@ -57,10 +41,14 @@ struct ModelsManagerView: View {
     }
 
     @ObservedObject private var center    = ModelDownloadCenter.shared
+    @ObservedObject private var coreAIStore = CoreAIModelStore.shared
+    @ObservedObject private var coreAIDownloads = CoreAIDownloadCenter.shared
     @ObservedObject private var assistant = CodingAssistantService.shared
     @ObservedObject private var vision    = MLXVisionService.shared
+    @ObservedObject private var llamaVision = LlamaCppVLMService.shared
     @ObservedObject private var fastVLM   = FastVLMService.shared
     @ObservedObject private var voiceSvc  = VoiceService.shared
+    @ObservedObject private var voiceSettings = VoiceSettingsStore.shared
     @ObservedObject private var voiceCatalog = VoiceCatalogStore.shared
     @ObservedObject private var settings  = AppSettings.shared
     @ObservedObject private var loc       = LocalizationService.shared
@@ -68,23 +56,40 @@ struct ModelsManagerView: View {
     @StateObject   private var search     = HFSearchService()
 
     @State private var selectedSection: Section = .assistant
-    /// Which recommended-setup combo is expanded to show its per-role picks.
-    @State private var expandedComboID: String? = nil
-    /// Collapsed-by-default disclosures that keep the page short. The user
-    /// opens Recommended Setups / Tools & storage only when they want them.
-    @State private var showRecommendedSetups = false
-    @State private var showUtilities = false
+    /// Unfolded version lists and "Earlier models" rows in the catalog.
+    @State private var expandedGroups: Set<String> = []
+    @State private var scroll = ScrollPosition(edge: .top)
+    @AppStorage("modelsCatalogSort") private var catalogSort: ModelReleaseCatalog.Sort = .newest
     @State private var showFutureVoiceIntegrations = false
     @State private var searchText: String = ""
-    /// Global inventory mode requested by users with models spread across
-    /// several role tabs. When enabled, the page becomes a local-only library
-    /// and shows every downloaded model (Assistant, Lens, Voice, and Image)
-    /// in one list instead of filtering by the selected role.
-    @State private var showDownloadedOnly = false
+    /// Library search stays local; Discover is the explicit online entry point.
+    @State private var isLibrary = true
+    @State private var filterAllCategories = true
+    @State private var showingGuidedSetup = false
+    @State private var showQuickHelp = false
+    @State private var details: ModelDetails?
+    @State private var afterDetailsDismiss: (() -> Void)?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private enum ModelDetails: Identifiable {
+        case model(DownloadableModel, DownloadableModel.Category)
+        case image(ImageGenerationService.Model)
+        case voice(VoiceCatalogEntry)
+
+        var id: String {
+            switch self {
+            case let .model(model, role): return "model-\(model.id)-\(role)"
+            case let .image(model): return "image-\(model.id)"
+            case let .voice(entry): return "voice-\(entry.id)"
+            }
+        }
+    }
     @State private var searchTask: Task<Void, Never>?
     @State private var pendingDelete: DownloadableModel?
+    @State private var pendingImageDelete: ImageGenerationService.Model?
+    @State private var importMode: LocalModelImportMode?
     @State private var importError: String?
-    @State private var showDocumentsImporter = false
+    @State private var isScanningFiles = false
     /// Installed model currently being copied to a user-selected Files
     /// location. The export picker works from the downloader's real directory,
     /// preserving config, tokenizer, and every weight shard together.
@@ -111,6 +116,11 @@ struct ModelsManagerView: View {
     /// any partial state (MLX container, FastVLM components, GPU cache).
     @State private var assistantLoadTask: Task<Void, Never>?
     @State private var visionLoadTask: Task<Void, Never>?
+
+    /// Per-role load generation tokens so an unwinding cancelled load task
+    /// can never clear a newer load's starting flag, task handle, or watchdog.
+    @State private var assistantLoadGeneration = UUID()
+    @State private var visionLoadGeneration = UUID()
 
     /// Watchdogs that auto-cancel a load stuck past
     /// `AppSettings.modelLoadTimeoutSeconds`, via the same safe cancel path as
@@ -141,41 +151,91 @@ struct ModelsManagerView: View {
     @State private var showingVisualPicker    = false
     @State private var showingVoicePicker     = false
     @State private var assistantSettingsTarget: AssistantModelSettingsTarget?
-    @State private var selectedVoiceCatalogEntry: VoiceCatalogEntry?
     /// Presents the text-to-image generation sheet from the Images section.
     @State private var showImageGen = false
     @ObservedObject private var imageGen = ImageGenerationService.shared
 
     @Environment(\.koduTheme) private var T
 
+    /// Toggled by the header's search icon; reveals the search field.
+    @State private var searchToggled = false
+
     var body: some View {
         ZStack {
-            LiquidPinkBackdrop()
-                .allowsHitTesting(false)
-                .opacity(0.6)
+            WS.bg(oled: settings.appearance == "oled")
+                .ignoresSafeArea()
 
             ScrollView {
-                // LazyVStack here so the catalog/installed/installing
-                // sections — each of which can run 20-50 rows long — only
-                // materialise their family blocks as the user scrolls past
-                // them. The top-of-page items (header / stats / search /
-                // picker / context) are above the fold and realise
-                // immediately; the win is on the long `activeContent`
-                // child whose nested ForEach blocks were previously
-                // building every row eagerly on each state change.
-                LazyVStack(spacing: 18) {
-                    header
-                    searchBar
-                    downloadedOnlyFilter
-                    if !showDownloadedOnly {
-                        sectionPicker
+                LazyVStack(alignment: .leading, spacing: WS.sectionGap) {
+                    wsHeader
+                    WSSegmented(
+                        options: [loc.t("Installed"), loc.t("Catalog")],
+                        selection: Binding(
+                            get: { isLibrary ? 0 : 1 },
+                            set: { isLibrary = ($0 == 0) }))
+                        .accessibilityIdentifier("modelsDestinationPicker")
+                    storageSummary
+                    if isLibrary {
+                        scanFilesButton
+                    }
+                    if activeDownloadCount > 0 || pausedDownloadCount > 0 || hasDownloadFailures {
+                        downloadsStatusRow
+                    }
+                    if searchToggled || isSearching {
+                        searchBar
                     }
                     activeContent
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 48)
-                .padding(.bottom, 140)   // clearance for tab bar
+                .padding(.horizontal, WS.screenPadding)
+                .padding(.top, WS.rowGap)
+                .padding(.bottom, WS.blockGap)
+                .frame(maxWidth: AppLayout.readingWidth)
+                .frame(maxWidth: .infinity)
             }
+            .scrollPosition($scroll)
+            .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
+            .accessibilityIdentifier("models.catalog.scroll")
+        }
+        .transaction { if reduceMotion { $0.animation = nil } }
+        .onChange(of: coreAIStore.installations) { _, _ in
+            center.refreshStorageStats()
+        }
+        .onChange(of: isLibrary) { _, _ in
+            searchTask?.cancel()
+            searchText = ""
+            filterAllCategories = true
+            HapticManager.selection()
+        }
+        .onDisappear {
+            searchTask?.cancel()
+            assistantWatchdog?.cancel()
+            assistantWatchdog = nil
+            visionWatchdog?.cancel()
+            visionWatchdog = nil
+        }
+        .sheet(isPresented: $showQuickHelp) {
+            QuickHelpSheet(screen: .models)
+                .preferredColorScheme(settings.resolvedColorScheme)
+        }
+        .sheet(isPresented: $showingGuidedSetup) {
+            NavigationStack {
+                OnboardingModelPickerView { showingGuidedSetup = false }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(loc.t("Close"), systemImage: "xmark") { showingGuidedSetup = false }
+                        }
+                    }
+            }
+            .preferredColorScheme(settings.resolvedColorScheme)
+        }
+        .sheet(item: $details, onDismiss: {
+            let action = afterDetailsDismiss
+            afterDetailsDismiss = nil
+            action?()
+        }) { destination in
+            modelDetails(destination)
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
         .onAppear {
             applyRequestedSection(bridge.requestedModelsSection)
@@ -199,6 +259,16 @@ struct ModelsManagerView: View {
         } message: {
             Text(loc.t("This frees up disk space. The model can be downloaded again later."))
         }
+        .confirmationDialog(
+            pendingImageDelete.map { loc.t("Delete model") + " · " + $0.displayName } ?? "",
+            isPresented: Binding(get: { pendingImageDelete != nil }, set: { if !$0 { pendingImageDelete = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingImageDelete
+        ) { model in
+            Button(loc.t("Delete"), role: .destructive) { imageGen.deleteModel(model) }
+        } message: { _ in
+            Text(loc.t("This frees up disk space. The model can be downloaded again later."))
+        }
         .sheet(isPresented: $showingHFTokenSheet) {
             HFTokenSheet()
                 .preferredColorScheme(settings.resolvedColorScheme)
@@ -217,27 +287,37 @@ struct ModelsManagerView: View {
         // flow is identical across entry points.
         .sheet(isPresented: $showingAssistantPicker) {
             AssistantModelPickerView()
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
         .sheet(isPresented: $showingVisualPicker) {
             VisualModelPickerView()
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
         .sheet(isPresented: $showingVoicePicker) {
             VoiceModelPickerView()
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
         .sheet(item: $assistantSettingsTarget) { target in
             AssistantModelSettingsView(target: target)
                 .preferredColorScheme(settings.resolvedColorScheme)
         }
-        .sheet(item: $selectedVoiceCatalogEntry) { entry in
-            VoiceCatalogDetailView(entry: entry)
-        }
         .sheet(isPresented: $showImageGen) {
             ImageGenerationView()
                 .preferredColorScheme(settings.resolvedColorScheme)
         }
-        // Import-local alerts live on the page body so they work from the
-        // utilities footer on every category page. The picker itself is owned
-        // by LocalModelDocumentPickerSession.shared (not a SwiftUI sheet).
+        // Import-local picker + its alerts, formerly attached to the Installed
+        // section. They now live on the page body so they work from the
+        // utilities footer on every category page.
+        .sheet(item: $importMode) { mode in
+            LocalModelDocumentPicker(
+                mode: mode,
+                onPick: { url in
+                    importMode = nil
+                    Task { await importLocalModel(at: url) }
+                },
+                onCancel: { importMode = nil }
+            )
+        }
         .sheet(item: $exportingModel) { model in
             if let directory = model.downloader?.destination {
                 LocalModelExportPicker(
@@ -251,9 +331,36 @@ struct ModelsManagerView: View {
                     },
                     onCancel: { exportingModel = nil }
                 )
+            } else {
+                NavigationStack {
+                    VStack(spacing: Space.m) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.largeTitle)
+                            .foregroundStyle(T.warn)
+                            .accessibilityHidden(true)
+                        Text(loc.t("Export failed"))
+                            .font(.headline)
+                            .foregroundStyle(T.ink)
+                        Text(loc.t("Model unavailable"))
+                            .font(.subheadline)
+                            .foregroundStyle(T.ink2)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(Space.l)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(LiquidPinkBackdrop())
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(loc.t("Done"), systemImage: "checkmark") {
+                                exportingModel = nil
+                            }
+                        }
+                    }
+                }
+                .preferredColorScheme(settings.resolvedColorScheme)
             }
         }
-        .alert("Import failed",
+        .alert(loc.t("Import failed"),
                isPresented: Binding(
                 get: { importError != nil },
                 set: { if !$0 { importError = nil } }
@@ -286,10 +393,6 @@ struct ModelsManagerView: View {
         // Any download entry point in this tab feeds the same center. Opening
         // it immediately is the feedback the old inline rows lacked: the user
         // sees preparation/progress instead of wondering whether the tap took.
-        .onReceive(NotificationCenter.default.publisher(for: .hfModelDownloadStarted)) { _ in
-            guard isActive, !showDownloads else { return }
-            showDownloads = true
-        }
         .onReceive(NotificationCenter.default.publisher(for: .hfModelDownloadCompleted)) { note in
             guard let repoID = note.userInfo?["repoID"] as? String else { return }
             recentlyCompletedRepoIDs.removeAll { $0 == repoID }
@@ -298,10 +401,658 @@ struct ModelsManagerView: View {
                 recentlyCompletedRepoIDs.removeLast(recentlyCompletedRepoIDs.count - 5)
             }
         }
+        .onChange(of: imageGen.directDownloadProgress) { old, new in
+            for repoID in old.keys.sorted() where new[repoID] == nil {
+                guard let model = ImageGenerationService.model(forID: repoID), imageGen.isInstalled(model) else { continue }
+                recentlyCompletedRepoIDs.removeAll { $0 == repoID }
+                recentlyCompletedRepoIDs.insert(repoID, at: 0)
+            }
+            recentlyCompletedRepoIDs = Array(recentlyCompletedRepoIDs.prefix(5))
+        }
+    }
+
+    // MARK: - Workspace header
+
+    /// Large title with the search and import icon buttons.
+    private var wsHeader: some View {
+        HStack(alignment: .center) {
+            Text(loc.t("Models"))
+                .wsFont(WS.largeTitleSize, .semibold, tracking: WS.titleKerning)
+                .foregroundStyle(WS.ink)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: WS.rowGap)
+            HStack(spacing: WS.rowGap) {
+                WSIconButton(systemName: "magnifyingglass",
+                             accessibilityLabel: loc.t("Search"),
+                             accessibilityIdentifier: "models.search.button") {
+                    searchToggled.toggle()
+                    if !searchToggled {
+                        searchTask?.cancel()
+                        searchText = ""
+                    }
+                }
+                importMenu
+                overflowMenu
+            }
+        }
+    }
+
+    /// Import keeps its folder/file choice: the plus button opens the same
+    /// menu the old toolbar's Import pill had.
+    private var importMenu: some View {
+        Menu {
+            Button {
+                importMode = .folder
+            } label: {
+                Label(loc.t("Import folder"), systemImage: "folder.badge.plus")
+            }
+            .accessibilityIdentifier("modelsImportFolderButton")
+            Button {
+                importMode = .file
+            } label: {
+                Label(loc.t("Import file"), systemImage: "doc.badge.plus")
+            }
+            .accessibilityIdentifier("modelsImportFileButton")
+            Divider()
+            Button {
+                Task { await scanFilesFolder() }
+            } label: {
+                Label(loc.t("Scan Files folder"), systemImage: "arrow.clockwise")
+            }
+            .disabled(isScanningFiles)
+            .accessibilityIdentifier("modelsScanFilesMenuButton")
+        } label: {
+            Image(systemName: "plus")
+                .wsFont(WS.iconGlyphSize, .medium)
+                .tileIcon()
+                .foregroundStyle(WS.ink)
+                .frame(width: WS.iconSize, height: WS.iconSize)
+                .background(WS.surface,
+                            in: RoundedRectangle(cornerRadius: WS.buttonRadius,
+                                                 style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: WS.buttonRadius, style: .continuous)
+                        .strokeBorder(WS.cardBorder, lineWidth: WS.border))
+        }
+        .accessibilityLabel(loc.t("Import"))
+        .accessibilityIdentifier("modelsImportButton")
+    }
+
+    /// The old toolbar's overflow menu, kept verbatim so downloads, storage,
+    /// guided setup, the models guide and Edge mode stay reachable from the
+    /// header regardless of list state.
+    private var overflowMenu: some View {
+        Menu {
+            Button(action: { showDownloads = true }) {
+                Label(loc.t("Downloads")
+                      + (activeDownloadCount > 0 ? " (\(activeDownloadCount))" : ""),
+                      systemImage: "arrow.down.circle")
+            }
+            .accessibilityIdentifier("models.downloads")
+            Button(action: { showStorageCleanup = true }) {
+                Label(loc.t("Storage"), systemImage: "internaldrive")
+            }
+            .accessibilityIdentifier("models.storage")
+            Button(action: { showingGuidedSetup = true }) {
+                Label(loc.t("Guided model setup"), systemImage: "sparkles")
+            }
+            .accessibilityIdentifier("models.guided")
+            Button(action: { showQuickHelp = true }) {
+                Label(loc.t("Models guide"), systemImage: "questionmark.circle")
+            }
+            .accessibilityIdentifier("models.help")
+            Divider()
+            // Shows models that only just fit, everywhere in the tab.
+            Toggle(isOn: $settings.showEdgeModels) {
+                Label(loc.t("Edge / developer mode"), systemImage: "hammer")
+            }
+            .accessibilityIdentifier("models.edgeMode")
+        } label: {
+            Image(systemName: "ellipsis")
+                .wsFont(WS.iconGlyphSize, .medium)
+                .tileIcon()
+                .foregroundStyle(WS.ink)
+                .frame(width: WS.iconSize, height: WS.iconSize)
+                .background(WS.surface,
+                            in: RoundedRectangle(cornerRadius: WS.buttonRadius,
+                                                 style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: WS.buttonRadius, style: .continuous)
+                        .strokeBorder(WS.cardBorder, lineWidth: WS.border))
+        }
+        .accessibilityLabel(loc.t("Downloads and storage"))
+        .accessibilityValue(hasDownloadFailures
+            ? loc.t("Download needs attention")
+            : activeDownloadCount > 0
+                ? "\(activeDownloadCount) " + loc.t("Downloads")
+                : pausedDownloadCount > 0
+                    ? loc.t("\(pausedDownloadCount) paused") : "")
+        .accessibilityIdentifier("models.more")
+    }
+
+    /// One bordered bar for scanning models copied into the app's Files folder.
+    private var scanFilesButton: some View {
+        Button {
+            Task { await scanFilesFolder() }
+        } label: {
+            HStack(spacing: WS.rowGap) {
+                Image(systemName: "folder.badge.gearshape")
+                    .wsFont(WS.iconGlyphSize, .medium)
+                    .foregroundStyle(WS.ink)
+                    .accessibilityHidden(true)
+                Text(loc.t(isScanningFiles ? "Scanning Files folder…" : "Scan Files folder"))
+                    .wsFont(WS.secondaryTextSize, .semibold)
+                    .foregroundStyle(WS.ink)
+                    .lineLimit(1)
+                Spacer(minLength: WS.hairGap)
+                if isScanningFiles {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .wsFont(WS.chevronSize, .semibold)
+                        .foregroundStyle(WS.secondary)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, WS.cardPadding)
+            .frame(minHeight: WS.barHeight)
+            .background(WS.surface,
+                        in: RoundedRectangle(cornerRadius: WS.buttonRadius,
+                                             style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: WS.buttonRadius, style: .continuous)
+                    .strokeBorder(WS.cardBorder, lineWidth: WS.border))
+            .contentShape(RoundedRectangle(cornerRadius: WS.buttonRadius,
+                                           style: .continuous))
+        }
+        .buttonStyle(WSPressStyle())
+        .disabled(isScanningFiles)
+        .accessibilityIdentifier("models.scanFiles.button")
+        .accessibilityLabel(Text(loc.t("Scan Files folder")))
+        .accessibilityHint(Text(loc.t("Recognize models copied into this app's Files folder.")))
+    }
+
+    private var downloadsStatusText: String {
+        if hasDownloadFailures {
+            return loc.t("Download needs attention")
+        }
+        if activeDownloadCount > 0 && pausedDownloadCount > 0 {
+            return "\(activeDownloadCount) " + loc.t("downloading") + " · " + loc.t("\(pausedDownloadCount) paused")
+        }
+        if activeDownloadCount > 0 {
+            return "\(activeDownloadCount) " + loc.t("downloading")
+        }
+        return loc.t("\(pausedDownloadCount) paused")
+    }
+
+    /// One bordered bar for transfer state while anything is in flight, paused, or failed.
+    private var downloadsStatusRow: some View {
+        Button {
+            HapticManager.impact(.light)
+            showDownloads = true
+        } label: {
+            HStack(spacing: WS.rowGap) {
+                Circle()
+                    .fill(WS.ink)
+                    .frame(width: WS.dot, height: WS.dot)
+                    .accessibilityHidden(true)
+                Text(downloadsStatusText)
+                    .wsFont(WS.secondaryTextSize, .semibold)
+                    .foregroundStyle(WS.ink)
+                    .lineLimit(1)
+                Spacer(minLength: WS.hairGap)
+                Image(systemName: "chevron.forward")
+                    .wsFont(WS.chevronSize, .semibold)
+                    .foregroundStyle(WS.secondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, WS.cardPadding)
+            .frame(minHeight: WS.barHeight)
+            .background(WS.surface,
+                        in: RoundedRectangle(cornerRadius: WS.buttonRadius,
+                                             style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: WS.buttonRadius, style: .continuous)
+                    .strokeBorder(WS.cardBorder, lineWidth: WS.border))
+            .contentShape(RoundedRectangle(cornerRadius: WS.buttonRadius,
+                                           style: .continuous))
+        }
+        .buttonStyle(WSPressStyle())
+        .accessibilityIdentifier("models.downloads.row")
+        .accessibilityLabel(Text(loc.t("Downloads")))
+    }
+
+    private func presentAfterDetails(_ action: @escaping () -> Void) {
+        guard details != nil else { action(); return }
+        afterDetailsDismiss = action
+        details = nil
+    }
+
+    @ViewBuilder
+    private func modelDetails(_ destination: ModelDetails) -> some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: Space.m) {
+                    switch destination {
+                    case let .model(model, role):
+                        modelDetailContent(model, role: role)
+                    case let .image(model):
+                        imageDetailContent(model)
+                    case let .voice(entry):
+                        voiceDetailContent(entry)
+                    }
+                }
+                .padding(Space.m)
+                .frame(maxWidth: AppLayout.readingWidth)
+                .frame(maxWidth: .infinity)
+            }
+            .background(LiquidPinkBackdrop())
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(loc.t("Done"), systemImage: "checkmark") { details = nil }
+                        .accessibilityIdentifier("models.details.close")
+                }
+            }
+        }
+        .presentationDragIndicator(.visible)
+    }
+
+    // MARK: - Model details (App Store-style page)
+
+    @ViewBuilder
+    private func modelDetailContent(_ model: DownloadableModel, role: DownloadableModel.Category) -> some View {
+        let section = sectionFor(role)
+        let runtime = LocalModelRegistry.descriptor(for: model).runtime
+        let active = isActiveModel(model, as: role)
+        let size = ModelsCompactRow.localizedNumbers(model.sizeLabel)
+        let compatible = model.platformCompatibility?.supportsCurrentPlatform ?? true
+        let detailSubtitleParts: [String?] = [
+            loc.t(section.rawValue),
+            model.isDFlash2 ? "DFlash2" : nil,
+            runtime?.label,
+            size,
+        ]
+        detailHeader(
+            glyph: section.glyph,
+            vendor: model.vendor,
+            name: cardDisplayName(for: model),
+            subtitle: detailSubtitleParts.compactMap { $0 }.joined(separator: " · "),
+            description: model.longDescription ?? model.subtitle,
+            features: model.capabilities.sorted { $0.rawValue < $1.rawValue }
+                .map { loc.t($0.label) }.joined(separator: " · "),
+            isDFlash2: model.isDFlash2
+        )
+        modelPrimaryAction(model, role: role, active: active)
+        ModelsListCard {
+            detailInfoRow(loc.t("Size"), size)
+            releasedRow(model.id)
+            if compatible {
+                let fit = fitValue(modelFootprint(model), runtime: model.runtime)
+                detailInfoRow(loc.t("Memory"), fit.text, valueColor: fit.color)
+            }
+            if let compatibility = model.platformCompatibility {
+                detailInfoRow(loc.t("Runs on"), loc.t(compatibility.label),
+                              valueColor: compatible ? nil : T.bad)
+            }
+            if let runtime { detailInfoRow(loc.t("Runtime"), runtime.label) }
+            if !model.sourceRepoID.isEmpty {
+                detailInfoRow(loc.t("Repository"), model.sourceRepoID, monospaced: true)
+            }
+        }
+        ModelsListCard(dividerInset: Space.m + Size.glyph + Space.s) {
+            if role == .assistant {
+                detailActionRow(loc.t("Model settings"), systemImage: "slider.horizontal.3") {
+                    presentAfterDetails { assistantSettingsTarget = settingsTarget(for: model) }
+                }
+            }
+            if model.isReady, model.downloader != nil {
+                detailActionRow(loc.t("Export to Files"), systemImage: "square.and.arrow.up") {
+                    HapticManager.impact(.light)
+                    presentAfterDetails { exportingModel = model }
+                }
+            }
+            if let docURL = model.docURL, let url = URL(string: docURL) {
+                detailActionRow(loc.t("Open on HuggingFace"), systemImage: "arrow.up.right") {
+                    UIApplication.shared.open(url)
+                }
+            }
+            if model.isReady, !model.isRequired {
+                detailActionRow(loc.t("Delete model"), systemImage: "trash", role: .destructive) {
+                    presentAfterDetails { pendingDelete = model }
+                }
+            } else if model.hasUnfinishedDownload {
+                // Cancelling deletes what was downloaded: same confirmation as Delete.
+                detailActionRow(loc.t("Cancel download"), systemImage: "xmark.circle", role: .destructive) {
+                    presentAfterDetails { pendingDelete = model }
+                }
+            }
+        }
+    }
+
+    /// The one thing to do next with this model, full width.
+    @ViewBuilder
+    private func modelPrimaryAction(_ model: DownloadableModel, role: DownloadableModel.Category, active: Bool) -> some View {
+        switch model.state {
+        case .idle:
+            if model.platformCompatibility?.supportsCurrentPlatform ?? true {
+                KPrimaryButton(
+                    label: loc.t(model.isPaused ? "Resume" : "Download"),
+                    systemImage: "arrow.down.circle.fill",
+                    trailing: ModelsCompactRow.localizedNumbers(model.sizeLabel),
+                    showsDFlash2Badge: model.isDFlash2
+                ) {
+                    HapticManager.impact(.medium)
+                    model.start()
+                }
+            }
+        case .downloading, .enumerating:
+            if let downloader = model.downloader {
+                ModelDetailProgressStrip(downloader: downloader)
+            } else {
+                progressStrip(progress: model.progress, downloaded: model.downloadedBytes,
+                              total: model.totalBytes, file: model.currentFile)
+            }
+            Button {
+                HapticManager.impact(.light)
+                model.pause()
+            } label: {
+                Text(loc.t("Pause")).frame(maxWidth: .infinity)
+            }
+            .glassButton()
+            .controlSize(.large)
+        case .ready:
+            if active {
+                activeLoadControl(for: sectionFor(role))
+            } else if canSetActive(model, as: role) {
+                KPrimaryButton(
+                    label: loc.t(role == .assistant ? "Set as default" : "Set as active"),
+                    systemImage: "checkmark.circle"
+                ) {
+                    setActive(model, as: role)
+                }
+            } else if model.category == .voice && supportedVoiceEngine(for: model) == nil {
+                Text(loc.t(isSpeechToText(model) ? "Speech-to-text · ready" : "No in-app voice engine for this repo yet"))
+                    .font(.subheadline)
+                    .foregroundStyle(isSpeechToText(model) ? T.good : T.warn)
+            }
+        case .failed(let message):
+            let needsToken = model.lastFailureKind == .tokenRequired || model.lastFailureKind == .tokenRejected
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(needsToken ? T.ink2 : T.bad)
+                .fixedSize(horizontal: false, vertical: true)
+            if needsToken {
+                KPrimaryButton(label: loc.t("Set Token"), systemImage: "key.fill") {
+                    presentAfterDetails { showingHFTokenSheet = true }
+                }
+            }
+            Button {
+                HapticManager.impact(.medium)
+                model.start()
+            } label: {
+                Text(loc.t("Retry")).frame(maxWidth: .infinity)
+            }
+            .glassButton(prominent: !needsToken)
+            .controlSize(.large)
+        }
+    }
+
+    @ViewBuilder
+    private func voiceDetailContent(_ entry: VoiceCatalogEntry) -> some View {
+        let model = entry.legacyDownloadID.flatMap { id in center.models.first { $0.id == id } }
+        let size = entry.sizeLabel.map(ModelsCompactRow.localizedNumbers)
+        let active = isActiveVoiceEntry(entry)
+        detailHeader(
+            glyph: Section.voice.glyph,
+            name: entry.name,
+            subtitle: [loc.t(entry.task == .textToSpeech ? "Text to Speech" : "Speech Recognition"), size]
+                .compactMap { $0 }.joined(separator: " · "),
+            description: entry.summary,
+            features: ""
+        )
+        if entry.id == "tts.apple.system" {
+            if active {
+                activeLoadControl(for: .voice)
+            } else {
+                KPrimaryButton(label: loc.t("Select"), systemImage: "checkmark.circle") {
+                    VoiceSettingsStore.shared.selectEngine(.appleSystem)
+                }
+            }
+        } else if entry.isDownloadEnabled, let model {
+            switch model.state {
+            case .ready:
+                if let variant = KittenVariant(rawValue: entry.id) {
+                    if active {
+                        activeLoadControl(for: .voice)
+                    } else {
+                        KPrimaryButton(label: loc.t("Select & Test"), systemImage: "play.circle") {
+                            Task { @MainActor in
+                                do {
+                                    try await voiceSvc.activateAndTestKittenVariant(variant)
+                                    ToastCenter.shared.success("\(entry.name) produced audio")
+                                } catch {
+                                    ToastCenter.shared.error("Voice test failed", detail: error.localizedDescription)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    modelPrimaryAction(model, role: .voice, active: active)
+                }
+            default:
+                modelPrimaryAction(model, role: .voice, active: active)
+            }
+        } else {
+            Text(loc.t(entry.statusLabel))
+                .font(.subheadline)
+                .foregroundStyle(T.warn)
+        }
+        ModelsListCard(dividerInset: Space.m + Size.glyph + Space.s) {
+            if let size { detailInfoRow(loc.t("Size"), size) }
+            releasedRow(entry.legacyDownloadID ?? entry.id)
+            if let source = entry.sourceURL, let url = URL(string: source) {
+                detailActionRow(loc.t("Open Project"), systemImage: "arrow.up.right") {
+                    UIApplication.shared.open(url)
+                }
+            }
+            if let model, model.isReady, !model.isRequired {
+                detailActionRow(loc.t("Delete model"), systemImage: "trash", role: .destructive) {
+                    presentAfterDetails { pendingDelete = model }
+                }
+            } else if let model, model.hasUnfinishedDownload {
+                detailActionRow(loc.t("Cancel download"), systemImage: "xmark.circle", role: .destructive) {
+                    presentAfterDetails { pendingDelete = model }
+                }
+            }
+        }
+        .accessibilityIdentifier("models.voice.details.\(entry.id)")
+    }
+
+    @ViewBuilder
+    private func imageDetailContent(_ model: ImageGenerationService.Model) -> some View {
+        let size = ModelsCompactRow.localizedNumbers(model.sizeLabel)
+        let installed = imageGen.isInstalled(model)
+        detailHeader(
+            glyph: Section.image.glyph,
+            vendor: ModelVendor.infer(from: model.id, displayName: model.displayName),
+            name: model.displayName,
+            subtitle: [loc.t("Image"), ModelRuntime.mlx.label, size].joined(separator: " · "),
+            description: model.subtitle,
+            features: ""
+        )
+        if installed {
+            KPrimaryButton(label: loc.t("Open generator"), systemImage: "sparkles") {
+                imageGen.select(model.id)
+                presentAfterDetails { showImageGen = true }
+            }
+        } else {
+            ImageModelDownloadControl(model: model)
+        }
+        ModelsListCard(dividerInset: Space.m + Size.glyph + Space.s) {
+            detailInfoRow(loc.t("Size"), size)
+            releasedRow(model.id)
+            let fit = fitValue(model.approxRAMBytes)
+            detailInfoRow(loc.t("Memory"), fit.text, valueColor: fit.color)
+            if installed {
+                detailActionRow(loc.t("Delete model"), systemImage: "trash", role: .destructive) {
+                    presentAfterDetails { pendingImageDelete = model }
+                }
+            }
+        }
+    }
+
+    /// "In use" plus the one load control that applies right now.
+    @ViewBuilder
+    private func activeLoadControl(for section: Section) -> some View {
+        let control: (phase: LoadPhase, load: () -> Void, unload: () -> Void, cancel: () -> Void)? = {
+            switch section {
+            case .assistant: return (assistantLoadPhase, loadAssistant, unloadAssistant, cancelAssistantLoad)
+            case .lens: return (visionLoadPhase, loadVision, unloadVision, cancelVisionLoad)
+            case .voice:
+                return currentVoiceEngine == .appleSystem ? nil : (voiceLoadPhase, loadVoice, unloadVoice, cancelVoiceLoad)
+            case .image: return nil
+            }
+        }()
+        HStack(spacing: Space.s) {
+            inUseLabel
+            Spacer(minLength: Space.s)
+            if let control {
+                switch control.phase {
+                case .unloaded, .failed:
+                    Button(loc.t("Load"), action: control.load).glassButton(prominent: true)
+                case .loading:
+                    ProgressView().controlSize(.small)
+                    Button(loc.t("Cancel"), action: control.cancel).glassButton()
+                case .ready:
+                    Button(loc.t("Unload"), action: control.unload).glassButton()
+                }
+            }
+        }
+        if case .failed(let message)? = control?.phase {
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(T.bad)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var inUseLabel: some View {
+        Label(loc.t("In use"), systemImage: "checkmark.circle.fill")
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(T.good)
+    }
+
+    private func detailHeader(glyph: String, vendor: ModelVendor? = nil, name: String, subtitle: String,
+                              description: String?, features: String, isDFlash2: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            HStack(spacing: Space.m) {
+                if let vendor, vendor != .generic {
+                    KVendorThumb(vendor: vendor, size: .card)
+                } else {
+                    Image(systemName: glyph)
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: Size.feature, height: Size.feature)
+                        .background(T.accentStrong, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                        .accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: Space.hair) {
+                    HStack(alignment: .center, spacing: Space.xs) {
+                        Text(name)
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(T.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityAddTraits(.isHeader)
+                        if isDFlash2 {
+                            KDFlash2Pill()
+                        }
+                    }
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(T.ink2)
+                }
+            }
+            if let description, !description.isEmpty {
+                Text(LocalizedStringKey(description))
+                    .font(.body)
+                    .foregroundStyle(T.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !features.isEmpty {
+                Text(features)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(T.ink3)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func releasedRow(_ id: String) -> some View {
+        if let month = ModelReleaseCatalog.label(for: id, locale: loc.resolvedLocale) {
+            detailInfoRow(loc.t("Released"), month)
+        }
+    }
+
+    private func detailInfoRow(_ label: String, _ value: String, valueColor: Color? = nil,
+                               monospaced: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: Space.m) {
+            Text(label)
+                .font(.body)
+                .foregroundStyle(T.ink)
+            Spacer(minLength: Space.s)
+            Text(value)
+                .font(monospaced ? .footnote.monospaced() : .body)
+                .foregroundStyle(valueColor ?? T.ink2)
+                .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.s)
+        .frame(minHeight: Size.control)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func detailActionRow(_ title: String, systemImage: String, role: ButtonRole? = nil,
+                                 action: @escaping () -> Void) -> some View {
+        Button(role: role, action: action) {
+            HStack(spacing: Space.s) {
+                Image(systemName: systemImage)
+                    .frame(width: Size.glyph)
+                    .accessibilityHidden(true)
+                Text(title)
+                Spacer(minLength: 0)
+            }
+            .font(.body)
+            .foregroundStyle(role == .destructive ? T.bad : T.accent)
+            .padding(.horizontal, Space.m)
+            .frame(minHeight: Size.control)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func fitValue(_ footprint: Int64, runtime: ModelRuntime? = nil) -> (text: String, color: Color) {
+        let fit = MemoryAdvisor.fit(forFootprint: footprint, runtime: runtime)
+        let color: Color = {
+            switch fit {
+            case .fits: return T.good
+            case .tight: return T.warn
+            case .over: return T.bad
+            }
+        }()
+        return (loc.t(fit.label).sentenceCased, color)
     }
 
     private func applyRequestedSection(_ requested: AppBridge.ModelsSection?) {
         guard let requested else { return }
+        filterAllCategories = false
+        isLibrary = false
+        searchTask?.cancel()
+        searchText = ""
         switch requested {
         case .assistant: selectedSection = .assistant
         case .lens:      selectedSection = .lens
@@ -311,56 +1062,39 @@ struct ModelsManagerView: View {
         bridge.requestedModelsSection = nil
     }
 
-    // MARK: - Header
-    //
-    // Trimmed from the prior 6-element stack (caption + title + subtitle
-    // + Library Hero card + overlay inventory badge + 2 large stat
-    // chips + meta chip row) to a single column: caption + title +
-    // subtitle, with the live "N models live" pill anchored to the
-    // top-right. The Library Hero card was redundant — every section
-    // beneath the picker already conveys "chat + vision + voice
-    // models" without an explanatory hero. The storage/active stats
-    // are now consolidated inside `summaryStats` as a single low-
-    // profile strip, not two card-sized tiles.
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    KCaption(text: loc.t("Models"), color: T.accent)
-                    KPageTitle(title: loc.t("models"), size: 31)
-                }
-                Spacer(minLength: 8)
-                if activeDownloadCount > 0 { downloadsPill.padding(.top, 6) }
-                inventoryBadge
-                    .padding(.top, 6)
-            }
-            // At-a-glance storage / install counts folded into the header
-            // (was a separate strip) so the page leads straight into search.
-            summaryStats
-            // On-device storage card with a role-segmented bar (design 05).
-            if center.totalStorageUsed > 0 { storageCard }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     // MARK: - Active downloads (header pill + sheet)
 
     /// Every HF catalog download currently in flight or failed, across all
     /// categories. Drives the Downloads sheet.
     private var allInFlightDownloads: [DownloadableModel] {
-        center.models.filter { m in
-            guard let dl = m.downloader else { return false }
-            if dl.state.isActive { return true }
-            if case .failed = dl.state { return true }
-            return false
-        }
+        center.models.filter(\.hasUnfinishedDownload)
     }
 
     /// Count of downloads actively transferring (enumerating/downloading) —
     /// not failures. Shown in the header pill.
     private var activeDownloadCount: Int {
         center.models.filter { $0.downloader?.state.isActive == true }.count
+            + imageGen.directDownloadProgress.count
+            + coreAIDownloads.activeCount
+    }
+
+    /// Count of paused downloads waiting to be resumed so they stay visible
+    /// in the header status bar even when no transfer is actively running.
+    private var pausedDownloadCount: Int {
+        center.models.filter { $0.isPaused && !$0.state.isActive }.count
+    }
+
+    private var hasDownloadFailures: Bool {
+        coreAIDownloads.hasFailures || !imageGen.directDownloadErrors.isEmpty || center.models.contains { model in
+            if case .failed = model.downloader?.state { return true }
+            return false
+        }
+    }
+
+    private var imageDownloads: [ImageGenerationService.Model] {
+        ImageGenerationService.catalog.filter {
+            imageGen.isDownloading($0) || imageGen.directDownloadErrors[$0.id] != nil
+        }
     }
 
     private var recentlyCompletedDownloads: [DownloadableModel] {
@@ -371,27 +1105,11 @@ struct ModelsManagerView: View {
         }
     }
 
-    /// Header pill: tap to open the Downloads sheet. Only shown when
-    /// `activeDownloadCount > 0` (see `header`).
-    private var downloadsPill: some View {
-        Button {
-            HapticManager.impact(.light)
-            showDownloads = true
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .symbolEffect(.variableColor.iterative.dimInactiveLayers,
-                                  options: .repeating, isActive: true)
-                Text("\(activeDownloadCount)")
-                    .font(T.mono(12, .bold))
-            }
-            .foregroundColor(.white)
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(Capsule().fill(T.accent))
+    private var recentlyCompletedImageDownloads: [ImageGenerationService.Model] {
+        recentlyCompletedRepoIDs.compactMap { repoID in
+            guard let model = ImageGenerationService.model(forID: repoID), imageGen.isInstalled(model) else { return nil }
+            return model
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(activeDownloadCount) " + loc.t("downloading"))
     }
 
     /// The Downloads "page" — a sheet listing every in-flight / failed
@@ -399,200 +1117,76 @@ struct ModelsManagerView: View {
     /// as they do inline in each category.
     private var downloadsSheet: some View {
         let items = allInFlightDownloads
-        return ZStack {
-            LiquidPinkBackdrop()
+        let images = imageDownloads
+        let coreAI = coreAIDownloads.downloads.filter { $0.state != .idle }
+        return NavigationStack {
             ScrollView {
-                VStack(spacing: 14) {
-                    HStack {
-                        KPageTitle(title: loc.t("Downloads"), size: 26)
-                        Spacer()
-                        Button(loc.t("Close")) { showDownloads = false }
-                            .font(T.mono(13, .semibold))
-                            .foregroundColor(T.accent)
-                    }
-                    if items.isEmpty && recentlyCompletedDownloads.isEmpty {
+                VStack(spacing: Space.cardGap) {
+                    if items.isEmpty && images.isEmpty && coreAI.isEmpty && recentlyCompletedDownloads.isEmpty && recentlyCompletedImageDownloads.isEmpty {
                         emptyState(icon: "arrow.down.circle",
                                    title: loc.t("No active downloads"),
                                    subtitle: loc.t("Downloads you start appear here."))
                     } else {
+                        if !coreAI.isEmpty {
+                            sectionLabel("Core AI", glyph: "cpu", tint: T.accent)
+                            ForEach(coreAI) { manager in
+                                VStack(alignment: .leading, spacing: Space.s) {
+                                    Text(manager.displayName).font(.headline)
+                                    CoreAIDownloadControlsView(manager: manager)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
                         if !items.isEmpty {
-                            sectionLabel(loc.t("Active").uppercased(), glyph: "arrow.down.circle", tint: T.warn)
+                            sectionLabel(loc.t("Active").uppercased(), glyph: "arrow.down.circle", tint: T.accent)
                             ForEach(items) { m in
                                 if let dl = m.downloader {
                                     InstallingRow(model: m, downloader: dl, theme: T, loc: loc)
                                 }
                             }
                         }
-                        if !recentlyCompletedDownloads.isEmpty {
+                        if !images.isEmpty {
+                            sectionLabel(loc.t("Image models").uppercased(), glyph: "photo.stack", tint: T.imageTint)
+                            ForEach(images) { model in
+                                ImageGenerationModelRow(model: model)
+                            }
+                        }
+                        if !recentlyCompletedDownloads.isEmpty || !recentlyCompletedImageDownloads.isEmpty {
                             sectionLabel(loc.t("Completed").uppercased(), glyph: "checkmark.circle", tint: T.good)
                             ForEach(recentlyCompletedDownloads) { model in
                                 CompletedDownloadRow(model: model)
                             }
+                            ForEach(recentlyCompletedImageDownloads) { model in
+                                ImageGenerationModelRow(model: model)
+                            }
                         }
                     }
                 }
-                .padding(16)
-                .padding(.top, 24)
+                .padding(Space.m)
             }
-        }
-    }
-
-    /// On-device storage card (design 05) — total used + a segmented bar split
-    /// by model role (Language / Vision / Voice). Proportions are parsed from
-    /// each ready model's size label (ready models have no live downloader, so
-    /// byte counters read 0 — the label is the reliable source).
-    private var storageCard: some View {
-        func bytes(_ cat: DownloadableModel.Category) -> Int64 {
-            center.models
-                .filter { $0.isReady && $0.category == cat }
-                .reduce(0) { $0 + Self.parseSizeToBytes($1.sizeLabel) }
-        }
-        let lang = bytes(.assistant)
-        let vision = bytes(.vlm)
-        let voice = bytes(.voice)
-        let sum = max(1, lang + vision + voice)
-        let visionColor = Color(red: 0.24, green: 0.36, blue: 1.0)
-        let voiceColor = Color(red: 0.06, green: 0.64, blue: 0.50)
-        return VStack(alignment: .leading, spacing: 11) {
-            HStack {
-                Text(loc.t("On-device storage"))
-                    .font(T.sans(15, .semibold)).foregroundColor(T.ink)
-                Spacer()
-                Text(center.totalStorageUsed.formattedBytes)
-                    .font(T.sans(13)).foregroundColor(T.ink2)
-            }
-            GeometryReader { geo in
-                let w = geo.size.width
-                HStack(spacing: 0) {
-                    Rectangle().fill(T.accent)
-                        .frame(width: w * CGFloat(lang) / CGFloat(sum))
-                    Rectangle().fill(visionColor)
-                        .frame(width: w * CGFloat(vision) / CGFloat(sum))
-                    Rectangle().fill(voiceColor)
-                        .frame(width: w * CGFloat(voice) / CGFloat(sum))
-                    Spacer(minLength: 0)
+            .background(LiquidPinkBackdrop())
+            .navigationTitle(loc.t("Downloads"))
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(loc.t("Done"), systemImage: "checkmark") { showDownloads = false }
+                        .accessibilityIdentifier("models.downloads.close")
                 }
             }
-            .frame(height: 10)
-            .background(T.ink4.opacity(0.3))
-            .clipShape(Capsule())
-            HStack(spacing: 16) {
-                storageLegend(loc.t("Language"), T.accent)
-                storageLegend(loc.t("Vision"), visionColor)
-                storageLegend(loc.t("Voice"), voiceColor)
-            }
-
-            Rectangle().fill(T.rule).frame(height: 1)
-
-            HStack(alignment: .center, spacing: 10) {
-                Image(systemName: "externaldrive.badge.exclamationmark")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(T.warn)
-                Text(loc.t("Model downloads can grow quickly. Keep the ones you use and remove the rest without resetting the app."))
-                    .font(T.sans(11.5))
-                    .foregroundColor(T.ink2)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
-                Button {
-                    showStorageCleanup = true
-                    HapticManager.impact(.light)
-                } label: {
-                    Text(loc.t("Clean up"))
-                        .font(T.sans(12, .semibold))
-                        .foregroundColor(T.accent)
-                        .padding(.horizontal, 11)
-                        .frame(height: 32)
-                        .background(Capsule().fill(T.accentSoft))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(16)
-        .kClearGlass(
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-            fallbackFill: T.surface,
-            fallbackStroke: T.rule
-        )
-    }
-
-    private func storageLegend(_ label: String, _ color: Color) -> some View {
-        HStack(spacing: 5) {
-            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 8, height: 8)
-            Text(label).font(T.sans(12)).foregroundColor(T.ink2)
         }
     }
 
     /// Parses size labels like "1.7 GB", "82 MB", "82M", "~4.4 GB" → bytes.
+    /// Labels made by the system follow the region, so "1,39 GB" counts too.
     static func parseSizeToBytes(_ s: String) -> Int64 {
-        let lower = s.lowercased().replacingOccurrences(of: "~", with: "")
+        let lower = s.lowercased()
+            .replacingOccurrences(of: "~", with: "")
+            .replacingOccurrences(of: ",", with: ".")
         let scan = Scanner(string: lower)
         guard let value = scan.scanDouble() else { return 0 }
         if lower.contains("g") { return Int64(value * 1_000_000_000) }
         if lower.contains("m") { return Int64(value * 1_000_000) }
         if lower.contains("k") { return Int64(value * 1_000) }
         return Int64(value)
-    }
-
-    private var inventoryBadge: some View {
-        HStack(spacing: 10) {
-            Image(systemName: activeLoadedCount > 0 ? "bolt.horizontal.circle.fill" : "circle.dashed")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(activeLoadedCount > 0 ? T.good : T.ink3)
-                .frame(width: 28, height: 28)
-                .background(
-                    Circle()
-                        .fill((activeLoadedCount > 0 ? T.good : T.ink3).opacity(T.isDark ? 0.18 : 0.10))
-                )
-                // Cross-fade the glyph between bolt / dashed-circle when
-                // the live count rises off (or falls back to) zero, so
-                // unloading the last model gives an explicit visual cue.
-                .contentTransition(.symbolEffect(.replace))
-                .animation(.easeInOut(duration: 0.22), value: activeLoadedCount > 0)
-            Text("\(activeLoadedCount)")
-                .font(T.display(17, .semibold))
-                .foregroundColor(T.ink)
-                // Roll the counter rather than snapping. The numericText
-                // transition only fires on the actual number change, not
-                // on unrelated re-renders, so it stays performant even
-                // inside the LazyVStack hot path.
-                .contentTransition(.numericText())
-                .animation(.snappy(duration: 0.25), value: activeLoadedCount)
-            VStack(alignment: .leading, spacing: 1) {
-                KMono(text: "live", size: 9.5, weight: .semibold, color: T.ink3)
-                KMono(text: activeLoadedCount == 1 ? "model" : "models",
-                      size: 8.5, weight: .semibold, color: T.ink3.opacity(0.8))
-            }
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 9)
-        .kClearGlass(
-            in: Capsule(),
-            fallbackFill: T.surface,
-            fallbackStroke: T.rule
-        )
-    }
-
-    private var libraryHero: some View {
-        modelCardShell(accent: T.accent, prominence: 0.16) {
-            HStack(alignment: .center, spacing: 14) {
-                VStack(alignment: .leading, spacing: 6) {
-                    KCaption(text: "Library Overview", color: T.accent)
-                    Text("Chat, vision, and imported MLX models.")
-                        .font(T.sans(16, .semibold))
-                        .foregroundColor(T.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "square.stack.3d.up.fill")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundColor(T.accent)
-                    .frame(width: 38, height: 38)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(T.accentSoft)
-                    )
-            }
-        }
     }
 
     // MARK: - Storage / counts strip
@@ -605,171 +1199,73 @@ struct ModelsManagerView: View {
     // (actual on-disk allocation), not the per-downloader totalBytes
     // expectation which drops to 0 once a download completes.
 
-    /// One-line at-a-glance summary: storage used · models installed ·
-    /// families · in-flight downloads (when any). The previous version
-    /// stacked two card-sized tiles on top of a metadata row, which
-    /// repeated the install count and ate ~140pt of vertical real
-    /// estate before the user reached the section picker. Collapsing
-    /// to a single horizontal strip cuts the preamble height roughly
-    /// in half while preserving every datum.
-    private var summaryStats: some View {
-        let imageInstalled = ImageGenerationService.catalog.filter { imageGen.isInstalled($0) }
-        let installedCount = center.models.filter { $0.isReady }.count + imageInstalled.count
-        // totalStorageUsed now covers the HubApi cache (which is where the
-        // image-gen models live) — adding imageGen.totalInstalledBytes on
-        // top would double-count them.
-        let storage = center.totalStorageUsed
-        let downloading = center.models.filter {
-            switch $0.state {
-            case .downloading, .enumerating: return true
-            default: return false
-            }
-        }.count
-
-        return HStack(spacing: 8) {
-            metaChip(
-                text: storage > 0 ? storage.formattedBytes : "0 mb",
-                color: T.accent
-            )
-            metaChip(text: "\(installedCount) installed", color: T.ink3)
-            metaChip(text: "\(familyGroups.count) families", color: T.ink3)
-            if downloading > 0 {
-                metaChip(text: "\(downloading) downloading", color: T.accent)
-            }
-            Spacer(minLength: 0)
-        }
-    }
-
-    @ViewBuilder
-    private func metaChip(text: String, color: Color) -> some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(color)
-                .frame(width: 4, height: 4)
-            Text(text)
-                .font(T.mono(10))
-                .foregroundColor(T.ink2)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .kClearGlass(
-            in: Capsule(style: .continuous),
-            fallbackFill: T.surface,
-            fallbackStroke: T.rule
-        )
-    }
-
-    @ViewBuilder
-    private func statChip(icon: String, title: String, value: String, detail: String, tint: Color, soft: Color) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(tint)
-                .frame(width: 34, height: 34)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(soft)
-                )
-            VStack(alignment: .leading, spacing: 3) {
-                Text(value)
-                    .font(T.display(20, .semibold))
-                    .foregroundColor(T.ink)
-                Text(title)
-                    .font(T.mono(9.5, .semibold))
-                    .tracking(0.6)
-                    .foregroundColor(T.ink3)
-                Text(detail)
-                    .font(T.mono(8.5))
-                    .foregroundColor(T.ink3.opacity(0.75))
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 14)
-        .frame(maxWidth: .infinity)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(T.surface.opacity(0.96))
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                tint.opacity(T.isDark ? 0.12 : 0.09),
-                                .clear,
-                                T.surface.opacity(0.03)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-            }
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(T.glassBorder, lineWidth: 0.5)
-        )
-    }
-
     private func totalStorageBytes() -> Int64 {
-        center.models.reduce(0) { $0 + $1.totalBytes }
+        center.totalStorageUsed
+            + coreAIStore.installations.reduce(0) { $0 + $1.manifest.totalDownloadBytes }
+    }
+
+    private var installedItemCount: Int {
+        Self.visibleInstalledModels(
+            from: center.models,
+            isActiveOrLoaded: { isLoaded($0, role: $0.category) || isActiveModel($0, as: $0.category) }
+        ).count
+            + ImageGenerationService.catalog.filter { imageGen.isInstalled($0) }.count
+            + coreAIStore.installations.count
     }
 
     // MARK: - Search bar
 
     private var searchBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: WS.rowGap) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundColor(T.ink3)
+                .wsFont(WS.iconGlyphSize, .regular)
+                .foregroundStyle(WS.secondary)
+                .accessibilityHidden(true)
             TextField(
-                showDownloadedOnly
-                    ? loc.t("Search downloaded models…")
-                    : loc.t("Search HuggingFace…"),
-                text: $searchText
-            )
-                .font(T.mono(12))
-                .foregroundColor(T.ink)
-                .tint(T.accent)
+                loc.t(isLibrary
+                    ? "Search downloaded models…"
+                    : "Search online · Hugging Face…"),
+                text: $searchText)
+                .wsFont(WS.rowTextSize, .regular)
+                .foregroundStyle(WS.ink)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .submitLabel(.search)
-                .onSubmit { runSearch() }
-                .onChange(of: searchText) { _, new in
-                    // Hub results render inline without forcing a tab change.
-                    debouncedSearch(query: new)
-                }
+                .onSubmit(runSearch)
             if !searchText.isEmpty {
                 Button {
-                    searchText = ""
                     searchTask?.cancel()
-                    search.clear()
+                    searchText = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundColor(T.ink3)
+                        .wsFont(WS.iconGlyphSize, .regular)
+                        .foregroundStyle(WS.secondary)
+                        .frame(minWidth: WS.iconSize, minHeight: WS.iconSize)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WSPressStyle())
+                .accessibilityLabel(loc.t("Clear search"))
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 14)
-        .kClearGlass(
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-            tint: T.accent.opacity(0.05),
-            fallbackFill: T.surface,
-            fallbackStroke: T.accent.opacity(0.18)
-        )
+        .padding(.horizontal, WS.cardPadding)
+        .frame(minHeight: WS.barHeight)
+        .background(WS.surface,
+                    in: RoundedRectangle(cornerRadius: WS.buttonRadius,
+                                         style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: WS.buttonRadius, style: .continuous)
+                .strokeBorder(WS.cardBorder, lineWidth: WS.border))
+        .accessibilityIdentifier("models.search")
+        .onChange(of: searchText) { _, new in
+            debouncedSearch(query: new)
+        }
     }
 
     private func debouncedSearch(query: String) {
         searchTask?.cancel()
-        guard !showDownloadedOnly else { return }
+        guard !isLibrary else { return }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else {
-            search.clear()
-            return
-        }
+        guard !q.isEmpty else { return }
         searchTask = Task {
             try? await Task.sleep(nanoseconds: 350_000_000)
             if Task.isCancelled { return }
@@ -779,7 +1275,7 @@ struct ModelsManagerView: View {
 
     private func runSearch() {
         searchTask?.cancel()
-        guard !showDownloadedOnly else { return }
+        guard !isLibrary else { return }
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         searchTask = Task { await search.search(query: q, filter: .all, limit: 30) }
@@ -787,332 +1283,464 @@ struct ModelsManagerView: View {
 
     /// True when the user is actively searching Hugging Face.
     private var isSearching: Bool {
-        !showDownloadedOnly
+        !isLibrary
             && !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    /// A real switch rather than another role tab: this changes the data
-    /// source from category-scoped catalog browsing to the complete on-disk
-    /// inventory. The count includes image-generation models, which live
-    /// outside ModelDownloadCenter.
-    private var downloadedOnlyFilter: some View {
-        let downloadedCount = center.models.filter(\.isReady).count
-            + ImageGenerationService.catalog.filter { imageGen.isInstalled($0) }.count
-        return Toggle(isOn: Binding(
-            get: { showDownloadedOnly },
-            set: { enabled in
-                withAnimation(.snappy(duration: 0.22)) {
-                    showDownloadedOnly = enabled
-                }
-                searchTask?.cancel()
-                HapticManager.impact(.light)
-            }
-        )) {
-            HStack(spacing: 9) {
-                Image(systemName: showDownloadedOnly ? "internaldrive.fill" : "internaldrive")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(showDownloadedOnly ? T.good : T.ink3)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(loc.t("Downloaded only"))
-                        .font(T.sans(13.5, .semibold))
-                        .foregroundColor(T.ink)
-                    Text(
-                        showDownloadedOnly
-                            ? loc.t("Showing every model stored on this device")
-                            : "\(downloadedCount) " + loc.t(downloadedCount == 1 ? "model downloaded" : "models downloaded")
-                    )
-                    .font(T.mono(9))
-                    .foregroundColor(T.ink3)
-                }
-            }
-        }
-        .tint(T.good)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .kClearGlass(
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous),
-            tint: showDownloadedOnly ? T.good.opacity(0.07) : .clear,
-            fallbackFill: T.surface,
-            fallbackStroke: showDownloadedOnly ? T.good.opacity(0.28) : T.rule
-        )
-        .accessibilityIdentifier("modelsDownloadedOnlyToggle")
-    }
-
-    // MARK: - Section picker
-
-    /// Shared identity for the active-section pill so SwiftUI animates
-    /// its position smoothly between tabs via matchedGeometryEffect.
-    @Namespace private var sectionPillNS
-
-    // Fixed four-segment control. There are exactly four roles, and they all
-    // fit on one row — so the previous horizontal-scroll + edge-fade + ">"
-    // chevron (which implied hidden tabs that didn't exist) is gone. Each tab
-    // carries its category glyph and lights up in that category's colour.
-    private var sectionPicker: some View {
-        HStack(spacing: 4) {
-            ForEach(Section.allCases) { section in
-                sectionTab(section)
-                    .frame(maxWidth: .infinity)
-            }
-        }
-        .padding(5)
-        .kClearGlass(
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-            fallbackFill: T.surface2,
-            fallbackStroke: T.rule
-        )
-    }
-
-    @ViewBuilder
-    private func sectionTab(_ section: Section) -> some View {
-        let active = section == selectedSection
-        let tint = sectionAccent(for: section)
-        Button {
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
-                selectedSection = section
-            }
-            HapticManager.impact(.light)
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: section.glyph)
-                    .font(.system(size: 10, weight: .semibold))
-                Text(loc.t(section.rawValue))
-                    .font(T.mono(10.5, active ? .semibold : .medium))
-                    .tracking(0.2)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-            }
-            .foregroundColor(active ? tint : T.ink2)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 9)
-            // Gated on `active` so only the selected tab contributes a pill
-            // geometry; matchedGeometryEffect slides that single shape from
-            // the old tab to the new one.
-            .background {
-                if active {
-                    Capsule()
-                        .fill(tint.opacity(T.isDark ? 0.22 : 0.14))
-                        .overlay(Capsule().stroke(tint.opacity(0.32), lineWidth: 0.5))
-                        .matchedGeometryEffect(id: "sectionPill", in: sectionPillNS)
-                }
-            }
-        }
-        .buttonStyle(.plain)
     }
 
     // MARK: - Section content router
 
     @ViewBuilder
     private var activeContent: some View {
-        if showDownloadedOnly {
-            downloadedOnlyContent
+        if !isSearching, !isLibrary || !filterAllCategories || installedItemCount > 5 {
+            catalogControls
+        }
+        if isLibrary {
+            installedList
         } else {
-            categoryPage(for: selectedSection)
+            catalogList
         }
     }
 
-    /// Complete local inventory across every runtime family. Image-generation
-    /// models use their own service/catalog, so they are appended explicitly
-    /// rather than silently disappearing from the global count.
+    /// What to show and in which order.
+    private var catalogControls: some View {
+        HStack(spacing: WS.rowGap) {
+            ModelsChoiceMenu(
+                label: loc.t("Show"),
+                symbol: "line.3.horizontal.decrease",
+                identifier: "models.filter",
+                selection: Binding<Section?>(
+                    get: { filterAllCategories ? nil : selectedSection },
+                    set: { show($0) }),
+                options: [(nil, loc.t("All"), "square.grid.2x2")]
+                    + Section.allCases.map { ($0, loc.t($0.rawValue), $0.glyph) })
+            Spacer(minLength: 0)
+            if !isLibrary {
+                ModelsChoiceMenu(
+                    label: loc.t("Sort by"),
+                    symbol: "arrow.up.arrow.down",
+                    identifier: "models.sort",
+                    selection: Binding(
+                        get: { catalogSort },
+                        set: { sort in withAnimation(AppAnimation.state) { catalogSort = sort } }),
+                    options: ModelReleaseCatalog.Sort.allCases.map { ($0, loc.t($0.title), $0.symbol) })
+            }
+        }
+    }
+
+    /// Shows one role, or every role for nil, from the top.
+    private func show(_ section: Section?) {
+        HapticManager.selection()
+        withAnimation(AppAnimation.state) {
+            filterAllCategories = section == nil
+            if let section { selectedSection = section }
+        }
+        scroll.scrollTo(edge: .top)
+    }
+
+    /// Complete local inventory as Workspace spec cards, loaded first.
+    /// Image-generation models use their own service/catalog, so they are
+    /// appended explicitly rather than silently disappearing from the count.
     @ViewBuilder
-    private var downloadedOnlyContent: some View {
+    private var installedList: some View {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let downloaded = center.models.filter { model in
-            guard model.isReady else { return false }
+        // Filters are hidden in a short library, so they must not apply there.
+        let filterAll = self.filterAllCategories || installedItemCount <= 5
+        let visible = Self.visibleInstalledModels(
+            from: center.models,
+            isActiveOrLoaded: { isLoaded($0, role: $0.category) || isActiveModel($0, as: $0.category) }
+        )
+        let downloaded = visible.filter { model in
+            guard filterAll || model.supportsCategory(selectedSection.category) else { return false }
             guard !query.isEmpty else { return true }
             return model.displayName.localizedCaseInsensitiveContains(query)
                 || model.subtitle.localizedCaseInsensitiveContains(query)
                 || model.sourceRepoID.localizedCaseInsensitiveContains(query)
         }
         let downloadedImages = ImageGenerationService.catalog.filter { model in
-            guard imageGen.isInstalled(model) else { return false }
+            guard imageGen.isInstalled(model), filterAll || selectedSection == .image else { return false }
             guard !query.isEmpty else { return true }
             return model.displayName.localizedCaseInsensitiveContains(query)
                 || model.subtitle.localizedCaseInsensitiveContains(query)
                 || model.id.localizedCaseInsensitiveContains(query)
         }
+        let showsCoreAI = filterAll || selectedSection == .assistant
+        let hasCoreAI = showsCoreAI && coreAIStore.installations.contains(where: {
+            $0.assistantModel != nil
+                && (query.isEmpty || $0.manifest.displayName.localizedCaseInsensitiveContains(query))
+        })
 
-        LazyVStack(spacing: 12) {
-            if downloaded.isEmpty && downloadedImages.isEmpty {
-                emptyState(
-                    icon: query.isEmpty ? "internaldrive" : "magnifyingglass",
-                    title: query.isEmpty
-                        ? loc.t("No models downloaded yet")
-                        : loc.t("No downloaded models found"),
-                    subtitle: query.isEmpty
-                        ? loc.t("Turn off this filter to browse models.")
-                        : loc.t("Try a broader search.")
-                )
-            } else {
-                sectionLabel(
-                    loc.t("Downloaded").uppercased(),
-                    glyph: "internaldrive.fill",
-                    tint: T.good
-                )
-                ForEach(downloaded) { model in
-                    if model.isRequired {
-                        installedRow(model, activationCategory: model.category)
-                    } else {
-                        SwipeToDeleteContainer(onDelete: { pendingDelete = model }) {
-                            installedRow(model, activationCategory: model.category)
-                        }
-                    }
-                }
-                ForEach(downloadedImages) { model in
-                    imageModelRow(model)
-                }
+        if downloaded.isEmpty && downloadedImages.isEmpty && !hasCoreAI {
+            installedEmptyState(query: query, filterAll: filterAll)
+        } else {
+            if query.isEmpty && filterAll {
+                inUseCard
+            }
+            // Loaded models surface first, then active-but-idle, then DFlash2
+            // ahead of plain siblings with the same base name.
+            let sorted = Self.sortInstalledModels(downloaded, rank: installedRank)
+            ForEach(sorted) { model in
+                installedCard(model, activationCategory: filterAll ? model.category : selectedSection.category)
+            }
+            ForEach(downloadedImages) { model in
+                installedImageCard(model)
+            }
+            if showsCoreAI {
+                CoreAIModelsSectionView(showsCatalog: false, query: query)
             }
         }
     }
 
-    // MARK: - Category page (category-first composition)
-    //
-    // One self-contained page per role. Top-to-bottom:
-    //   1. Active selection + load controls (Image: generator launcher)
-    //   2. In-flight downloads for this category
-    //   3. Installed models (swipe to delete)
-    //   4. Suggested-to-download, ranked so the best models that FIT this
-    //      device surface first, each with a capability + fit badge
-    //   5. (when searching) Hugging Face results scoped to this category
-    //   6. Utilities (import local · reclaim space · smart handling)
-    //
-    // Reuses every existing row/card builder — this is pure composition.
-    @ViewBuilder
-    private func categoryPage(for section: Section) -> some View {
-        let category = section.category
-        LazyVStack(spacing: 18) {
-            // Downloaded/installed models pinned to the very TOP of the page,
-            // above the active card and any recommended/suggested cards — the
-            // user's models should be the first thing they see, not buried
-            // under suggestions. (Hidden while searching, which has its own
-            // scoped result list.)
-            if !isSearching {
-                installedBlock(category)
-            }
+    private func installedRank(_ model: DownloadableModel) -> Int {
+        if isLoaded(model, role: model.category) { return 0 }
+        if isActiveModel(model, as: model.category) { return 1 }
+        return 2
+    }
 
-            if section == .assistant && !isSearching {
-                recommendedSetupsCard
-            }
-            activeRoleHeader(for: section)
+    private static func ggufAllowlistSet(for model: DownloadableModel) -> Set<String> {
+        let rules = model.downloader?.allTrackedAllowlistRules ?? []
+        return Set(rules.filter { $0.lowercased().hasSuffix(".gguf") }.map { $0.lowercased() })
+    }
 
-            // In-flight downloads for this category.
-            let inFlight = inFlightModels(category)
-            if !inFlight.isEmpty {
-                sectionLabel(loc.t("Downloading").uppercased(), glyph: "arrow.down.circle", tint: T.accent)
-                ForEach(inFlight) { model in
-                    if let downloader = model.downloader {
-                        InstallingRow(model: model, downloader: downloader, theme: T, loc: loc)
-                    }
-                }
-            }
+    private static func baseDisplayName(_ name: String) -> String {
+        name.replacingOccurrences(of: " · DFlash2", with: "")
+            .trimmingCharacters(in: .whitespaces)
+    }
 
-            if isSearching {
-                huggingFaceSearchResults
-            } else {
-                if category == .imageGen {
-                    imageSuggestionsBlock
-                } else if section == .voice {
-                    voiceCatalogBlock(query: "")
-                } else {
-                    suggestedBlock(category)
-                }
-                categoryUtilitiesFooter(section)
+    /// Suppresses plain shadow cards when a `.ready` DFlash2 superset bundle
+    /// lives in the exact same folder and covers all of the plain entry's GGUF
+    /// files, unless the plain entry is currently active or loaded.
+    static func visibleInstalledModels(
+        from models: [DownloadableModel],
+        isActiveOrLoaded: (DownloadableModel) -> Bool
+    ) -> [DownloadableModel] {
+        let ready = models.filter(\.isReady)
+        let dflashSupersets: [(destPath: String, ggufRules: Set<String>)] = ready.compactMap { model in
+            guard model.isDFlash2,
+                  let dest = model.downloader?.destination.standardizedFileURL.path else {
+                return nil
             }
+            let rules = ggufAllowlistSet(for: model)
+            guard !rules.isEmpty else { return nil }
+            return (dest, rules)
+        }
+        return ready.filter { model in
+            guard !model.isDFlash2, !isActiveOrLoaded(model),
+                  let dest = model.downloader?.destination.standardizedFileURL.path else {
+                return true
+            }
+            let rules = ggufAllowlistSet(for: model)
+            guard !rules.isEmpty else { return true }
+            let shadowedByDFlash2 = dflashSupersets.contains { superset in
+                superset.destPath == dest && superset.ggufRules.isStrictSuperset(of: rules)
+            }
+            return !shadowedByDFlash2
         }
     }
 
-    // MARK: - Active role header
+    /// Sorts installed models by rank (loaded, active, other), then base name,
+    /// placing DFlash2 bundles ahead of plain siblings of the same model.
+    static func sortInstalledModels(
+        _ models: [DownloadableModel],
+        rank: (DownloadableModel) -> Int
+    ) -> [DownloadableModel] {
+        models.sorted { a, b in
+            let ra = rank(a), rb = rank(b)
+            if ra != rb { return ra < rb }
+            let baseA = baseDisplayName(a.displayName)
+            let baseB = baseDisplayName(b.displayName)
+            let baseCmp = baseA.localizedCaseInsensitiveCompare(baseB)
+            if baseCmp != .orderedSame { return baseCmp == .orderedAscending }
+            if a.isDFlash2 != b.isDFlash2 { return a.isDFlash2 }
+            return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
+        }
+    }
 
     @ViewBuilder
-    private func activeRoleHeader(for section: Section) -> some View {
-        switch section {
+    private func installedEmptyState(query: String, filterAll: Bool) -> some View {
+        WSSectionLabel(loc.t("Installed"))
+        if query.isEmpty && filterAll {
+            VStack(alignment: .leading, spacing: WS.rowGap) {
+                Text(loc.t("No models downloaded yet"))
+                    .wsFont(WS.rowTextSize, .semibold)
+                    .foregroundStyle(WS.ink)
+                Text(loc.t("Import a model from Files or discover a model to download."))
+                    .wsFont(WS.captionTextSize, .regular)
+                    .foregroundStyle(WS.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                WSPrimaryButton(title: loc.t("Guided model setup"), systemImage: "sparkles") {
+                    showingGuidedSetup = true
+                }
+                .accessibilityIdentifier("models.guided.open")
+                WSSecondaryButton(title: loc.t("Discover models")) {
+                    isLibrary = false
+                }
+                .accessibilityIdentifier("models.discover.open")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: WS.rowGap) {
+                Text(query.isEmpty
+                    ? loc.t("No downloaded models in this category")
+                    : loc.t("No downloaded models found"))
+                    .wsFont(WS.rowTextSize, .semibold)
+                    .foregroundStyle(WS.ink)
+                Text(query.isEmpty
+                    ? loc.t("Import a model from Files or discover a model to download.")
+                    : loc.t("Try a broader search."))
+                    .wsFont(WS.captionTextSize, .regular)
+                    .foregroundStyle(WS.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !query.isEmpty {
+                    Button(loc.t("Clear search")) { searchText = "" }
+                        .wsFont(WS.captionTextSize, .semibold)
+                        .foregroundStyle(WS.ink)
+                        .frame(minHeight: WS.rowHeight, alignment: .leading)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// Loaded = resident for its role AND this is the active selection.
+    private func isLoaded(_ model: DownloadableModel,
+                          role: DownloadableModel.Category) -> Bool {
+        switch role {
         case .assistant:
-            VStack(spacing: 10) {
-                categorySectionHeader(.assistant)
-                activeRow(
-                    title: loc.t("assistant"),
-                    icon: "brain",
-                    modelName: assistant.activeModel.displayName,
-                    modelRepoID: assistant.activeModel.repoID,
-                    phase: assistantLoadPhase,
-                    onLoad:   { loadAssistant() },
-                    onUnload: { unloadAssistant() },
-                    onCancel: { cancelAssistantLoad() },
-                    onSwap:   { showingAssistantPicker = true },
-                    onSettings: {
-                        assistantSettingsTarget = AssistantModelSettingsTarget(
-                            model: assistant.activeModel
-                        )
-                    }
-                )
+            guard assistant.state == .ready || assistant.state == .generating,
+                  let loadedID = assistant.loadedModelID else { return false }
+            if AssistantModelCatalog.model(forID: model.id) != nil {
+                return loadedID == model.id
             }
-        case .lens:
-            VStack(spacing: 10) {
-                categorySectionHeader(.vlm)
-                activeRow(
-                    title: loc.t("vision"),
-                    icon: "eye",
-                    modelName: visionDisplayName,
-                    modelRepoID: visionRepoID,
-                    phase: visionLoadPhase,
-                    onLoad:   { loadVision() },
-                    onUnload: { unloadVision() },
-                    onCancel: { cancelVisionLoad() },
-                    onSwap:   { showingVisualPicker = true }
-                )
-            }
+            return loadedID == LocalModelRegistry.assistantSelectionID(for: model)
+                || (loadedID == assistant.activeModel.id && assistant.activeModel.repoID == model.sourceRepoID)
+        case .vlm:
+            guard isActiveModel(model, as: role) else { return false }
+            if case .ready = visionLoadPhase { return true }
+            return false
         case .voice:
-            VStack(spacing: 10) {
-                categorySectionHeader(.voice)
-                activeRow(
-                    title: loc.t("voice"),
-                    icon: "waveform",
-                    modelName: voiceDisplayName,
-                    modelRepoID: voiceRepoLabel,
-                    phase: voiceLoadPhase,
-                    onLoad:   { loadVoice() },
-                    onUnload: { unloadVoice() },
-                    onCancel: { cancelVoiceLoad() },
-                    onSwap:   { showingVoicePicker = true }
-                )
-            }
-        case .image:
-            imageHeroCard
-        }
-    }
-
-    // MARK: - Per-category model lists
-
-    /// In-flight (downloading / enumerating / failed) downloads for a category.
-    private func inFlightModels(_ category: DownloadableModel.Category) -> [DownloadableModel] {
-        center.models.filter { m in
-            guard m.supportsCategory(category), let dl = m.downloader else { return false }
-            if dl.state.isActive { return true }
-            if case .failed = dl.state { return true }
+            guard isActiveModel(model, as: role) else { return false }
+            if case .ready = voiceLoadPhase { return true }
+            return false
+        case .imageGen:
             return false
         }
     }
 
-    /// Installed (.ready) models for a category.
-    private func installedModels(_ category: DownloadableModel.Category) -> [DownloadableModel] {
-        center.models.filter { $0.supportsCategory(category) && $0.isReady }
+    private func isLoading(_ model: DownloadableModel,
+                           role: DownloadableModel.Category) -> Bool {
+        guard isActiveModel(model, as: role) else { return false }
+        switch role {
+        case .assistant:
+            if case .loading = assistantLoadPhase { return true }
+            return false
+        case .vlm:
+            if case .loading = visionLoadPhase { return true }
+            return false
+        case .voice:
+            if case .loading = voiceLoadPhase { return true }
+            return false
+        case .imageGen:
+            return false
+        }
     }
 
-    /// All not-installed candidates for a category, ranked so the best models
-    /// that FIT this device surface first. Unfiltered — `suggestedModels`
-    /// applies the safety/edge filter on top.
-    private func rankedCandidates(_ category: DownloadableModel.Category) -> [DownloadableModel] {
-        let candidates = center.models.filter { m in
-            guard m.supportsCategory(category) else { return false }
-            switch m.state {
-            case .ready, .downloading, .enumerating: return false  // shown elsewhere
-            default: return true                                    // idle / failed
+    private func cancelLoadFor(_ role: DownloadableModel.Category) {
+        switch role {
+        case .assistant: cancelAssistantLoad()
+        case .vlm:       cancelVisionLoad()
+        case .voice:     unloadVoice()
+        case .imageGen:  break
+        }
+    }
+
+    private func loadFor(_ role: DownloadableModel.Category) {
+        switch role {
+        case .assistant: loadAssistant()
+        case .vlm:       loadVision()
+        case .voice:     loadVoice()
+        case .imageGen:  break
+        }
+    }
+
+    private func unloadFor(_ role: DownloadableModel.Category) {
+        switch role {
+        case .assistant: unloadAssistant()
+        case .vlm:       unloadVision()
+        case .voice:     unloadVoice()
+        case .imageGen:  break
+        }
+    }
+
+    private func cardDisplayName(for model: DownloadableModel) -> String {
+        guard model.isDFlash2 else { return model.displayName }
+        return model.displayName
+            .replacingOccurrences(of: " · DFlash2", with: "")
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    private func cardBadge(for model: DownloadableModel) -> WSSpecBadge? {
+        model.isDFlash2 ? WSSpecBadge(code: "DFLASH2", systemImage: "bolt.fill") : nil
+    }
+
+    private func cardSubtitle(
+        for model: DownloadableModel,
+        role: DownloadableModel.Category,
+        trailing: String?
+    ) -> String {
+        var parts = [loc.t(sectionFor(role).rawValue)]
+        if model.isDFlash2 {
+            parts.append(loc.t("Fast"))
+        } else if model.sourceRepoID.localizedCaseInsensitiveContains("lfm3-omni") {
+            parts.append(loc.t("Vision"))
+            parts.append(loc.t("Voice"))
+        } else if model.sourceRepoID.localizedCaseInsensitiveContains("lfm3-audio") {
+            parts.append(loc.t("Voice"))
+        }
+        if let trailing, !trailing.isEmpty {
+            parts.append(trailing)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// One installed model as a bordered spec card. Loaded models show
+    /// "Loaded" (tap = unload); active-but-idle and inactive show "Load"
+    /// (tap = role load / set-active). Swipe to delete is preserved.
+    private func installedCard(
+        _ model: DownloadableModel,
+        activationCategory: DownloadableModel.Category? = nil
+    ) -> some View {
+        let role = activationCategory ?? model.category
+        let loaded = isLoaded(model, role: role)
+        let loading = isLoading(model, role: role)
+        let active = isActiveModel(model, as: role)
+        let subtitle = cardSubtitle(for: model, role: role, trailing: active ? loc.t("in use") : nil)
+        let card = WSSpecCard(
+            name: cardDisplayName(for: model),
+            subtitle: subtitle,
+            vendor: model.vendor,
+            badge: cardBadge(for: model),
+            specs: WorkspaceModelSpec.cells(model: model),
+            onTap: { details = .model(model, role) },
+            trailing: {
+                if loading {
+                    WSMiniButton(title: loc.t("Cancel")) {
+                        cancelLoadFor(role)
+                    }
+                } else {
+                    WSMiniButton(title: loaded ? loc.t("Loaded") : loc.t("Load")) {
+                        if loaded {
+                            unloadFor(role)
+                        } else if active {
+                            loadFor(role)
+                        } else if setActive(model, as: role) {
+                            loadFor(role)
+                        }
+                    }
+                }
+            })
+        return Group {
+            if model.isRequired {
+                card
+            } else {
+                SwipeToDeleteContainer(onDelete: { pendingDelete = model }) {
+                    card
+                }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("models.installed.\(model.id)")
+    }
+
+    /// Space the models take and what is left, like Settings › iPhone Storage.
+    private var storageSummary: some View {
+        let used = totalStorageBytes()
+        let freeOptional = HFModelDownloadManager.freeDiskBytes()
+        let free = freeOptional ?? 0
+        let fraction = (freeOptional != nil && used + free > 0) ? Double(used) / Double(used + free) : 0
+        let summaryText = freeOptional != nil
+            ? loc.t("\(used.formattedBytes) used · \(free.formattedBytes) free")
+            : used.formattedBytes
+        let spokenSummary = freeOptional != nil
+            ? loc.t("\(used.formattedBytes) used, \(free.formattedBytes) free")
+            : used.formattedBytes
+        return Button {
+            HapticManager.impact(.light)
+            showStorageCleanup = true
+        } label: {
+            VStack(alignment: .leading, spacing: WS.rowGap) {
+                let label = WSSectionLabel(loc.t("Storage"))
+                let summary = Text(summaryText)
+                    .wsFont(WS.monoSmallSize, .regular, mono: true)
+                    .foregroundStyle(WS.secondary)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline) {
+                        label
+                        Spacer(minLength: WS.hairGap)
+                        summary
+                    }
+                    .lineLimit(1)
+                    VStack(alignment: .leading, spacing: WS.hairGap) {
+                        label
+                        summary
+                    }
+                }
+                WSStorageBar(fraction: fraction)
+            }
+            .padding(.vertical, WS.hairGap)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(WSPressStyle())
+        .accessibilityIdentifier("models.storage.summary")
+        .accessibilityLabel(Text(spokenSummary))
+    }
+
+    /// Which model each feature runs on; a tap opens that feature's picker.
+    private var inUseCard: some View {
+        VStack(alignment: .leading, spacing: WS.rowGap) {
+            WSSectionLabel(loc.t("In use"))
+            WSInsetList(rows: [
+                WSInsetRow(title: loc.t("Assistant"),
+                           value: assistant.loadedModelID != nil
+                               ? assistant.activeModel.displayName
+                               : AssistantModelCatalog.currentSelection().displayName,
+                           identifier: "models.inUse.Assistant") {
+                    showingAssistantPicker = true
+                },
+                WSInsetRow(title: loc.t("Lens"),
+                           value: lensInUseName,
+                           identifier: "models.inUse.Lens") {
+                    showingVisualPicker = true
+                },
+                WSInsetRow(title: loc.t("Voice"),
+                           value: voiceDisplayName,
+                           identifier: "models.inUse.Voice") {
+                    showingVoicePicker = true
+                },
+            ])
+        }
+    }
+
+    private var lensInUseName: String {
+        center.models
+            .first { $0.supportsCategory(.vlm) && isActiveModel($0, as: .vlm) }?
+            .displayName ?? visionDisplayName
+    }
+
+    // MARK: - Discovery categories
+
+    // Runtime controls live in each model's details; transfers stay in
+    // Downloads. The overview shows the newest models on a shelf and a few per
+    // role below it; one role shows its full list, older models folded.
+
+    /// Every candidate for a category (all of them for nil), the best models
+    /// that FIT this device first. Downloading and installed models stay in
+    /// place (with progress or "Installed") instead of jumping elsewhere.
+    private func rankedCandidates(_ category: DownloadableModel.Category?) -> [DownloadableModel] {
+        let candidates = center.models.filter { model in category.map(model.supportsCategory) ?? true }
         func rank(_ m: DownloadableModel) -> Int {
             // Lower is better. Compatible + recommended float to the top.
             var score = 0
-            switch MemoryAdvisor.fit(forFootprint: modelFootprint(m)) {
+            switch MemoryAdvisor.fit(forFootprint: modelFootprint(m), runtime: m.runtime) {
             case .fits:  score += 0
             case .tight: score += 100
             case .over:  score += 1000
@@ -1148,545 +1776,392 @@ struct ModelsManagerView: View {
         guard model.platformCompatibility?.supportsCurrentPlatform ?? true else {
             return false
         }
-        switch MemoryAdvisor.fit(forFootprint: modelFootprint(model)) {
+        switch MemoryAdvisor.fit(forFootprint: modelFootprint(model), runtime: model.runtime) {
         case .fits:  return true
         case .tight: return settings.showEdgeModels
         case .over:  return false
         }
     }
 
-    /// Suggestions actually shown, after the safety/edge filter.
-    private func suggestedModels(_ category: DownloadableModel.Category) -> [DownloadableModel] {
-        rankedCandidates(category).filter { passesSafetyFilter($0) }
+    private func catalogStatus(_ model: DownloadableModel) -> String {
+        switch model.state {
+        case .ready: return loc.t("Installed")
+        case .failed: return loc.t("Download needs attention")
+        case .idle: return model.isPaused ? loc.t("Paused") : ""
+        case .downloading, .enumerating: return ""
+        }
     }
 
-    /// How many candidates are hidden by the safety/edge filter — drives the
-    /// "N hidden" hint so the user knows Edge mode would reveal more.
-    private func hiddenCandidateCount(_ category: DownloadableModel.Category) -> Int {
-        rankedCandidates(category).count - suggestedModels(category).count
+    /// One catalog model as a list row. A folded version drops the maker's
+    /// logo and shows its precision, since its date is the same as the lead's.
+    private func catalogRow(
+        _ model: DownloadableModel,
+        role: DownloadableModel.Category,
+        isVersion: Bool
+    ) -> some View {
+        let quant = WorkspaceModelSpec.quantLabel(
+            forID: model.sourceRepoID, subtitle: model.displayName + " " + model.subtitle)
+        return ModelsCompactRow(
+            name: cardDisplayName(for: model),
+            accessibilityName: model.displayName,
+            subtitle: ([isVersion ? quant : releaseLabel(model.id)].compactMap { $0 } + [model.sizeLabel])
+                .joined(separator: " · "),
+            vendor: isVersion ? nil : model.vendor,
+            status: catalogStatus(model),
+            isDFlash2: model.isDFlash2,
+            actionTitle: loc.t("Details"),
+            identifier: "models.catalog.\(model.id)",
+            downloader: model.state.isActive ? model.downloader : nil,
+            onGet: getAction(model),
+            action: { details = .model(model, role) }
+        )
     }
 
-    // MARK: - Installed block
+    /// "New · Dec 2026"
+    private func releaseLabel(_ id: String) -> String? {
+        guard let month = ModelReleaseCatalog.label(for: id, locale: loc.resolvedLocale) else { return nil }
+        return ModelReleaseCatalog.isNew(id) ? loc.t("New") + " · " + month : month
+    }
+
+    /// The row's Get button: same action as Download in the details sheet.
+    private func getAction(_ model: DownloadableModel) -> (() -> Void)? {
+        guard case .idle = model.state, !model.isPaused,
+              model.platformCompatibility?.supportsCurrentPlatform ?? true else { return nil }
+        return {
+            HapticManager.impact(.medium)
+            model.start()
+        }
+    }
 
     @ViewBuilder
-    private func installedBlock(_ category: DownloadableModel.Category) -> some View {
-        let installed = installedModels(category)
-        if !installed.isEmpty {
-            sectionLabel(loc.t("Installed").uppercased(), glyph: "internaldrive", tint: T.good)
-            ForEach(installed) { model in
-                if model.isRequired {
-                    installedRow(model, activationCategory: category)
+    private var catalogList: some View {
+        if isSearching {
+            scopedSearchResults()
+        } else if filterAllCategories {
+            let shelf = newestModels
+            if !shelf.isEmpty {
+                ModelsShelf(title: loc.t("New models"), items: shelf) { group in
+                    shelfCard(group.lead)
+                }
+            }
+            // Only exclude the exact lead card already shown on the shelf so sibling
+            // versions (such as DFlash2 bundles) stay visible in the lists below.
+            let shown = Set(shelf.map(\.lead.id))
+            ForEach(Section.allCases) { section in
+                catalogSection(section, isOverview: true, excluding: shown)
+            }
+            edgeHiddenHint(center.models.filter { !passesSafetyFilter($0) }.count
+                + ImageGenerationService.catalog.filter { !isOffered($0) }.count)
+        } else {
+            catalogSection(selectedSection, isOverview: false, excluding: [])
+        }
+    }
+
+    /// Models from the last three months that fit this device and aren't
+    /// installed yet. Fewer than three don't earn a shelf.
+    private var newestModels: [ModelReleaseCatalog.Group<DownloadableModel>] {
+        let new = rankedCandidates(nil).filter {
+            ModelReleaseCatalog.isNew($0.id) && !$0.isReady && passesSafetyFilter($0)
+        }
+        let groups = arrange(new, by: .newest).current
+        return groups.count < 3 ? [] : Array(groups.prefix(8))
+    }
+
+    /// The size the row shows, so "Smallest first" matches what people read.
+    static func downloadSize(_ model: DownloadableModel) -> Int64 {
+        let bytes = parseSizeToBytes(model.sizeLabel)
+        return bytes > 0 ? bytes : .max
+    }
+
+    private func arrange(
+        _ models: [DownloadableModel], by sort: ModelReleaseCatalog.Sort
+    ) -> CatalogGroups<DownloadableModel> {
+        ModelReleaseCatalog.arrange(
+            models, by: sort, id: \.id, size: { Self.downloadSize($0) }, name: \.displayName)
+    }
+
+    private func shelfCard(_ model: DownloadableModel) -> some View {
+        let traits = [ModelCapability.vision, .thinking, .tools, .coder, .fast, .multilingual]
+            .filter(model.capabilities.contains)
+        return ModelShelfCard(
+            name: cardDisplayName(for: model),
+            traits: traits.prefix(3).map { loc.t($0.label) }.joined(separator: " · "),
+            footer: [
+                loc.t(sectionFor(model.category).rawValue),
+                ModelReleaseCatalog.label(for: model.id, locale: loc.resolvedLocale),
+                ModelsCompactRow.localizedNumbers(model.sizeLabel),
+            ].compactMap { $0 }.joined(separator: " · "),
+            vendor: model.vendor,
+            identifier: "models.catalog.\(model.id)",
+            action: { details = .model(model, model.category) }
+        ) {
+            HStack(spacing: Space.xs) {
+                if model.isDFlash2 {
+                    KDFlash2Pill()
+                }
+                if model.state.isActive, let downloader = model.downloader {
+                    CatalogDownloadPercentBadge(downloader: downloader)
+                } else if let get = getAction(model) {
+                    GlassGetButton(label: loc.t("Get"), tint: T.accent, action: get)
+                        .accessibilityLabel(loc.t("Get") + " " + model.displayName)
                 } else {
-                    SwipeToDeleteContainer(onDelete: { pendingDelete = model }) {
-                        installedRow(model, activationCategory: category)
+                    Text(catalogStatus(model))
+                        .font(.subheadline)
+                        .foregroundStyle(WS.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func catalogSection(_ section: Section, isOverview: Bool, excluding shown: Set<String>) -> some View {
+        // The See all button's 44-point target is the gap under the header.
+        VStack(alignment: .leading, spacing: isOverview ? 0 : WS.cardSpacing) {
+            if isOverview {
+                HStack {
+                    WSSectionLabel(loc.t(section.rawValue))
+                        .accessibilityIdentifier("models.section.\(section.rawValue)")
+                    Spacer(minLength: WS.rowGap)
+                    Button { show(section) } label: {
+                        Text(loc.t("See all"))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(WS.ink)
+                            .minimumInteractiveSize()
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(WSPressStyle())
+                    .accessibilityLabel(loc.t("See all") + ", " + loc.t(section.rawValue))
+                    .accessibilityIdentifier("models.seeAll.\(section.rawValue)")
+                }
+            }
+            switch section {
+            case .image:
+                let offered = ImageGenerationService.catalog.filter(isOffered)
+                catalogGroups(
+                    ModelReleaseCatalog.arrange(
+                        offered, by: catalogSort, id: \.id, size: { Self.parseSizeToBytes($0.sizeLabel) },
+                        name: \.displayName),
+                    key: section.rawValue, isOverview: isOverview
+                ) { model, _ in imageCatalogRow(model) }
+                if !isOverview { edgeHiddenHint(ImageGenerationService.catalog.count - offered.count) }
+            case .voice:
+                voiceCatalogLists(isOverview: isOverview, excluding: shown)
+            case .assistant, .lens:
+                let candidates = rankedCandidates(section.category)
+                let offered = candidates.filter(passesSafetyFilter)
+                catalogGroups(
+                    arrange(offered.filter { !shown.contains($0.id) }, by: catalogSort),
+                    key: section.rawValue, isOverview: isOverview,
+                    hasDFlash2: { $0.isDFlash2 }
+                ) { model, isVersion in catalogRow(model, role: section.category, isVersion: isVersion) }
+                if section == .assistant {
+                    CoreAIModelsSectionView().padding(.top, isOverview ? WS.cardSpacing : 0)
+                }
+                if !isOverview { edgeHiddenHint(candidates.count - offered.count) }
+            }
+        }
+    }
+
+    private typealias CatalogGroups<Model> = (
+        current: [ModelReleaseCatalog.Group<Model>], earlier: [ModelReleaseCatalog.Group<Model>])
+
+    /// One list card. The overview shows the first few models; the full list
+    /// ends with a row that unfolds models older than a year.
+    @ViewBuilder
+    private func catalogGroups<Model, Row: View>(
+        _ groups: CatalogGroups<Model>,
+        key: String,
+        isOverview: Bool,
+        hasDFlash2: @escaping (Model) -> Bool = { _ in false },
+        @ViewBuilder row: @escaping (_ model: Model, _ isVersion: Bool) -> Row
+    ) -> some View {
+        let earlierKey = "earlier." + key
+        if !groups.current.isEmpty {
+            // Voices have no maker logo, so their dividers start further left.
+            ModelsListCard(dividerInset: Model.self == VoiceCatalogEntry.self
+                ? Space.m : Space.m + Size.tile + Space.s) {
+                ForEach(isOverview ? Array(groups.current.prefix(4)) : groups.current) { group in
+                    catalogGroup(group, hasDFlash2: hasDFlash2, row: row)
+                }
+                if !isOverview, !groups.earlier.isEmpty {
+                    ModelsDisclosureRow(
+                        title: loc.t("Earlier models") + " · \(groups.earlier.count)",
+                        isExpanded: expandedGroups.contains(earlierKey),
+                        identifier: "models.earlier.\(key)"
+                    ) { toggleGroup(earlierKey) }
+                    if expandedGroups.contains(earlierKey) {
+                        ForEach(groups.earlier) { group in
+                            catalogGroup(group, hasDFlash2: hasDFlash2, row: row)
+                        }
                     }
                 }
             }
         }
     }
 
-    // MARK: - Suggested block
+    /// A model, and its other versions behind one row.
+    private func catalogGroup<Model, Row: View>(
+        _ group: ModelReleaseCatalog.Group<Model>,
+        hasDFlash2: (Model) -> Bool = { _ in false },
+        @ViewBuilder row: @escaping (_ model: Model, _ isVersion: Bool) -> Row
+    ) -> some View {
+        let versions = Array(group.models.dropFirst())
+        let isExpanded = expandedGroups.contains(group.id)
+        let inset = Size.tile + Space.s
+        return VStack(spacing: 0) {
+            row(group.lead, false)
+            if !versions.isEmpty {
+                ModelsDisclosureRow(
+                    title: versions.count == 1
+                        ? loc.t("1 more version")
+                        : loc.t("\(versions.count) more versions"),
+                    leadingInset: inset,
+                    isExpanded: isExpanded,
+                    showsDFlash2Badge: versions.contains(where: hasDFlash2),
+                    identifier: "models.versions.\(group.id)"
+                ) { toggleGroup(group.id) }
+                if isExpanded {
+                    ForEach(versions.indices, id: \.self) { index in
+                        Divider().padding(.leading, inset + Space.m)
+                        row(versions[index], true).padding(.leading, inset)
+                    }
+                }
+            }
+        }
+    }
 
-    @ViewBuilder
-    private func suggestedBlock(_ category: DownloadableModel.Category) -> some View {
-        let suggested = suggestedModels(category)
-        let hidden = hiddenCandidateCount(category)
-        if suggested.isEmpty && hidden == 0 {
-            if installedModels(category).isEmpty {
-                emptyState(
-                    icon: selectedSection.glyph,
-                    title: loc.t("Nothing to suggest yet"),
-                    subtitle: loc.t("Search Hugging Face above to add a model.")
-                )
-            }
-        } else {
-            suggestedHeader
-            ForEach(suggested) { model in
-                catalogRow(model, activationCategory: category)
-            }
-            edgeHiddenHint(hidden)
+    private func toggleGroup(_ id: String) {
+        HapticManager.selection()
+        withAnimation(AppAnimation.state) {
+            _ = expandedGroups.remove(id) ?? expandedGroups.insert(id).memberAfterInsert
         }
     }
 
     // MARK: - Production voice catalog
 
-    /// The authoritative catalog rendered by the Models tab's Voice section.
-    /// Runtime availability affects the action, never whether the card exists.
+    /// Voices and speech recognition as separate lists: they do different jobs,
+    /// and all the recognition models are older than the voices. The built-in
+    /// system voices stay first.
     @ViewBuilder
-    private func voiceCatalogBlock(query: String) -> some View {
-        let entries = voiceCatalog.entries(query: query.trimmingCharacters(in: .whitespacesAndNewlines))
-        let useful = entries.filter { $0.isDownloadEnabled || $0.id == "tts.apple.system" }
-        let future = entries.filter { !$0.isDownloadEnabled && $0.id != "tts.apple.system" }
-        sectionLabel(loc.t("All voice models").uppercased(), glyph: "waveform", tint: T.accent)
-        if entries.isEmpty {
-            emptyState(icon: "magnifyingglass", title: loc.t("No voice models found"), subtitle: loc.t("Try a broader search."))
-        } else {
-            ForEach(useful) { entry in
-                voiceCatalogRow(entry)
+    private func voiceCatalogLists(isOverview: Bool, excluding shown: Set<String>) -> some View {
+        let entries = voiceCatalog.entries(query: "")
+        let system = entries.filter { $0.id == "tts.apple.system" }
+        let offered = entries.filter {
+            $0.isDownloadEnabled && !shown.contains($0.legacyDownloadID ?? $0.id)
+        }
+        ForEach([VoiceCatalogTask.textToSpeech, .speechRecognition], id: \.self) { task in
+            let arranged = ModelReleaseCatalog.arrange(
+                offered.filter { $0.task == task }, by: catalogSort,
+                id: { $0.legacyDownloadID ?? $0.id },
+                size: { entry in
+                    center.models.first { $0.id == entry.legacyDownloadID }.map { Self.downloadSize($0) } ?? .max
+                },
+                name: \.name, minimum: 2)
+            if !isOverview {
+                WSSectionLabel(loc.t(task == .textToSpeech ? "Text to Speech" : "Speech Recognition"))
             }
-            if !future.isEmpty {
-                DisclosureGroup(isExpanded: $showFutureVoiceIntegrations) {
+            catalogGroups(
+                task == .textToSpeech
+                    ? (system.map { .init(id: $0.id, models: [$0]) } + arranged.current, arranged.earlier)
+                    : arranged,
+                key: task.rawValue, isOverview: isOverview
+            ) { entry, _ in voiceCatalogRow(entry) }
+        }
+        // Runtimes the app can't play yet are developer information.
+        let future = entries.filter { !$0.isDownloadEnabled && $0.id != "tts.apple.system" }
+        if !isOverview, settings.showEdgeModels, !future.isEmpty {
+            DisclosureGroup(isExpanded: $showFutureVoiceIntegrations) {
+                ModelsListCard {
                     ForEach(future) { entry in voiceCatalogRow(entry) }
-                } label: {
-                    Label("Future Runtime Integrations", systemImage: "shippingbox")
-                        .font(T.display(16, .semibold))
-                        .foregroundStyle(T.ink2)
                 }
+                .padding(.top, WS.rowGap)
+            } label: {
+                Text(loc.t("Future Runtime Integrations"))
+                    .wsFont(WS.captionTextSize, .semibold)
+                    .foregroundStyle(WS.secondary)
             }
         }
+    }
+
+    private func isActiveVoiceEntry(_ entry: VoiceCatalogEntry) -> Bool {
+        if entry.id == "tts.apple.system" { return currentVoiceEngine == .appleSystem }
+        guard let id = entry.legacyDownloadID,
+              let model = center.models.first(where: { $0.id == id }) else { return false }
+        return isActiveModel(model, as: .voice)
     }
 
     private func voiceCatalogRow(_ entry: VoiceCatalogEntry) -> some View {
         let model = entry.legacyDownloadID.flatMap { id in center.models.first { $0.id == id } }
-        return modelCardShell(accent: T.accent, prominence: 0.09) {
-            VStack(alignment: .leading, spacing: 12) {
-                Button { selectedVoiceCatalogEntry = entry } label: {
-                    HStack(alignment: .top, spacing: 12) {
-                        categoryGlyph(.voice)
-                        VStack(alignment: .leading, spacing: 5) {
-                            KCaption(text: entry.task == .textToSpeech ? "TEXT TO SPEECH" : "SPEECH RECOGNITION", color: T.ink3)
-                            Text(entry.name).font(T.display(18, .semibold)).foregroundColor(T.ink)
-                            Text(entry.summary).font(T.mono(9.5)).foregroundColor(T.ink3)
-                                .fixedSize(horizontal: false, vertical: true)
-                            statusPill(text: entry.statusLabel, color: entry.isDownloadEnabled ? T.good : T.warn)
-                        }
-                        Spacer(minLength: 0)
-                        if let size = entry.sizeLabel { metricBadge(size) }
-                        Image(systemName: "chevron.right").foregroundColor(T.ink3)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                HStack(spacing: 8) {
-                    if entry.id == "tts.apple.system" {
-                        cardButton(label: loc.t("Select"), kind: .primary) {
-                            VoiceSettingsStore.shared.selectEngine(.appleSystem)
-                        }
-                    } else if entry.isDownloadEnabled, let model {
-                        switch model.state {
-                        case .ready:
-                            if let variant = KittenVariant(rawValue: entry.id) {
-                                let hasPassedRuntimeTest = VoiceSettingsStore.shared.selectedKittenVariant == variant
-                                    && voiceSvc.kittenState == .ready
-                                statusPill(
-                                    text: loc.t(hasPassedRuntimeTest ? "ready" : "installed · test required"),
-                                    color: hasPassedRuntimeTest ? T.good : T.warn
-                                )
-                                cardButton(label: loc.t("Select & Test"), kind: .primary) {
-                                    Task { @MainActor in
-                                        do {
-                                            try await voiceSvc.activateAndTestKittenVariant(variant)
-                                            ToastCenter.shared.success("\(entry.name) produced audio")
-                                        } catch {
-                                            ToastCenter.shared.error("Voice test failed", detail: error.localizedDescription)
-                                        }
-                                    }
-                                }
-                            }
-                        case .downloading, .enumerating:
-                            statusPill(text: loc.t("downloading"), color: T.accent)
-                        case .idle, .failed:
-                            cardButton(label: loc.t("Download"), kind: .primary) { model.start() }
-                        }
-                    } else {
-                        cardButton(label: loc.t(entry.statusLabel), kind: .secondary) {}
-                            .disabled(true)
-                    }
-                    cardButton(label: loc.t("Details"), kind: .secondary) {
-                        selectedVoiceCatalogEntry = entry
-                    }
-                    if let source = entry.sourceURL, let url = URL(string: source) {
-                        Link(loc.t("Open Project"), destination: url)
-                            .font(T.mono(10, .semibold)).foregroundColor(T.accent)
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-        }
-        .accessibilityIdentifier("modelsVoiceCatalogCard.\(entry.id)")
+        let status: String = {
+            if isActiveVoiceEntry(entry) { return loc.t("In use") }
+            if let model { return catalogStatus(model) }
+            // Built-in or not downloadable here: say why only when it isn't simply available.
+            return entry.statusLabel == "Available" ? "" : loc.t(entry.statusLabel)
+        }()
+        // Both kinds share one section in the overview, so the row says which.
+        let kind = loc.t(entry.task == .textToSpeech ? "Text to Speech" : "Speech Recognition")
+        return ModelsCompactRow(
+            name: entry.name,
+            subtitle: [releaseLabel(entry.legacyDownloadID ?? entry.id), entry.sizeLabel, kind]
+                .compactMap { $0 }.joined(separator: " · "),
+            status: status,
+            actionTitle: loc.t("Details"),
+            identifier: "modelsVoiceCatalogCard.\(entry.id)",
+            downloader: model.flatMap { $0.state.isActive ? $0.downloader : nil },
+            onGet: entry.isDownloadEnabled ? model.flatMap(getAction) : nil,
+            action: { details = .voice(entry) }
+        )
     }
 
-    /// "SUGGESTED · best fit first" eyebrow + live free-memory hint, then the
-    /// edge-mode toggle. The hint gives the fit badges context ("fits" relative
-    /// to what?), and the toggle is the single control that gates whether any
-    /// risky model is ever shown or loadable.
-    private var suggestedHeader: some View {
-        let avail = MemoryAdvisor.availableMemoryForModel
-        return VStack(spacing: 9) {
-            HStack(spacing: 6) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 11))
-                    .foregroundColor(T.accent)
-                KCaption(text: loc.t("Suggested · best fit first").uppercased(), color: T.accent)
-                Spacer(minLength: 0)
-                if avail > 0 {
-                    Text("~\(avail.formattedBytes) " + loc.t("free"))
-                        .font(T.mono(8.5, .semibold))
-                        .foregroundColor(T.ink3)
-                }
-            }
-            edgeToggle
-        }
-    }
-
-    /// Edge / developer toggle. OFF (default): a normal user sees only models
-    /// that safely fit. ON reveals tight models, but MLX still keeps its load
-    /// reserve because its eagerly materialized weights cannot be paged.
-    private var edgeToggle: some View {
-        let on = settings.showEdgeModels
-        return Button {
-            withAnimation(.snappy(duration: 0.2)) { settings.showEdgeModels.toggle() }
-            HapticManager.impact(.light)
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: on ? "hammer.fill" : "hammer")
-                    .font(.system(size: 11, weight: .semibold))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(loc.t(on ? "Edge / developer mode — ON" : "Edge / developer mode"))
-                        .font(T.mono(9.5, .semibold))
-                        .tracking(0.3)
-                    Text(on
-                         ? loc.t("Tight models shown — MLX load safety remains enforced")
-                         : loc.t("Only models that safely fit this device are shown"))
-                        .font(T.mono(8.5))
-                        .foregroundColor((on ? T.warn : T.ink3).opacity(0.9))
-                }
-                Spacer(minLength: 0)
-                Image(systemName: on ? "circle.inset.filled" : "circle")
-                    .font(.system(size: 16, weight: .semibold))
-            }
-            .foregroundColor(on ? T.warn : T.ink2)
-            .padding(.horizontal, 12).padding(.vertical, 9)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill((on ? T.warn : T.ink3).opacity(on ? 0.12 : 0.06)))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(on ? T.warn.opacity(0.40) : T.glassBorder, lineWidth: 0.5))
-        }
-        .buttonStyle(.plain)
-    }
-
-    /// Hint shown when the safety filter is hiding models. Only appears when
-    /// edge mode is off (when it's on, nothing fitting is hidden).
+    /// Hint shown when the safety filter is hiding models, with the same
+    /// Edge-mode toggle the old toolbar menu carried.
     @ViewBuilder
     private func edgeHiddenHint(_ count: Int) -> some View {
         if count > 0 && !settings.showEdgeModels {
-            HStack(alignment: .top, spacing: 6) {
-                Image(systemName: "eye.slash")
-                    .font(.system(size: 10))
-                    .foregroundColor(T.ink3)
+            HStack(alignment: .top, spacing: WS.rowGap) {
                 Text("\(count) " + loc.t("model(s) hidden that won't safely fit this device. Turn on Edge mode to try them."))
-                    .font(T.mono(9))
-                    .foregroundColor(T.ink3)
+                    .wsFont(WS.captionTextSize, .regular)
+                    .foregroundStyle(WS.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
+                Toggle("", isOn: $settings.showEdgeModels)
+                    .labelsHidden()
+                    .accessibilityLabel(loc.t("Edge / developer mode"))
             }
-            .padding(.horizontal, 4)
         }
-    }
-
-    @ViewBuilder
-    private var imageSuggestionsBlock: some View {
-        let visible = ImageGenerationService.catalog.filter { m in
-            imageGen.isInstalled(m) || passesImageSafetyFilter(m)
-        }
-        let hidden = ImageGenerationService.catalog.count - visible.count
-        suggestedHeader
-        ForEach(visible) { m in
-            imageModelRow(m)
-        }
-        edgeHiddenHint(hidden)
     }
 
     /// Image models live in their own catalog (not `center.models`), so they
     /// get a parallel safety filter keyed off their declared RAM footprint.
-    private func passesImageSafetyFilter(_ m: ImageGenerationService.Model) -> Bool {
-        switch MemoryAdvisor.fit(forFootprint: m.approxRAMBytes) {
+    private func isOffered(_ model: ImageGenerationService.Model) -> Bool {
+        if imageGen.isInstalled(model) { return true }
+        switch MemoryAdvisor.fit(forFootprint: model.approxRAMBytes) {
         case .fits:  return true
         case .tight: return settings.showEdgeModels
         case .over:  return false
         }
     }
 
-    // MARK: - Recommended setups (model combinations)
-
-    /// Light / Medium / Heavy full-stack combos (assistant · vision · voice ·
-    /// image). Educational: a coherent set of models that work well together,
-    /// each with an honest device-fit badge based on the heaviest single model
-    /// — models load one at a time, so the largest pick is the binding limit.
-    private var recommendedSetupsCard: some View {
-        VStack(spacing: 10) {
-            Button {
-                withAnimation(.snappy(duration: 0.22)) { showRecommendedSetups.toggle() }
-                HapticManager.impact(.light)
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "square.stack.3d.up.fill")
-                        .font(.system(size: 11))
-                        .foregroundColor(T.accent)
-                    KCaption(text: loc.t("Recommended setups").uppercased(), color: T.accent)
-                    Rectangle().fill(T.rule).frame(height: 1)
-                    Image(systemName: showRecommendedSetups ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(T.ink3)
-                }
-            }
-            .buttonStyle(.plain)
-            if showRecommendedSetups {
-                Text(loc.t("Coherent Light · Medium · Heavy stacks for your device. Tap a model to open its category."))
-                    .font(T.mono(9))
-                    .foregroundColor(T.ink3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                ForEach(Self.modelCombos) { combo in
-                    comboCard(combo)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func comboCard(_ combo: ModelCombo) -> some View {
-        let accent = comboAccent(combo.tier)
-        let maxRAM = combo.picks.map(\.approxRAM).max() ?? 0
-        let expanded = expandedComboID == combo.id
-        modelCardShell(accent: accent, prominence: expanded ? 0.14 : 0.09, padding: 14) {
-            VStack(alignment: .leading, spacing: expanded ? 12 : 0) {
-                Button {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        expandedComboID = expanded ? nil : combo.id
-                    }
-                    HapticManager.impact(.light)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: combo.glyph)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(accent)
-                            .frame(width: 40, height: 40)
-                            .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .fill(accent.opacity(0.14)))
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(loc.t(combo.tier))
-                                    .font(T.display(17, .semibold))
-                                    .foregroundColor(T.ink)
-                                fitBadge(forFootprint: maxRAM)
-                            }
-                            Text(loc.t(combo.tagline))
-                                .font(T.mono(9))
-                                .foregroundColor(T.ink3)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 0)
-                        VStack(alignment: .trailing, spacing: 5) {
-                            metricBadge("↓ " + combo.totalDownload.formattedBytes)
-                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(T.ink3)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-
-                if expanded {
-                    VStack(spacing: 8) {
-                        ForEach(combo.picks) { pick in
-                            comboPickRow(pick)
-                        }
-                    }
-
-                    Button {
-                        startDownloads(for: combo)
-                    } label: {
-                        HStack(spacing: 7) {
-                            Image(systemName: "arrow.down.circle.fill")
-                            Text(loc.t("Download all"))
-                            Spacer(minLength: 0)
-                            Text(combo.totalDownload.formattedBytes)
-                                .font(T.mono(9.5, .semibold))
-                                .foregroundColor(.white.opacity(0.78))
-                        }
-                        .font(T.sans(14, .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .frame(height: 42)
-                        .frame(maxWidth: .infinity)
-                        .background(
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .fill(accent)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func comboPickRow(_ pick: ComboPick) -> some View {
-        HStack(spacing: 10) {
-            Button {
-                searchText = ""
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.8)) {
-                    selectedSection = sectionFor(pick.role)
-                }
-                HapticManager.impact(.light)
-            } label: {
-                HStack(spacing: 10) {
-                    categoryGlyph(pick.role)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(pick.name)
-                            .font(T.mono(11, .semibold))
-                            .foregroundColor(T.ink)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text(loc.t(pick.detail))
-                            .font(T.mono(8.5))
-                            .foregroundColor(T.ink3)
-                    }
-                    Spacer(minLength: 0)
-                    fitBadge(forFootprint: pick.approxRAM)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .layoutPriority(1)
-
-            comboDownloadControl(for: pick)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .fill(T.surface2.opacity(0.6)))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .stroke(T.glassBorder, lineWidth: 0.5))
-    }
-
-    @ViewBuilder
-    private func comboDownloadControl(for pick: ComboPick) -> some View {
-        let tint = categoryTint(pick.role)
-        if pick.role == .imageGen,
-           let model = ImageGenerationService.model(forID: pick.catalogID) {
-            if imageGen.isInstalled(model) {
-                comboReadyBadge(tint: tint)
-            } else if imageGen.isDownloading(model) {
-                comboProgressBadge(
-                    progress: imageGen.downloadProgress(for: model),
-                    tint: tint
-                )
-            } else {
-                comboGetButton(
-                    label: imageGen.directDownloadErrors[model.id] == nil
-                        ? loc.t("Get")
-                        : loc.t("Retry"),
-                    tint: tint
-                ) {
-                    imageGen.startDownload(model)
-                }
-            }
-        } else if let model = comboDownloadableModel(for: pick),
-                  let downloader = model.downloader {
-            ComboModelDownloadControl(
-                downloader: downloader,
-                tint: tint,
-                getLabel: loc.t("Get"),
-                retryLabel: loc.t("Retry"),
-                readyLabel: loc.t("Ready")
-            ) {
-                model.start()
-            }
-        } else {
-            Button {
-                selectedSection = sectionFor(pick.role)
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(T.ink3)
-                    .frame(width: 34, height: 30)
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    private func comboDownloadableModel(for pick: ComboPick) -> DownloadableModel? {
-        center.models.first { $0.id == pick.catalogID }
-    }
-
-    private func startDownloads(for combo: ModelCombo) {
-        var started = 0
-        for pick in combo.picks {
-            if pick.role == .imageGen,
-               let model = ImageGenerationService.model(forID: pick.catalogID) {
-                guard !imageGen.isInstalled(model), !imageGen.isDownloading(model) else { continue }
-                imageGen.startDownload(model)
-                started += 1
-            } else if let model = comboDownloadableModel(for: pick),
-                      !model.isReady,
-                      !model.state.isActive {
-                model.start()
-                started += 1
-            }
-        }
-
-        HapticManager.impact(.medium)
-        if started == 0 {
-            ToastCenter.shared.info("Setup already downloaded")
-        } else {
-            ToastCenter.shared.info(
-                "Downloading \(combo.tier) setup",
-                detail: "\(started) model\(started == 1 ? "" : "s") started"
-            )
-        }
-    }
-
-    @ViewBuilder
-    private func comboGetButton(
-        label: String,
-        tint: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button {
-            action()
-            HapticManager.impact(.medium)
-        } label: {
-            Text(label)
-                .font(T.sans(12, .semibold))
-                .foregroundColor(tint)
-                .padding(.horizontal, 12)
-                .frame(height: 30)
-                .background(Capsule().fill(tint.opacity(0.12)))
-        }
-        .buttonStyle(.plain)
-    }
-
-    @ViewBuilder
-    private func comboProgressBadge(progress: Double, tint: Color) -> some View {
-        HStack(spacing: 5) {
-            ProgressView(value: progress)
-                .tint(tint)
-                .frame(width: 28)
-            Text("\(Int(progress * 100))%")
-                .font(T.mono(9, .semibold))
-                .foregroundColor(tint)
-        }
-        .frame(height: 30)
-    }
-
-    @ViewBuilder
-    private func comboReadyBadge(tint: Color) -> some View {
-        Image(systemName: "checkmark.circle.fill")
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundColor(tint)
-            .frame(width: 42, height: 30)
-    }
-
-    private func comboAccent(_ tier: String) -> Color {
-        switch tier {
-        case "Light": return T.good
-        case "Heavy": return T.warn
-        default:      return T.accent
-        }
+    private func imageCatalogRow(_ model: ImageGenerationService.Model) -> some View {
+        let installed = imageGen.isInstalled(model)
+        let downloading = imageGen.isDownloading(model)
+        let failed = imageGen.directDownloadErrors[model.id] != nil
+        // Same gate as the Download button on the model page: the parental PIN
+        // must allow image generation. When it doesn't, the row opens that page.
+        let canGet = !installed && !downloading && !failed
+            && AgeAssuranceService.shared.allowsImageGeneration
+            && ImageGenerationParentalControls.shared.canGenerate && !imageGen.isBusy
+        return ModelsCompactRow(
+            name: model.displayName,
+            subtitle: [releaseLabel(model.id), model.sizeLabel].compactMap { $0 }.joined(separator: " · "),
+            vendor: ModelVendor.infer(from: model.id, displayName: model.displayName),
+            status: failed ? loc.t("Download needs attention") : installed ? loc.t("Installed") : "",
+            actionTitle: loc.t("Details"),
+            identifier: "models.image.\(model.id)",
+            progress: downloading ? imageGen.downloadProgress(for: model) : nil,
+            onGet: canGet ? { imageGen.startDownload(model) } : nil,
+            action: { details = .image(model) }
+        )
     }
 
     private func sectionFor(_ role: DownloadableModel.Category) -> Section {
@@ -1698,316 +2173,61 @@ struct ModelsManagerView: View {
         }
     }
 
-    /// Image hero card + generator launcher (replaces the active-role row for
-    /// the Image category, which has no persistent "active" selection).
-    private var imageHeroCard: some View {
-        VStack(spacing: 12) {
-            categorySectionHeader(.imageGen)
-            modelCardShell(accent: T.accent, prominence: 0.16) {
-                HStack(alignment: .center, spacing: 14) {
-                    Image(systemName: "wand.and.stars")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundColor(T.accent)
-                        .frame(width: 44, height: 44)
-                        .background(RoundedRectangle(cornerRadius: 13, style: .continuous)
-                            .fill(T.accentSoft))
-                    VStack(alignment: .leading, spacing: 4) {
-                        KCaption(text: loc.t("Text to image"), color: T.accent)
-                        Text(loc.t("Generate images on-device"))
-                            .font(T.display(18, .semibold))
-                            .foregroundColor(T.ink)
-                        Text(loc.t("SD / SDXL diffusion via MLX. FLUX is too large for iOS memory."))
-                            .font(T.mono(9.5))
-                            .foregroundColor(T.ink3)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-            Button {
-                showImageGen = true
-                HapticManager.impact(.medium)
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "sparkles")
-                    Text(loc.t("Open generator"))
-                }
-                .font(T.display(16, .semibold))
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
-                .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(T.roseHi))
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    // MARK: - Hugging Face search results
+    // MARK: - Scoped Hugging Face search results
 
     @ViewBuilder
-    private var huggingFaceSearchResults: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 6) {
+    private func scopedSearchResults() -> some View {
+        let results = search.results
+        VStack(spacing: Space.s) {
+            HStack(spacing: Space.xs) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11))
+                    .font(.system(.caption2))
                     .foregroundColor(T.accent)
                 KCaption(text: loc.t("Hugging Face results").uppercased(), color: T.accent)
                 Rectangle().fill(T.rule).frame(height: 1)
-                if !search.results.isEmpty {
-                    Text("\(search.results.count)")
-                        .font(T.mono(9, .semibold))
-                        .foregroundColor(T.ink3)
-                }
             }
             if search.isSearching {
-                ProgressView().tint(T.accent).padding(.vertical, 20)
+                ProgressView().tint(T.accent).padding(.vertical, Space.m)
             } else if let error = search.lastError {
-                modelCardShell(accent: T.bad, prominence: 0.08, padding: 14) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label(loc.t("Hugging Face search failed"), systemImage: "wifi.exclamationmark")
-                            .font(T.sans(14, .semibold))
-                            .foregroundColor(T.bad)
-                        Text(error)
-                            .font(T.sans(12))
-                            .foregroundColor(T.ink2)
-                            .fixedSize(horizontal: false, vertical: true)
-                        HStack(spacing: 8) {
-                            cardButton(label: loc.t("Retry"), kind: .primary) {
-                                runSearch()
-                            }
-                            cardButton(label: loc.t("HF Token"), kind: .secondary) {
-                                showingHFTokenSheet = true
-                            }
-                            Spacer(minLength: 0)
+                VStack(alignment: .leading, spacing: Space.s) {
+                    Label(loc.t("Search unavailable"), systemImage: "wifi.exclamationmark")
+                        .font(T.sans(15, .semibold))
+                        .foregroundStyle(T.ink)
+                    Text(error).font(T.sans(13)).foregroundStyle(T.ink2)
+                    HStack(spacing: Space.s) {
+                        if search.lastErrorKind == .authRequired {
+                            Button(loc.t("Set Token")) { showingHFTokenSheet = true }
+                                .glassButton(prominent: true)
                         }
+                        Button(loc.t("Retry"), action: runSearch).frame(minHeight: 44)
                     }
                 }
-            } else if search.results.isEmpty {
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else if results.isEmpty {
                 emptyState(
                     icon: "magnifyingglass",
                     title: loc.t("No matching models"),
-                    subtitle: loc.t("Try a broader model name or paste owner/repository.")
+                    subtitle: loc.t("Try a different search term.")
                 )
             } else {
-                // Search is global even while a role tab is selected. Each
-                // row identifies its inferred role and Download routes it to
-                // the right tab, so valid results never disappear merely
-                // because the user happened to be browsing Lens or Voice.
-                ForEach(search.results) { result in
-                    discoverRow(result)
+                // Same row as the search sheet: compatibility verdict,
+                // size/licence preflight, and one shared downloader.
+                ForEach(results) { result in
+                    HFSearchRow(model: result)
                 }
             }
         }
-    }
-
-    // MARK: - Per-category utilities footer
-
-    @ViewBuilder
-    private func categoryUtilitiesFooter(_ section: Section) -> some View {
-        VStack(spacing: 12) {
-            Button {
-                withAnimation(.snappy(duration: 0.22)) { showUtilities.toggle() }
-                HapticManager.impact(.light)
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "wrench.and.screwdriver")
-                        .font(.system(size: 11))
-                        .foregroundColor(T.ink3)
-                    KCaption(text: loc.t("Tools & storage").uppercased(), color: T.ink3)
-                    Rectangle().fill(T.rule).frame(height: 1)
-                    // Surface reclaimable bytes even while collapsed so the
-                    // user knows there's space to free without expanding.
-                    if center.orphanedDownloadBytes > 0 {
-                        Text(center.orphanedDownloadBytes.formattedBytes)
-                            .font(T.mono(9, .semibold))
-                            .foregroundColor(T.warn)
-                    }
-                    Image(systemName: showUtilities ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(T.ink3)
-                }
-            }
-            .buttonStyle(.plain)
-            if showUtilities {
-                importLocalRow
-                storageCleanupRow
-                cleanupRow
-                // Smart-handling (memory gate / load timeout) is global but
-                // lives on the Assistant page — where heavy loads happen.
-                if section == .assistant {
-                    smartHandlingCard
-                }
-            }
-        }
-    }
-
-    private var storageCleanupRow: some View {
-        Button {
-            showStorageCleanup = true
-            HapticManager.impact(.light)
-        } label: {
-            modelCardShell(accent: T.accent, prominence: 0.08, padding: 14) {
-                HStack(spacing: 12) {
-                    Image(systemName: "externaldrive.badge.minus")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(T.accent)
-                        .frame(width: 40, height: 40)
-                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(T.accentSoft))
-                    VStack(alignment: .leading, spacing: 4) {
-                        KCaption(text: loc.t("Storage cleanup").uppercased(), color: T.accent)
-                        Text(loc.t("Choose models to keep"))
-                            .font(T.sans(14, .semibold))
-                            .foregroundColor(T.ink)
-                        Text(loc.t("Review installed models together and safely remove everything you no longer need."))
-                            .font(T.mono(9.5))
-                            .foregroundColor(T.ink3)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(T.ink3)
-                }
-            }
-        }
-        .buttonStyle(.plain)
     }
 
     /// Thin labelled divider used to head a block inside a category page.
     @ViewBuilder
     private func sectionLabel(_ title: String, glyph: String, tint: Color) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: Space.xs) {
             Image(systemName: glyph)
-                .font(.system(size: 11))
+                .font(.system(.caption2))
                 .foregroundColor(tint)
             KCaption(text: title, color: tint)
             Rectangle().fill(T.rule).frame(height: 1)
-        }
-    }
-
-    // MARK: - Active section
-
-    /// What the three inference paths are CURRENTLY pointed at. Each
-    /// row surfaces a Load / Unload affordance and a live progress bar
-    /// during the load so users can drive the lifecycle without leaving
-    /// this page. Swap opens the role-specific picker sheet
-    /// (Assistant / Visual / Voice) so the user never has to bounce
-    /// through the Installed tab to change a selection.
-    ///
-    /// The Voice row is included here even though "load" is a no-op for
-    /// the Apple System engine — having all three roles visible in one
-    /// place lets the user see their full configuration at a glance and
-    /// mirrors the assistant + visual + voice picker triad in Settings.
-    private var activeSection: some View {
-        VStack(spacing: 16) {
-            VStack(spacing: 10) {
-                categorySectionHeader(.assistant)
-                activeRow(
-                    title: loc.t("assistant"),
-                    icon: "brain",
-                    modelName: assistant.activeModel.displayName,
-                    modelRepoID: assistant.activeModel.repoID,
-                    phase: assistantLoadPhase,
-                    onLoad:   { loadAssistant() },
-                    onUnload: { unloadAssistant() },
-                    onCancel: { cancelAssistantLoad() },
-                    onSwap:   { showingAssistantPicker = true }
-                )
-            }
-            VStack(spacing: 10) {
-                categorySectionHeader(.vlm)
-                activeRow(
-                    title: loc.t("vision"),
-                    icon: "eye",
-                    modelName: visionDisplayName,
-                    modelRepoID: visionRepoID,
-                    phase: visionLoadPhase,
-                    onLoad:   { loadVision() },
-                    onUnload: { unloadVision() },
-                    onCancel: { cancelVisionLoad() },
-                    onSwap:   { showingVisualPicker = true }
-                )
-            }
-            VStack(spacing: 10) {
-                categorySectionHeader(.voice)
-                activeRow(
-                    title: loc.t("voice"),
-                    icon: "waveform",
-                    modelName: voiceDisplayName,
-                    modelRepoID: voiceRepoLabel,
-                    phase: voiceLoadPhase,
-                    onLoad:   { loadVoice() },
-                    onUnload: { unloadVoice() },
-                    onCancel: { cancelVoiceLoad() },
-                    onSwap:   { showingVoicePicker = true }
-                )
-            }
-            smartHandlingCard
-        }
-    }
-
-    /// Inline, adjustable controls for the app's "smart" model handling —
-    /// mirrors the Settings → Models knobs so users can tune crash-safety and
-    /// the load watchdog without leaving the Models hub.
-    private var smartHandlingCard: some View {
-        modelCardShell(accent: T.accent, prominence: 0.08) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    Image(systemName: "wand.and.stars.inverse")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(T.accent)
-                    KCaption(text: "Smart handling", color: T.accent)
-                    Spacer(minLength: 0)
-                }
-                Toggle(isOn: $settings.strictMemoryGate) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(loc.t("Memory safety gate"))
-                            .font(T.sans(14, .semibold))
-                            .foregroundColor(T.ink)
-                        Text(loc.t("Refuse models too large for this device instead of crashing"))
-                            .font(T.mono(9.5))
-                            .foregroundColor(T.ink3)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .tint(T.accent)
-
-                Rectangle().fill(T.rule).frame(height: 0.5)
-
-                Toggle(isOn: $settings.largeModelLowMemoryEnabled) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(loc.t("MLX low-cache / GGUF paging"))
-                            .font(T.sans(14, .semibold))
-                            .foregroundColor(T.ink)
-                        Text(loc.t("Experimental · MLX still loads all weights; GGUF can page weights from storage"))
-                            .font(T.mono(9.5))
-                            .foregroundColor(T.ink3)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .tint(T.accent)
-
-                Rectangle().fill(T.rule).frame(height: 0.5)
-
-                HStack(alignment: .center, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(loc.t("Load timeout"))
-                            .font(T.sans(14, .semibold))
-                            .foregroundColor(T.ink)
-                        Text(settings.modelLoadTimeoutSeconds == 0
-                             ? loc.t("Off — a stuck load won't auto-cancel")
-                             : "\(settings.modelLoadTimeoutSeconds / 60) min before a stuck load auto-cancels")
-                            .font(T.mono(9.5))
-                            .foregroundColor(T.ink3)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 0)
-                    Stepper("", value: $settings.modelLoadTimeoutSeconds, in: 0...1800, step: 60)
-                        .labelsHidden()
-                }
-            }
         }
     }
 
@@ -2020,22 +2240,16 @@ struct ModelsManagerView: View {
     // identical to the other two roles.
 
     private var currentVoiceEngine: VoiceEngineKind {
-        VoiceEngineKind(rawValue: settings.voiceEngine) ?? .appleSystem
+        voiceSettings.selectedEngine
     }
 
     private var voiceDisplayName: String {
         switch currentVoiceEngine {
-        case .appleSystem: return "Apple System Voice"
-        case .kittenTTS:   return "KittenTTS (neural)"
-        case .kokoro:      return "Kokoro (neural)"
-        }
-    }
-
-    private var voiceRepoLabel: String {
-        switch currentVoiceEngine {
-        case .appleSystem: return "AVSpeechSynthesizer · built-in"
-        case .kittenTTS:   return "alexwengg/kittentts-coreml"
-        case .kokoro:      return "hexgrad/Kokoro-82M"
+        case .appleSystem: return LocalizationService.shared.t("Apple System Voice")
+        case .kittenTTS:   return LocalizationService.shared.t("KittenTTS (neural)")
+        case .kokoro:      return LocalizationService.shared.t("Kokoro (neural)")
+        case .paradee:     return LocalizationService.shared.t("Paradee (neural)")
+        case .supertonic:  return LocalizationService.shared.t("Supertonic (neural)")
         }
     }
 
@@ -2050,6 +2264,10 @@ struct ModelsManagerView: View {
             return loadPhase(for: voiceSvc.kittenState)
         case .kokoro:
             return loadPhase(for: voiceSvc.kokoroState)
+        case .paradee:
+            return loadPhase(for: voiceSvc.paradeeState)
+        case .supertonic:
+            return loadPhase(for: voiceSvc.supertonicState)
         }
     }
 
@@ -2122,7 +2340,7 @@ struct ModelsManagerView: View {
 
     // MARK: - Active row load phase
 
-    /// Normalised lifecycle the activeRow renders against. Folds the two
+    /// Normalised lifecycle the In use control renders against. Folds the two
     /// underlying state enums (CodingAssistantService / MLXVisionService /
     /// FastVLMService.componentStatus) into a single shape so the row UI
     /// doesn't need to know which path it's looking at.
@@ -2134,6 +2352,7 @@ struct ModelsManagerView: View {
     }
 
     private var assistantLoadPhase: LoadPhase {
+        let defaultID = AssistantModelCatalog.currentSelection().id
         switch assistant.state {
         case .unloaded:
             // User just tapped Load — the service hasn't flipped to
@@ -2143,9 +2362,14 @@ struct ModelsManagerView: View {
             return assistantLoadStarting
                 ? .loading(nil, loc.t("Starting…"))
                 : .unloaded
-        case .loading(let msg):          return .loading(Self.percentage(in: msg), msg)
-        case .ready, .generating:        return .ready
-        case .failed(let msg):           return .failed(msg)
+        case .loading(let msg):
+            return assistant.activeModel.id == defaultID
+                ? .loading(Self.percentage(in: msg), msg)
+                : .unloaded
+        case .ready, .generating:
+            return assistant.loadedModelID == defaultID ? .ready : .unloaded
+        case .failed(let msg):
+            return assistant.activeModel.id == defaultID ? .failed(msg) : .unloaded
         }
     }
 
@@ -2153,9 +2377,8 @@ struct ModelsManagerView: View {
         // FastVLM uses its own componentStatus rather than the MLXVision
         // state machine — branch on which one the user has selected as
         // active so we display the right pipeline's progress.
-        if LocalModelRegistry.isDefaultVisionSelection(
-            LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-        ) {
+        let selectionID = LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
+        if LocalModelRegistry.isDefaultVisionSelection(selectionID) {
             if fastVLM.componentStatus.canGenerate { return .ready }
             if fastVLM.componentStatus.isLoading {
                 let msg = fastVLM.loadStatusMessage.isEmpty
@@ -2182,6 +2405,20 @@ struct ModelsManagerView: View {
                 ? .loading(nil, loc.t("Starting…"))
                 : .unloaded
         }
+        if selectedVisionUsesGGUF(selectionID) {
+            switch llamaVision.state {
+            case .unloaded:
+                return visionLoadStarting
+                    ? .loading(nil, loc.t("Starting…"))
+                    : .unloaded
+            case .loading(let msg):
+                return .loading(Self.percentage(in: msg), msg)
+            case .ready, .generating:
+                return llamaVision.activeRepoID == selectionID ? .ready : .unloaded
+            case .failed(let msg):
+                return .failed(msg)
+            }
+        }
         switch vision.state {
         case .unloaded:
             return visionLoadStarting
@@ -2197,19 +2434,38 @@ struct ModelsManagerView: View {
 
     private func loadAssistant() {
         HapticManager.impact(.medium)
+        // load() targets the saved default. When that model is not on the
+        // device it downloads through the catalog (progress, pause, delete)
+        // rather than invisibly inside load().
+        let target = AssistantModelCatalog.currentSelection()
+        if assistant.activeExecutionLocation == .localDownloaded,
+           !CodingAssistantService.isInstalled(target),
+           let entry = center.models.first(where: { $0.id == target.id }) {
+            entry.start()
+            return
+        }
         // Immediate visual ack — flips the row into an indeterminate
         // progress state until the service publishes its own `.loading`
         // (or fails fast). See assistantLoadPhase for how this is read.
+        assistantLoadTask?.cancel()
+        assistantWatchdog?.cancel()
+        assistantWatchdog = nil
+        let generation = UUID()
+        assistantLoadGeneration = generation
         assistantLoadStarting = true
         assistantLoadTask = Task {
             await assistant.load()
             await MainActor.run {
+                guard assistantLoadGeneration == generation else { return }
                 assistantLoadStarting = false
                 assistantLoadTask = nil
                 assistantWatchdog?.cancel(); assistantWatchdog = nil
             }
         }
-        assistantWatchdog = armLoadWatchdog(stillLoading: { assistantLoadTask != nil }) {
+        assistantWatchdog = armLoadWatchdog(stillLoading: {
+            assistantLoadGeneration == generation && assistantLoadTask != nil
+        }) {
+            guard assistantLoadGeneration == generation else { return }
             cancelAssistantLoad()
             ToastCenter.shared.error("Load timed out",
                 detail: "\(assistant.activeModel.displayName) took too long. Check your connection or pick a smaller model.")
@@ -2239,6 +2495,7 @@ struct ModelsManagerView: View {
     /// cancellation flag and aborts its URLSession download.
     private func cancelAssistantLoad() {
         HapticManager.impact(.medium)
+        assistantLoadGeneration = UUID()
         assistantLoadTask?.cancel()
         assistantLoadTask = nil
         assistantWatchdog?.cancel(); assistantWatchdog = nil
@@ -2246,32 +2503,57 @@ struct ModelsManagerView: View {
         assistant.unload()
         ToastCenter.shared.info("Stopped loading \(assistant.activeModel.displayName)")
     }
+    private func selectedVisionUsesGGUF(_ selectionID: String) -> Bool {
+        LocalModelRegistry.visionRuntime(
+            forStoredSelectionID: selectionID,
+            catalog: center.models
+        ) == .llamaCpp
+    }
+
     private func loadVision() {
         HapticManager.impact(.medium)
+        visionLoadTask?.cancel()
+        visionWatchdog?.cancel()
+        visionWatchdog = nil
+        let generation = UUID()
+        visionLoadGeneration = generation
         visionLoadStarting = true
-        if LocalModelRegistry.isDefaultVisionSelection(
-            LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-        ) {
+        let repoID = LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
+        if LocalModelRegistry.isDefaultVisionSelection(repoID) {
             visionLoadTask = Task {
                 await fastVLM.load()
                 await MainActor.run {
+                    guard visionLoadGeneration == generation else { return }
+                    visionLoadStarting = false
+                    visionLoadTask = nil
+                    visionWatchdog?.cancel(); visionWatchdog = nil
+                }
+            }
+        } else if selectedVisionUsesGGUF(repoID) {
+            visionLoadTask = Task {
+                await llamaVision.switchTo(repoID: repoID)
+                await MainActor.run {
+                    guard visionLoadGeneration == generation else { return }
                     visionLoadStarting = false
                     visionLoadTask = nil
                     visionWatchdog?.cancel(); visionWatchdog = nil
                 }
             }
         } else {
-            let repoID = LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
             visionLoadTask = Task {
                 await vision.switchTo(repoID: repoID)
                 await MainActor.run {
+                    guard visionLoadGeneration == generation else { return }
                     visionLoadStarting = false
                     visionLoadTask = nil
                     visionWatchdog?.cancel(); visionWatchdog = nil
                 }
             }
         }
-        visionWatchdog = armLoadWatchdog(stillLoading: { visionLoadTask != nil }) {
+        visionWatchdog = armLoadWatchdog(stillLoading: {
+            visionLoadGeneration == generation && visionLoadTask != nil
+        }) {
+            guard visionLoadGeneration == generation else { return }
             cancelVisionLoad()
             ToastCenter.shared.error("Load timed out",
                 detail: "\(visionDisplayName) took too long. Check your connection or pick a smaller model.")
@@ -2279,24 +2561,27 @@ struct ModelsManagerView: View {
     }
     private func unloadVision() {
         HapticManager.impact(.light)
-        if LocalModelRegistry.isDefaultVisionSelection(
-            LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-        ) {
+        let repoID = LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
+        if LocalModelRegistry.isDefaultVisionSelection(repoID) {
             fastVLM.unload()
+        } else if selectedVisionUsesGGUF(repoID) {
+            llamaVision.unload()
         } else {
             vision.unload()
         }
     }
     private func cancelVisionLoad() {
         HapticManager.impact(.medium)
+        visionLoadGeneration = UUID()
         visionLoadTask?.cancel()
         visionLoadTask = nil
         visionWatchdog?.cancel(); visionWatchdog = nil
         visionLoadStarting = false
-        if LocalModelRegistry.isDefaultVisionSelection(
-            LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-        ) {
+        let repoID = LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
+        if LocalModelRegistry.isDefaultVisionSelection(repoID) {
             fastVLM.unload()
+        } else if selectedVisionUsesGGUF(repoID) {
+            llamaVision.unload()
         } else {
             vision.unload()
         }
@@ -2328,423 +2613,52 @@ struct ModelsManagerView: View {
             // from HuggingFace on demand. Call out the "needs download"
             // half explicitly so users don't read "built-in" and wonder why
             // the loader sits at "not loaded" until they tap Load model.
-            return "FastVLM 0.5B"
+            return LocalizationService.shared.t("FastVLM 0.5B")
         }
         let selectionID = LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
         return selectionID.split(separator: "/").last.map(String.init)
             ?? selectionID
     }
-    private var visionRepoID: String {
-        LocalModelRegistry.isDefaultVisionSelection(
-            LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-        )
-            ? "apple/FastVLM-MLX"
-            : LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-    }
-
-    private func activeRow(
-        title: String,
-        icon: String,
-        modelName: String,
-        modelRepoID: String,
-        phase: LoadPhase,
-        onLoad:   @escaping () -> Void,
-        onUnload: @escaping () -> Void,
-        onCancel: @escaping () -> Void,
-        onSwap:   @escaping () -> Void,
-        onSettings: (() -> Void)? = nil
-    ) -> some View {
-        let accent: Color = {
-            switch icon {
-            case "eye":      return T.accent     // vision
-            case "waveform": return T.accent   // voice
-            default:         return T.accent      // assistant
-            }
-        }()
-        // Long-press a row name to reveal the full repo path + display
-        // name in a toast. Repo IDs are middle-truncated to fit two lines,
-        // which hides the variant suffix (the "-4bit", "-GGUF", etc. tail
-        // that tells the user what they're actually about to run) — the
-        // toast surfaces the full string without forcing a layout change.
-        let fullName = "\(modelName)\n\(modelRepoID)"
-        return modelCardShell(accent: accent, prominence: 0.16) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: icon)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(accent)
-                        .frame(width: 44, height: 44)
-                        .background(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(accent.opacity(T.isDark ? 0.18 : 0.12))
-                        )
-                    VStack(alignment: .leading, spacing: 4) {
-                        KCaption(text: title, color: T.ink3)
-                        Text(modelName)
-                            .font(T.display(19, .semibold))
-                            .foregroundColor(T.ink)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text(modelRepoID)
-                            .font(T.mono(9.5))
-                            .foregroundColor(T.ink3.opacity(0.82))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    Spacer(minLength: 0)
-                    if let onSettings {
-                        cardIconButton(
-                            systemImage: "slider.horizontal.3",
-                            accessibilityLabel: loc.t("Model settings"),
-                            action: onSettings
-                        )
-                    }
-                }
-                activeRowActionStrip(phase: phase,
-                                     onLoad: onLoad,
-                                     onUnload: onUnload,
-                                     onCancel: onCancel,
-                                     onSwap: onSwap)
-            }
-        }
-        .contextMenu {
-            // Long-press reveals the untruncated repo + a copy action.
-            // ContextMenu doesn't render arbitrary Text, so the full name
-            // goes through a disabled button — iOS shows it as a header.
-            Button {} label: {
-                Text(fullName)
-                    .font(.system(.body, design: .monospaced))
-            }
-            .disabled(true)
-            Button {
-                UIPasteboard.general.string = modelRepoID
-                HapticManager.impact(.light)
-                ToastCenter.shared.info("Repo ID copied")
-            } label: {
-                Label("Copy repo ID", systemImage: "doc.on.doc")
-            }
-        }
-        .accessibilityLabel("\(title): \(modelName), \(modelRepoID)")
-    }
-
-    /// Bottom strip of the active row. Switches between:
-    ///   • Load model + Swap            (unloaded)
-    ///   • Progress bar with % + msg    (loading)
-    ///   • Unload + Swap                (ready)
-    ///   • Error message + Retry + Swap (failed)
-    @ViewBuilder
-    private func activeRowActionStrip(
-        phase: LoadPhase,
-        onLoad:   @escaping () -> Void,
-        onUnload: @escaping () -> Void,
-        onCancel: @escaping () -> Void,
-        onSwap:   @escaping () -> Void
-    ) -> some View {
-        switch phase {
-        case .unloaded:
-            HStack(spacing: 6) {
-                cardButton(label: loc.t("Load"), kind: .primary, action: onLoad)
-                cardButton(label: loc.t("Swap"), kind: .ghost, action: onSwap)
-                Spacer(minLength: 0)
-            }
-        case .loading(let progress, let msg):
-            VStack(alignment: .leading, spacing: 6) {
-                if let p = progress {
-                    ProgressView(value: p)
-                        .tint(T.accent)
-                        .progressViewStyle(.linear)
-                } else {
-                    // Indeterminate — message hasn't ticked past 0% yet.
-                    ProgressView()
-                        .tint(T.accent)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                HStack(spacing: 6) {
-                    if let p = progress {
-                        Text("\(Int(p * 100))%")
-                            .font(T.mono(10, .semibold))
-                            .foregroundColor(T.accent)
-                    }
-                    Text(msg)
-                        .font(T.mono(10))
-                        .foregroundColor(T.ink3)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 0)
-                    // Stop button — interrupts the load. Some models take
-                    // several minutes to download or decode; without this
-                    // the user's only escape was to background the app
-                    // (which doesn't actually cancel the URLSession or
-                    // MLX load — it just hides them). Compact pill style
-                    // so it tucks beside the % readout without dominating
-                    // the row.
-                    Button(action: onCancel) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 9, weight: .semibold))
-                            Text(loc.t("Stop"))
-                                .font(T.mono(10, .semibold))
-                        }
-                        .foregroundColor(T.bad)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule().fill(T.bad.opacity(0.10))
-                        )
-                        .overlay(
-                            Capsule().stroke(T.bad.opacity(0.35), lineWidth: 0.5)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Stop loading")
-                }
-            }
-        case .ready:
-            HStack(spacing: 6) {
-                cardButton(label: loc.t("Unload"), kind: .secondary, action: onUnload)
-                cardButton(label: loc.t("Swap"),   kind: .ghost, action: onSwap)
-                Spacer(minLength: 0)
-            }
-        case .failed(let msg):
-            VStack(alignment: .leading, spacing: 6) {
-                Text(msg)
-                    .font(T.mono(10))
-                    .foregroundColor(T.bad)
-                    .lineLimit(3)
-                HStack(spacing: 6) {
-                    cardButton(label: loc.t("Retry"), kind: .primary, action: onLoad)
-                    cardButton(label: loc.t("Swap"),  kind: .ghost, action: onSwap)
-                    Spacer(minLength: 0)
-                }
-            }
-        }
-    }
-
     // MARK: - Installing section
     //
-    // Live view of downloads currently in flight. Each row observes its
-    // own HFModelDownloadManager so progress / bytes / current-file
-    // updates push into the UI without the parent view having to re-read
-    // anything. Hidden once a download finishes (the model moves to
-    // Installed automatically via `model.isReady`); a failed download
-    // stays here with the failure message and a Retry button.
-
-    private var installingSection: some View {
-        // `state.isActive` covers .enumerating + .downloading. Also
-        // include .failed so the user can see what broke and retry
-        // without hunting. Skip entries that don't have a downloader
-        // bound — those are catalog entries that can't be downloaded
-        // through this UI (none in current code, but defensive).
-        let inFlight = center.models.filter { m in
-            guard let dl = m.downloader else { return false }
-            if dl.state.isActive { return true }
-            if case .failed = dl.state { return true }
-            return false
-        }
-        return VStack(spacing: 10) {
-            if inFlight.isEmpty {
-                emptyState(
-                    icon: "arrow.down.circle",
-                    title: loc.t("No active downloads"),
-                    subtitle: loc.t("Start a download from Catalog or Discover.")
-                )
-            } else {
-                ForEach(inFlight) { model in
-                    if let downloader = model.downloader {
-                        InstallingRow(model: model,
-                                      downloader: downloader,
-                                      theme: T, loc: loc)
-                    }
-                }
-            }
-        }
-    }
-
     // MARK: - Installed section
 
-    private var installedSection: some View {
-        let installed = center.models.filter { $0.isReady }
-        return VStack(spacing: 16) {
-            if installed.isEmpty {
-                emptyState(
-                    icon: "tray",
-                    title: loc.t("No models installed yet"),
-                    subtitle: loc.t("Open Catalog to download one.")
+    private func scanFilesFolder() async {
+        guard !isScanningFiles else { return }
+        isScanningFiles = true
+        HapticManager.impact(.light)
+        defer { isScanningFiles = false }
+
+        let result = await LocalModelImportService.shared.scanAppFilesFolder()
+        if !result.discovered.isEmpty {
+            isLibrary = true
+            filterAllCategories = true
+            searchText = ""
+            HapticManager.impact(.medium)
+            let names = result.discovered.prefix(3).map(\.displayName).joined(separator: ", ")
+            if result.discovered.count == 1 {
+                ToastCenter.shared.success(
+                    loc.t("Found 1 model"),
+                    detail: names
                 )
             } else {
-                // Grouped under a header per category so each model sits with
-                // its own kind (Assistants / Vision / Image generation / Voice)
-                // rather than in one undifferentiated list.
-                ForEach(Self.categoryOrder, id: \.self) { category in
-                    let group = installed.filter { $0.category == category }
-                    if !group.isEmpty {
-                        VStack(spacing: 10) {
-                            categorySectionHeader(category)
-                            ForEach(group) { model in
-                                if model.isRequired {
-                                    // Required models (e.g. FastVLM) can't be
-                                    // deleted, so swipe would mislead.
-                                    installedRow(model)
-                                } else {
-                                    SwipeToDeleteContainer(
-                                        onDelete: { pendingDelete = model }
-                                    ) {
-                                        installedRow(model)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            importLocalRow
-            cleanupRow
-        }
-        .alert("Import failed",
-               isPresented: Binding(
-                get: { importError != nil },
-                set: { if !$0 { importError = nil } }
-               )) {
-            Button(loc.t("OK"), role: .cancel) { importError = nil }
-        } message: {
-            Text(importError ?? "")
-        }
-        .alert(loc.t("Clean up partial downloads?"),
-               isPresented: Binding(
-                get: { pendingCleanupBytes != nil },
-                set: { if !$0 { pendingCleanupBytes = nil } }
-               )) {
-            Button(loc.t("Cancel"), role: .cancel) { pendingCleanupBytes = nil }
-            Button(loc.t("Clean up"), role: .destructive) {
-                let freed = center.cleanupOrphanedDownloads()
-                center.refreshAllStates()
-                HapticManager.impact(.medium)
-                if freed > 0 {
-                    ToastCenter.shared.success(
-                        loc.t("Freed up space"),
-                        detail: freed.formattedBytes
-                    )
-                }
-                pendingCleanupBytes = nil
-            }
-        } message: {
-            Text(loc.t("This removes leftover files from downloads that were cancelled or failed partway. Installed and in-progress models are not affected."))
-        }
-    }
-
-    /// Surfaces leftover bytes from cancelled/failed downloads and offers a
-    /// one-tap reclaim. Hidden when there's nothing to clean. These folders
-    /// never reach `.ready`, so they're otherwise invisible in the catalog
-    /// and can silently grow to many GB.
-    @ViewBuilder
-    private var cleanupRow: some View {
-        let orphanBytes = center.orphanedDownloadBytes
-        if orphanBytes > 0 {
-            Button {
-                pendingCleanupBytes = orphanBytes
-                HapticManager.impact(.light)
-            } label: {
-                modelCardShell(accent: T.warn, prominence: 0.08, padding: 14) {
-                    HStack(spacing: 12) {
-                        Image(systemName: "trash.slash")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(T.warn)
-                            .frame(width: 40, height: 40)
-                            .background(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(T.warn.opacity(T.isDark ? 0.16 : 0.10))
-                            )
-                        VStack(alignment: .leading, spacing: 4) {
-                            KCaption(text: "Reclaim space", color: T.warn)
-                            Text("Clean up partial downloads")
-                                .font(T.sans(14, .semibold))
-                                .foregroundColor(T.ink)
-                            Text("\(orphanBytes.formattedBytes) from cancelled or failed downloads")
-                                .font(T.mono(9.5))
-                                .foregroundColor(T.ink3)
-                                .lineLimit(2)
-                        }
-                        Spacer(minLength: 0)
-                        Text(orphanBytes.formattedBytes)
-                            .font(T.mono(11, .semibold))
-                            .foregroundColor(T.warn)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    /// "Import .mlx folder" affordance under the installed list. Wraps the
-    /// existing LocalModelImportService — points the document picker at
-    /// the user's Files app, then registers the imported folder into the
-    /// catalog so it appears in the Installed list immediately.
-    private var importLocalRow: some View {
-        Menu {
-            Button("Import model folder from Files", systemImage: "folder.badge.plus") {
-                // Folder import is open-in-place; on resigned/sideload builds
-                // iOS denies the grant (folder selectable, "Open" does nothing).
-                // Route those to the in-sandbox App Documents flow instead.
-                if LocalModelDocumentPickerSession.openInPlacePickingIsUsable {
-                    LocalModelDocumentPickerSession.shared.present(
-                        importKind: .folder,
-                        onPick: { url in await importLocalModel(at: url) }
-                    )
-                } else {
-                    showDocumentsImporter = true
-                }
-                HapticManager.impact(.light)
-            }
-            Button("Import complete model file from Files", systemImage: "doc.badge.plus") {
-                LocalModelDocumentPickerSession.shared.present(
-                    importKind: .file,
-                    onPick: { url in await importLocalModel(at: url) }
+                let count = result.discovered.count
+                ToastCenter.shared.success(
+                    loc.t("Found \(count) models"),
+                    detail: names
                 )
-                HapticManager.impact(.light)
             }
-            Button("Import from App Documents", systemImage: "internaldrive") {
-                showDocumentsImporter = true
-                HapticManager.impact(.light)
-            }
-        } label: {
-            modelCardShell(accent: T.accent, prominence: 0.08, padding: 14) {
-                HStack(spacing: 12) {
-                    Image(systemName: "folder.badge.plus")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(T.accent)
-                        .frame(width: 40, height: 40)
-                        .background(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(T.accentSoft)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(T.accent.opacity(0.35),
-                                        style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                        )
-                    VStack(alignment: .leading, spacing: 4) {
-                        KCaption(text: "Import local model", color: T.accent)
-                        Text("Import a model from Files")
-                            .font(T.sans(14, .semibold))
-                            .foregroundColor(T.ink)
-                        Text("Add an MLX folder with `config.json` and weights, then surface it in Installed immediately.")
-                            .font(T.mono(9.5))
-                            .foregroundColor(T.ink3)
-                            .lineLimit(2)
-                    }
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(T.ink3)
-                }
-            }
-        }
-        .menuStyle(.borderlessButton)
-        .sheet(isPresented: $showDocumentsImporter) {
-            LocalModelDocumentsImportSheet { url in
-                showDocumentsImporter = false
-                Task { await importLocalModel(at: url) }
-            }
+        } else if !result.incompleteItems.isEmpty {
+            let names = result.incompleteItems.prefix(2).joined(separator: ", ")
+            ToastCenter.shared.error(
+                loc.t("Incomplete model files"),
+                detail: loc.t("Finish copying \(names), then scan again.")
+            )
+        } else {
+            ToastCenter.shared.info(
+                loc.t("No new models found"),
+                detail: loc.t("Copy a model into this app's Files folder, then tap Scan Files folder.")
+            )
         }
     }
 
@@ -2753,6 +2667,9 @@ struct ModelsManagerView: View {
             let repoID = try await LocalModelImportService.shared.importModel(from: url)
             await MainActor.run {
                 center.refreshAllStates()
+                isLibrary = true
+                filterAllCategories = true
+                searchText = ""
                 ToastCenter.shared.success("Model imported",
                                             detail: repoID)
                 HapticManager.impact(.medium)
@@ -2760,127 +2677,6 @@ struct ModelsManagerView: View {
         } catch {
             await MainActor.run {
                 importError = error.localizedDescription
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func installedRow(
-        _ model: DownloadableModel,
-        activationCategory: DownloadableModel.Category? = nil
-    ) -> some View {
-        // Unified active-state check across Installed + Catalog rows.
-        // Previously the Installed row had inline logic that handled
-        // assistant + VLM but not voice; voice models stayed badge-less
-        // on Installed even when they were the user's active TTS
-        // engine. Funnelling through `isActiveModel(_:)` keeps both
-        // tabs consistent.
-        let roleCategory = activationCategory ?? model.category
-        let isActive = isActiveModel(model, as: roleCategory)
-        modelCardShell(accent: accentColor(for: model), prominence: isActive ? 0.18 : 0.10) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top, spacing: 12) {
-                    categoryGlyph(roleCategory)
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(alignment: .top, spacing: 6) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                KCaption(text: categoryEyebrow(roleCategory), color: T.ink3)
-                                Text(model.displayName)
-                                    .font(T.display(18, .semibold))
-                                    .foregroundColor(T.ink)
-                                    .lineLimit(2)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 0)
-                            if isActive {
-                                KActivePinkBadge(
-                                    roleCategory == .assistant ? "DEFAULT" : "ACTIVE"
-                                )
-                            }
-                        }
-                        Text(model.subtitle)
-                            .font(T.mono(9.5))
-                            .foregroundColor(T.ink3.opacity(0.8))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        if let description = model.longDescription {
-                            Text(description)
-                                .font(T.mono(9.5))
-                                .foregroundColor(T.ink3)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        if !model.capabilities.isEmpty {
-                            KCapabilityPillRow(capabilities: Array(model.capabilities), size: .compact)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    VStack(alignment: .trailing, spacing: 7) {
-                        metricBadge(model.sizeLabel)
-                        if roleCategory == .assistant {
-                            cardIconButton(
-                                systemImage: "slider.horizontal.3",
-                                accessibilityLabel: loc.t("Model settings")
-                            ) {
-                                assistantSettingsTarget = settingsTarget(for: model)
-                            }
-                        }
-                    }
-                }
-                HStack(spacing: 6) {
-                    if !isActive, canSetActive(model, as: roleCategory) {
-                        cardButton(
-                            label: loc.t(
-                                roleCategory == .assistant
-                                    ? "Set as default"
-                                    : "Set as active"
-                            ),
-                            kind: .primary
-                        ) {
-                            setActive(model, as: roleCategory)
-                        }
-                    } else if model.category == .voice && supportedVoiceEngine(for: model) == nil {
-                        if isSpeechToText(model) {
-                            // Whisper & co. are speech-to-text (dictation / voice
-                            // conversation), not a TTS voice — "ready", not a warning.
-                            Text(loc.t("Speech-to-text · ready"))
-                                .font(T.mono(9.5, .semibold))
-                                .foregroundColor(T.good)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .background(Capsule().fill(T.good.opacity(0.12)))
-                                .overlay(Capsule().stroke(T.good.opacity(0.30), lineWidth: 0.5))
-                        } else {
-                            Text(loc.t("No in-app voice engine for this repo yet"))
-                                .font(T.mono(9.5, .semibold))
-                                .foregroundColor(T.warn)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .background(Capsule().fill(T.warn.opacity(0.10)))
-                                .overlay(Capsule().stroke(T.warn.opacity(0.25), lineWidth: 0.5))
-                        }
-                    }
-                    if model.downloader != nil {
-                        cardButton(label: loc.t("Export to Files"), kind: .secondary) {
-                            exportingModel = model
-                            HapticManager.impact(.light)
-                        }
-                    }
-                    if !model.isRequired {
-                        cardButton(label: loc.t("Delete model"), kind: .destructive) {
-                            pendingDelete = model
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    if let docURL = model.docURL, let url = URL(string: docURL) {
-                        cardIconButton(
-                            systemImage: "arrow.up.right",
-                            accessibilityLabel: loc.t("Open on HuggingFace")
-                        ) {
-                            UIApplication.shared.open(url)
-                        }
-                    }
-                }
             }
         }
     }
@@ -2898,10 +2694,10 @@ struct ModelsManagerView: View {
         let repositoryID = model.sourceRepoID.isEmpty
             ? model.subtitle
             : model.sourceRepoID
-        let preset = AssistantModelCatalog.presets.first {
-            $0.repoID.caseInsensitiveCompare(repositoryID) == .orderedSame
-                || $0.id == model.id
-        }
+        let preset = AssistantModelCatalog.model(forID: model.id)
+            ?? AssistantModelCatalog.presets.first {
+                $0.repoID.caseInsensitiveCompare(repositoryID) == .orderedSame
+            }
         let inferredCapabilities = ModelCapability.inferred(
             repoID: repositoryID,
             tags: model.capabilities.map(\.rawValue)
@@ -2922,6 +2718,10 @@ struct ModelsManagerView: View {
         switch activationCategory ?? model.category {
         case .assistant:
             let currentSelection = LocalModelRegistry.unwrapAssistantSelectionID(settings.assistantModelID)
+            if AssistantModelCatalog.model(forID: model.id) != nil,
+               AssistantModelCatalog.presets(forRepoID: model.sourceRepoID).count > 1 {
+                return currentSelection == model.id
+            }
             return currentSelection == model.id || currentSelection == model.sourceRepoID
         case .vlm:
             // FastVLM default = empty cameraVisualModelID; for all
@@ -2938,62 +2738,41 @@ struct ModelsManagerView: View {
             // No persistent "active" image model — generation picks one per run.
             return false
         case .voice:
-            let engine = VoiceEngineKind(rawValue: settings.voiceEngine) ?? .appleSystem
-            if let variant = KittenVariant(rawValue: model.id) {
-                return engine == .kittenTTS
-                    && VoiceSettingsStore.shared.selectedKittenVariant == variant
-                    && voiceSvc.kittenState == .ready
+            let engine = currentVoiceEngine
+            guard let modelEngine = supportedVoiceEngine(for: model) else { return false }
+            guard engine == modelEngine else { return false }
+            if modelEngine == .kittenTTS, let variant = KittenVariant(rawValue: model.id) {
+                return voiceSettings.selectedKittenVariant == variant
             }
-            if model.id.hasPrefix("kokoro") {
-                return engine == .kokoro && voiceSvc.kokoroState == .ready
-            }
-            return false
+            return true
         }
     }
 
-    private func loadCatalogModel(
-        _ model: DownloadableModel,
-        as activationCategory: DownloadableModel.Category
-    ) {
-        HapticManager.impact(.medium)
-
-        switch activationCategory {
-        case .assistant:
-            guard let assistantModel = LocalModelRegistry
-                .descriptor(for: model, forcedRole: .assistant)
-                .assistantModel else {
-                ToastCenter.shared.error(
-                    "Model cannot be loaded",
-                    detail: "The installed files did not produce a text-model descriptor."
-                )
-                return
-            }
-            assistant.startSwitchTo(assistantModel, persistAsDefault: true)
-            ToastCenter.shared.info("Loading (model.displayName)…")
-
-        case .vlm:
-            // Reuse the same prewarm/commit path as the Lens picker so the
-            // catalog card cannot persist a model that fails its load gate.
-            setActive(model, as: .vlm)
-
-        case .voice, .imageGen:
-            setActive(model, as: activationCategory)
-        }
-    }
-
+    /// Commits `model` as the active selection for `activationCategory` (or its
+    /// primary category). Returns `true` when the caller should follow up with
+    /// `loadFor(role)`, and `false` when activation already handles loading or
+    /// the model has no loadable runtime for this role.
+    @discardableResult
     private func setActive(
         _ model: DownloadableModel,
         as activationCategory: DownloadableModel.Category? = nil
-    ) {
+    ) -> Bool {
         switch activationCategory ?? model.category {
         case .assistant:
             let storedID = LocalModelRegistry.assistantSelectionID(for: model)
             AppSettings.shared.assistantModelID = storedID
             AppSettings.shared.hasPickedAssistantModel = true
+            CodingAssistantService.shared.syncDefaultSelectionFromSettings()
+            Diagnostics.shared.notice(
+                "set active tapped · models · id=\(storedID) · repoID=\(model.sourceRepoID) · dflash2=\(model.isDFlash2)",
+                category: "picker"
+            )
             ToastCenter.shared.success(
                 loc.t("Default model updated"),
                 detail: "\(model.displayName) will be used for new chats."
             )
+            HapticManager.impact(.medium)
+            return true
         case .vlm:
             let selectionID = model.id == LocalModelRegistry.defaultVisionSelectionID
                 ? LocalModelRegistry.defaultVisionSelectionID
@@ -3007,8 +2786,15 @@ struct ModelsManagerView: View {
                                              detail: model.displayName)
                 }
             }
+            HapticManager.impact(.medium)
+            return false
         case .voice:
             if let variant = KittenVariant(rawValue: model.id) {
+                // Commit selection synchronously so the card immediately enters
+                // its active/loading state while `activateAndTestKittenVariant`
+                // loads and validates audio; no follow-up `loadFor(.voice)`.
+                voiceSettings.selectKittenVariant(variant)
+                HapticManager.impact(.medium)
                 Task { @MainActor in
                     do {
                         try await voiceSvc.activateAndTestKittenVariant(variant)
@@ -3017,27 +2803,28 @@ struct ModelsManagerView: View {
                         ToastCenter.shared.error("Voice test failed", detail: error.localizedDescription)
                     }
                 }
-                return
+                return false
             }
             guard let engine = supportedVoiceEngine(for: model) else {
                 ToastCenter.shared.info(
                     "Voice model downloaded",
                     detail: "This repo is stored locally, but iOS Local LLM can only switch between Apple System Voice, KittenTTS, and Kokoro right now."
                 )
-                return
+                return false
             }
-            AppSettings.shared.voiceEngine = engine.rawValue
+            voiceSettings.selectEngine(engine)
             ToastCenter.shared.info(loc.t("Set as active"),
                                      detail: "\(model.displayName) · \(engine.shortName)")
+            HapticManager.impact(.medium)
+            return true
         case .imageGen:
             // Not activatable as a role; the Images tab drives generation.
             ToastCenter.shared.info(
                 "Image-generation model",
                 detail: "Open the Images tab to generate with on-device diffusion models."
             )
-            return
+            return false
         }
-        HapticManager.impact(.medium)
     }
 
     // MARK: - Images section
@@ -3048,1619 +2835,271 @@ struct ModelsManagerView: View {
     // section lists the supported models with their install state and opens
     // the full generator sheet.
 
-    private var imagesSection: some View {
-        VStack(spacing: 12) {
-            modelCardShell(accent: T.accent, prominence: 0.16) {
-                HStack(alignment: .center, spacing: 14) {
-                    Image(systemName: "wand.and.stars")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundColor(T.accent)
-                        .frame(width: 44, height: 44)
-                        .background(RoundedRectangle(cornerRadius: 13, style: .continuous)
-                            .fill(T.accentSoft))
-                    VStack(alignment: .leading, spacing: 4) {
-                        KCaption(text: "Text to image", color: T.accent)
-                        Text("Generate images on-device")
-                            .font(T.display(18, .semibold))
-                            .foregroundColor(T.ink)
-                        Text("SD / SDXL diffusion via MLX. FLUX is too large for iOS memory.")
-                            .font(T.mono(9.5))
-                            .foregroundColor(T.ink3)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 0)
+    /// One image-generation model as a spec card. Install state drives the
+    /// trailing control: "Open" when installed, "Get" when downloadable,
+    /// percent while transferring.
+    private func installedImageCard(_ model: ImageGenerationService.Model) -> some View {
+        let specs: [WSSpec] = [
+            WSSpec(label: "PARAMS",
+                   value: WorkspaceModelSpec.paramsLabel(forID: model.id) ?? "—"),
+            WSSpec(label: "QUANT", value: "—"),
+            WSSpec(label: "SIZE", value: ModelsCompactRow.localizedNumbers(model.sizeLabel)),
+            WSSpec(label: "CONTEXT", value: "—"),
+        ]
+        return WSSpecCard(
+            name: model.displayName,
+            subtitle: loc.t("Image") + " · " + ModelsCompactRow.localizedNumbers(model.sizeLabel),
+            vendor: ModelVendor.infer(from: model.id, displayName: model.displayName),
+            specs: specs,
+            onTap: { details = .image(model) },
+            trailing: {
+                WSMiniButton(title: loc.t("Open")) {
+                    imageGen.select(model.id)
+                    showImageGen = true
                 }
-            }
-
-            ForEach(ImageGenerationService.catalog) { m in
-                imageModelRow(m)
-            }
-
-            Button {
-                showImageGen = true
-                HapticManager.impact(.medium)
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "sparkles")
-                    Text(loc.t("Open generator"))
-                }
-                .font(T.display(16, .semibold))
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
-                .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(T.roseHi))
-            }
-            .buttonStyle(.plain)
-        }
+            })
+        .accessibilityIdentifier("models.image.\(model.id)")
     }
 
-    @ViewBuilder
-    private func imageModelRow(_ m: ImageGenerationService.Model) -> some View {
-        let installed = imageGen.isInstalled(m)
-        modelCardShell(accent: T.accent, prominence: 0.10) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "photo.stack")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(T.accent)
-                    .frame(width: 40, height: 40)
-                    .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(T.accentSoft))
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
-                        Text(m.displayName)
-                            .font(T.display(17, .semibold))
-                            .foregroundColor(T.ink)
-                        if installed {
-                            Text("INSTALLED")
-                                .font(T.mono(8, .semibold))
-                                .foregroundColor(T.good)
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(Capsule().fill(T.good.opacity(0.14)))
-                        }
-                    }
-                    Text(m.subtitle)
-                        .font(T.mono(9.5))
-                        .foregroundColor(T.ink3.opacity(0.85))
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-                VStack(alignment: .trailing, spacing: 6) {
-                    metricBadge(m.sizeLabel)
-                    fitBadge(forFootprint: m.approxRAMBytes)
-                    if installed {
-                        cardButton(label: loc.t("Delete model"), kind: .destructive) {
-                            imageGen.deleteModel(m)
-                            HapticManager.impact(.medium)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - Catalog section
-    //
-    // Layout language (matches the Choose-a-Model spec):
-    //   1. "Featured" eyebrow with 2–3 hero models — anything tagged
-    //      .recommended or .best.
-    //   2. Per-family groups, each with a header card (vendor thumb +
-    //      family name + capability pills + "N models · M downloaded")
-    //      followed by the variants as the existing rich cards
-    //      (progress / download / retry inline).
-    //
-    // The existing `catalogRow(_:)` still renders every individual
-    // model — we just present them in a tighter hierarchy than the
-    // flat list this replaced.
-
-    /// Curated downloadable models — even the ones not yet on disk.
-    /// Cards expose download / progress / pause / retry inline.
-    private var catalogSection: some View {
-        // Lazy because the catalog can grow to 10-20 family groups (LLM +
-        // VLM + voice vendors) with multiple variants each. Realising 30-50
-        // catalogRow views eagerly on every parent re-render was a
-        // measurable scroll-stutter source.
-        LazyVStack(spacing: 18) {
-            if !featuredModels.isEmpty {
-                featuredBlock
-            }
-            // Family groups, bucketed under a per-category header so the
-            // curated catalog reads the same way as Installed / Active.
-            ForEach(Self.categoryOrder, id: \.self) { category in
-                let groups = familyGroups.filter {
-                    ($0.models.first?.category ?? .assistant) == category
-                }
-                if !groups.isEmpty {
-                    categorySectionHeader(category)
-                    ForEach(groups, id: \.id) { group in
-                        familyBlock(group)
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - Family grouping
-
-    /// Models we surface in the "Featured" block at top of Catalog.
-    /// Order: .recommended > .best > .newRelease. Each model appears
-    /// once. Capped at 3 so the block stays scannable.
-    private var featuredModels: [DownloadableModel] {
-        let priority: [ModelCapability] = [.recommended, .best, .newRelease]
-        var seen = Set<String>()
-        var out: [DownloadableModel] = []
-        for cap in priority {
-            for m in center.models where m.capabilities.contains(cap) {
-                if seen.insert(m.id).inserted { out.append(m) }
-                if out.count >= 3 { return out }
-            }
-        }
-        return out
-    }
-
-    @MainActor
-    private struct FamilyGroup: Identifiable {
-        let id: String          // familyID
-        let displayName: String
-        let vendor: ModelVendor
-        let models: [DownloadableModel]
-        // `isReady` reads MainActor-isolated download state, so this
-        // computed prop has to be MainActor too. View body evaluation
-        // is already on MainActor, so the @MainActor on the struct
-        // costs nothing at call sites.
-        var downloadedCount: Int { models.filter { $0.isReady }.count }
-        /// Union of capabilities across all variants — what the family
-        /// card displays. Strip .gated / .recommended / .best since
-        /// those are individual-variant signals; the user wants to see
-        /// "Vision · Thinking" on the family row, not noise.
-        var displayCapabilities: Set<ModelCapability> {
-            var caps = models.reduce(into: Set<ModelCapability>()) { $0.formUnion($1.capabilities) }
-            caps.remove(.recommended)
-            caps.remove(.best)
-            caps.remove(.newRelease)
-            return caps
-        }
-        var anyGated: Bool {
-            models.contains(where: { $0.capabilities.contains(.gated) })
-        }
-        /// First non-nil long description across the variants — used as
-        /// the family card subtitle.
-        var description: String? {
-            models.compactMap { $0.longDescription }.first
-        }
-    }
-
-    /// Models grouped by familyID. Preserves insertion order (catalog
-    /// build order) within each group; groups themselves are emitted
-    /// in first-seen order — which means assistant LLMs land first,
-    /// then VLMs, then voice models.
-    private var familyGroups: [FamilyGroup] {
-        var order: [String] = []
-        var bins: [String: [DownloadableModel]] = [:]
-        for m in center.models {
-            if bins[m.familyID] == nil {
-                order.append(m.familyID)
-                bins[m.familyID] = []
-            }
-            bins[m.familyID]?.append(m)
-        }
-        return order.map { fid in
-            let models = bins[fid] ?? []
-            return FamilyGroup(
-                id: fid,
-                displayName: ModelFamily.displayName(forID: fid),
-                vendor: models.first?.vendor ?? .generic,
-                models: models
-            )
-        }
-    }
-
-    // MARK: - Featured block
-
-    private var featuredBlock: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 11))
-                    .foregroundColor(T.accent)
-                KCaption(text: "FEATURED")
-                Rectangle().fill(T.rule).frame(height: 1)
-            }
-            VStack(spacing: 10) {
-                ForEach(featuredModels) { model in
-                    catalogRow(model)
-                }
-            }
-        }
-    }
-
-    // MARK: - Family block
-
-    @ViewBuilder
-    private func familyBlock(_ group: FamilyGroup) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            familyHeader(group)
-            VStack(spacing: 10) {
-                ForEach(group.models) { model in
-                    catalogRow(model)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func familyHeader(_ group: FamilyGroup) -> some View {
-        modelCardShell(accent: groupAccent(group), prominence: 0.11, padding: 14) {
-            HStack(alignment: .top, spacing: 14) {
-                KVendorThumb(vendor: group.vendor, size: .card)
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Text(group.displayName)
-                            .font(T.display(18, .semibold))
-                            .foregroundColor(T.ink)
-                        if group.anyGated {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 9))
-                                .foregroundColor(ModelCapability.gated.tint)
-                        }
-                        Spacer(minLength: 0)
-                        metricBadge("\(group.models.count) item\(group.models.count == 1 ? "" : "s")")
-                    }
-                    if let description = group.description {
-                        Text(description)
-                            .font(T.mono(9.5))
-                            .foregroundColor(T.ink3)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    HStack(spacing: 10) {
-                        statusPill(
-                            text: group.downloadedCount > 0
-                                ? "\(group.downloadedCount) downloaded"
-                                : "catalog family",
-                            color: group.downloadedCount > 0 ? T.good : T.ink3
-                        )
-                        if !group.displayCapabilities.isEmpty {
-                            KCapabilityPillRow(
-                                capabilities: Array(group.displayCapabilities),
-                                size: .compact
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func catalogRow(
-        _ model: DownloadableModel,
-        activationCategory: DownloadableModel.Category? = nil
-    ) -> some View {
-        let roleCategory = activationCategory ?? model.category
-        let active = isActiveModel(model, as: roleCategory)
-        modelCardShell(accent: accentColor(for: model),
-                       prominence: active ? 0.20 : (model.isReady ? 0.16 : 0.09)) {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 12) {
-                // Unified category glyph (pink-soft tile) — matches the
-                // Active / Installed / Installing rows so every model
-                // card reads the same regardless of which tab it lives
-                // on. Vendor identity still surfaces on the family
-                // header above the group.
-                categoryGlyph(roleCategory)
-                VStack(alignment: .leading, spacing: 5) {
-                    KCaption(text: categoryEyebrow(roleCategory), color: T.ink3)
-                    HStack(alignment: .top, spacing: 6) {
-                        Text(model.displayName)
-                            .font(T.display(18, .semibold))
-                            .foregroundColor(T.ink)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if active {
-                            // Show the same pink ACTIVE badge here that
-                            // the Installed list uses. Previously the
-                            // Catalog gave no indication which entry
-                            // was the user-selected default; users
-                            // would tap "Set as active" on a model that
-                            // was already active and see a no-op toast.
-                            KActivePinkBadge(
-                                roleCategory == .assistant ? "DEFAULT" : "ACTIVE"
-                            )
-                        }
-                        if model.isRequired {
-                            Text("required")
-                                .font(T.mono(8, .semibold))
-                                .tracking(0.4)
-                                .foregroundColor(T.warn)
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(RoundedRectangle(cornerRadius: 3).fill(T.warn.opacity(0.15)))
-                        }
-                    }
-                    Text(model.subtitle)
-                        .font(T.mono(9.5))
-                        .foregroundColor(T.ink3.opacity(0.82))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if let description = model.longDescription {
-                        Text(description)
-                            .font(T.mono(9.5))
-                            .foregroundColor(T.ink3)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if !model.capabilities.isEmpty {
-                        KCapabilityPillRow(
-                            capabilities: Array(model.capabilities),
-                            size: .compact
-                        )
-                        .padding(.top, 2)
-                    }
-                }
-                Spacer(minLength: 0)
-                VStack(alignment: .trailing, spacing: 5) {
-                    metricBadge(model.sizeLabel)
-                    if let compatibility = model.platformCompatibility {
-                        platformCompatibilityBadge(compatibility)
-                    }
-                    if model.platformCompatibility?.supportsCurrentPlatform ?? true {
-                        fitBadge(forFootprint: modelFootprint(model))
-                    }
-                    if roleCategory == .assistant {
-                        cardIconButton(
-                            systemImage: "slider.horizontal.3",
-                            accessibilityLabel: loc.t("Model settings")
-                        ) {
-                            assistantSettingsTarget = settingsTarget(for: model)
-                        }
-                    }
-                }
-            }
-            // Progress / status row
-            switch model.state {
-            case .downloading, .enumerating:
-                progressStrip(progress: model.progress,
-                              downloaded: model.downloadedBytes,
-                              total: model.totalBytes,
-                              file: model.currentFile)
-                HStack(spacing: 6) {
-                    cardButton(label: loc.t("Cancel download"), kind: .secondary) {
-                        model.cancel()
-                    }
-                    Spacer(minLength: 0)
-                }
-            case .ready:
-                HStack(spacing: 6) {
-                    statusPill(text: loc.t("ready"), color: T.good)
-                    // A ready catalog entry is loadable now. Keep the action
-                    // on the same card so users do not have to jump to the
-                    // Installed section just to make a downloaded model
-                    // resident.
-                    if roleCategory == .assistant || roleCategory == .vlm {
-                        cardButton(label: loc.t("Load"), kind: .primary) {
-                            loadCatalogModel(model, as: roleCategory)
-                        }
-                        if !active, canSetActive(model, as: roleCategory) {
-                            cardButton(
-                                label: loc.t(
-                                    roleCategory == .assistant
-                                        ? "Set as default"
-                                        : "Set as active"
-                                ),
-                                kind: .secondary
-                            ) {
-                                setActive(model, as: roleCategory)
-                            }
-                        }
-                    } else if !active, canSetActive(model, as: roleCategory) {
-                        cardButton(
-                            label: loc.t(
-                                roleCategory == .assistant
-                                    ? "Set as default"
-                                    : "Set as active"
-                            ),
-                            kind: .primary
-                        ) {
-                            setActive(model, as: roleCategory)
-                        }
-                    } else if model.category == .voice && supportedVoiceEngine(for: model) == nil {
-                        Text("Stored only - runtime not implemented")
-                            .font(T.mono(9.5, .semibold))
-                            .foregroundColor(T.warn)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Capsule().fill(T.warn.opacity(0.10)))
-                            .overlay(Capsule().stroke(T.warn.opacity(0.25), lineWidth: 0.5))
-                    }
-                    Spacer(minLength: 0)
-                    if !model.isRequired {
-                        cardButton(label: loc.t("Delete model"), kind: .destructive) {
-                            pendingDelete = model
-                        }
-                    }
-                }
-            case .failed(let msg):
-                // Auth-specific failures get an inline "Set Token" CTA
-                // instead of the generic Retry — the user can't fix
-                // the underlying problem without entering a token, so
-                // showing only Retry is misleading.
-                let authFail = model.lastFailureKind == .tokenRequired
-                            || model.lastFailureKind == .tokenRejected
-                HStack(spacing: 6) {
-                    if authFail {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 10))
-                            .foregroundColor(ModelCapability.gated.tint)
-                    }
-                    Text(msg)
-                        .font(T.mono(10))
-                        .foregroundColor(authFail ? T.ink2 : T.bad)
-                        .lineLimit(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                HStack(spacing: 6) {
-                    if authFail {
-                        cardButton(label: loc.t("Set Token"), kind: .primary) {
-                            showingHFTokenSheet = true
-                        }
-                        cardButton(label: loc.t("Retry"), kind: .secondary) {
-                            HapticManager.impact(.medium)
-                            model.start()
-                        }
-                    } else {
-                        cardButton(label: loc.t("Retry"), kind: .primary) {
-                            HapticManager.impact(.medium)
-                            model.start()
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-            case .idle:
-                HStack(spacing: 6) {
-                    if !model.sizeLabel.isEmpty, model.sizeLabel != "—" {
-                        statusPill(text: model.sizeLabel, color: T.ink3)
-                    }
-                    if model.platformCompatibility?.supportsCurrentPlatform ?? true {
-                        cardButton(label: loc.t("Download"), kind: .primary) {
-                            HapticManager.impact(.medium)
-                            model.start()
-                        }
-                    } else if let compatibility = model.platformCompatibility {
-                        statusPill(text: compatibility.label, color: T.bad)
-                    }
-                    if let docURL = model.docURL, let url = URL(string: docURL) {
-                        cardButton(label: loc.t("Open on HuggingFace"), kind: .secondary) {
-                            UIApplication.shared.open(url)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-        }
-        }
-    }
+    // MARK: - Download progress
 
     @ViewBuilder
     private func progressStrip(progress: Double, downloaded: Int64, total: Int64, file: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Space.xxs) {
             ProgressView(value: progress)
                 .tint(T.accent)
                 .progressViewStyle(.linear)
-            HStack(spacing: 6) {
+            HStack(spacing: Space.xs) {
                 Text("\(Int(progress * 100))%")
-                    .font(T.mono(10, .semibold))
-                    .foregroundColor(T.accent)
+                    .fontWeight(.semibold)
+                    .foregroundColor(T.ink)
                 if total > 0 {
                     Text("\(downloaded.formattedBytes) / \(total.formattedBytes)")
-                        .font(T.mono(9))
-                        .foregroundColor(T.ink3)
+                        .foregroundColor(T.ink2)
                 }
                 Spacer(minLength: 0)
-                if !file.isEmpty {
-                    Text(file)
-                        .font(T.mono(9))
-                        .foregroundColor(T.ink3.opacity(0.7))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
             }
-        }
-    }
-
-    // MARK: - Discover section
-
-    private var discoverSection: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 11))
-                    .foregroundColor(T.accent)
-                Text(loc.t("Live discovery — search any Hugging Face repo"))
-                    .font(T.mono(10))
-                    .foregroundColor(T.ink3)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer()
-            }
-            .padding(.horizontal, 4)
-            if search.isSearching {
-                ProgressView()
-                    .tint(T.accent)
-                    .padding(.vertical, 30)
-            } else if let err = search.lastError {
-                emptyState(icon: "wifi.exclamationmark",
-                           title: loc.t("Search error"),
-                           subtitle: err)
-            } else if search.results.isEmpty {
-                if searchText.isEmpty {
-                    emptyState(icon: "magnifyingglass",
-                               title: loc.t("Search HuggingFace…"),
-                               subtitle: "Try: qwen, smolvlm, gemma, llama, phi")
-                } else {
-                    emptyState(icon: "magnifyingglass",
-                               title: "No matches",
-                               subtitle: "Try a broader query")
-                }
-            } else {
-                ForEach(search.results, id: \.id) { result in
-                    discoverRow(result)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func discoverRow(_ result: HFModelSummary) -> some View {
-        let icon = pipelineIcon(result.pipelineTag)
-        let accent: Color = {
-            switch icon {
-            case "eye":      return T.accent     // vision
-            case "waveform": return T.accent   // voice / TTS
-            default:         return T.accent      // text / generic
-            }
-        }()
-        modelCardShell(accent: accent, prominence: 0.09, padding: 12) {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(accent)
-                .frame(width: 40, height: 40)
-                .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(accent.opacity(T.isDark ? 0.18 : 0.12)))
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 5) {
-                    repoNameLabel(result.id, font: T.mono(12, .semibold))
-                    // Surface the gated lock UP-FRONT for known-gated
-                    // orgs (google/gemma-*, meta-llama/*, mistralai/...)
-                    // so users know they need a token before the
-                    // download fails with a 401. Saves a round-trip
-                    // through the failure → "Set Token" CTA flow.
-                    if KnownGatedRepos.isGated(repoID: result.id) {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 8, weight: .semibold))
-                            .foregroundColor(ModelCapability.gated.tint)
-                    }
-                }
-                HStack(spacing: 6) {
-                    if let pipeline = result.pipelineTag {
-                        Text(pipeline)
-                            .font(T.mono(9))
-                            .foregroundColor(T.ink3)
-                    }
-                    Text("↓\(result.downloads.compactCount)")
-                        .font(T.mono(9))
-                        .foregroundColor(T.ink3)
-                    if result.isLikelyOnDeviceCompatible {
-                        Text("on-device")
-                            .font(T.mono(8, .semibold))
-                            .tracking(0.4)
-                            .foregroundColor(T.accent)
-                            .padding(.horizontal, 4).padding(.vertical, 1)
-                            .background(RoundedRectangle(cornerRadius: 3).fill(T.accent.opacity(0.15)))
-                    }
-                    if KnownGatedRepos.isGated(repoID: result.id) {
-                        Text("gated")
-                            .font(T.mono(8, .semibold))
-                            .tracking(0.4)
-                            .foregroundColor(ModelCapability.gated.tint)
-                            .padding(.horizontal, 4).padding(.vertical, 1)
-                            .background(RoundedRectangle(cornerRadius: 3)
-                                .fill(ModelCapability.gated.tint.opacity(0.15)))
-                    }
-                    Text(huggingFaceRoleLabel(for: result))
-                        .font(T.mono(8, .semibold))
-                        .tracking(0.4)
-                        .foregroundColor(T.ink2)
-                        .padding(.horizontal, 4).padding(.vertical, 1)
-                        .background(RoundedRectangle(cornerRadius: 3).fill(T.surface2))
-                }
-            }
-            Spacer(minLength: 0)
-            cardButton(label: loc.t("Download"), kind: .primary) {
-                registerAndDownload(result)
-            }
-            if let url = URL(string: "https://huggingface.co/\(result.id)") {
-                Button {
-                    UIApplication.shared.open(url)
-                } label: {
-                    Image(systemName: "arrow.up.right.square")
-                        .font(.system(size: 14))
-                        .foregroundColor(T.ink3)
-                        .padding(6)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        }
-    }
-
-    private func registerAndDownload(_ result: HFModelSummary) {
-        // Single source of truth for the category — the same inference the
-        // search results use for display, so a model can't read "Vision" in
-        // search yet land under Assistant once downloaded.
-        let category = LocalModelRegistry.category(for: result)
-
-        // Image-generation (diffusion) models run only through the curated
-        // Images tab, never the generic LLM/VLM/voice runtimes. Refuse the
-        // ad-hoc download rather than let one masquerade as an assistant.
-        guard category != .imageGen else {
-            HapticManager.impact(.medium)
-            ToastCenter.shared.info(
-                "Image-generation model",
-                detail: "Diffusion models install from the Images tab, not the catalog."
-            )
-            return
-        }
-
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let safeFolder = result.id.replacingOccurrences(of: "/", with: "_")
-        let dest = docs.appendingPathComponent("HFModels").appendingPathComponent(safeFolder)
-        let downloader = HFModelDownloadManager(repoID: result.id, destination: dest)
-        center.registerCustom(
-            repoID: result.id,
-            displayName: result.id.split(separator: "/").last.map(String.init) ?? result.id,
-            subtitle: result.id,
-            category: category,
-            sizeLabel: "—",
-            docURL: "https://huggingface.co/\(result.id)",
-            downloader: downloader
-        )
-        downloader.start()
-        // Jump to the category the model belongs to, clearing the search so
-        // the in-flight download is visible at the top of that page.
-        searchText = ""
-        switch category {
-        case .assistant: selectedSection = .assistant
-        case .vlm:       selectedSection = .lens
-        case .voice:     selectedSection = .voice
-        case .imageGen:  selectedSection = .image
-        }
-        HapticManager.impact(.medium)
-        ToastCenter.shared.info("Download started", detail: result.id)
-    }
-
-    private func huggingFaceRoleLabel(for result: HFModelSummary) -> String {
-        switch LocalModelRegistry.category(for: result) {
-        case .assistant: return loc.t("Assistant")
-        case .vlm:       return loc.t("Lens")
-        case .voice:     return loc.t("Voice")
-        case .imageGen:  return loc.t("Image")
+            .font(.footnote.monospacedDigit())
         }
     }
 
     // MARK: - View helpers
 
-    private var activeLoadedCount: Int {
-        var count = 0
-        switch assistant.state {
-        case .ready, .generating: count += 1
-        default: break
-        }
-        if LocalModelRegistry.isDefaultVisionSelection(
-            LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-        ) {
-            if fastVLM.componentStatus.canGenerate { count += 1 }
-        } else {
-            switch vision.state {
-            case .ready, .generating: count += 1
-            default: break
-            }
-        }
-        return count
-    }
-
-    /// Per-category brand tint — the single source for colour-coding cards,
-    /// glyphs, headers and tabs by model type. Assistant=rose, Lens=sage,
-    /// Voice=violet, Image=amber.
-    // Every category now tracks the SELECTED accent so the Models page matches
-    // the chosen theme. Categories stay distinguishable by their SF Symbol
-    // glyph (brain / eye / waveform / wand), not by a fixed off-theme hue — the
-    // old sage/violet/amber tints ignored the accent and read as "doesn't match
-    // the theme".
-    private func categoryTint(_ category: DownloadableModel.Category) -> Color {
-        T.accent
-    }
-
-    /// Soft fill paired with `categoryTint` for glyph tiles / pills.
-    private func categoryTintSoft(_ category: DownloadableModel.Category) -> Color {
-        T.accentSoft
-    }
-
-    private func accentColor(for model: DownloadableModel) -> Color {
-        categoryTint(model.category)
-    }
-
-    private func groupAccent(_ group: FamilyGroup) -> Color {
-        categoryTint(group.models.first?.category ?? .assistant)
-    }
-
-    private func sectionAccent(for section: Section) -> Color {
-        categoryTint(section.category)
-    }
-
     // MARK: - Reusable card primitives
 
-    private enum CardButtonKind { case primary, secondary, destructive, ghost }
-
-    @ViewBuilder
-    private func modelCardShell<Content: View>(
-        accent: Color,
-        prominence: Double,
-        padding: CGFloat = 16,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        // Native clear glass keeps large model lists airy while the restrained
-        // role tint preserves wayfinding. The same helper backs active,
-        // installed, catalog, recommendation, and utility cards.
-        content()
-            .padding(padding)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .kClearGlass(
-                in: RoundedRectangle(cornerRadius: 22, style: .continuous),
-                tint: accent.opacity(min(0.10, prominence * 0.55)),
-                fallbackFill: T.surface,
-                fallbackStroke: T.rule
-            )
-            // Pointer-device lift (iPad cursor, Stage Manager, Vision). No-op
-            // on touch — UIKit only resolves .lift for indirect pointers, so
-            // it costs nothing on iPhone while keeping the iPad affordance.
-            .hoverEffect(.lift)
-            .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
-
-    @ViewBuilder
-    private func metricBadge(_ text: String) -> some View {
-        Text(text)
-            .font(T.mono(10, .semibold))
-            .foregroundColor(T.ink2)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(
-                Capsule()
-                    .fill(T.surface2.opacity(0.95))
-            )
-            .overlay(
-                Capsule()
-                    .stroke(T.glassBorder, lineWidth: 0.5)
-            )
-    }
-
-    /// Device-fit badge — "fits" (good), "tight" (warn), "too big" (bad).
-    /// Tells the user at a glance whether a download will actually load on
-    /// this iPhone, using the corrected memory math in `MemoryAdvisor`.
-    @ViewBuilder
-    private func fitBadge(forFootprint footprint: Int64) -> some View {
-        let fit = MemoryAdvisor.fit(forFootprint: footprint)
-        let (color, glyph): (Color, String) = {
-            switch fit {
-            case .fits:  return (T.good, "checkmark.circle.fill")
-            case .tight: return (T.warn, "exclamationmark.circle.fill")
-            case .over:  return (T.bad,  "xmark.circle.fill")
-            }
-        }()
-        HStack(spacing: 3) {
-            Image(systemName: glyph)
-                .font(.system(size: 8, weight: .semibold))
-            Text(loc.t(fit.label))
-                .font(T.mono(9, .semibold))
-                .tracking(0.3)
-        }
-        .foregroundColor(color)
-        .padding(.horizontal, 7).padding(.vertical, 3)
-        .background(Capsule().fill(color.opacity(0.12)))
-        .overlay(Capsule().stroke(color.opacity(0.22), lineWidth: 0.5))
-    }
-
-    @ViewBuilder
-    private func platformCompatibilityBadge(_ compatibility: ModelPlatformCompatibility) -> some View {
-        let supported = compatibility.supportsCurrentPlatform
-        let color = supported ? T.ink2 : T.bad
-        HStack(spacing: 3) {
-            Image(systemName: compatibility.symbol)
-                .font(.system(size: 8, weight: .semibold))
-            Text(compatibility.label)
-                .font(T.mono(8.5, .semibold))
-                .tracking(0.2)
-        }
-        .foregroundColor(color)
-        .padding(.horizontal, 7).padding(.vertical, 3)
-        .background(Capsule().fill(color.opacity(0.10)))
-        .overlay(Capsule().stroke(color.opacity(0.22), lineWidth: 0.5))
-        .accessibilityHint(compatibility.detail)
-    }
-
-    /// Repo-name label that keeps versions distinguishable. The old rows
-    /// middle-truncated the full `org/name` to a single line, so two variants
-    /// of the same model (…-4bit vs …-GGUF vs …-Q6_K) read as identical. Here
-    /// the model NAME gets two lines (the distinguishing suffix stays visible)
-    /// and the org sits beneath it as a quiet secondary line.
-    @ViewBuilder
-    private func repoNameLabel(_ repoID: String, font: Font) -> some View {
-        let parts = repoID.split(separator: "/", maxSplits: 1).map(String.init)
-        let org  = parts.count == 2 ? parts[0] : nil
-        let name = parts.last ?? repoID
-        VStack(alignment: .leading, spacing: 1) {
-            Text(name)
-                .font(font)
-                .foregroundColor(T.ink)
-                .lineLimit(2)
-                .truncationMode(.middle)
-                .fixedSize(horizontal: false, vertical: true)
-            if let org {
-                Text(org)
-                    .font(T.mono(8.5))
-                    .foregroundColor(T.ink3.opacity(0.75))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-        }
-    }
-
-    private func cardButton(label: String, kind: CardButtonKind, action: @escaping () -> Void) -> some View {
-        // README §Models: Load is primary (rose gradient + white text),
-        // Swap is a ghost button (T.ink2, no fill) — they should NOT
-        // render at the same weight. The new `.ghost` kind makes that
-        // hierarchy explicit at the call site.
-        let fg: Color = {
-            switch kind {
-            case .primary:     return .white
-            case .destructive: return T.bad
-            case .ghost:       return T.ink2
-            case .secondary:   return T.ink
-            }
-        }()
-        return Button(action: action) {
-            Text(label)
-                .font(T.mono(10, .semibold))
-                .tracking(0.4)
-                .foregroundColor(fg)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    Group {
-                        switch kind {
-                        case .primary:
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(LinearGradient(colors: [T.roseHi, T.accent],
-                                                      startPoint: .top, endPoint: .bottom))
-                        case .destructive:
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(T.bad.opacity(0.12))
-                        case .ghost:
-                            // No fill — borderless text affordance.
-                            Color.clear
-                        case .secondary:
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(T.surface2)
-                        }
-                    }
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke({
-                            switch kind {
-                            case .primary:     return Color.clear
-                            case .destructive: return T.bad.opacity(0.4)
-                            case .ghost:       return Color.clear
-                            case .secondary:   return T.rule
-                            }
-                        }(), lineWidth: 0.5)
-                )
-        }
-        .buttonStyle(.plain)
-    }
-
-    /// Compact trailing external-link affordance for model cards. Keeping this
-    /// icon on the far trailing edge leaves the high-frequency local actions
-    /// (activate, export, delete) grouped together and restores the arrow
-    /// treatment users recognized from the earlier design.
-    private func cardIconButton(
-        systemImage: String,
-        accessibilityLabel: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(T.ink2)
-                .frame(width: 30, height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(T.surface2)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .stroke(T.rule, lineWidth: 0.5)
-                )
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(accessibilityLabel)
-    }
-
-    @ViewBuilder
-    private func statusPill(text: String, color: Color) -> some View {
-        HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 5, height: 5)
-            Text(text)
-                .font(T.mono(10, .semibold))
-                .tracking(0.3)
-                .foregroundColor(color)
-        }
-        .padding(.horizontal, 8).padding(.vertical, 4)
-        .background(Capsule().fill(color.opacity(0.12)))
-        .overlay(
-            Capsule().stroke(color.opacity(0.16), lineWidth: 0.5)
-        )
-    }
-
-    @ViewBuilder
-    private func categoryGlyph(_ category: DownloadableModel.Category) -> some View {
-        // Unified glyph used by every card across Active / Installed /
-        // Installing / Catalog tabs. Pink-soft tile + brand-accent symbol
-        // — the design language for "this is a model" regardless of
-        // which tab the row lives on. Vision rows swap to the sage
-        // accent so users can scan chat vs. camera at a glance without
-        // breaking the overall rose palette.
-        let icon: String = {
-            switch category {
-            case .assistant: return "brain"
-            case .vlm:       return "eye"
-            case .voice:     return "waveform"
-            case .imageGen:  return "wand.and.stars"
-            }
-        }()
-        Image(systemName: icon)
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundColor(categoryTint(category))
-            .frame(width: 40, height: 40)
-            .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(categoryTintSoft(category)))
-    }
-
-    /// Eyebrow label used above the model title on every card.
-    /// Mirrors the "ASSISTANT (CHAT)" / "VISION (CAMERA)" labels on the
-    /// Active tab so each card across the tabs reads the same way.
-    private func categoryEyebrow(_ category: DownloadableModel.Category) -> String {
-        switch category {
-        case .assistant: return loc.t("Assistant (chat)").uppercased()
-        case .vlm:       return loc.t("Vision (camera)").uppercased()
-        case .voice:     return loc.t("Voice").uppercased()
-        case .imageGen:  return loc.t("Image generation").uppercased()
-        }
-    }
-
-    /// Fixed display order for the per-category headers used in the Active,
-    /// Installed and Catalog sections, so a model always sits under the same
-    /// header regardless of which section it's viewed in.
-    private static let categoryOrder: [DownloadableModel.Category] =
-        [.assistant, .vlm, .imageGen, .voice]
-
-    /// (header title, SF Symbol, tint) for a category section header.
-    private func categoryHeaderMeta(_ c: DownloadableModel.Category) -> (String, String, Color) {
-        switch c {
-        case .assistant: return (loc.t("Assistants").uppercased(),       "brain",          categoryTint(.assistant))
-        case .vlm:       return (loc.t("Vision").uppercased(),           "eye",            categoryTint(.vlm))
-        case .imageGen:  return (loc.t("Image generation").uppercased(), "wand.and.stars", categoryTint(.imageGen))
-        case .voice:     return (loc.t("Voice").uppercased(),            "waveform",       categoryTint(.voice))
-        }
-    }
-
-    /// Thin labelled divider that heads each category group — matches the
-    /// "FEATURED" eyebrow used at the top of Catalog.
-    @ViewBuilder
-    private func categorySectionHeader(_ category: DownloadableModel.Category) -> some View {
-        let (title, glyph, tint) = categoryHeaderMeta(category)
-        HStack(spacing: 6) {
-            Image(systemName: glyph)
-                .font(.system(size: 11))
-                .foregroundColor(tint)
-            KCaption(text: title, color: tint)
-            Rectangle().fill(T.rule).frame(height: 1)
-        }
-    }
-
-    private func pipelineIcon(_ tag: String?) -> String {
-        switch tag {
-        case "image-to-text", "image-text-to-text": return "eye"
-        case "text-to-speech":                       return "waveform"
-        case "automatic-speech-recognition":         return "mic"
-        case "text-generation":                       return "brain"
-        default:                                      return "cube.box"
-        }
-    }
-
-    @ViewBuilder
+    /// Quiet Workspace empty state: glyph, title, subtitle, centered.
     private func emptyState(icon: String, title: String, subtitle: String) -> some View {
-        modelCardShell(accent: T.accent, prominence: 0.06, padding: 24) {
-            VStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.system(size: 28, weight: .light))
-                    .foregroundColor(T.ink3)
-                Text(title)
-                    .font(T.sans(14, .semibold))
-                    .foregroundColor(T.ink2)
-                Text(subtitle)
-                    .font(T.sans(12))
-                    .foregroundColor(T.ink3)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 26)
+        VStack(spacing: WS.rowGap) {
+            Image(systemName: icon)
+                .wsFont(WS.emptyGlyphSize, .light)
+                .foregroundStyle(WS.secondary)
+                .accessibilityHidden(true)
+            Text(loc.t(title))
+                .wsFont(WS.rowTextSize, .semibold)
+                .foregroundStyle(WS.ink)
+                .multilineTextAlignment(.center)
+            Text(loc.t(subtitle))
+                .wsFont(WS.captionTextSize, .regular)
+                .foregroundStyle(WS.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, WS.blockGap)
     }
 }
 
 // (Int.compactCount lives in HFSearchService.swift.)
 
-// MARK: - Recommended setup combos
-
-extension ModelsManagerView {
-
-    struct ComboPick: Identifiable {
-        let id = UUID()
-        let role: DownloadableModel.Category
-        let catalogID: String
-        let name: String
-        let detail: String        // e.g. "4-bit · ~2.3 GB"
-        let approxRAM: Int64       // peak RAM — drives the fit badge
-        let downloadBytes: Int64   // rough on-disk download size
-    }
-
-    struct ModelCombo: Identifiable {
-        let id: String
-        let tier: String           // Light / Medium / Heavy
-        let glyph: String
-        let tagline: String
-        let picks: [ComboPick]
-        var totalDownload: Int64 { picks.reduce(0) { $0 + $1.downloadBytes } }
-    }
-
-    /// Curated full-stack combos. RAM figures are peak working sets (what the
-    /// fit badge checks against the live per-process budget); download figures
-    /// are rough on-disk sizes. These mirror the per-tier recommendations:
-    /// Light runs on any Pro iPhone, Medium is the sweet spot, Heavy wants 12 GB.
-    static let modelCombos: [ModelCombo] = [
-        ModelCombo(
-            id: "light", tier: "Light", glyph: "leaf.fill",
-            tagline: "Runs on any Pro iPhone with room to spare. Fast, low-RAM.",
-            picks: [
-                ComboPick(role: .assistant, catalogID: "qwen3-1.7b", name: "Qwen3-1.7B", detail: "4-bit · ~1.0 GB", approxRAM: 1_500_000_000, downloadBytes: 1_000_000_000),
-                ComboPick(role: .vlm, catalogID: "ggml-org/SmolVLM2-500M-Video-Instruct-GGUF", name: "SmolVLM2-500M", detail: "GGUF · fast OCR", approxRAM: 700_000_000, downloadBytes: 520_000_000),
-                ComboPick(role: .voice, catalogID: "kittentts-mini", name: "KittenTTS Mini", detail: "Core ML · 8 voices", approxRAM: 700_000_000, downloadBytes: 280_000_000),
-                ComboPick(role: .imageGen, catalogID: "stabilityai/sd-turbo", name: "SD-Turbo", detail: "1 step · 512px", approxRAM: 2_600_000_000, downloadBytes: 5_000_000_000)
-            ]
-        ),
-        ModelCombo(
-            id: "medium", tier: "Medium", glyph: "gauge.medium",
-            tagline: "The sweet spot — great quality, comfortable on 8 GB & 12 GB.",
-            picks: [
-                ComboPick(role: .assistant, catalogID: "qwen3-4b-2507", name: "Qwen3-4B 2507", detail: "4-bit · ~2.3 GB", approxRAM: 3_500_000_000, downloadBytes: 2_300_000_000),
-                ComboPick(role: .vlm, catalogID: "mlx-community/Qwen3-VL-2B-Instruct-4bit", name: "Qwen3-VL-2B", detail: "4-bit · ~1.7 GB", approxRAM: 2_300_000_000, downloadBytes: 1_700_000_000),
-                ComboPick(role: .voice, catalogID: "kokoro-82m", name: "Kokoro-82M", detail: "neural TTS", approxRAM: 400_000_000, downloadBytes: 100_000_000),
-                ComboPick(role: .imageGen, catalogID: "stabilityai/stable-diffusion-2-1-base", name: "Stable Diffusion 2.1", detail: "20 steps · 512px", approxRAM: 2_600_000_000, downloadBytes: 5_200_000_000)
-            ]
-        ),
-        ModelCombo(
-            id: "heavy", tier: "Heavy", glyph: "flame.fill",
-            tagline: "Best quality. Wants a 12 GB iPhone 17 Pro; tight on 8 GB.",
-            picks: [
-                ComboPick(role: .assistant, catalogID: "qwen3-4b-2507-8bit", name: "Qwen3-4B 2507 (8-bit)", detail: "8-bit · ~4.3 GB", approxRAM: 5_300_000_000, downloadBytes: 4_300_000_000),
-                ComboPick(role: .vlm, catalogID: "mlx-community/Qwen3-VL-4B-Instruct-4bit", name: "Qwen3-VL-4B", detail: "4-bit · ~2.9 GB", approxRAM: 3_800_000_000, downloadBytes: 2_900_000_000),
-                ComboPick(role: .voice, catalogID: "kokoro-82m", name: "Kokoro-82M", detail: "neural TTS", approxRAM: 400_000_000, downloadBytes: 100_000_000),
-                ComboPick(role: .imageGen, catalogID: "stabilityai/sdxl-turbo", name: "SDXL-Turbo", detail: "1–4 steps · best", approxRAM: 4_200_000_000, downloadBytes: 6_900_000_000)
-            ]
-        )
-    ]
-}
-
-// MARK: - Recommended setup download control
-
-/// Observes one catalog downloader directly so a setup row updates through
-/// enumeration, progress, failure, and completion without refreshing the
-/// surrounding Models screen.
-private struct ComboModelDownloadControl: View {
+/// Live-updating progress strip for the model detail sheet. `ModelsManagerView`
+/// observes `ModelDownloadCenter` (which forwards only `$state`), so observing
+/// the `HFModelDownloadManager` directly here keeps percentage and byte totals
+/// ticking as multi-GB shards transfer.
+private struct ModelDetailProgressStrip: View {
     @ObservedObject var downloader: HFModelDownloadManager
-    let tint: Color
-    let getLabel: String
-    let retryLabel: String
-    let readyLabel: String
-    let start: () -> Void
-
     @Environment(\.koduTheme) private var T
 
     var body: some View {
-        Group {
-            switch downloader.state {
-            case .ready:
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(tint)
-                    .frame(width: 42, height: 30)
-                    .accessibilityLabel(readyLabel)
-
-            case .enumerating:
+        VStack(alignment: .leading, spacing: Space.xxs) {
+            if downloader.state == .enumerating || downloader.totalBytes <= 0 {
                 ProgressView()
-                    .controlSize(.small)
-                    .tint(tint)
-                    .frame(width: 42, height: 30)
-
-            case .downloading:
-                HStack(spacing: 5) {
-                    ProgressView(value: downloader.progress)
-                        .tint(tint)
-                        .frame(width: 26)
-                    Text("\(Int(downloader.progress * 100))%")
-                        .font(T.mono(9, .semibold))
-                        .foregroundColor(tint)
-                }
-                .frame(width: 58, height: 30)
-
-            case .failed:
-                actionButton(retryLabel)
-
-            case .idle:
-                actionButton(getLabel)
-            }
-        }
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private func actionButton(_ label: String) -> some View {
-        Button {
-            start()
-            HapticManager.impact(.medium)
-        } label: {
-            Text(label)
-                .font(T.sans(12, .semibold))
-                .foregroundColor(tint)
-                .padding(.horizontal, 12)
-                .frame(height: 30)
-                .background(Capsule().fill(tint.opacity(0.12)))
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-// MARK: - InstallingRow
-//
-// One in-flight download. `@ObservedObject` on the downloader makes the
-// row re-render whenever progress / bytes / current-file change — the
-// parent view doesn't need to know anything about download state.
-//
-// Layout, top to bottom:
-//   • Model name + category glyph + percentage label
-//   • Linear progress bar (determinate when totalBytes > 0,
-//     indeterminate during the `.enumerating` phase before file list
-//     is fetched)
-//   • Bytes done / total + file-count + current file name (truncated)
-//   • Cancel / Retry button row
-//
-// The whole row is bordered with the warn color while downloading and
-// flips to the bad color on failure — same accent discipline as the
-// load-progress strip in the Active section.
-
-private struct CompletedDownloadRow: View {
-    let model: DownloadableModel
-
-    @Environment(\.koduTheme) private var T
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundColor(T.good)
-                .frame(width: 42, height: 42)
-                .background(Circle().fill(T.good.opacity(0.12)))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(model.displayName)
-                    .font(T.sans(14, .semibold))
-                    .foregroundColor(T.ink)
-                Text("Ready to use · \(model.sizeLabel)")
-                    .font(T.mono(9.5))
-                    .foregroundColor(T.ink3)
-            }
-            Spacer()
-            Text("100%")
-                .font(T.mono(11, .bold))
-                .foregroundColor(T.good)
-        }
-        .padding(14)
-        .kGlass(cornerRadius: 18, fallbackFill: T.surface, fallbackStroke: T.rule)
-    }
-}
-
-private struct InstallingRow: View {
-    let model: DownloadableModel
-    let theme: KoduTheme
-    @ObservedObject var loc: LocalizationService
-
-    /// Direct ObservedObject on the model's own downloader. Passed in
-    /// (rather than read from `model.downloader`) because that property
-    /// is optional on DownloadableModel and Swift can't bind
-    /// `@ObservedObject` to an optional — the parent unwraps in the
-    /// `ForEach` and hands a guaranteed-non-nil reference here.
-    @ObservedObject private var downloader: HFModelDownloadManager
-
-    init(model: DownloadableModel,
-         downloader: HFModelDownloadManager,
-         theme: KoduTheme,
-         loc: LocalizationService) {
-        self.model = model
-        self.theme = theme
-        self.loc = loc
-        self.downloader = downloader
-    }
-
-    private var T: KoduTheme { theme }
-
-    /// Failed downloads use the bad accent; in-flight use warn.
-    private var accent: Color {
-        if case .failed = downloader.state { return T.bad }
-        return T.warn
-    }
-
-    /// Indeterminate progress when:
-    ///   • state is `.enumerating` (file list still being fetched), or
-    ///   • totalBytes is still 0 (first file not opened yet)
-    private var isIndeterminate: Bool {
-        if downloader.state == .enumerating { return true }
-        return downloader.totalBytes == 0
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            header
-            progressBlock
-            footer
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .kClearGlass(
-            in: RoundedRectangle(cornerRadius: 22, style: .continuous),
-            tint: accent.opacity(0.13),
-            fallbackFill: T.surface,
-            fallbackStroke: accent.opacity(0.26)
-        )
-    }
-
-    // MARK: - Header
-
-    private var header: some View {
-        HStack(alignment: .top, spacing: 12) {
-            // Match the unified pink-soft glyph tile used across every
-            // other model card. Accent flips to warn/bad while a
-            // download is in flight (see `accent`) so the row signals
-            // its state without losing the design language.
-            Image(systemName: categoryGlyph)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(accent)
-                .frame(width: 40, height: 40)
-                .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(accent.opacity(0.12)))
-                // Iterative variable-color pulses through the glyph while the
-                // download is actively transferring bytes. Doesn't fire on
-                // .enumerating (no bytes yet) or .failed (accent already flips
-                // to .bad which tells that story).
-                .symbolEffect(
-                    .variableColor.iterative.dimInactiveLayers,
-                    options: .repeating,
-                    isActive: downloader.state.isActive && !isIndeterminate
-                )
-
-            VStack(alignment: .leading, spacing: 3) {
-                KCaption(text: categoryEyebrow, color: T.ink3)
-                Text(model.displayName)
-                    .font(T.display(17, .semibold))
-                    .foregroundColor(T.ink)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(model.subtitle)
-                    .font(T.mono(9.5))
-                    .foregroundColor(T.ink3.opacity(0.82))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            Spacer(minLength: 4)
-            // Percentage label — fades to "…" during indeterminate phase.
-            if isIndeterminate {
-                Text("…")
-                    .font(T.mono(11, .semibold))
-                    .foregroundColor(accent)
+                    .tint(T.accent)
+                    .progressViewStyle(.linear)
+                    .frame(maxWidth: .infinity)
             } else {
+                ProgressView(value: downloader.progress)
+                    .tint(T.accent)
+                    .progressViewStyle(.linear)
+            }
+            HStack(spacing: Space.xs) {
                 Text("\(Int(downloader.progress * 100))%")
-                    .font(T.mono(11, .semibold))
-                    .foregroundColor(accent)
-                    .contentTransition(.numericText())
-                    .animation(.easeOut(duration: 0.15), value: downloader.progress)
-            }
-        }
-    }
-
-    // MARK: - Progress bar
-
-    @ViewBuilder
-    private var progressBlock: some View {
-        if isIndeterminate {
-            ProgressView()
-                .tint(accent)
-                .progressViewStyle(.linear)
-                .frame(maxWidth: .infinity)
-        } else {
-            ProgressView(value: downloader.progress)
-                .tint(accent)
-                .progressViewStyle(.linear)
-        }
-    }
-
-    // MARK: - Footer (bytes + file count + current file + buttons)
-
-    private var footer: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // Bytes + file count line. Hidden during .enumerating since
-            // those numbers are 0 / 0 and the rendering would mislead.
-            if !isIndeterminate {
-                HStack(spacing: 6) {
-                    Text(bytesLine)
-                        .font(T.mono(10))
+                    .fontWeight(.semibold)
+                    .foregroundColor(T.ink)
+                if downloader.totalBytes > 0 {
+                    Text("\(downloader.downloadedBytes.formattedBytes) / \(downloader.totalBytes.formattedBytes)")
                         .foregroundColor(T.ink2)
-                        .contentTransition(.numericText())
-                        .animation(.easeInOut(duration: 0.2), value: downloader.downloadedBytes)
-                    Spacer(minLength: 0)
-                    if downloader.filesTotal > 0 {
-                        Text("\(downloader.filesDone)/\(downloader.filesTotal) files")
-                            .font(T.mono(10))
-                            .foregroundColor(T.ink3)
-                            .contentTransition(.numericText())
-                            .animation(.easeInOut(duration: 0.2), value: downloader.filesDone)
-                    }
-                }
-            } else {
-                Text(loc.t("Preparing file list…"))
-                    .font(T.mono(10))
-                    .foregroundColor(T.ink3)
-            }
-
-            // Current file name — truncated middle so the repo prefix
-            // and the file extension both stay visible. Hidden when
-            // there's nothing meaningful to show.
-            if !downloader.currentFile.isEmpty {
-                Text(downloader.currentFile)
-                    .font(T.mono(9))
-                    .foregroundColor(T.ink3)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            // Failure detail — only visible on .failed.
-            if case .failed(let msg) = downloader.state {
-                Text(msg)
-                    .font(T.mono(10))
-                    .foregroundColor(T.bad)
-                    .lineLimit(3)
-            }
-
-            // Action buttons. Layout flips based on state:
-            //   downloading / enumerating → Cancel
-            //   failed                     → Retry + (Open on HuggingFace)
-            HStack(spacing: 6) {
-                if case .failed = downloader.state {
-                    Button(action: { downloader.start(); HapticManager.impact(.medium) }) {
-                        Text(loc.t("Retry"))
-                            .font(T.mono(11, .semibold))
-                            .foregroundColor(T.bg)
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(T.ink))
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Button(action: { downloader.cancel(); HapticManager.impact(.light) }) {
-                        Text(loc.t("Cancel"))
-                            .font(T.mono(11, .semibold))
-                            .foregroundColor(T.ink2)
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(T.surface2))
-                    }
-                    .buttonStyle(.plain)
-                }
-                if let docURL = model.docURL, let url = URL(string: docURL) {
-                    Button(action: { UIApplication.shared.open(url) }) {
-                        Text(loc.t("Open on HuggingFace"))
-                            .font(T.mono(11, .semibold))
-                            .foregroundColor(T.ink2)
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(T.surface2))
-                    }
-                    .buttonStyle(.plain)
                 }
                 Spacer(minLength: 0)
+                if downloader.filesTotal > 1 {
+                    Text("\(downloader.filesDone)/\(downloader.filesTotal)")
+                        .foregroundColor(T.ink3)
+                }
             }
+            .font(.footnote.monospacedDigit())
         }
-    }
-
-    // MARK: - Helpers
-
-    /// Match the icon set used by installedRow's categoryGlyph so a
-    /// model keeps its identity when it moves from Installing →
-    /// Installed.
-    private var categoryGlyph: String {
-        switch model.category {
-        case .assistant: return "brain"
-        case .vlm:       return "eye"
-        case .voice:     return "waveform"
-        case .imageGen:  return "wand.and.stars"
-        }
-    }
-
-    /// Eyebrow label above the model title — mirrors the labels used by
-    /// every other card so the visual language is consistent.
-    private var categoryEyebrow: String {
-        switch model.category {
-        case .assistant: return loc.t("Assistant (chat)").uppercased()
-        case .vlm:       return loc.t("Vision (camera)").uppercased()
-        case .voice:     return loc.t("Voice").uppercased()
-        case .imageGen:  return loc.t("Image generation").uppercased()
-        }
-    }
-
-    /// "12.4 MB / 5.4 GB" style line. Hidden during .enumerating.
-    private var bytesLine: String {
-        let done = downloader.downloadedBytes.formattedBytes
-        let total = downloader.totalBytes.formattedBytes
-        return "\(done) / \(total)"
     }
 }
 
-// MARK: - SwipeToDeleteContainer
-//
-// Adds left-swipe-to-reveal-delete behavior to a custom card view.
-// The Models tab renders its rows inside a LazyVStack (not a List), so
-// SwiftUI's `.swipeActions` isn't available — this wrapper hand-rolls
-// the gesture with a DragGesture so the affordance works in the same
-// place users expect it. The drag tracks horizontal motion only and
-// yields to vertical scrolling, so it doesn't fight the parent
-// ScrollView. Full-swipe past `triggerDistance` fires `onDelete`
-// immediately; a partial swipe latches the card open with a red
-// trash button revealed under the trailing edge that the user can
-// tap to confirm or swipe back to dismiss.
-private struct SwipeToDeleteContainer<Content: View>: View {
-
-    let onDelete: () -> Void
-    @ViewBuilder var content: Content
-
-    @Environment(\.koduTheme) private var T
-    @State private var offset: CGFloat = 0
-    @State private var isOpen: Bool = false
-
-    private let revealWidth: CGFloat = 92
-    private let openSnapThreshold: CGFloat = 46
-    private let fullSwipeTrigger: CGFloat = 180
+/// Live-updating percentage badge on catalog cards while a model downloads.
+private struct CatalogDownloadPercentBadge: View {
+    @ObservedObject var downloader: HFModelDownloadManager
 
     var body: some View {
-        ZStack(alignment: .trailing) {
-            deleteAffordance
-                .opacity(min(1, -offset / revealWidth))
+        Text(downloader.progress, format: .percent.precision(.fractionLength(0)))
+            .wsFont(WS.captionTextSize, .semibold, mono: true)
+            .foregroundStyle(WS.secondary)
+            .padding(.horizontal, WS.cardPaddingV)
+            .frame(minHeight: WS.miniButtonHeight)
+    }
+}
 
-            content
-                .offset(x: offset)
-                // Tapping the card while the delete button is exposed
-                // closes the row instead of activating an inner button.
-                // Inner buttons retain their own hit-testing; this is
-                // a transparent overlay that only intercepts when open.
-                .overlay(
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture { close() }
-                        .allowsHitTesting(isOpen)
-                )
-                .gesture(swipeGesture)
-        }
-        .clipped()
+/// One model in a list: its name, then "Role · Runtime · Size". The trailing
+/// side carries the one thing that matters for the row: a Get button,
+/// download progress, or a short status such as "In use".
+struct ModelsCompactRow: View {
+    let name: String
+    var accessibilityName: String? = nil
+    let subtitle: String
+    var vendor: ModelVendor? = nil
+    var status: String = ""
+    var runtime: ModelRuntime? = nil
+    var isDFlash2: Bool = false
+    let actionTitle: String
+    var identifier: String = ""
+    /// Set while downloading, so the percentage follows the transfer.
+    var downloader: HFModelDownloadManager? = nil
+    var progress: Double? = nil
+    var onGet: (() -> Void)? = nil
+    let action: () -> Void
+    @Environment(\.koduTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ObservedObject private var localization = LocalizationService.shared
+
+    private var detail: String {
+        var parts = subtitle.components(separatedBy: " · ").filter { !$0.isEmpty }
+        if let runtime { parts.insert(runtime.label, at: min(1, parts.count)) }
+        return Self.localizedNumbers(parts.joined(separator: " · "))
     }
 
-    private var deleteAffordance: some View {
-        Button {
-            performDelete()
-        } label: {
-            VStack(spacing: 4) {
-                Image(systemName: "trash.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                Text("Delete")
-                    .font(.system(size: 11, weight: .semibold))
-            }
-            .foregroundColor(.white)
-            .frame(width: revealWidth)
-            .frame(maxHeight: .infinity)
-            .background(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(T.bad)
-            )
-            .padding(.vertical, 2)
-        }
-        .buttonStyle(.plain)
-        .allowsHitTesting(isOpen)
+    /// Catalog sizes are written as "~1.25 GB" while measured ones come from
+    /// ByteCountFormatter in the user's locale; show both the same way.
+    static func localizedNumbers(_ text: String) -> String {
+        let separator = LocalizationService.shared.resolvedLocale.decimalSeparator ?? "."
+        guard separator != "." else { return text }
+        return text.replacingOccurrences(of: #"(\d)\.(\d)"#, with: "$1\(separator)$2", options: .regularExpression)
     }
 
-    private var swipeGesture: some Gesture {
-        DragGesture(minimumDistance: 14)
-            .onChanged { value in
-                let dx = value.translation.width
-                let dy = value.translation.height
-                // Don't hijack vertical scroll — only respond when the
-                // motion is dominantly horizontal.
-                guard abs(dx) > abs(dy) else { return }
-                let base: CGFloat = isOpen ? -revealWidth : 0
-                let candidate = base + dx
-                // Clamp: card can move from 0 (closed) past -revealWidth,
-                // but light resistance past the reveal width so the user
-                // feels the limit without a hard stop (full-swipe still
-                // works for delete trigger).
-                if candidate >= 0 {
-                    offset = 0
-                } else if candidate < -revealWidth {
-                    let overshoot = candidate + revealWidth
-                    offset = -revealWidth + overshoot * 0.45
-                } else {
-                    offset = candidate
+    var body: some View {
+        HStack(spacing: Space.s) {
+            Button(action: action) {
+                HStack(spacing: Space.s) {
+                    if let vendor {
+                        KVendorThumb(vendor: vendor, size: .tile)
+                    }
+                    VStack(alignment: .leading, spacing: Space.hair) {
+                        Text(name)
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(theme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(detail)
+                            .font(.subheadline)
+                            .foregroundStyle(theme.ink2)
+                            .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                    }
+                    .multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                    if onGet == nil && progress == nil && downloader == nil {
+                        if isDFlash2 {
+                            KDFlash2Pill()
+                        }
+                        if !status.isEmpty {
+                            Text(status)
+                                .font(.subheadline)
+                                .foregroundStyle(theme.ink2)
+                                .multilineTextAlignment(.trailing)
+                        }
+                        Image(systemName: "chevron.forward")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(theme.ink3)
+                            .accessibilityHidden(true)
+                    }
                 }
+                .contentShape(Rectangle())
             }
-            .onEnded { value in
-                let dx = value.translation.width
-                let predicted = value.predictedEndTranslation.width
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                    if dx < -fullSwipeTrigger || predicted < -fullSwipeTrigger * 1.4 {
-                        // Full swipe — treat as confirmed delete intent.
-                        // The parent still presents an alert (the same
-                        // one the in-card "Delete model" button uses), so
-                        // the user gets one last chance to back out.
-                        offset = 0
-                        isOpen = false
-                        performDelete()
-                    } else if offset < -openSnapThreshold {
-                        offset = -revealWidth
-                        isOpen = true
-                    } else {
-                        offset = 0
-                        isOpen = false
+            .buttonStyle(.plain)
+            .accessibilityHint(actionTitle)
+            .accessibilityIdentifier(identifier)
+
+            if let downloader {
+                if isDFlash2 {
+                    KDFlash2Pill()
+                }
+                CatalogDownloadPercentBadge(downloader: downloader)
+            } else if let progress {
+                if isDFlash2 {
+                    KDFlash2Pill()
+                }
+                Text(progress, format: .percent.precision(.fractionLength(0)))
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(theme.ink2)
+                    .accessibilityLabel(localization.t("Downloading"))
+                    .accessibilityValue(Text(progress, format: .percent.precision(.fractionLength(0))))
+            } else if let onGet {
+                if isDFlash2 {
+                    KDFlash2Pill()
+                }
+                GlassGetButton(label: localization.t("Get"), tint: theme.accent, action: onGet)
+                    .accessibilityLabel(localization.t("Get") + " " + (accessibilityName ?? name))
+            }
+        }
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.s)
+        .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
+    }
+}
+
+/// Rows on one card with inset dividers, like a grouped list.
+struct ModelsListCard<Content: View>: View {
+    var dividerInset: CGFloat = Space.m
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Group(subviews: content) { rows in
+                ForEach(rows) { row in
+                    row
+                    if row.id != rows.last?.id {
+                        Divider().padding(.leading, dividerInset)
                     }
                 }
             }
-    }
-
-    private func performDelete() {
-        HapticManager.impact(.medium)
-        onDelete()
-        // Reset state so if the user cancels the confirmation alert
-        // the row returns to its normal closed appearance.
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-            offset = 0
-            isOpen = false
         }
+        .background(WS.surface)
+        .clipShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
+                .strokeBorder(WS.cardBorder, lineWidth: WS.border))
     }
+}
 
-    private func close() {
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-            offset = 0
-            isOpen = false
-        }
-    }
+// MARK: - Previews
+
+#Preview("Models · Light") {
+    ModelsManagerView()
+        .preferredColorScheme(.light)
+}
+
+#Preview("Models · Dark") {
+    ModelsManagerView()
+        .preferredColorScheme(.dark)
 }

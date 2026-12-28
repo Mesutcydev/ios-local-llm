@@ -77,6 +77,13 @@ final class ModelUsageTracker: ObservableObject {
         persist()
     }
 
+    /// Clears in-memory usage history and removes its UserDefaults entry without
+    /// writing an empty payload back to disk during a privacy wipe.
+    func clearForWipe() {
+        stats.removeAll()
+        UserDefaults.standard.removeObject(forKey: storageKey)
+    }
+
     // MARK: - Read helpers
 
     func lastUsed(for id: String) -> Date? { stats[id]?.lastUsedAt }
@@ -109,8 +116,6 @@ final class ModelUsageTracker: ObservableObject {
 
 extension Date {
     var relativeShort: String {
-        let f = RelativeDateTimeFormatter()
-        f.unitsStyle = .abbreviated
-        return f.localizedString(for: self, relativeTo: .now)
+        formatted(.relative(presentation: .numeric, unitsStyle: .abbreviated))
     }
 }

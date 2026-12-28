@@ -1,4 +1,6 @@
 import XCTest
+import CloudKit
+import UIKit
 @testable import IOSLocalLLM
 
 // MARK: - StoredConversationTests
@@ -70,6 +72,16 @@ final class StoredConversationTests: XCTestCase {
 
         XCTAssertEqual(restored.generationTokensPerSecond, 18.75)
         XCTAssertEqual(restored.generationDuration, 4.2)
+    }
+
+    func test_storedMessage_preservesHitTokenLimit() {
+        let original = ChatMessage(
+            role: .assistant,
+            content: "Partial answer",
+            hitTokenLimit: true
+        )
+        let restored = StoredMessage(original).chatMessage
+        XCTAssertEqual(restored.hitTokenLimit, true)
     }
 
     func test_storedMessage_preservesHiddenModelContext() {
@@ -323,6 +335,7 @@ final class StoredConversationTests: XCTestCase {
 
     // MARK: - ConversationStore auto-title
 
+    @MainActor
     func test_conversationStore_update_autoTitlesFromFirstUserMessage() {
         let store = ConversationStore()
         let conv = store.create(title: "New Chat")
@@ -343,6 +356,7 @@ final class StoredConversationTests: XCTestCase {
         )
     }
 
+    @MainActor
     func test_conversationStore_update_preservesManualTitle() {
         let store = ConversationStore()
         let conv = store.create(title: "Custom Title")
@@ -356,6 +370,7 @@ final class StoredConversationTests: XCTestCase {
                        "Manual title should not be overwritten")
     }
 
+    @MainActor
     func test_conversationStore_savesConversationModel() {
         let store = ConversationStore()
         let id = UUID()
@@ -370,6 +385,186 @@ final class StoredConversationTests: XCTestCase {
             store.conversations.first(where: { $0.id == id })?.assistantModelID,
             "llama-3.2-1b"
         )
+    }
+
+    // MARK: - Unreadable history file
+
+    /// A directory at the file's path fails to read without being corrupt
+    /// data, like a protected file while the device is locked.
+    @MainActor
+    private func blockedStore() throws -> (store: ConversationStore, file: URL, dir: URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("conv-\(UUID().uuidString)")
+        let file = dir.appendingPathComponent("conversations.json")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        return (ConversationStore(fileURL: file), file, dir)
+    }
+
+    @MainActor
+    func test_unreadableFile_isKeptAndNeverSavedOver() throws {
+        let (store, file, dir) = try blockedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        _ = store.create(title: "typed while blocked")
+        store.flush()
+
+        var isDirectory: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path, isDirectory: &isDirectory))
+        XCTAssertTrue(isDirectory.boolValue, "The unreadable file must not be replaced")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path),
+                       ["conversations.json"], "An unreadable file is not corrupt: no quarantine")
+    }
+
+    @MainActor
+    func test_blockedLoad_retriesAndKeepsChatsStartedMeanwhile() throws {
+        let (store, file, dir) = try blockedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fresh = store.create(title: "started while blocked")
+
+        try FileManager.default.removeItem(at: file)
+        var old = StoredConversation()
+        old.title = "old history"
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([old]).write(to: file)
+        NotificationCenter.default.post(
+            name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+
+        XCTAssertEqual(Set(store.conversations.map(\.id)), [fresh.id, old.id])
+    }
+
+    @MainActor
+    func test_clearAllForWipe_resetsLoadBlockedSoFutureSavesPersist() throws {
+        let (store, file, dir) = try blockedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.removeItem(at: file)
+
+        store.clearAllForWipe()
+        let created = store.create(title: "after wipe")
+        store.flush()
+
+        let reloaded = ConversationStore(fileURL: file)
+        XCTAssertEqual(reloaded.conversations.map(\.id), [created.id])
+    }
+
+    @MainActor
+    func test_corruptFile_isStillQuarantined() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("conv-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("conversations.json")
+        try Data("not json".utf8).write(to: file)
+
+        _ = ConversationStore(fileURL: file)
+
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertEqual(names.count, 1)
+        XCTAssertTrue(names[0].hasPrefix("conversations-corrupt-"))
+    }
+
+    // MARK: - CloudSync asset & fractional-second codec
+
+    @MainActor
+    func test_cloudSync_preservesFractionalSecondsAndDecodesAssetAndLegacyBlob() throws {
+        var conv = StoredConversation(title: "Fractional Test")
+        conv.updatedAt = Date(timeIntervalSince1970: 1_700_000_000.456)
+
+        // Asset payload round-trip with sub-second precision.
+        let assetURL = try CloudSyncService.writeConversationAssetFile(conv)
+        defer { try? FileManager.default.removeItem(at: assetURL) }
+        let assetRecord = CKRecord(recordType: "Conversation")
+        assetRecord["jsonPayload"] = CKAsset(fileURL: assetURL)
+
+        let decodedAsset = try XCTUnwrap(CloudSyncService.decodeConversation(from: assetRecord))
+        XCTAssertEqual(decodedAsset.id, conv.id)
+        XCTAssertEqual(decodedAsset.updatedAt.timeIntervalSince1970, conv.updatedAt.timeIntervalSince1970, accuracy: 0.002)
+
+        // Legacy whole-second String jsonBlob fallback.
+        let legacyEncoder = JSONEncoder()
+        legacyEncoder.dateEncodingStrategy = .iso8601
+        let legacyString = try XCTUnwrap(String(data: legacyEncoder.encode(conv), encoding: .utf8))
+        let legacyRecord = CKRecord(recordType: "Conversation")
+        legacyRecord["jsonBlob"] = legacyString as CKRecordValue
+
+        let decodedLegacy = try XCTUnwrap(CloudSyncService.decodeConversation(from: legacyRecord))
+        XCTAssertEqual(decodedLegacy.id, conv.id)
+        XCTAssertEqual(decodedLegacy.title, "Fractional Test")
+    }
+
+    // MARK: - KnowledgeBase persistence guards
+
+    @MainActor
+    func test_knowledgeBase_blockedLoadRetriesAndCorruptFileQuarantined() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kb-\(UUID().uuidString)")
+        let file = dir.appendingPathComponent("index.json")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "kb-tests-\(UUID().uuidString)"
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+
+        // Directory at index.json simulates locked-boot unreadable file.
+        let blocked = KnowledgeBaseService(indexURL: file, preferences: prefs, embedding: { _ in [1, 0] })
+        await blocked.addDocument(name: "in-memory", text: "Unsaved while blocked")
+        var isDir: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path, isDirectory: &isDir))
+        XCTAssertTrue(isDir.boolValue, "Blocked index.json must not be overwritten")
+
+        // Replace with a valid persisted index and simulate unlock notification.
+        try FileManager.default.removeItem(at: file)
+        let seed = KnowledgeBaseService(indexURL: file, preferences: prefs, embedding: { _ in [1, 0] })
+        await seed.addDocument(name: "on-disk", text: "Previously indexed doc")
+        let values = try file.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(values.isExcludedFromBackup, true)
+
+        NotificationCenter.default.post(
+            name: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil
+        )
+        XCTAssertEqual(Set(blocked.documents.map(\.name)), ["in-memory", "on-disk"])
+
+        // Corrupt JSON is quarantined instead of silently discarded.
+        let corruptDir = FileManager.default.temporaryDirectory.appendingPathComponent("kb-corrupt-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: corruptDir) }
+        let corruptFile = corruptDir.appendingPathComponent("index.json")
+        try Data("{corrupt".utf8).write(to: corruptFile)
+        _ = KnowledgeBaseService(indexURL: corruptFile, preferences: prefs, embedding: { _ in [1, 0] })
+        let names = try FileManager.default.contentsOfDirectory(atPath: corruptDir.path)
+        XCTAssertEqual(names.count, 1)
+        XCTAssertTrue(names[0].hasPrefix("index-corrupt-"))
+    }
+
+    // MARK: - Stopped replies
+
+    func test_storedMessage_keepsStoppedMarker_andTreatsStreamingAsStopped() {
+        let streaming = ChatMessage(role: .assistant, content: "partial", isStreaming: true)
+        XCTAssertTrue(StoredMessage(streaming).chatMessage.wasInterrupted)
+        let stopped = ChatMessage(role: .assistant, content: "cut", wasInterrupted: true)
+        XCTAssertTrue(StoredMessage(stopped).chatMessage.wasInterrupted)
+        let finished = ChatMessage(role: .assistant, content: "done")
+        XCTAssertFalse(StoredMessage(finished).chatMessage.wasInterrupted)
+        XCTAssertNil(StoredMessage(finished).wasInterrupted, "Finished replies add no field to the file")
+    }
+
+    func test_storedMessage_preservesToolCallJSONAndImageThumbnails() throws {
+        let thumb = Data([0xFF, 0xD8, 0xFF, 0xE0])
+        let original = ChatMessage(
+            role: .tool,
+            content: "result",
+            imageThumbnailData: thumb,
+            imageThumbnails: [ChatMessage.ImageAttachment(data: thumb, caption: "shot")],
+            isJSONMode: true,
+            toolCallJSON: #"{"name":"web_search","arguments":{"query":"swift"}}"#
+        )
+        let encoded = try JSONEncoder().encode(StoredMessage(original))
+        let decoded = try JSONDecoder().decode(StoredMessage.self, from: encoded).chatMessage
+        XCTAssertEqual(decoded.toolCallJSON, original.toolCallJSON)
+        XCTAssertEqual(decoded.isJSONMode, true)
+        XCTAssertEqual(decoded.imageThumbnailData, thumb)
+        XCTAssertEqual(decoded.imageThumbnails.count, 1)
+        XCTAssertEqual(decoded.imageThumbnails.first?.caption, "shot")
     }
 
 }

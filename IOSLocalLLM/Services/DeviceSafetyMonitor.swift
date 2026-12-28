@@ -189,20 +189,19 @@ final class DeviceSafetyMonitor: ObservableObject {
     /// for no extra battery saving. We just surface a passive "low-power
     /// mode" badge so the user knows clocks are reduced.
     var recommendedMaxTokens: Int {
-        // Device-tier ceiling, folded in so a low-RAM device can't exceed its
-        // safe KV-cache budget even with thermal warnings off. Uses a generous
-        // 3× of DeviceTierAdvisor's per-tier value so the SHIPPING tiers don't
-        // regress: .max (1536×3=4608)→4096, .pro (1280×3=3840)→3840 ≈ no change;
-        // only hypothetical low-RAM tiers (lite 512×3=1536) get clamped down.
+        // Device-tier ceiling (3× the tier default: .max 9216, .pro 6144,
+        // .mid 3072) so a low-RAM device can't exceed its safe KV budget even
+        // with thermal warnings off. 8K is the "Full" response length; the
+        // runtimes still clamp output to what their context window holds.
         let tierCeiling = DeviceTierAdvisor.recommendedMaxTokens * 3
         // The .critical clamp is a safety measure and applies even when
         // the user opted out of thermal warnings; only the softer
         // .serious clamp is gated by the setting.
         if effectiveThermalState == .critical { return min(512, tierCeiling) }
-        guard AppSettings.shared.thermalWarningsEnabled else { return min(4096, tierCeiling) }
+        guard AppSettings.shared.thermalWarningsEnabled else { return min(8192, tierCeiling) }
         switch effectiveThermalState {
         case .serious:  return min(1536, tierCeiling)
-        default:        return min(4096, tierCeiling)   // .nominal, .fair, low-power
+        default:        return min(8192, tierCeiling)   // .nominal, .fair, low-power
         }
     }
 
@@ -229,6 +228,9 @@ final class DeviceSafetyMonitor: ObservableObject {
     /// fine but iOS hasn't dropped the .serious flag yet. Flips the effective
     /// state to .nominal until iOS reports a change.
     func clearThermalWarning() {
+        // `.critical` is an unconditional hardware safety stop and cannot be
+        // cleared manually while the OS still reports critical thermal state.
+        guard thermalState != .critical else { return }
         pendingTransition?.cancel()
         effectiveThermalState = .nominal
         // iOS only posts thermalStateDidChange on TRANSITIONS — if the
@@ -308,7 +310,7 @@ final class DeviceSafetyMonitor: ObservableObject {
         )
     }
 
-    @objc private func thermalStateChanged() {
+    @objc nonisolated private func thermalStateChanged() {
         let new = ProcessInfo.processInfo.thermalState
         Task { @MainActor [weak self] in
             self?.thermalState = new
@@ -335,6 +337,9 @@ final class DeviceSafetyMonitor: ObservableObject {
         if new == .critical {
             let before = effectiveThermalState
             effectiveThermalState = .critical
+            Task { @MainActor in
+                await BackgroundGPULeaseCoordinator.shared.revokeAllForSafety(reason: "critical_thermal")
+            }
             if before != .critical {
                 surfaceToast(for: .critical)
             }
@@ -373,21 +378,21 @@ final class DeviceSafetyMonitor: ObservableObject {
         }
     }
 
-    @objc private func powerModeChanged() {
+    @objc nonisolated private func powerModeChanged() {
         let isOn = ProcessInfo.processInfo.isLowPowerModeEnabled
         Task { @MainActor [weak self] in self?.lowPowerMode = isOn }
     }
 
-    @objc private func batteryChanged() {
-        let state = UIDevice.current.batteryState
-        let level = UIDevice.current.batteryLevel
+    @objc nonisolated private func batteryChanged() {
         Task { @MainActor [weak self] in
+            let state = UIDevice.current.batteryState
+            let level = UIDevice.current.batteryLevel
             self?.isCharging = (state == .charging || state == .full)
             self?.batteryLevel = level
         }
     }
 
-    @objc private func appDidEnterBackground() {
+    @objc nonisolated private func appDidEnterBackground() {
         // Force-clear the OS flag (keep the reasons set — the owners are
         // still logically active and re-arm on foreground). This makes it
         // impossible for a leaked keep-awake to outlive a backgrounding.
@@ -396,14 +401,14 @@ final class DeviceSafetyMonitor: ObservableObject {
         }
     }
 
-    @objc private func appWillEnterForeground() {
+    @objc nonisolated private func appWillEnterForeground() {
         Task { @MainActor [weak self] in
             guard let self else { return }
             UIApplication.shared.isIdleTimerDisabled = !self.keepAwakeReasons.isEmpty
         }
     }
 
-    @objc private func memoryWarning() {
+    @objc nonisolated private func memoryWarning() {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let now = Date()
@@ -517,26 +522,42 @@ final class MemoryPressureCoordinator {
     /// the cheap buffer pool, then re-check OUR headroom; only dump if we're
     /// genuinely the one in trouble.
     private func handleCritical() {
-        handleWarning()   // flush MLX/Metal pool + drop discardable caches
-        if MemoryAdvisor.availableMemoryForModel > Self.criticalDumpHeadroom {
-            return        // pressure is another app's — keep our model resident
-        }
-        unloadAllHeavyModels()
-        // Drain queued MLX gate bodies too — without this, work queued
-        // behind the gate still executes after the dump and re-allocates
-        // into the very pressure we just relieved.
-        Task { await MLXGenerationGate.shared.cancelAll() }
-        MemoryAdvisor.notePressureDump()
         NotificationCenter.default.post(name: .iosLocalLLMDropDiscardableCaches, object: nil)
-        ToastCenter.shared.error(
-            "Freed memory to stay running",
-            detail: "iOS was about to run out of memory, so models were unloaded. They'll reload automatically when you use them.")
+        // Fire-and-forget: the clear queues behind the gate tail, which holds
+        // an in-flight reply's whole token loop. Awaiting it here would delay
+        // the headroom check and the unload until the reply ends — exactly
+        // the window in which Jetsam strikes.
+        Task { await MLXGenerationGate.shared.clearCacheWhenIdle() }
+        Task { @MainActor in
+            #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst)
+            let headroom = MemoryAdvisor.processAvailableMemory
+            #else
+            let headroom = MemoryAdvisor.availableMemoryForModel
+            #endif
+            if headroom > Self.criticalDumpHeadroom {
+                return        // pressure is another app's — keep our model resident
+            }
+            await BackgroundGPULeaseCoordinator.shared.revokeAllForSafety(reason: "critical_memory")
+            self.unloadAllHeavyModels()
+            // Drain queued MLX gate bodies too — without this, work queued
+            // behind the gate still executes after the dump and re-allocates
+            // into the very pressure we just relieved.
+            await MLXGenerationGate.shared.cancelAll()
+            MemoryAdvisor.notePressureDump()
+            NotificationCenter.default.post(name: .iosLocalLLMDropDiscardableCaches, object: nil)
+            ToastCenter.shared.error(
+                "Freed memory to stay running",
+                detail: "iOS was about to run out of memory, so models were unloaded. They'll reload automatically when you use them.")
+        }
     }
 
     /// Backgrounded with little headroom → shed weights proactively. When we
     /// have plenty of room we leave the model resident so foregrounding is
     /// instant.
     private func handleBackground() {
+        // Respect an active iOS 26+ Background GPU continuation lease; its own
+        // expiration or critical pressure path triggers deferred cleanup.
+        guard !BackgroundGPULeaseCoordinator.shared.hasActiveLease else { return }
         // Compare the RAW kernel headroom, not the entitlement-fused
         // `availableMemoryForModel`: the entitlement fraction is a
         // FOREGROUND figure, and background jetsam limits sit far lower —
@@ -551,10 +572,18 @@ final class MemoryPressureCoordinator {
     /// cancels any in-flight inference.
     private func unloadAllHeavyModels() {
         CodingAssistantService.shared.unload()
+        Metal4LFM3Coordinator.shared.unload()
         MLXVisionService.shared.unload()
         LlamaCppVLMService.shared.unload()
         FastVLMService.shared.unload()
         ImageGenerationService.shared.unload()
+        // Voice weights were previously NOT dumped here — Whisper STT (150 MB–
+        // 1.5 GB) + Kitten/Kokoro TTS (hundreds of MB) stayed pinned during a
+        // voice conversation, defeating the emergency shed exactly when Jetsam
+        // was imminent. This is a safety stop, so accept interrupting any
+        // in-flight utterance.
+        VoiceService.shared.unloadAll()
+        WhisperRuntime.shared.unload()
         Task { await MLXGenerationGate.shared.clearCacheWhenIdle() }
     }
 }
@@ -563,4 +592,29 @@ extension Notification.Name {
     /// Posted on memory pressure so caches (decoded images, thumbnails, etc.)
     /// can drop their discardable contents while the model stays resident.
     static let iosLocalLLMDropDiscardableCaches = Notification.Name("iosLocalLLMDropDiscardableCaches")
+}
+
+/// Shared event handling keeps cancellation and critical-only stopping testable
+/// without loading a model or heating a device.
+@MainActor
+enum InferenceThermalGuard {
+    static func monitor<Events: AsyncSequence>(
+        _ events: Events,
+        readState: @Sendable () -> ProcessInfo.ThermalState = { ProcessInfo.processInfo.thermalState },
+        onCritical: @MainActor () -> Void
+    ) async throws where Events.Element == Void {
+        // A transition can occur between admission and observer installation.
+        guard !Task.isCancelled else { return }
+        if readState() == .critical {
+            onCritical()
+            return
+        }
+        for try await _ in events {
+            guard !Task.isCancelled else { return }
+            if readState() == .critical {
+                onCritical()
+                return
+            }
+        }
+    }
 }

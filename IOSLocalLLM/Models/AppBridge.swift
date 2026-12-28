@@ -11,7 +11,8 @@ final class AppBridge: ObservableObject {
     static let shared = AppBridge()
 
     /// App Group identifier — must match the share extension.
-    static let appGroupID = "group.com.mesutcydev.ioslocalllm.shared"
+    static let appGroupID = "group.com.codelens.shared"
+    private var receivedShareThisVisit = false
 
     // Set by AnalysisPanelView; consumed once by CodingAssistantView
     @Published var pendingCode: PendingCode? = nil
@@ -138,7 +139,11 @@ final class AppBridge: ObservableObject {
     /// The text/URL paths land in `pendingSharedText` and switch to the
     /// assistant tab so CodingAssistantView can prefill the composer.
     func handleIncomingURL(_ url: URL) {
-        guard url.scheme == "ios-local-llm", url.host == "share" else { return }
+        // OAuth 2.1 callbacks are handled directly by ASWebAuthenticationSession.
+        if url.scheme?.lowercased() == "ios-local-llm", url.host?.lowercased() == "mcp-oauth" {
+            return
+        }
+        guard SharedContentInbox.isShareURL(url) else { return }
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let items = comps.queryItems
         else { return }
@@ -156,14 +161,39 @@ final class AppBridge: ObservableObject {
             return
         }
         if let text = lookup["text"] {
-            handleIncomingText(text, kind: .text)
+            let capped = String(text.prefix(Self.maxInlineQueryCharacters))
+            handleIncomingText(capped, kind: .text)
             return
         }
         if let urlString = lookup["url"] {
-            handleIncomingText(urlString, kind: .url)
+            let capped = String(urlString.prefix(Self.maxInlineURLCharacters))
+            guard let parsed = URL(string: capped.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                ToastCenter.shared.error("Invalid shared file")
+                return
+            }
+            handleIncomingText(capped, kind: .url)
             return
         }
     }
+
+    private static let maxInlineQueryCharacters = 64 * 1024
+    private static let maxInlineURLCharacters = 4 * 1024
+    private static let maxStagedImageBytes = 16 * 1024 * 1024
+
+    /// Share extensions cannot launch their containing app. Pick up saved
+    /// content when the user opens or returns to the app instead.
+    func receiveSavedShare(afterSetup isReady: Bool, from container: URL? = nil) {
+        guard isReady, !receivedShareThisVisit, pendingSharedText == nil, pendingSharedImage == nil,
+              let container = container ?? FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: Self.appGroupID),
+              let url = SharedContentInbox.takeNext(in: container) else { return }
+        receivedShareThisVisit = true
+        handleIncomingURL(url)
+    }
+
+    func beginNextShareVisit() { receivedShareThisVisit = false }
 
     /// `ios-local-llm://share?file=…` is a PUBLIC custom URL scheme — any app or web
     /// page can invoke it. The filename must be a single safe path component so
@@ -195,8 +225,10 @@ final class AppBridge: ObservableObject {
         }
         let dir = containerURL.appendingPathComponent(subdir, isDirectory: true)
         let url = dir.appendingPathComponent(filename)
-        // Defense in depth: the resolved path must still live inside `dir`.
-        guard url.standardizedFileURL.path.hasPrefix(dir.standardizedFileURL.path + "/") else {
+        // Defense in depth: resolve symlinks so a staged symlink cannot escape `dir`.
+        let resolvedDir = dir.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedURL = url.resolvingSymlinksInPath().standardizedFileURL.path
+        guard resolvedURL.hasPrefix(resolvedDir + "/") else {
             ToastCenter.shared.error("Invalid shared file")
             return nil
         }
@@ -210,7 +242,14 @@ final class AppBridge: ObservableObject {
         // container (a disk + privacy residue).
         defer { try? FileManager.default.removeItem(at: stagedURL) }
 
-        guard let data = try? Data(contentsOf: stagedURL),
+        guard let fh = try? FileHandle(forReadingFrom: stagedURL) else {
+            ToastCenter.shared.error("Couldn't open shared image")
+            return
+        }
+        defer { try? fh.close() }
+        guard let data = try? fh.read(upToCount: Self.maxStagedImageBytes + 1),
+              !data.isEmpty,
+              data.count <= Self.maxStagedImageBytes,
               let image = UIImage(data: data) else {
             ToastCenter.shared.error("Couldn't open shared image")
             return

@@ -17,7 +17,12 @@ import os
 /// load for imported/custom models whose names do not identify the family.
 struct MLXVLMExecutionProfile: Equatable, Sendable {
     let cacheLimitBytes: Int
-    let maxOutputTokens: Int
+    /// Family-level output ceiling. Nil means "adaptive": the caller's
+    /// requested budget and the thermal advisor decide, while the bounded
+    /// (rotating) KV cache below keeps memory flat regardless of answer
+    /// length. Fixed caps used to truncate Lens answers mid-sentence even
+    /// though they added no memory safety on top of maxKVSize.
+    let maxOutputTokens: Int?
     let maxKVSize: Int?
     let kvBits: Int?
     let prefillStepSize: Int
@@ -31,7 +36,7 @@ struct MLXVLMExecutionProfile: Equatable, Sendable {
             // share its one container, but no second model should coexist.
             return .init(
                 cacheLimitBytes: 0,
-                maxOutputTokens: 128,
+                maxOutputTokens: nil,
                 maxKVSize: 512,
                 kvBits: 4,
                 prefillStepSize: 128,
@@ -42,7 +47,7 @@ struct MLXVLMExecutionProfile: Equatable, Sendable {
             || identity.contains("gemma-4") || identity.contains("gemma4") {
             return .init(
                 cacheLimitBytes: 0,
-                maxOutputTokens: 192,
+                maxOutputTokens: nil,
                 maxKVSize: 512,
                 kvBits: 4,
                 prefillStepSize: 128,
@@ -51,7 +56,7 @@ struct MLXVLMExecutionProfile: Equatable, Sendable {
         }
         return .init(
             cacheLimitBytes: 64 * 1_024 * 1_024,
-            maxOutputTokens: 256,
+            maxOutputTokens: nil,
             maxKVSize: nil,
             kvBits: nil,
             prefillStepSize: 512,
@@ -204,12 +209,18 @@ final class LensInferenceLoop: ObservableObject {
 
     private var container: ModelContainer?
     private var inferenceTask: Task<Void, Never>?
+    /// Identifies the current describe() request. Late cancellation/error
+    /// callbacks from a superseded request must not touch state or call its
+    /// completion handler.
+    private var activeInferenceID: UUID?
 
     /// Latched while a switchTo() is in flight. Two concurrent
     /// switchTo() calls without this guard race in loadContainer(),
     /// which corrupts the MLX GPU scheduler. Identical pattern to
     /// the old MLXVisionService's `loadingRepoID`.
     private var loadingRepoID: String?
+    private var activeLoadID: UUID?
+    private var loadProgressFraction: Double = 0
 
 
     /// Observer for the memory-pressure cache-drop broadcast. Held for
@@ -239,17 +250,21 @@ final class LensInferenceLoop: ObservableObject {
     /// fallback-list walk as the old MLXVisionService.switchTo —
     /// preserves the "primary failed, trying SmolVLM2" UX so a
     /// 404 on the user's primary doesn't dead-end the camera tab.
-    /// Returns the unified VLM container only for a declared dual-role model.
-    /// Assistant uses this accessor instead of loading a second LLM copy.
+    /// Returns the resident VLM container when it already matches `repoID`.
+    /// Assistant uses this accessor instead of unloading and loading a second
+    /// copy of identical weights.
     func sharedContainer(for repoID: String) -> ModelContainer? {
-        guard DualRoleModelPolicy.isTextAndVision(repoID: repoID),
-              activeRepoID?.caseInsensitiveCompare(repoID) == .orderedSame else {
+        guard activeRepoID?.caseInsensitiveCompare(repoID) == .orderedSame else {
             return nil
         }
         return container
     }
 
     func switchTo(repoID: String, preserveMatchingAssistant: Bool = false) async {
+        guard ConsumerModelPolicy.allows(repoID: repoID) else {
+            state = .failed("This research-only model is unavailable in the consumer app.")
+            return
+        }
         // Lifecycle guard: refuse loads during .inactive/.background transitions.
         guard !newRequestsSuspended else {
             Diagnostics.shared.breadcrumb(
@@ -449,10 +464,34 @@ final class LensInferenceLoop: ObservableObject {
         }
 
         var lastError: String?
+        let loadID = UUID()
+        activeLoadID = loadID
+        loadProgressFraction = 0
         for (index, candidate) in candidates.enumerated() {
-            guard loadingRepoID == repoID else {
+            guard loadingRepoID == repoID, activeLoadID == loadID else {
                 state = .unloaded
                 return
+            }
+            if index > 0 {
+                // Re-check memory before trying a fallback candidate (which may
+                // be larger than the failed primary).
+                let fallbackEst = Self.estimatedWeightBytes(repoID: candidate)
+                let fallbackAct = Self.visionActivationReserveBytes(repoID: candidate)
+                let fallbackPeak = Self.phaseAwarePeakBytes(weightBytes: fallbackEst, activationReserveBytes: fallbackAct)
+                let fallbackDeclared = UInt64(max(0, ModelDownloadCenter.shared.models
+                    .first(where: {
+                        $0.id.caseInsensitiveCompare(candidate) == .orderedSame
+                            || $0.sourceRepoID.caseInsensitiveCompare(candidate) == .orderedSame
+                    })?.approxRAMBytes ?? 0))
+                let fallbackReq = Self.requiredLoadBytes(peakBytes: max(fallbackPeak, fallbackDeclared))
+                let fallbackAvail = UInt64(max(0, MemoryAdvisor.availableMemoryForModel))
+                if fallbackAvail < fallbackReq {
+                    Diagnostics.shared.warning(
+                        "Skipping VLM fallback \(candidate) — needs \(Int64(fallbackReq).formattedBytes), have \(Int64(fallbackAvail).formattedBytes)",
+                        category: "lens"
+                    )
+                    continue
+                }
             }
             // Open with "Preparing" by default and only switch to
             // "Downloading" once we've seen genuine network-slow
@@ -498,7 +537,7 @@ final class LensInferenceLoop: ObservableObject {
 
             do {
                 let candidateProfile = MLXVLMExecutionProfile.resolve(repoID: candidate)
-                let loaded = try await MLXGenerationGate.shared.run {
+                let loaded = try await MLXGenerationGate.shared.run { [self] in
                     try await Self.withMLXMemoryCap(
                         cacheLimitBytes: candidateProfile.cacheLimitBytes
                     ) {
@@ -511,9 +550,15 @@ final class LensInferenceLoop: ObservableObject {
                                progress.fractionCompleted < 0.20 {
                                 latch.markNetwork()
                             }
-                            Task { @MainActor [weak self, latch] in
+                            let fraction = progress.fractionCompleted
+                            Task { @MainActor [weak self, latch, loadID, fraction, pct] in
+                                guard let self,
+                                      self.activeLoadID == loadID,
+                                      case .loading = self.state,
+                                      fraction >= self.loadProgressFraction else { return }
+                                self.loadProgressFraction = fraction
                                 let verb = latch.isNetwork ? "Downloading" : "Preparing"
-                                self?.state = .loading("\(verb) \(pct)%")
+                                self.state = .loading("\(verb) \(pct)%")
                             }
                         }
                         mlxClearCache()
@@ -599,6 +644,7 @@ final class LensInferenceLoop: ObservableObject {
     func cancelCurrentInference() {
         inferenceTask?.cancel()
         inferenceTask = nil
+        activeInferenceID = nil
         if case .generating = state { state = .ready }
     }
 
@@ -608,10 +654,13 @@ final class LensInferenceLoop: ObservableObject {
     func unload(clearGPUCache: Bool = true) {
         let inflight = inferenceTask
         inferenceTask = nil
+        activeInferenceID = nil
         inflight?.cancel()
         // Supersede an in-progress switchTo so its eventual load result is
         // discarded by the guard immediately after MLXGenerationGate.run.
         loadingRepoID = nil
+        activeLoadID = nil
+        loadProgressFraction = 0
         container = nil
         activeRepoID = nil
         capabilities = nil
@@ -627,6 +676,15 @@ final class LensInferenceLoop: ObservableObject {
         }
     }
 
+    /// Async unload for lifecycle/residency callers that need MLX teardown
+    /// drained before proceeding.
+    func unloadAndWaitForCleanup() async {
+        loadingRepoID = nil
+        activeLoadID = nil
+        loadProgressFraction = 0
+        await unloadForModelSwitch()
+    }
+
     /// Synchronous-from-the-caller teardown used only by switchTo. Unlike the
     /// public fire-and-forget unload, this does not return until native MLX work
     /// has drained and the allocator cache has been reclaimed, guaranteeing the
@@ -636,6 +694,7 @@ final class LensInferenceLoop: ObservableObject {
         let previousRepo = activeRepoID
         let footprintBefore = MemoryAdvisor.physFootprint
         inferenceTask = nil
+        activeInferenceID = nil
         inflight?.cancel()
         container = nil
         activeRepoID = nil
@@ -784,7 +843,7 @@ final class LensInferenceLoop: ObservableObject {
         let cap = Swift.min(
             maxTokens,
             DeviceSafetyMonitor.shared.recommendedMaxTokens,
-            executionProfile.maxOutputTokens
+            executionProfile.maxOutputTokens ?? .max
         )
 
         // A catalog estimate can be wrong even when load preflight succeeded.
@@ -833,14 +892,33 @@ final class LensInferenceLoop: ObservableObject {
         )
         self.lastModelInput = debugThumb
         self.lastModelInputInfo = info
-        print("[LensInferenceLoop] describe req=\(requestID) size=\(cg.width)×\(cg.height) prompt=\"\(prompt)\"")
+        // Log shape/ID only — the prompt can contain user content
+        // (custom instructions, OCR text) and must not reach the console.
+        print("[LensInferenceLoop] describe req=\(requestID) size=\(cg.width)×\(cg.height) promptChars=\(prompt.count)")
+
+        final class SingleFireCompletion: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fired = false
+            private let body: @Sendable (Double) -> Void
+            init(_ body: @escaping @Sendable (Double) -> Void) { self.body = body }
+            func fire(_ rate: Double) {
+                lock.lock()
+                let shouldRun = !fired
+                fired = true
+                lock.unlock()
+                if shouldRun { body(rate) }
+            }
+        }
+        let completionGuard = SingleFireCompletion(onComplete)
 
         let caps = capabilities
         inferenceTask?.cancel()
+        let inferenceID = UUID()
+        activeInferenceID = inferenceID
         inferenceTask = Task {
             do {
                 MLXRandom.seed(UInt64(Date.timeIntervalSinceReferenceDate * 1000))
-                try await MLXGenerationGate.shared.run { [container, caps, executionProfile] in
+                try await MLXGenerationGate.shared.run { [container, caps, executionProfile, completionGuard] in
                     try await Self.withMLXMemoryCap(
                         cacheLimitBytes: executionProfile.cacheLimitBytes
                     ) {
@@ -894,7 +972,7 @@ final class LensInferenceLoop: ObservableObject {
                                     }
                                 }
                                 let finalRate = lastRate
-                                onComplete(finalRate)
+                                completionGuard.fire(finalRate)
                                 let memoryAfter = MLX.Memory.snapshot()
                                 let footprintAfter = MemoryAdvisor.physFootprint
                                 await MainActor.run {
@@ -915,19 +993,31 @@ final class LensInferenceLoop: ObservableObject {
                         }
                     }
                 }
+                completionGuard.fire(0)
                 await MainActor.run {
+                    guard self.activeInferenceID == inferenceID else { return }
                     self.state = .ready
-                    // Re-arm prefetch now that the VLM is idle again.
-                    ModelResidency.shared.schedulePrefetch(currentTab: .lens)
+                    // Prefetch is intentionally not re-armed after inference.
+                    // The optimization is load-triggered and charging-only;
+                    // repeated idle disk reads made long sessions warmer.
                 }
             } catch is CancellationError {
-                await MainActor.run { self.state = .ready; onComplete(0) }
-            } catch is MLXGenerationGate.Cancelled {
-                await MainActor.run { self.state = .ready; onComplete(0) }
-            } catch {
+                completionGuard.fire(0)
                 await MainActor.run {
+                    guard self.activeInferenceID == inferenceID else { return }
+                    self.state = .ready
+                }
+            } catch is MLXGenerationGate.Cancelled {
+                completionGuard.fire(0)
+                await MainActor.run {
+                    guard self.activeInferenceID == inferenceID else { return }
+                    self.state = .ready
+                }
+            } catch {
+                completionGuard.fire(0)
+                await MainActor.run {
+                    guard self.activeInferenceID == inferenceID else { return }
                     self.state = .failed(error.localizedDescription)
-                    onComplete(0)
                 }
             }
         }
@@ -966,7 +1056,11 @@ final class LensInferenceLoop: ObservableObject {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dirName = repoID.split(separator: "/").last.map(String.init) ?? repoID
         let flattened = repoID.replacingOccurrences(of: "/", with: "_")
-        let candidates: [URL] = [
+        let dashedRepo = repoID.replacingOccurrences(of: "/", with: "--")
+        let hfHubBase = docs.appendingPathComponent("huggingface")
+            .appendingPathComponent("hub")
+            .appendingPathComponent("models--\(dashedRepo)")
+        var candidates: [URL] = [
             docs.appendingPathComponent("huggingface")
                 .appendingPathComponent("models")
                 .appendingPathComponent(repoID),
@@ -975,9 +1069,17 @@ final class LensInferenceLoop: ObservableObject {
             docs.appendingPathComponent("HFModels").appendingPathComponent(dirName),
             // Assistant catalog downloads land here. Dual-role packages must
             // be consumed in place by Lens instead of downloaded again.
+            docs.appendingPathComponent("LLMModels").appendingPathComponent(flattened),
             docs.appendingPathComponent("LLMModels").appendingPathComponent(dirName),
             docs.appendingPathComponent("FastVLMModels").appendingPathComponent(dirName),
+            hfHubBase,
         ]
+        let snapshotsDir = hfHubBase.appendingPathComponent("snapshots")
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: snapshotsDir.path) {
+            for snap in entries {
+                candidates.append(snapshotsDir.appendingPathComponent(snap))
+            }
+        }
         return candidates.first(where: ModelCacheProbe.isUsableModelDirectory)
     }
 
@@ -1046,8 +1148,11 @@ final class LensInferenceLoop: ObservableObject {
     ///
     /// `static` and `nonisolated` so ModelResidency can call it from
     /// any actor context — it's pure file-IO + arithmetic.
-    static nonisolated func estimatedWeightBytes(repoID: String) -> UInt64 {
-        if let dir = stagedDirectory(for: repoID) {
+    static nonisolated func estimatedWeightBytes(
+        repoID: String,
+        stagedDirectory overrideDirectory: URL? = nil
+    ) -> UInt64 {
+        if let dir = overrideDirectory ?? stagedDirectory(for: repoID) {
             let measured = cachedWeightBytes(dir)
             if measured > 0 { return measured }
         }
@@ -1059,8 +1164,14 @@ final class LensInferenceLoop: ObservableObject {
     /// and the fixed app/camera reserve. The catalog lookup accepts either an
     /// app preset slug or its canonical repository ID.
     @MainActor
-    static func requiredVisionLoadBytes(repoID: String) -> UInt64 {
-        let estimated = estimatedWeightBytes(repoID: repoID)
+    static func requiredVisionLoadBytes(
+        repoID: String,
+        stagedDirectory overrideDirectory: URL? = nil
+    ) -> UInt64 {
+        let estimated = estimatedWeightBytes(
+            repoID: repoID,
+            stagedDirectory: overrideDirectory
+        )
         let activationReserve = visionActivationReserveBytes(repoID: repoID)
         let measuredPeak = phaseAwarePeakBytes(
             weightBytes: estimated,
@@ -1188,7 +1299,7 @@ final class LensInferenceLoop: ObservableObject {
     /// nil-caps fallback: assume `.dynamicPatchAligned`-ish behavior
     /// with conservative ~512² pixel budget — better than no resize
     /// when the caps file failed to load.
-    private static func sizedForStill(_ cg: CGImage, capabilities: VLMCapabilities?) -> CGImage {
+    nonisolated static func sizedForStill(_ cg: CGImage, capabilities: VLMCapabilities?) -> CGImage {
         guard let caps = capabilities else {
             // No caps → conservative fit: long edge to 1024 px, no
             // alignment. Should never happen in production since
@@ -1237,7 +1348,7 @@ final class LensInferenceLoop: ObservableObject {
     /// is `patch * merge` for Qwen-VL). If the resulting pixel count
     /// would fall below `minPixels`, scale UP first and re-align.
     /// Mirrors `LensFramePreparer.alignedToPatchGrid` for CGImage.
-    private static func alignedToPatchGrid(_ cg: CGImage, alignment: Int, minPixels: Int) -> CGImage {
+    nonisolated private static func alignedToPatchGrid(_ cg: CGImage, alignment: Int, minPixels: Int) -> CGImage {
         let w = cg.width, h = cg.height
         let alignedW = Swift.max(alignment, (w / alignment) * alignment)
         let alignedH = Swift.max(alignment, (h / alignment) * alignment)
@@ -1260,7 +1371,7 @@ final class LensInferenceLoop: ObservableObject {
 
     /// CG resample wrapper. Used by sizedForStill / alignedToPatchGrid.
     /// Returns the input unchanged for scale ≈ 1.
-    private static func resampled(_ cg: CGImage, scale: Double) -> CGImage {
+    nonisolated private static func resampled(_ cg: CGImage, scale: Double) -> CGImage {
         guard scale > 0 else { return cg }
         let w = cg.width, h = cg.height
         let outW = Int((Double(w) * scale).rounded())
@@ -1283,7 +1394,7 @@ final class LensInferenceLoop: ObservableObject {
     /// Top-left aligned crop. Mirrors LensFramePreparer's CIImage crop
     /// — origin-anchored so the orientation step's effect on layout
     /// isn't shifted by an offset.
-    private static func cropped(_ cg: CGImage, width: Int, height: Int) -> CGImage {
+    nonisolated private static func cropped(_ cg: CGImage, width: Int, height: Int) -> CGImage {
         let rect = CGRect(x: 0, y: 0, width: width, height: height)
         return cg.cropping(to: rect) ?? cg
     }
@@ -1303,7 +1414,7 @@ final class LensInferenceLoop: ObservableObject {
     ///
     /// Returns the input unchanged when it's already at exactly
     /// the target long edge — avoids a no-op render.
-    private static func fitToTileLongEdge(_ cg: CGImage, tileSize: Int) -> CGImage {
+    nonisolated private static func fitToTileLongEdge(_ cg: CGImage, tileSize: Int) -> CGImage {
         let w = cg.width, h = cg.height
         let longEdge = Swift.max(w, h)
         guard longEdge > 0, longEdge != tileSize else { return cg }
@@ -1378,7 +1489,7 @@ final class LensInferenceLoop: ObservableObject {
     /// `nonisolated` because it's pure computation called from inside
     /// `container.perform`'s @Sendable closure, which runs off the
     /// MainActor.
-    nonisolated fileprivate static func resizeHintSide(for caps: VLMCapabilities) -> Int {
+    nonisolated static func resizeHintSide(for caps: VLMCapabilities) -> Int {
         switch caps.inputSizingStrategy {
         case .fixed(let s):
             return Int(max(s.width, s.height))

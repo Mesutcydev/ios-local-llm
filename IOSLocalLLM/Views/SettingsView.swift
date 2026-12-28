@@ -1,3 +1,4 @@
+import Speech
 import SwiftUI
 
 // MARK: - SettingsView
@@ -9,13 +10,23 @@ struct SettingsView: View {
     @ObservedObject private var voiceServiceObs = VoiceService.shared
     @ObservedObject private var loc        = LocalizationService.shared
     @ObservedObject private var hfToken    = HFTokenStore.shared
+    @ObservedObject private var personaStore = PersonaStore.shared
+    @ObservedObject private var downloadCenter = ModelDownloadCenter.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.koduTheme) private var T
 
+    /// Optional callback invoked when the user taps "Show onboarding again".
+    /// Lets the presenting host defer flipping `hasSeenOnboarding = false`
+    /// until the Settings sheet finishes dismissing so the sheet and the
+    /// `.fullScreenCover` never collide in the same frame.
+    var onShowOnboardingAgain: (() -> Void)? = nil
+
+    @State private var settingsSearch = ""
     @State private var showingHFTokenSheet: Bool = false
     #if !targetEnvironment(macCatalyst)
-    /// nil = default monochrome LAS icon; "AppIconClassic" = previous pink mark.
+    /// nil = default "Silver" icon; "AppIconClassic" = previous pink mark.
     @State private var activeIconName: String? = UIApplication.shared.alternateIconName
     #endif
     /// Presents the onboarding model picker as a sheet so existing
@@ -23,7 +34,9 @@ struct SettingsView: View {
     /// the new picker without uninstalling.
     @State private var showingModelPickerSheet: Bool = false
     @State private var showingKnowledgeBase: Bool = false
+    @State private var showingMCPSettings: Bool = false
     @ObservedObject private var knowledgeBase = KnowledgeBaseService.shared
+    @ObservedObject private var mcpManager = MCPManager.shared
 
     private var fastVLMStatus: FastVLMComponentStatus { fastVLM.componentStatus }
     private var fastVLMDebugInfo: FastVLMDebugInfo?   { fastVLM.debugInfo }
@@ -31,69 +44,74 @@ struct SettingsView: View {
     /// Keeping this nil makes the promo visible without exposing a dead link.
     private static let imageStudioAppStoreURL: URL? = nil
     private static let imageStudioWebsiteURL = URL(string: "https://mesut.uk/apps/ondeviceimage")!
+    private static let vampAppStoreURL = URL(string: "https://apps.apple.com/us/app/vamp-control-remote-desktop/id6762654508")!
+    private static let vampAppName = "Vamp Control: Remote Desktop" // brand name, not translated
+    private static let sourceRepository = "https://github.com/Mesutcydev/ios-local-llm"
+    private static let sourceRepositoryURL = URL(string: sourceRepository)!
+    private static let sourceCloneCommand = "$ git clone " + sourceRepository // shell text, not translated
+    private static let sourceLicenseName = "MIT" // license name, not translated
 
-    init(assistant: CodingAssistantService) {
+    init(
+        assistant: CodingAssistantService,
+        onShowOnboardingAgain: (() -> Void)? = nil
+    ) {
         self.assistant = assistant
+        self.onShowOnboardingAgain = onShowOnboardingAgain
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
-                    // Page header
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(loc.t("Preferences").uppercased())
-                            .font(T.sans(13, .semibold)).tracking(0.7)
-                            .foregroundColor(T.accent)
-                        Text(loc.t("Settings"))
-                            .font(T.display(32, .bold)).foregroundColor(T.ink)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 12)
-
-                    // Privacy hero (design screen 06) — leads Settings with the
-                    // on-device, no-account promise.
-                    privacyHero
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 14)
-
                     // Top-level category index. Replaces the previous flat
                     // 13-section scroll, which dumped every preference,
                     // status panel, and diagnostic on the same screen and
                     // overwhelmed first-time users. Each row navigates to a
                     // focused sub-screen that still hosts the original
                     // KSection bodies — same content, less noise.
-                    VStack(spacing: 8) {
-                        ForEach(SettingsCategory.allCases) { cat in
+                    VStack(spacing: 0) {
+                        ForEach(filteredCategories) { cat in
+                            if cat != filteredCategories.first {
+                                Divider().padding(.leading, Size.control + Space.s + Space.m)
+                            }
                             NavigationLink {
                                 categoryDestination(cat)
                             } label: {
-                                categoryRow(cat)
+                                SettingsNavigationRow(title: loc.t(cat.title), subtitle: loc.t(cat.subtitle), icon: cat.icon)
+                                    .accessibilityIdentifier("settings.category.\(cat.rawValue)")
                             }
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal, 12)
+                    .background(T.surface, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+                    // Same edge as the system search field above.
+                    .padding(.horizontal, Space.screenMargin)
 
-                    imageStudioBanner
-                        .padding(.horizontal, 16)
-                        .padding(.top, 16)
+                    if filteredCategories.isEmpty {
+                        ContentUnavailableView.search(text: settingsSearch)
+                    }
 
-                    aboutSection
+                    if settingsSearch.isEmpty {
+                        openSourceBanner
+                            .padding(.horizontal, Space.screenMargin)
+                            .padding(.top, Space.l)
+                        vampPromoCard
+                            .padding(.horizontal, Space.screenMargin)
+                            .padding(.top, Space.m)
+                    }
                 }
-                .padding(.bottom, 32)
+                .padding(.top, Space.s)
+                .padding(.bottom, Space.l)
+                .frame(maxWidth: AppLayout.readingWidth)
+                .frame(maxWidth: .infinity)
             }
             .background(LiquidPinkBackdrop())
+            .searchable(text: $settingsSearch, placement: .navigationBarDrawer(displayMode: .always), prompt: loc.t("Search settings"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Text(loc.t("Done")).font(T.sans(15, .medium)).foregroundColor(T.accent)
-                    }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(loc.t("Done"), systemImage: "checkmark") { dismiss() }
+                        .accessibilityIdentifier("settings.close")
                 }
                 ToolbarItem(placement: .principal) {
                     Text(loc.t("Settings")).font(T.sans(16, .semibold)).foregroundColor(T.ink)
@@ -116,6 +134,10 @@ struct SettingsView: View {
             KnowledgeBaseView()
                 .preferredColorScheme(settings.resolvedColorScheme)
         }
+        .sheet(isPresented: $showingMCPSettings) {
+            MCPSettingsView()
+                .preferredColorScheme(settings.resolvedColorScheme)
+        }
         .sheet(isPresented: $showingModelPickerSheet) {
             NavigationStack {
                 OnboardingModelPickerView {
@@ -124,7 +146,7 @@ struct SettingsView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button("Close") { showingModelPickerSheet = false }
+                        Button("Close", systemImage: "xmark") { showingModelPickerSheet = false }
                             .font(T.sans(15))
                             .foregroundColor(T.ink2)
                     }
@@ -144,37 +166,40 @@ struct SettingsView: View {
     // bodies inline, so no content was lost — only the firehose.
 
     enum SettingsCategory: String, CaseIterable, Identifiable {
-        case userGuide
-        case capture
-        case modelsAI
-        case voice
         case appearance
+        case modelsAI
+        case capture
+        case voice
         case system
         case privacyLegal
+        case userGuide
+        case about
 
         var id: String { rawValue }
 
         var title: String {
             switch self {
-            case .userGuide:    return "user guide"
-            case .capture:      return "capture & lens"
-            case .modelsAI:     return "models & ai"
-            case .voice:        return "voice"
-            case .appearance:   return "appearance"
-            case .system:       return "system & diagnostics"
-            case .privacyLegal: return "privacy & legal"
+            case .userGuide:    return LocalizationService.shared.t("Help")
+            case .capture:      return LocalizationService.shared.t("Capture & Lens")
+            case .modelsAI:     return LocalizationService.shared.t("Models & Assistant")
+            case .voice:        return LocalizationService.shared.t("Voice")
+            case .appearance:   return LocalizationService.shared.t("Appearance & Language")
+            case .system:       return LocalizationService.shared.t("Advanced & Diagnostics")
+            case .privacyLegal: return LocalizationService.shared.t("Privacy & Data")
+            case .about: return LocalizationService.shared.t("About")
             }
         }
 
         var subtitle: String {
             switch self {
-            case .userGuide:    return "learn how to use ioslocalllm & local models"
-            case .capture:      return "analysis mode, camera, detection"
-            case .modelsAI:     return "assistant, api keys, fastvlm pipeline"
-            case .voice:        return "engine, voice, audio, behavior"
-            case .appearance:   return "theme, language, interface"
-            case .system:       return "status, thermal, developer tools"
-            case .privacyLegal: return "data, reset, legal notices"
+            case .userGuide:    return LocalizationService.shared.t("User guide and getting started")
+            case .capture:      return LocalizationService.shared.t("analysis mode, camera, detection")
+            case .modelsAI:     return LocalizationService.shared.t("Assistant, API keys, models")
+            case .voice:        return LocalizationService.shared.t("engine, voice, audio, behavior")
+            case .appearance:   return LocalizationService.shared.t("theme, language, interface")
+            case .system:       return LocalizationService.shared.t("status, thermal, developer tools")
+            case .privacyLegal: return LocalizationService.shared.t("Cloud sync, parental controls, reset and legal notices")
+            case .about: return LocalizationService.shared.t("App information, website and source code")
             }
         }
 
@@ -187,84 +212,83 @@ struct SettingsView: View {
             case .appearance:   return "paintpalette"
             case .system:       return "gauge.with.dots.needle.bottom.50percent"
             case .privacyLegal: return "lock.shield"
+            case .about: return "info.circle"
             }
+        }
+    }
+
+    private var filteredCategories: [SettingsCategory] {
+        let words = settingsSearch.split(whereSeparator: \.isWhitespace)
+        return SettingsCategory.allCases.filter { category in
+            let keywords: String
+            switch category {
+            case .appearance: keywords = "theme dark light OLED haptics icon language"
+            case .modelsAI: keywords = "download Hugging Face token Wi-Fi sampling temperature knowledge documents API MCP servers tools"
+            case .voice: keywords = "speech microphone audio TTS STT transcription"
+            case .capture: keywords = "camera vision OCR detection"
+            case .system: keywords = "memory RAM thermal safety timeout FPS diagnostics"
+            case .privacyLegal: keywords = "privacy sync iCloud parental children delete wipe data licenses"
+            case .userGuide: keywords = "help guide setup"
+            case .about: keywords = "website GitHub version source repository"
+            }
+            let text = [loc.t(category.title), loc.t(category.subtitle), keywords].joined(separator: " ")
+            return words.allSatisfy { text.localizedCaseInsensitiveContains(String($0)) }
         }
     }
 
     // Privacy hero — quiet card with the on-device promise.
     private var privacyHero: some View {
-        HStack(spacing: 13) {
+        HStack(spacing: Space.s) {
             ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                     .fill(T.surface2)
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                         .stroke(T.rule, lineWidth: 1))
                 Image(systemName: "lock.fill")
-                    .font(.system(size: 20, weight: .semibold)).foregroundColor(T.ink)
+                    .font(.system(.title3, weight: .semibold)).foregroundColor(T.ink)
             }
-            .frame(width: 46, height: 46)
-            VStack(alignment: .leading, spacing: 2) {
+            .frame(width: Size.feature, height: Size.feature)
+            VStack(alignment: .leading, spacing: Space.hair) {
                 Text(loc.t("On-device & private"))
                     .font(T.sans(17, .bold)).foregroundColor(T.ink)
-                Text(loc.t("No account. Your data never leaves this iPhone."))
+                Text(loc.t("No account required for local models. Network features are optional."))
                     .font(T.sans(13)).foregroundColor(T.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
         }
-        .padding(16)
-        .kGlass(cornerRadius: 22, fallbackFill: T.surface, fallbackStroke: T.rule)
-    }
-
-    private func categoryRow(_ cat: SettingsCategory) -> some View {
-        HStack(spacing: 13) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 11, style: .continuous).fill(T.accentSoft)
-                Image(systemName: cat.icon)
-                    .font(.system(size: 17, weight: .regular))
-                    .foregroundColor(T.accent)
-            }
-            .frame(width: 38, height: 38)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(cat.title.capitalized)
-                    .font(T.sans(16, .semibold)).foregroundColor(T.ink)
-                Text(cat.subtitle)
-                    .font(T.sans(12.5)).foregroundColor(T.ink3).lineLimit(1)
-            }
-            Spacer(minLength: 8)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(T.ink4)
-        }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 13)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .kGlass(cornerRadius: 18, fallbackFill: T.surface, fallbackStroke: T.rule)
+        .padding(Space.m)
+        .kGlass(cornerRadius: Radius.card, fallbackFill: T.surface, fallbackStroke: T.rule)
     }
 
     @ViewBuilder
     private func categoryDestination(_ cat: SettingsCategory) -> some View {
+        if cat == .userGuide {
+            UserGuideView()
+                .navigationTitle("")
+                .navigationBarTitleDisplayMode(.inline)
+        } else {
         ScrollView {
             VStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: Space.xxs) {
                     KCaption(text: "SETTINGS")
                     KPageTitle(title: cat.title.capitalized, size: 28)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
+                .padding(.horizontal, Space.m)
+                .padding(.top, Space.s)
+                .padding(.bottom, Space.xxs)
 
                 switch cat {
                 case .userGuide:
-                    UserGuideView()
+                    EmptyView()
                 case .capture:
                     analysisModeSection
+                    fastvlmPipelineSection
                 case .modelsAI:
                     modelsSection
                     assistantSection
                     apiSettingsSection
-                    fastvlmPipelineSection
                 case .voice:
                     voiceSection
                 case .appearance:
@@ -273,16 +297,30 @@ struct SettingsView: View {
                     systemStatusSection
                     thermalProtectionSection
                     developerSection
+                case .about:
+                    aboutSection
+                    imageStudioBanner.padding(Space.m)
                 case .privacyLegal:
+                    privacyHero.padding(Space.m)
+                    CloudSyncSettingsSection()
+                    AgeAssuranceSettingsView()
+                    ImageParentalControlsView()
                     privacyResetSection
                     legalSection
                 }
             }
-            .padding(.bottom, 32)
+            .padding(.bottom, Space.l)
         }
         .background(LiquidPinkBackdrop())
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(loc.t("Done"), systemImage: "checkmark") { dismiss() }
+                        .accessibilityIdentifier("settings.close")
+                }
+            }
+        }
     }
 
     // MARK: - Sections
@@ -291,7 +329,7 @@ struct SettingsView: View {
 
     private var analysisModeSection: some View {
         KSection(title: "analysis_mode") {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: Space.s) {
                 Picker("Mode", selection: $settings.analysisMode) {
                     ForEach(AnalysisMode.allCases) { mode in
                         Label(mode.displayName, systemImage: mode.systemImage).tag(mode.rawValue)
@@ -307,36 +345,38 @@ struct SettingsView: View {
                     .foregroundColor(T.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(14)
+            .padding(Space.m)
         }
     }
 
     private var modelsSection: some View {
         KSection(title: "models") {
-            // Download center link — primary entry point
-            NavigationLink {
-                ModelDownloadCenterView()
+            // Downloads are managed in the Models tab.
+            Button {
+                dismiss()
+                AppBridge.shared.requestTab(.models)
             } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: Space.s) {
                     Image(systemName: "arrow.down.circle")
-                        .font(.system(size: 16))
+                        .font(.system(.callout))
                         .foregroundColor(T.accent)
-                        .frame(width: 32, height: 32)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(T.accentSoft))
-                    VStack(alignment: .leading, spacing: 2) {
+                        .frame(width: Size.tile, height: Size.tile)
+                        .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.accentSoft))
+                    VStack(alignment: .leading, spacing: Space.hair) {
                         Text("Download models")
                             .font(T.sans(13, .semibold))
                             .foregroundColor(T.ink)
-                        KMono(text: "FastVLM · Qwen3 · KittenTTS", size: 10, color: T.ink3, mono: false)
+                        KMono(text: "Local language, vision and voice models", size: 10, color: T.ink3, mono: false)
                     }
                     Spacer()
                     downloadStatusBadge
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10))
+                    Image(systemName: "chevron.forward")
+                        .font(.system(.caption2))
                         .foregroundColor(T.ink3)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -350,25 +390,25 @@ struct SettingsView: View {
                 showingModelPickerSheet = true
                 HapticManager.impact(.light)
             } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: Space.s) {
                     Image(systemName: "checkmark.circle.badge.questionmark")
-                        .font(.system(size: 15))
+                        .font(.system(.subheadline))
                         .foregroundColor(T.accent)
-                        .frame(width: 32, height: 32)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(T.accentSoft))
-                    VStack(alignment: .leading, spacing: 2) {
+                        .frame(width: Size.tile, height: Size.tile)
+                        .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.accentSoft))
+                    VStack(alignment: .leading, spacing: Space.hair) {
                         Text("Pick models again")
                             .font(T.sans(13, .semibold))
                             .foregroundColor(T.ink)
                         KMono(text: "Open the guided model picker", size: 10, color: T.ink3, mono: false)
                     }
                     Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10))
+                    Image(systemName: "chevron.forward")
+                        .font(.system(.caption2))
                         .foregroundColor(T.ink3)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
             }
             .buttonStyle(.plain)
 
@@ -400,8 +440,26 @@ struct SettingsView: View {
                 KRow(label: "MLX low-cache / GGUF paging", trailing: {
                     KToggle(isOn: $settings.largeModelLowMemoryEnabled)
                 })
+                KRow(label: "Expert cache", trailing: {
+                    Picker("", selection: $settings.moeCacheOverrideGiB) {
+                        Text("Auto").tag(0)
+                        ForEach(GGUFLoadPolicy.expertCacheOverrideOptionsGiB(selectedGiB: settings.moeCacheOverrideGiB), id: \.self) { gib in
+                            Text("\(gib) GiB").tag(gib)
+                        }
+                    }
+                    .labelsHidden()
+                })
+                KRow(label: "Cache-biased routing", trailing: {
+                    Picker("", selection: $settings.moeRoutingBiasLevel) {
+                        Text("Off").tag(0)
+                        Text("Gentle").tag(1)
+                        Text("Balanced").tag(2)
+                        Text("Fast").tag(3)
+                    }
+                    .labelsHidden()
+                })
                 KRow(label: "Load timeout", trailing: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: Space.s) {
                         KMono(text: settings.modelLoadTimeoutSeconds == 0
                                 ? "Off"
                                 : "\(settings.modelLoadTimeoutSeconds / 60) min",
@@ -421,14 +479,14 @@ struct SettingsView: View {
                 AppBridge.shared.requestTab(.models)
                 HapticManager.impact(.light)
             } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: Space.s) {
                     Image(systemName: "brain")
-                        .font(.system(size: 13))
+                        .font(.system(.footnote))
                         .foregroundColor(T.accent)
-                        .frame(width: 28, height: 28)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(T.accentSoft))
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
+                        .frame(width: Size.tile, height: Size.tile)
+                        .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.accentSoft))
+                    VStack(alignment: .leading, spacing: Space.hair) {
+                        HStack(spacing: Space.xs) {
                             KMono(
                                 text: "Default assistant model",
                                 size: 11,
@@ -439,7 +497,7 @@ struct SettingsView: View {
                             // (Recommended / Best / New) — guidance that
                             // otherwise only appears inside the picker sheet.
                             if let marker = [ModelCapability.recommended, .best, .newRelease]
-                                .first(where: { AssistantModelCatalog.currentSelection().capabilities.contains($0) }) {
+                                .first(where: { AssistantModelCatalog.currentSelection().displayCapabilities.contains($0) }) {
                                 KCapabilityPill(capability: marker, size: .compact)
                             }
                         }
@@ -454,16 +512,16 @@ struct SettingsView: View {
                             font: T.mono(13, .semibold),
                             color: T.ink
                         )
-                        .frame(height: 18)
                     }
                     Spacer()
                     assistantStatusBadge
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10))
+                        .font(.system(.caption2))
                         .foregroundColor(T.ink3)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -476,29 +534,28 @@ struct SettingsView: View {
                 showVoiceModelPicker = true
                 HapticManager.impact(.light)
             } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: Space.s) {
                     Image(systemName: "waveform")
-                        .font(.system(size: 13))
+                        .font(.system(.footnote))
                         .foregroundColor(T.accent)
-                        .frame(width: 28, height: 28)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(T.accentSoft))
-                    VStack(alignment: .leading, spacing: 2) {
+                        .frame(width: Size.tile, height: Size.tile)
+                        .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.accentSoft))
+                    VStack(alignment: .leading, spacing: Space.hair) {
                         KMono(text: "Voice model", size: 11, color: T.ink3, mono: false)
                         MarqueeText(
                             text: voiceModelDisplayName,
                             font: T.sans(13, .semibold),
                             color: T.ink
                         )
-                        .frame(height: 18)
                     }
                     Spacer()
                     voiceModelStatusBadge
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10))
+                        .font(.system(.caption2))
                         .foregroundColor(T.ink3)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
             }
             .buttonStyle(.plain)
 
@@ -508,25 +565,25 @@ struct SettingsView: View {
                 showPersonaPicker = true
                 HapticManager.impact(.light)
             } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: PersonaStore.shared.active.icon)
-                        .font(.system(size: 13))
-                        .foregroundColor(PersonaStore.shared.active.accent)
-                        .frame(width: 28, height: 28)
-                        .background(RoundedRectangle(cornerRadius: 6)
-                            .fill(PersonaStore.shared.active.accent.opacity(0.12)))
-                    VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: Space.s) {
+                    Image(systemName: personaStore.active.icon)
+                        .font(.system(.footnote))
+                        .foregroundColor(personaStore.active.accent)
+                        .frame(width: Size.tile, height: Size.tile)
+                        .background(RoundedRectangle(cornerRadius: Radius.inner)
+                            .fill(personaStore.active.accent.opacity(0.12)))
+                    VStack(alignment: .leading, spacing: Space.hair) {
                         KMono(text: "Persona", size: 11, color: T.ink3, mono: false)
-                        KMono(text: PersonaStore.shared.active.name,
+                        KMono(text: personaStore.active.name,
                                size: 13, weight: .semibold, color: T.ink, mono: false)
                     }
                     Spacer()
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10))
+                        .font(.system(.caption2))
                         .foregroundColor(T.ink3)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
             }
             .buttonStyle(.plain)
 
@@ -538,12 +595,12 @@ struct SettingsView: View {
                                      systemImage: "memorychip",
                                      trailing: nil,
                                      destructive: true) { assistant.unload() }
-                        .padding(10)
+                        .padding(Space.s)
                 }
             } else if case .failed(let msg) = assistant.state {
                 VStack(spacing: 0) {
                     Rectangle().fill(T.rule).frame(height: 1)
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: Space.s) {
                         Text(msg)
                             .font(T.sans(10))
                             .foregroundColor(T.bad)
@@ -554,18 +611,17 @@ struct SettingsView: View {
                             Task { await assistant.load() }
                         }
                     }
-                    .padding(10)
+                    .padding(Space.s)
                 }
             }
         }
-        .sheet(isPresented: $showAssistantModelPicker) {
-            AssistantModelPickerView()
-        }
         .sheet(isPresented: $showVoiceModelPicker) {
             VoiceModelPickerView()
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
         .sheet(isPresented: $showPersonaPicker) {
             PersonaPickerView()
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
     }
 
@@ -575,9 +631,11 @@ struct SettingsView: View {
     private var voiceModelDisplayName: String {
         let kind = VoiceEngineKind(rawValue: settings.voiceEngine) ?? .appleSystem
         switch kind {
-        case .appleSystem: return "Apple System Voice"
-        case .kittenTTS:   return "KittenTTS (neural)"
-        case .kokoro:      return "Kokoro (neural)"
+        case .appleSystem: return LocalizationService.shared.t("Apple System Voice")
+        case .kittenTTS:   return LocalizationService.shared.t("KittenTTS (neural)")
+        case .kokoro:      return LocalizationService.shared.t("Kokoro (neural)")
+        case .paradee:     return LocalizationService.shared.t("Paradee (neural)")
+        case .supertonic:  return LocalizationService.shared.t("Supertonic (neural)")
         }
     }
 
@@ -598,8 +656,9 @@ struct SettingsView: View {
             case .failed:   KStatusBadge(glyph: .remote, label: "error", color: T.bad)
             case .unloaded: KStatusBadge(glyph: .remote, label: "off", color: T.ink3)
             }
-        case .kokoro:
-            switch voiceServiceObs.kokoroState {
+        case .kokoro, .paradee, .supertonic:
+            switch kind == .kokoro ? voiceServiceObs.kokoroState
+                : kind == .paradee ? voiceServiceObs.paradeeState : voiceServiceObs.supertonicState {
             case .ready:    KStatusBadge(glyph: .ready, label: "ready", color: T.good)
             case .loading:  KStatusBadge(glyph: .streaming, label: "loading", color: T.warn)
             case .failed:   KStatusBadge(glyph: .remote, label: "error", color: T.bad)
@@ -610,10 +669,9 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var downloadStatusBadge: some View {
-        let center = ModelDownloadCenter.shared
-        let readyCount = center.models.filter { $0.isReady }.count
-        let total = center.models.count
-        let anyActive = center.models.contains { $0.state.isActive }
+        let readyCount = downloadCenter.models.filter { $0.isReady }.count
+        let total = downloadCenter.models.count
+        let anyActive = downloadCenter.models.contains { $0.state.isActive }
 
         if anyActive {
             KStatusBadge(glyph: .download, label: "downloading", color: T.warn)
@@ -627,29 +685,26 @@ struct SettingsView: View {
     // MARK: - System Status Section
 
     @State private var showSystemStatus = false
-    @State private var showDownloadCenter = false
-    @State private var showAssistantModelPicker = false
     @State private var showVoiceModelPicker = false
     @State private var showPersonaPicker = false
-    @State private var showSnippetEditor = false
 
     private var systemStatusSection: some View {
         KCollapsibleSection(title: "system_status", defaultExpanded: false) {
             VStack(spacing: 0) {
-                HStack(spacing: 10) {
+                HStack(spacing: Space.s) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 6)
+                        RoundedRectangle(cornerRadius: Radius.inner)
                             .fill(T.good.opacity(0.12))
-                            .frame(width: 28, height: 28)
+                            .frame(width: Size.tile, height: Size.tile)
                         Image(systemName: "waveform.path.ecg")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(.caption, weight: .medium))
                             .foregroundColor(T.good)
                     }
                     statusSummary
                     Spacer()
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
 
                 Rectangle().fill(T.rule).frame(height: 1)
 
@@ -657,23 +712,26 @@ struct SettingsView: View {
                     showSystemStatus = true
                     HapticManager.impact(.light)
                 } label: {
-                    HStack(spacing: 10) {
+                    HStack(spacing: Space.s) {
                         Image(systemName: "chart.bar.xaxis")
-                            .font(.system(size: 12))
+                            .font(.system(.caption))
                             .foregroundColor(T.accent)
                         KMono(text: "Open full diagnostics", size: 11.5, color: T.accent, mono: false)
                         Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10))
+                        Image(systemName: "chevron.forward")
+                            .font(.system(.caption2))
                             .foregroundColor(T.ink3)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.s)
                 }
                 .buttonStyle(.plain)
             }
         }
-        .sheet(isPresented: $showSystemStatus) { SystemStatusView() }
+        .sheet(isPresented: $showSystemStatus) {
+            SystemStatusView()
+                .preferredColorScheme(settings.resolvedColorScheme)
+        }
     }
 
     @State private var settingsStatusSnap: SystemStatusService.Snapshot = .empty
@@ -683,7 +741,7 @@ struct SettingsView: View {
         // Static snapshot — refreshed on view appear, not via observation.
         // This prevents the 2s timer from re-rendering all of Settings.
         let snap = settingsStatusSnap
-        HStack(spacing: 6) {
+        HStack(spacing: Space.xs) {
             KMono(text: snap.totalRAM.formattedBytes + " RAM", size: 10, color: T.ink3, mono: false)
             KMono(text: "·", size: 10, color: T.ink4, mono: false)
             KMono(text: snap.supportsNeuralEngine ? "ANE available" : "No ANE",
@@ -711,24 +769,24 @@ struct SettingsView: View {
             // button label flips based on whether a token is already
             // saved, so the row carries that state without a separate
             // status pill cluttering the right edge.
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: Space.s) {
+                HStack(alignment: .top, spacing: Space.s) {
+                    VStack(alignment: .leading, spacing: Space.xxs) {
                         KMono(text: "Hugging Face token", size: 11.5, color: T.ink, mono: false)
                         Text("Required for gated repos (google/gemma-*, meta-llama/*, mistralai/Ministral-*). Stored in Keychain.")
                             .font(T.sans(11))
                             .foregroundColor(T.ink3)
                             .fixedSize(horizontal: false, vertical: true)
                         if let masked = hfToken.maskedPreview {
-                            HStack(spacing: 4) {
+                            HStack(spacing: Space.xxs) {
                                 Image(systemName: "checkmark.seal.fill")
-                                    .font(.system(size: 9))
+                                    .font(.system(.caption2))
                                     .foregroundColor(T.good)
                                 Text(masked)
                                     .font(T.mono(10, .semibold))
                                     .foregroundColor(T.good)
                             }
-                            .padding(.top, 2)
+                            .padding(.top, Space.hair)
                         }
                     }
                     Spacer(minLength: 6)
@@ -738,28 +796,22 @@ struct SettingsView: View {
                     } label: {
                         Text(hfToken.hasToken ? "Update" : "Set token")
                             .font(T.sans(11, .semibold))
-                            .tracking(0.4)
-                            .foregroundColor(T.accent)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(Capsule().fill(T.accentSoft))
-                            .overlay(Capsule().stroke(T.accent.opacity(0.4), lineWidth: 0.5))
                     }
-                    .buttonStyle(.plain)
+                    .glassButton()
                     .fixedSize()
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.s)
 
             Rectangle().fill(T.rule).frame(height: 1)
 
             // Use token toggle — gates the Authorization header
             // application across all HF requests. Disabled when no
             // token is stored (nothing to toggle).
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: Space.xs) {
                 HStack {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: Space.xxs) {
                         KMono(text: "Use token for downloads", size: 11.5, color: T.ink, mono: false)
                         Text("Sends your token with HF requests. Turn off temporarily to debug 401s without removing the token.")
                             .font(T.sans(10.5))
@@ -772,8 +824,8 @@ struct SettingsView: View {
                         .disabled(!hfToken.hasToken)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.s)
         }
     }
 
@@ -796,14 +848,15 @@ struct SettingsView: View {
                 KMono(text: String(format: "%.2f", settings.fastvlmTemperature),
                        color: T.ink2, mono: false)
             }, stack: true)
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: Space.xxs) {
                 Slider(value: $settings.fastvlmTemperature, in: 0.0...1.0, step: 0.05)
                     .tint(T.accent)
+                    .accessibilityLabel("Temperature")
                 KMono(text: "0 = greedy. Recommended 0.2 for extraction.",
                        size: 10, color: T.ink3, mono: false)
             }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 10)
+            .padding(.horizontal, Space.m)
+            .padding(.bottom, Space.s)
             Rectangle().fill(T.rule).frame(height: 1)
 
             KRow(label: "Max tokens", trailing: {
@@ -827,7 +880,7 @@ struct SettingsView: View {
             if usingFastVLM, !fastVLMStatus.canGenerate {
                 let filesOnDisk = ModelDownloadCenter.shared.fastvlmModel?.isReady == true
                 Rectangle().fill(T.rule).frame(height: 1)
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: Space.s) {
                     KCaption(
                         text: filesOnDisk ? "DOWNLOADED — NOT YET LOADED" : "MISSING COMPONENTS",
                         color: T.warn
@@ -849,25 +902,21 @@ struct SettingsView: View {
                             AppBridge.shared.requestTab(.models)
                         }
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: Space.xs) {
                             Image(systemName: filesOnDisk
                                   ? "arrow.triangle.2.circlepath"
                                   : "arrow.down.circle")
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.system(.caption2, weight: .medium))
                             Text(filesOnDisk ? "Load now" : "Download models")
                                 .font(T.sans(11, .semibold))
                         }
-                        .foregroundColor(T.bg)
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(T.ink))
                     }
-                    .buttonStyle(.plain)
+                    .glassButton(prominent: true)
                 }
-                .padding(14)
+                .padding(Space.m)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .sheet(isPresented: $showDownloadCenter) { ModelDownloadCenterView() }
     }
 
     // MARK: - Developer Section
@@ -884,57 +933,27 @@ struct SettingsView: View {
             } label: {
                 HStack {
                     Image(systemName: "stethoscope")
-                        .font(.system(size: 13))
+                        .font(.system(.footnote))
                         .foregroundColor(T.ink)
                     KMono(text: "Diagnostics & crash log", size: 11.5, color: T.ink, mono: false)
                     Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10))
+                    Image(systemName: "chevron.forward")
+                        .font(.system(.caption2))
                         .foregroundColor(T.ink3)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
             }
             .buttonStyle(.plain)
 
             Rectangle().fill(T.rule).frame(height: 1)
 
-            // Editable FastVLM repo ID — lets users switch to a working
-            // mirror if the default 404/401s.
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    KMono(text: "FastVLM repo", size: 11, color: T.ink3, mono: false)
-                    Spacer()
-                    Button {
-                        settings.fastVLMRepoID = "apple/FastVLM-0.5B-MLX"
-                        HapticManager.impact(.light)
-                    } label: {
-                        Text("Reset")
-                            .font(T.sans(10))
-                            .foregroundColor(T.accent)
-                    }
-                }
-                TextField("author/repo", text: $settings.fastVLMRepoID)
-                    .font(T.mono(11))
-                    .foregroundColor(T.ink)
-                    .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(T.surface2))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(T.rule, lineWidth: 1))
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                KMono(text: "Hugging Face repo for the VLM weights. Takes effect on next app launch.",
-                       size: 9, color: T.ink3, mono: false)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-
-            Rectangle().fill(T.rule).frame(height: 1)
             KRow(label: "Show debug model shapes", trailing: {
                 KToggle(isOn: $settings.showDebugModelShapes)
             })
 
             if settings.showDebugModelShapes, let debug = fastVLMDebugInfo {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: Space.xxs) {
                     if let shape = debug.encoderOutputShape {
                         KMono(text: "encoder out: \(shape.map(String.init).joined(separator: "×"))",
                                size: 10, color: T.ink2)
@@ -951,7 +970,7 @@ struct SettingsView: View {
                         KMono(text: "error: \(err)", size: 10, color: T.bad)
                     }
                 }
-                .padding(14)
+                .padding(Space.m)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Rectangle().fill(T.rule).frame(height: 1)
             }
@@ -960,7 +979,7 @@ struct SettingsView: View {
             // thumbnail of the exact image MLX received last (post-
             // orientation, post-resize, post-everything). Lets you
             // diagnose accuracy issues at a glance.
-            KRow(label: "show model input debug", trailing: {
+            KRow(label: "Show model input debug", trailing: {
                 KToggle(isOn: $settings.showModelInputDebug)
             }, last: !settings.showModelInputDebug)
 
@@ -977,13 +996,13 @@ struct SettingsView: View {
                 } label: {
                     HStack {
                         Image(systemName: "square.and.arrow.down")
-                            .font(.system(size: 12))
+                            .font(.system(.caption))
                             .foregroundColor(T.ink)
                         KMono(text: "Save last model input PNG", size: 11.5, color: T.ink, mono: false)
                         Spacer()
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.s)
                 }
                 .buttonStyle(.plain)
             }
@@ -993,7 +1012,7 @@ struct SettingsView: View {
     @ViewBuilder
     private func componentStatusRow(_ label: String, state: FastVLMModelState, last: Bool = false) -> some View {
         KRow(label: label, trailing: {
-            HStack(spacing: 6) {
+            HStack(spacing: Space.xs) {
                 Text(stateGlyph(for: state))
                     .font(T.mono(10))
                     .foregroundColor(statusColor(for: state))
@@ -1022,22 +1041,33 @@ struct SettingsView: View {
 
     private var assistantSection: some View {
         KSection(title: "assistant") {
-            KRow(label: "thinking mode", trailing: {
+            KRow(label: "Thinking mode", trailing: {
                 KToggle(isOn: $settings.assistantThinking)
             })
 
-            Rectangle().fill(T.rule).frame(height: 1)
             // Lets the assistant emit `tool` JSON blocks (calculator,
             // datetime, web_search, file_read, describe_image) and have
             // them executed on-device. Off → the system prompt drops
             // the tool addendum, so the model never mentions tools at
             // all. Defaults on.
-            KRow(label: "let model call tools", trailing: {
+            KRow(label: "Let model call tools", trailing: {
                 KToggle(isOn: $settings.toolsEnabled)
             })
 
-            Rectangle().fill(T.rule).frame(height: 1)
-            VStack(alignment: .leading, spacing: 6) {
+            // Ask for a "table", "chart", "diagram", "checklist"… and the
+            // answer draws a native card. On-device turns include the card
+            // grammar only for those turns, so the context window is spared.
+            KRow(label: "Cards in answers", trailing: {
+                KToggle(isOn: $settings.answerCardsEnabled)
+            })
+
+            // Apple Private Cloud turns carry the fuller card grammar (with
+            // tappable choices and forms) on every such turn — opt-in.
+            KRow(label: "Cards via Private Cloud", trailing: {
+                KToggle(isOn: $settings.answerCardsHostedEnabled)
+            })
+
+            VStack(alignment: .leading, spacing: Space.xs) {
                 KMono(text: "Response style", size: 11, color: T.ink3, mono: false)
                 Picker("", selection: Binding(
                     get: { ResponseStyle.nearest(settings.assistantTemperature) },
@@ -1048,13 +1078,14 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                .accessibilityLabel("Response style")
                 KMono(text: ResponseStyle.nearest(settings.assistantTemperature).hint, size: 10, color: T.ink3, mono: false)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.s)
 
             Rectangle().fill(T.rule).frame(height: 1)
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: Space.xs) {
                 KMono(text: "Response length", size: 11, color: T.ink3, mono: false)
                 Picker("", selection: Binding(
                     get: { ResponseLength.nearest(settings.assistantMaxTokens) },
@@ -1068,10 +1099,11 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                .accessibilityLabel("Response length")
                 KMono(text: ResponseLength.nearest(settings.assistantMaxTokens).hint, size: 10, color: T.ink3, mono: false)
             }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 10)
+            .padding(.horizontal, Space.m)
+            .padding(.bottom, Space.s)
 
             Rectangle().fill(T.rule).frame(height: 1)
             // On-device RAG over the user's own files — chat with your
@@ -1079,7 +1111,7 @@ struct SettingsView: View {
             Button { showingKnowledgeBase = true } label: {
                 HStack {
                     Image(systemName: "books.vertical")
-                        .font(.system(size: 13))
+                        .font(.system(.footnote))
                         .foregroundColor(T.ink)
                     KMono(text: "Knowledge base (RAG)", size: 11.5, color: T.ink, mono: false)
                     Spacer()
@@ -1087,14 +1119,41 @@ struct SettingsView: View {
                             ? "off"
                             : "\(knowledgeBase.documents.count) docs · \(knowledgeBase.isEnabled ? "on" : "off")",
                            size: 10, color: T.ink3)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10))
+                    Image(systemName: "chevron.forward")
+                        .font(.system(.caption2))
                         .foregroundColor(T.ink3)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
             }
             .buttonStyle(.plain)
+
+            Rectangle().fill(T.rule).frame(height: 1)
+            Button { showingMCPSettings = true } label: {
+                HStack {
+                    Image(systemName: "server.rack")
+                        .font(.system(.footnote))
+                        .foregroundColor(T.ink)
+                    KMono(text: "MCP servers", size: 11.5, color: T.ink, mono: false)
+                    Spacer()
+                    KMono(text: mcpManager.servers.isEmpty
+                            ? loc.t("none")
+                            : loc.t("{{0}}/{{1}} connected · {{2}} tools")
+                                .replacingOccurrences(of: "{{0}}", with: "\(mcpManager.connectedServerCount)")
+                                .replacingOccurrences(of: "{{1}}", with: "\(mcpManager.servers.count)")
+                                .replacingOccurrences(of: "{{2}}", with: "\(mcpManager.activeMCPToolCount)"),
+                           size: 10, color: T.ink3)
+                    Image(systemName: "chevron.forward")
+                        .font(.system(.caption2))
+                        .foregroundColor(T.ink3)
+                }
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
+                .frame(minHeight: Size.control)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("settings.mcp.servers")
         }
     }
 
@@ -1105,28 +1164,30 @@ struct SettingsView: View {
             NavigationLink {
                 VoiceSettingsView()
             } label: {
-                HStack {
+                // Same type and height as the KRow toggles below, and the
+                // whole row is the target (it used to be just the text).
+                HStack(spacing: Space.s) {
                     Image(systemName: "speaker.wave.2")
-                        .font(.system(size: 13))
+                        .font(.system(.subheadline))
                         .foregroundColor(T.ink)
-                    KMono(text: "Voice settings", size: 11.5, color: T.ink, mono: false)
-                    Spacer()
-                    KMono(text: currentEngineLabel.lowercased(), size: 10, color: T.ink3, mono: false)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10))
+                    Text(loc.t("Voice settings")).font(T.sans(15)).foregroundColor(T.ink)
+                    Spacer(minLength: 8)
+                    Text(loc.t(currentEngineLabel).lowercased(with: loc.resolvedLocale)).font(T.sans(13)).foregroundColor(T.ink3)
+                    Image(systemName: "chevron.forward")
+                        .font(.system(.caption2, weight: .semibold))
                         .foregroundColor(T.ink3)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             Rectangle().fill(T.rule).frame(height: 1)
 
-            KRow(label: "auto-read results", trailing: {
+            KRow(label: "Auto-read results", trailing: {
                 KToggle(isOn: $settings.voiceAutoRead)
             })
-
-            Rectangle().fill(T.rule).frame(height: 1)
 
             // Speech-to-text provider picker. Whisper option is disabled
             // when no whisper model is installed on disk so users can't
@@ -1144,7 +1205,7 @@ struct SettingsView: View {
                                  destructive: true) {
                     VoiceService.shared.stop()
                 }
-                .padding(10)
+                .padding(Space.s)
             }
         }
     }
@@ -1160,16 +1221,17 @@ struct SettingsView: View {
     /// Declared via CFBundleAlternateIcons in Info.plist; the classic asset
     /// compiles because of INCLUDE_ALL_APPICON_ASSETS.
     private var appIconPickerRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            KMono(text: "app icon", size: 11.5, color: T.ink, mono: false)
-            HStack(spacing: 14) {
-                appIconOption(name: nil, title: "Monochrome", preview: "AppIconPreview")
+        VStack(alignment: .leading, spacing: Space.s) {
+            Text(loc.t("app icon").sentenceCased).font(T.sans(15)).foregroundColor(T.ink)
+            HStack(spacing: Space.m) {
+                appIconOption(name: nil, title: "Silver", preview: "AppIconPreview")
                 appIconOption(name: "AppIconClassic", title: "Classic", preview: "AppIconClassicPreview")
                 Spacer()
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.s)
+        .overlay(alignment: .bottom) { Rectangle().fill(T.rule).frame(height: 1) }
     }
 
     private func appIconOption(name: String?, title: String, preview: String) -> some View {
@@ -1177,10 +1239,12 @@ struct SettingsView: View {
         return Button {
             guard !selected else { return }
             HapticManager.impact(.light)
+            let previousIcon = activeIconName
             activeIconName = name
             UIApplication.shared.setAlternateIconName(name) { error in
                 guard let error else { return }
                 Task { @MainActor in
+                    activeIconName = previousIcon
                     ToastCenter.shared.info(
                         "Couldn't change app icon",
                         detail: error.localizedDescription
@@ -1188,14 +1252,14 @@ struct SettingsView: View {
                 }
             }
         } label: {
-            VStack(spacing: 5) {
+            VStack(spacing: Space.xs) {
                 Image(preview)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: 52, height: 52)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .frame(width: Size.feature, height: Size.feature)
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                             .strokeBorder(selected ? T.accent : T.rule,
                                           lineWidth: selected ? 2 : 1)
                     )
@@ -1210,16 +1274,23 @@ struct SettingsView: View {
     #endif
 
     private var uiSection: some View {
-        KSection(title: loc.t("INTERFACE").lowercased(), tinted: true) {
-            KRow(label: loc.t("appearance"), trailing: {
+        KSection(title: "INTERFACE", tinted: true) {
+            VStack(alignment: .leading, spacing: Space.xs) {
+                Text(loc.t("appearance").sentenceCased)
+                    .font(T.sans(15))
+                    .foregroundColor(T.ink)
                 Picker("", selection: $settings.appearance) {
-                    Text(loc.t("light")).tag("light")
-                    Text(loc.t("dark")).tag("dark")
+                    Text(loc.t("system").sentenceCased).tag("system")
+                    Text(loc.t("light").sentenceCased).tag("light")
+                    Text(loc.t("dark").sentenceCased).tag("dark")
                     Text(loc.t("OLED")).tag("oled")
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 170)
-            })
+                .accessibilityLabel(loc.t("appearance").sentenceCased)
+            }
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.s)
+            .overlay(alignment: .bottom) { Rectangle().fill(T.rule).frame(height: 1) }
             #if !targetEnvironment(macCatalyst)
             if UIApplication.shared.supportsAlternateIcons {
                 appIconPickerRow
@@ -1238,28 +1309,35 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.menu)
+                .accessibilityIdentifier("settings.language")
                 .tint(T.ink)
             })
             KRow(label: loc.t("haptic feedback"), trailing: {
                 KToggle(isOn: $settings.hapticsEnabled)
             })
-            KRow(label: "show fps counter", trailing: {
+            KRow(label: "Show FPS counter", trailing: {
                 KToggle(isOn: $settings.showFPSCounter)
             })
-            Rectangle().fill(T.rule).frame(height: 1)
             Button {
-                settings.hasSeenOnboarding = false
-                dismiss()
+                if let onShowOnboardingAgain {
+                    onShowOnboardingAgain()
+                    dismiss()
+                } else {
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        settings.hasSeenOnboarding = false
+                    }
+                }
             } label: {
                 HStack {
                     Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 12))
+                        .font(T.sans(15))
                         .foregroundColor(T.ink)
-                    KMono(text: "Show onboarding again", size: 11.5, color: T.ink, mono: false)
+                    Text(loc.t("Show onboarding again")).font(T.sans(15)).foregroundColor(T.ink)
                     Spacer()
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
             }
             .buttonStyle(.plain)
 
@@ -1272,13 +1350,13 @@ struct SettingsView: View {
             } label: {
                 HStack {
                     Image(systemName: "lightbulb")
-                        .font(.system(size: 12))
+                        .font(T.sans(15))
                         .foregroundColor(T.ink)
-                    KMono(text: "Reset onboarding tips", size: 11.5, color: T.ink, mono: false)
+                    Text(loc.t("Reset onboarding tips")).font(T.sans(15)).foregroundColor(T.ink)
                     Spacer()
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
             }
             .buttonStyle(.plain)
         }
@@ -1300,15 +1378,15 @@ struct SettingsView: View {
                     ("low-power mode",  safetyMonitor.lowPowerMode ? "on" : "off"),
                     ("warnings",        settings.thermalWarningsEnabled ? "enabled" : "disabled"),
                 ], keyWidth: 110)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
 
                 Rectangle().fill(T.rule).frame(height: 1)
 
                 // Toggle — for users who know their device is fine and want
                 // to silence the pill / lift the max-token cap.
                 Toggle(isOn: $settings.thermalWarningsEnabled) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: Space.hair) {
                         KMono(text: "Thermal warnings", size: 11.5, color: T.ink, mono: false)
                         KMono(
                             text: "off → hide pill, no auto-cap on max tokens",
@@ -1317,8 +1395,8 @@ struct SettingsView: View {
                     }
                 }
                 .tint(T.accent)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
 
                 Rectangle().fill(T.rule).frame(height: 1)
 
@@ -1332,16 +1410,16 @@ struct SettingsView: View {
                 } label: {
                     HStack {
                         Image(systemName: "thermometer.snowflake")
-                            .font(.system(size: 12))
+                            .font(.system(.caption))
                             .foregroundColor(T.accent)
                         KMono(text: "Clear current warning", size: 11.5, color: T.accent, mono: false)
                         Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10))
+                        Image(systemName: "chevron.forward")
+                            .font(.system(.caption2))
                             .foregroundColor(T.ink3)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.s)
                 }
                 .buttonStyle(.plain)
             }
@@ -1350,10 +1428,10 @@ struct SettingsView: View {
 
     private func label(for s: ProcessInfo.ThermalState) -> String {
         switch s {
-        case .nominal:  return "nominal"
-        case .fair:     return "fair"
-        case .serious:  return "serious"
-        case .critical: return "critical"
+        case .nominal:  return LocalizationService.shared.t("nominal")
+        case .fair:     return LocalizationService.shared.t("fair")
+        case .serious:  return LocalizationService.shared.t("serious")
+        case .critical: return LocalizationService.shared.t("critical")
         @unknown default: return "?"
         }
     }
@@ -1372,21 +1450,21 @@ struct SettingsView: View {
                 } label: {
                     HStack {
                         Image(systemName: "trash.slash")
-                            .font(.system(size: 12))
+                            .font(.system(.caption))
                             .foregroundColor(T.bad)
                         KMono(text: "Wipe all on-device data", size: 11.5, color: T.bad, mono: false)
                         Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10))
+                        Image(systemName: "chevron.forward")
+                            .font(.system(.caption2))
                             .foregroundColor(T.ink3)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.s)
                 }
                 .buttonStyle(.plain)
                 if let r = lastWipeReceipt {
                     Rectangle().fill(T.rule).frame(height: 1)
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: Space.xxs) {
                         KMono(text: "wiped", size: 9, color: T.ink3, mono: false)
                         Text("\(r.modelsDeleted) models · \(r.conversationsDeleted) conversations · \(r.snippetsDeleted) snippets · \(r.memoriesDeleted) memories · \(r.keychainItemsCleared) credentials · freed \(r.bytesFreed.formattedBytes)")
                             .font(T.mono(11))
@@ -1394,7 +1472,7 @@ struct SettingsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .padding(.horizontal, Space.m).padding(.vertical, Space.s)
                 }
             }
         }
@@ -1404,15 +1482,21 @@ struct SettingsView: View {
             titleVisibility: .visible
         ) {
             Button("Wipe everything", role: .destructive) {
-                lastWipeReceipt = WipeAllDataService.wipeAll()
-                ToastCenter.shared.success(
-                    "Wiped",
-                    detail: "Restart the app for a completely fresh state."
-                )
+                Task {
+                    lastWipeReceipt = await WipeAllDataService.wipeAll()
+                    if let failure = lastWipeReceipt?.failures.first {
+                        ToastCenter.shared.error("Reset incomplete", detail: failure)
+                        return
+                    }
+                    ToastCenter.shared.success(
+                        "Wiped",
+                        detail: "iCloud sync is off. Restart the app before using models again."
+                    )
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Deletes downloaded models, conversations, snippets, memories, saved API keys, Mac Bridge pairings, cache, and resets onboarding. Cannot be undone.")
+            Text("Deletes downloaded models, conversations and their iCloud copies, snippets, memories, saved API keys, Mac Bridge pairings, cache, and resets settings. iCloud sync is turned off; the parental PIN is kept. Restart afterward. Cannot be undone.")
         }
     }
 
@@ -1426,44 +1510,53 @@ struct SettingsView: View {
     @State private var showDeviceSafety = false
 
     private var legalSection: some View {
-        KSection(title: "legal") {
+        let acceptedWhen = LegalAcceptanceManager.shared.acceptedAtDescription
+        let supportURL = URL(string: LegalDocuments.supportURL)
+        return KSection(title: "legal") {
             legalRow(icon: "lock.shield", label: "privacy policy") { showPrivacy = true }
             legalRow(icon: "doc.text", label: "open-source license & safety") { showEULA = true }
-            legalRow(icon: "exclamationmark.triangle", label: "ai output disclaimer") { showDisclaimer = true }
+            legalRow(icon: "exclamationmark.triangle", label: "AI output disclaimer") { showDisclaimer = true }
             legalRow(icon: "thermometer.medium", label: "device safety notice") { showDeviceSafety = true }
             legalRow(icon: "heart.text.square", label: "open-source & attributions",
-                     last: URL(string: LegalDocuments.supportURL) == nil) {
+                     last: acceptedWhen == nil && supportURL == nil) {
                 showAttributions = true
             }
             // Acceptance audit row — small, ink3 — so users (and us) can see
             // when they accepted.
-            if let when = LegalAcceptanceManager.shared.acceptedAtDescription {
-                Rectangle().fill(T.rule).frame(height: 1)
+            if let when = acceptedWhen {
                 HStack {
                     Image(systemName: "checkmark.seal")
-                        .font(.system(size: 11))
+                        .font(.system(.caption2))
                         .foregroundColor(T.ink3)
+                        .accessibilityHidden(true)
                     KMono(text: "accepted v\(LegalDocuments.currentVersion) on \(when)",
                           size: 10, color: T.ink3)
                     Spacer()
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
+                .overlay(alignment: .bottom) {
+                    if supportURL != nil {
+                        Rectangle().fill(T.rule).frame(height: 1)
+                    }
+                }
             }
-            if let supportURL = URL(string: LegalDocuments.supportURL) {
+            if let supportURL {
                 Link(destination: supportURL) {
                     HStack {
                         Image(systemName: "questionmark.circle")
-                            .font(.system(size: 12))
+                            .font(.system(.caption))
                             .foregroundColor(T.accent)
+                            .accessibilityHidden(true)
                         KMono(text: "Support", size: 11.5, color: T.accent, mono: false)
                         Spacer()
                         Image(systemName: "arrow.up.right")
-                            .font(.system(size: 10))
+                            .font(.system(.caption2))
                             .foregroundColor(T.accent)
+                            .accessibilityHidden(true)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.s)
                 }
             }
         }
@@ -1471,21 +1564,28 @@ struct SettingsView: View {
             LegalDocumentView(title: "Privacy Policy",
                               markdown: LegalDocuments.privacyPolicy,
                               externalURL: LegalDocuments.privacyPolicyURL)
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
         .sheet(isPresented: $showEULA) {
             LegalDocumentView(title: "License & Safety",
                               markdown: LegalDocuments.eula,
                               externalURL: LegalDocuments.eulaURL)
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
         .sheet(isPresented: $showDisclaimer) {
             LegalDocumentView(title: "AI Disclaimer",
                               markdown: LegalDocuments.aiDisclaimer)
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
         .sheet(isPresented: $showDeviceSafety) {
             LegalDocumentView(title: "Device Safety",
                               markdown: LegalDocuments.deviceSafetyNotice)
+                .preferredColorScheme(settings.resolvedColorScheme)
         }
-        .sheet(isPresented: $showAttributions) { AttributionsView() }
+        .sheet(isPresented: $showAttributions) {
+            AttributionsView()
+                .preferredColorScheme(settings.resolvedColorScheme)
+        }
     }
 
     @ViewBuilder
@@ -1493,16 +1593,16 @@ struct SettingsView: View {
         Button(action: action) {
             HStack {
                 Image(systemName: icon)
-                    .font(.system(size: 12))
+                    .font(.system(.caption))
                     .foregroundColor(T.ink)
                 KMono(text: label, size: 11.5, color: T.ink, mono: false)
                 Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10))
+                Image(systemName: "chevron.forward")
+                    .font(.system(.caption2))
                     .foregroundColor(T.ink3)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.s)
             .overlay(alignment: .bottom) {
                 if !last {
                     Rectangle().fill(T.rule).frame(height: 1)
@@ -1519,25 +1619,26 @@ struct SettingsView: View {
             openURL(Self.imageStudioWebsiteURL)
             HapticManager.impact(.light)
         } label: {
-            VStack(alignment: .leading, spacing: 13) {
-                HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: Space.m) {
+                HStack(alignment: .center, spacing: Space.s) {
                     Image("image_studio_app_icon")
                         .resizable()
                         .scaledToFit()
                         .frame(width: 58, height: 58)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                                 .stroke(T.rule, lineWidth: 1)
                         )
 
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: Space.xxs) {
                         KCaption(text: "also by mesut")
                         Text("OnDevice: AI Image Studio")
                             .font(T.sans(18, .bold))
                             .foregroundColor(T.ink)
-                            .lineLimit(1)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                             .minimumScaleFactor(0.82)
+                            .fixedSize(horizontal: false, vertical: true)
                         Text("Create private AI images on-device, even when you're offline.")
                             .font(T.sans(12.5))
                             .foregroundColor(T.ink2)
@@ -1548,59 +1649,173 @@ struct SettingsView: View {
                     Spacer(minLength: 0)
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: Space.s) {
                     promoFeaturePill(icon: "lock.shield", text: "private")
                     promoFeaturePill(icon: "iphone", text: "on-device")
                     Spacer(minLength: 8)
                     Text("coming soon")
                         .font(T.mono(10, .semibold))
                         .foregroundColor(T.warn)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, Space.s)
+                        .padding(.vertical, Space.xs)
                         .background(Capsule().fill(T.warn.opacity(0.10)))
                         .overlay(Capsule().stroke(T.warn.opacity(0.32), lineWidth: 0.5))
                 }
 
-                HStack(spacing: 8) {
+                let footerLayout = dynamicTypeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.xs))
+                    : AnyLayout(HStackLayout(spacing: Space.s))
+                footerLayout {
                     Text("See the preview and follow launch updates.")
                         .font(T.sans(11.5))
                         .foregroundColor(T.ink3)
-                        .lineLimit(1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                         .minimumScaleFactor(0.8)
-                    Spacer(minLength: 8)
-                    HStack(spacing: 5) {
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        Spacer(minLength: 8)
+                    }
+                    HStack(spacing: Space.xs) {
                         Text("Website")
                             .font(T.mono(11, .semibold))
                             .lineLimit(1)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .bold))
+                        Image(systemName: "chevron.forward")
+                            .font(.system(.caption2, weight: .bold))
                     }
                     .foregroundColor(T.ink)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, Space.s)
+                    .padding(.vertical, Space.xs)
                     .background(Capsule().fill(T.surface2))
                     .overlay(Capsule().stroke(T.rule, lineWidth: 1))
                 }
             }
-            .padding(15)
+            .padding(Space.m)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .kGlass(cornerRadius: 20, fallbackFill: T.surface, fallbackStroke: T.rule)
+            .kGlass(cornerRadius: Radius.card, fallbackFill: T.surface, fallbackStroke: T.rule)
         }
         .buttonStyle(KTactileButtonStyle())
         .accessibilityLabel("Open the OnDevice AI Image Studio preview website. App Store release coming soon.")
     }
 
+    // Whole card opens the live App Store listing.
+    // Points at the source. Never ask for stars, ratings or reviews here.
+    private var openSourceBanner: some View {
+        Button {
+            openURL(Self.sourceRepositoryURL)
+            HapticManager.impact(.light)
+        } label: {
+            VStack(alignment: .leading, spacing: Space.s) {
+                HStack(spacing: Space.s) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                        .font(.system(.title3, weight: .semibold))
+                        .foregroundStyle(T.ink)
+                        .frame(width: Size.feature, height: Size.feature)
+                        .background(T.surface2, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                            .stroke(T.rule, lineWidth: AppStroke.hairline))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: Space.hair) {
+                        KCaption(text: "open source")
+                        Text(loc.t("Built in the open"))
+                            .font(.headline)
+                            .foregroundStyle(T.ink)
+                    }
+                    Spacer(minLength: 0)
+                    Text(verbatim: Self.sourceLicenseName)
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(T.ink2)
+                        .padding(.horizontal, Space.xs)
+                        .padding(.vertical, Space.hair)
+                        .overlay(Capsule().stroke(T.rule, lineWidth: AppStroke.hairline))
+                }
+                Text(loc.t("The full source code is on GitHub under the MIT license. Read it, check it, or build it yourself."))
+                    .font(.subheadline)
+                    .foregroundStyle(T.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: Self.sourceCloneCommand)
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(T.ink2)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .padding(.horizontal, Space.s)
+                    .padding(.vertical, Space.xs)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(T.surface2, in: RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
+                    .accessibilityHidden(true)
+                HStack(spacing: Space.xxs) {
+                    Text(loc.t("View on GitHub"))
+                    Image(systemName: "arrow.up.right")
+                        .imageScale(.small)
+                        .accessibilityHidden(true)
+                }
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(T.accent)
+            }
+            .padding(Space.m)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .kGlass(cornerRadius: Radius.card, fallbackFill: T.surface, fallbackStroke: T.rule)
+        }
+        .buttonStyle(KTactileButtonStyle())
+        .accessibilityIdentifier("settings.openSource")
+    }
+
+    private var vampPromoCard: some View {
+        Button {
+            openURL(Self.vampAppStoreURL)
+            HapticManager.impact(.light)
+        } label: {
+        HStack(spacing: Space.s) {
+            Image("vamp_app_icon")
+                .resizable()
+                .scaledToFit()
+                .frame(width: Size.feature + Space.s, height: Size.feature + Space.s)
+                .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                        .stroke(T.rule, lineWidth: 1)
+                )
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: Space.hair) {
+                KCaption(text: "also by mesut")
+                Text(verbatim: Self.vampAppName)
+                    .font(.headline)
+                    .foregroundStyle(T.ink)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .minimumScaleFactor(0.82)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(loc.t("Your Mac, within reach"))
+                    .font(.subheadline)
+                    .foregroundStyle(T.ink2)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .layoutPriority(1)
+
+            Spacer(minLength: 0)
+
+            Image(systemName: "chevron.forward").foregroundStyle(T.ink2)
+        }
+        .padding(Space.m)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .kGlass(cornerRadius: Radius.card, fallbackFill: T.surface, fallbackStroke: T.rule)
+        }
+        .buttonStyle(KTactileButtonStyle())
+        .accessibilityLabel(Text(verbatim: "\(loc.t("Get")) \(Self.vampAppName)"))
+        .accessibilityIdentifier("settings.about.vampPromo")
+    }
+
     private func promoFeaturePill(icon: String, text: String) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: Space.xs) {
             Image(systemName: icon)
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(.caption2, weight: .semibold))
             Text(text)
                 .font(T.mono(10, .semibold))
                 .lineLimit(1)
         }
         .foregroundColor(T.ink2)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .padding(.horizontal, Space.s)
+        .padding(.vertical, Space.xs)
         .background(Capsule().fill(T.surface2))
         .overlay(Capsule().stroke(T.rule, lineWidth: 0.5))
     }
@@ -1613,22 +1828,22 @@ struct SettingsView: View {
 
     private var aboutSection: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: Space.s) {
                 KCaption(text: "about")
                 Rectangle().fill(T.rule).frame(height: 1)
             }
-            .padding(.bottom, 8)
+            .padding(.bottom, Space.s)
             KSpecTable(rows: [
                 ("version",   appVersionLabel),
-                ("models",    "apple vision · fastvit-hd · qwen2.5"),
-                ("framework", "core ml · mlx swift · vision"),
-                ("runtime",   "mlx-swift-examples 2.21"),
+                ("models",    assistant.activeDisplayName),
+                ("framework", "Core ML · MLX Swift · llama.cpp · Vision"),
+                ("runtime",   assistant.activeModel.runtime.label),
                 ("ios",       "18.0+"),
-                ("privacy",   "100% on-device"),
+                ("privacy",   "Local by default"),
             ], keyWidth: 80)
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 18)
+        .padding(.horizontal, Space.m)
+        .padding(.top, Space.m)
     }
 
     @ViewBuilder
@@ -1678,7 +1893,7 @@ private enum ResponseLength: String, CaseIterable, Hashable {
     case full     = "Full"
 
     var maxTokens: Int {
-        switch self { case .short: 512; case .normal: 1024; case .detailed: 2048; case .full: 4096 }
+        switch self { case .short: 512; case .normal: 1024; case .detailed: 2048; case .full: 8192 }
     }
 
     var hint: String {
@@ -1691,9 +1906,10 @@ private enum ResponseLength: String, CaseIterable, Hashable {
     }
 
     static func nearest(_ tokens: Int) -> Self {
-        if tokens <= 512  { return .short }
-        if tokens <= 768  { return .normal }
-        if tokens <= 1280 { return .detailed }
+        // Midpoints between presets, so each stored value shows its own segment.
+        if tokens <= 768  { return .short }
+        if tokens <= 1_536 { return .normal }
+        if tokens <= 5_120 { return .detailed }
         return .full
     }
 }
@@ -1722,13 +1938,20 @@ private struct WhisperSTTBlock: View {
     init() {
         let m = ModelDownloadCenter.shared.models.first { $0.id == "whisper-base-en" }
         self.whisperModel = m
-        // ModelDownloadCenter.buildCatalog runs in init and always
-        // appends the whisper-base-en entry, so the optional should
-        // never be nil at runtime. Crash early if catalog wiring
-        // changes — DownloadObserver requires a real model.
-        _observer = StateObject(wrappedValue: DownloadObserver(
-            model: m ?? ModelDownloadCenter.shared.models.first!
-        ))
+        // ModelDownloadCenter.buildCatalog runs in init and normally appends
+        // the whisper entry. If catalog wiring ever changes, fall back to an
+        // inert placeholder instead of force-unwrapping and crashing the
+        // whole Settings screen.
+        let observerModel = m
+            ?? ModelDownloadCenter.shared.models.first
+            ?? DownloadableModel(
+                id: "whisper-base-en",
+                displayName: "Whisper base (English)",
+                subtitle: "ggerganov/whisper.cpp",
+                sizeLabel: "~142 MB",
+                category: .voice
+            )
+        _observer = StateObject(wrappedValue: DownloadObserver(model: observerModel))
     }
 
     /// Reactive install check — disk presence OR observer reporting
@@ -1743,14 +1966,28 @@ private struct WhisperSTTBlock: View {
     var body: some View {
         let speaking = voiceServiceObs.isPlaying
         VStack(spacing: 0) {
-            KRow(label: "speech-to-text", trailing: {
-                Picker("", selection: $settings.sttProvider) {
+            if #available(iOS 26, *), SpeechTranscriber.isAvailable {
+                KRow(label: "Apple SpeechAnalyzer", trailing: {
+                    Toggle("", isOn: Binding(
+                        get: { settings.sttProvider == "appleSpeech" },
+                        set: { settings.sttProvider = $0 ? "appleSpeech" : "system" }
+                    ))
+                    .labelsHidden()
+                    .accessibilityIdentifier("settings.appleSpeechAnalyzer")
+                })
+                Rectangle().fill(T.rule).frame(height: 1)
+            }
+            KRow(label: "Speech-to-text", trailing: {
+                Picker("", selection: Binding(
+                    get: { settings.sttProvider == "whisper" ? "whisper" : "system" },
+                    set: { settings.sttProvider = $0 }
+                )) {
                     Text("system").tag("system")
                     Text("whisper").tag("whisper")
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 140)
-                .disabled(!isInstalled)
+                .frame(minWidth: 140)
+                .disabled(!isInstalled || settings.sttProvider == "appleSpeech")
             }, last: !speaking && isInstalled && !observer.isActive)
 
             if !isInstalled {
@@ -1773,10 +2010,10 @@ private struct WhisperSTTBlock: View {
     }
 
     private var idleCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: Space.s) {
+            HStack(spacing: Space.xs) {
                 Image(systemName: "info.circle")
-                    .font(.system(size: 11))
+                    .font(.system(.caption2))
                     .foregroundColor(T.ink3)
                 KMono(text: "Install Whisper for on-device, multilingual STT.", size: 10, color: T.ink3, mono: false)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1791,13 +2028,13 @@ private struct WhisperSTTBlock: View {
                 HapticManager.impact(.medium)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.s)
     }
 
     private var progressCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: Space.s) {
+            HStack(spacing: Space.s) {
                 ProgressView()
                     .tint(T.accent)
                     .scaleEffect(0.7)
@@ -1813,10 +2050,13 @@ private struct WhisperSTTBlock: View {
                     HapticManager.impact(.light)
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
+                        .font(.system(.subheadline))
                         .foregroundColor(T.ink3)
+                        .frame(minWidth: Size.control, minHeight: Size.control)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Cancel download")
             }
             // Thin progress bar mirroring the Download Center.
             GeometryReader { geo in
@@ -1836,15 +2076,15 @@ private struct WhisperSTTBlock: View {
                 )
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.s)
     }
 
     private func failedCard(message: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: Space.s) {
+            HStack(spacing: Space.xs) {
                 Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 11))
+                    .font(.system(.caption2))
                     .foregroundColor(T.bad)
                 KMono(text: "Download failed: \(message)", size: 10, color: T.bad, mono: false)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1859,7 +2099,103 @@ private struct WhisperSTTBlock: View {
                 HapticManager.impact(.medium)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.s)
+    }
+}
+
+
+private struct CloudSyncSettingsSection: View {
+    @ObservedObject private var settings = AppSettings.shared
+    @ObservedObject private var sync = CloudSyncService.shared
+    @ObservedObject private var loc = LocalizationService.shared
+    @State private var showDeleteCloudConfirm = false
+    @State private var isDeletingCloud = false
+
+    var body: some View {
+        KSection(title: "optional_icloud_sync") {
+            VStack(alignment: .leading, spacing: Space.s) {
+                Toggle("Enable iCloud conversation sync", isOn: $settings.iCloudSyncEnabled)
+                Text("When enabled, Sync Now uploads conversation history to your private iCloud database and merges it with your other devices. Turning this off stops new sync work; it does not delete copies already in iCloud.")
+                    .font(.footnote)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let date = sync.lastSyncAt {
+                    Text("Last successful sync: \(date.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.footnote)
+                } else {
+                    Text("No successful sync in this session").font(.footnote)
+                }
+                if let error = sync.lastError { Text(error).foregroundStyle(.red).font(.footnote) }
+                HStack(spacing: Space.m) {
+                    Button(sync.isSyncing ? loc.t("Syncing…") : loc.t("Sync Now")) {
+                        Task { await sync.syncNow() }
+                    }
+                    .disabled(!settings.iCloudSyncEnabled || sync.isSyncing || isDeletingCloud)
+
+                    Button(
+                        isDeletingCloud ? loc.t("Deleting…") : loc.t("Delete iCloud Copies"),
+                        role: .destructive
+                    ) {
+                        showDeleteCloudConfirm = true
+                        HapticManager.impact(.medium)
+                    }
+                    .disabled(sync.isSyncing || isDeletingCloud)
+                }
+            }
+            .padding(Space.m)
+        }
+        .confirmationDialog(
+            loc.t("Delete iCloud copies?"),
+            isPresented: $showDeleteCloudConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(loc.t("Delete iCloud Copies"), role: .destructive) {
+                Task { @MainActor in
+                    isDeletingCloud = true
+                    defer { isDeletingCloud = false }
+                    do {
+                        try await sync.deleteAllRemoteConversations()
+                        ToastCenter.shared.success(loc.t("iCloud copies deleted"))
+                    } catch {
+                        ToastCenter.shared.error(
+                            loc.t("Couldn't delete iCloud copies"),
+                            detail: error.localizedDescription
+                        )
+                    }
+                }
+            }
+            Button(loc.t("Cancel"), role: .cancel) {}
+        } message: {
+            Text(loc.t("Removes all conversation copies stored in your private iCloud database. Conversations on this device stay intact."))
+        }
+    }
+}
+
+struct SettingsNavigationRow: View {
+    let title: String
+    let subtitle: String
+    let icon: String
+    @Environment(\.koduTheme) private var theme
+
+    var body: some View {
+        HStack(spacing: Space.s) {
+            Image(systemName: icon)
+                .font(.system(.title3))
+                .tileIcon()
+                .foregroundStyle(theme.accent)
+                .frame(width: Size.control, height: Size.control)
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                Text(title).font(.headline).foregroundStyle(theme.ink)
+                Text(subtitle.sentenceCased).font(.subheadline).foregroundStyle(theme.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.forward").foregroundStyle(theme.ink2)
+        }
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.s)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }

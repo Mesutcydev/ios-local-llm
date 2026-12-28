@@ -59,6 +59,17 @@ final class CrashReporter: @unchecked Sendable {
         try? FileManager.default.removeItem(at: markerURL)
     }
 
+    /// Drops the last reported crash and its on-disk artifacts. Called by the
+    /// full-data wipe so crash details and trails do not survive it.
+    func clearCrashArtifacts() {
+        lastCrash = nil
+        try? FileManager.default.removeItem(at: signalURL)
+        try? FileManager.default.removeItem(at: exceptionURL)
+        // Re-prepare the signal fd so it points at a live empty file instead
+        // of the unlinked inode deleted above.
+        CrashSignalState.shared.prepare(path: signalURL.path)
+    }
+
     /// (Re)create the running marker when the app becomes active. If the
     /// process is then killed while active (e.g. jetsam during generation),
     /// the marker survives and we flag it next launch.
@@ -104,7 +115,11 @@ final class CrashReporter: @unchecked Sendable {
 
     private func writeRunningMarker() {
         let stamp = Diagnostics.timestampFormatter.string(from: Date())
-        try? "launched \(stamp)".data(using: .utf8)?.write(to: markerURL, options: .atomic)
+        try? "launched \(stamp)".data(using: .utf8)?.write(
+            to: markerURL,
+            options: [.atomic, .completeFileProtectionUnlessOpen]
+        )
+        FileManager.excludeFromBackup(markerURL)
     }
 
     // MARK: - Exception handler
@@ -115,10 +130,16 @@ final class CrashReporter: @unchecked Sendable {
         ioslocalllmExceptionPath = exceptionURL.path
         NSSetUncaughtExceptionHandler { exception in
             guard !ioslocalllmExceptionPath.isEmpty else { return }
+            let destination = URL(fileURLWithPath: ioslocalllmExceptionPath)
             var text = "NSException: \(exception.name.rawValue)\n"
             text += "reason: \(exception.reason ?? "nil")\n"
             text += "stack:\n" + exception.callStackSymbols.joined(separator: "\n")
-            try? text.data(using: .utf8)?.write(to: URL(fileURLWithPath: ioslocalllmExceptionPath), options: .atomic)
+            let redacted = PIIRedactor.redact(text)
+            try? redacted.data(using: .utf8)?.write(
+                to: destination,
+                options: [.atomic, .completeFileProtectionUnlessOpen]
+            )
+            FileManager.excludeFromBackup(destination)
         }
     }
 
@@ -154,8 +175,24 @@ private final class CrashSignalState: @unchecked Sendable {
         frames = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 128)
     }
 
+    private let prepareLock = NSLock()
+
     func prepare(path: String) {
-        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        prepareLock.lock()
+        defer { prepareLock.unlock() }
+        let newFD = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        if newFD >= 0 {
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUnlessOpen],
+                ofItemAtPath: path
+            )
+            FileManager.excludeFromBackup(URL(fileURLWithPath: path))
+        }
+        let oldFD = fd
+        fd = newFD
+        if oldFD >= 0 && oldFD != newFD {
+            close(oldFD)
+        }
     }
 }
 

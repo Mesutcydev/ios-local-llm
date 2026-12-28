@@ -14,12 +14,74 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Validate repository contents
         run: ./scripts/validate_open_source.sh
+      - name: Validate App Store identity and privacy declarations
+        run: python3 scripts/validate_app_store.py
 
   voice-orb:
-    runs-on: macos-15
+    # CoreAITextRuntime needs Swift 6.2; macos-15 defaults to an older Xcode.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Test VoiceAgentOrb
         run: swift test --package-path Packages/VoiceAgentOrb
+      - name: Test MCPCore
+        run: swift test --package-path Packages/MCPCore
+      - name: Build and test CoreAITextRuntime
+        run: |
+          if [[ -d Packages/CoreAITextRuntime/Tests ]]; then
+            swift test --package-path Packages/CoreAITextRuntime
+          else
+            swift build --package-path Packages/CoreAITextRuntime
+          fi
+
+  app-release:
+    # The app needs the iOS 27.1 SDK, which the macos-26 image does not have.
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      ALLOW_MISSING_IMAGE_SAFETY_MODEL_FOR_CI: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Select Xcode toolchain
+        run: |
+          # Prefer Xcode 27.1+ when installed on the runner (required for iOS 27 SDK APIs),
+          # falling back to the newest available Xcode if that exact path is absent.
+          if [[ -d /Applications/Xcode_27.1.app/Contents/Developer ]]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer" >> "$GITHUB_ENV"
+          else
+            fallback="$(ls -d /Applications/Xcode*.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "$fallback" ]]; then
+              echo "DEVELOPER_DIR=$fallback" >> "$GITHUB_ENV"
+            fi
+          fi
+      - name: Check toolchain
+        run: xcodebuild -version
+      - name: Install build tools
+        run: |
+          brew install xcodegen cmake
+          sudo gem install cocoapods --version 1.17.0 --no-document
+      - name: Fetch mlx-c from its upstream
+        run: |
+          # The pinned MLX fork names an mlx-c repository that is no longer
+          # public. Upstream has the same commit.
+          git config --global url."https://github.com/ml-explore/mlx-c.git".insteadOf \
+            "https://github.com/PrismML-Eng/mlx-c.git"
+      - name: Build pinned native frameworks
+        run: ./scripts/build_native_frameworks.sh
+      - name: Fetch vendored ONNX Runtime pods
+        run: ./scripts/fetch_onnxruntime_pods.sh
+      - name: Generate workspace using locked dependencies
+        run: |
+          xcodegen generate
+          pod install --deployment
+      - name: Test app and compile Release
+        run: ./scripts/validate_app_release.sh

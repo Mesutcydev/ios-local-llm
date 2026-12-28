@@ -19,7 +19,6 @@ struct DiagnosticsView: View {
     @StateObject private var analyzer = DiagnosticsAnalyzer()
 
     private let crash = CrashReporter.shared.lastCrash
-    private let refreshTimer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
         List {
@@ -36,6 +35,7 @@ struct DiagnosticsView: View {
                 ShareLink(item: Diagnostics.shared.exportText()) {
                     Image(systemName: "square.and.arrow.up")
                 }
+                .accessibilityLabel("Share")
             }
             ToolbarItem(placement: .topBarLeading) {
                 Menu {
@@ -46,10 +46,17 @@ struct DiagnosticsView: View {
                         metric.clear()
                     } label: { Label("Clear MetricKit", systemImage: "trash") }
                 } label: { Image(systemName: "ellipsis.circle") }
+                .accessibilityLabel("More options")
             }
         }
-        .onAppear(perform: refresh)
-        .onReceive(refreshTimer) { _ in refresh() }
+        .task {
+            refresh()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled else { return }
+                refresh()
+            }
+        }
     }
 
     private func refresh() {
@@ -61,7 +68,7 @@ struct DiagnosticsView: View {
 
     private func crashSection(_ c: CrashReporter.CrashInfo) -> some View {
         Section {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: Space.xs) {
                 Label("Previous session ended in a \(c.kind)", systemImage: "exclamationmark.triangle.fill")
                     .font(.headline)
                     .foregroundStyle(.red)
@@ -72,7 +79,7 @@ struct DiagnosticsView: View {
                     DisclosureGroup("Breadcrumb trail (\(c.trail.count))") {
                         ForEach(Array(c.trail.enumerated()), id: \.offset) { _, line in
                             Text(line)
-                                .font(.system(size: 10, design: .monospaced))
+                                .scaledFont(size: 10, design: .monospaced)
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -89,7 +96,7 @@ struct DiagnosticsView: View {
     private var analysisSection: some View {
         Section {
             if analyzer.running {
-                HStack(spacing: 8) {
+                HStack(spacing: Space.s) {
                     ProgressView()
                     Text(analyzer.output.isEmpty ? "Analyzing on-device…" : "Analyzing…")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -107,7 +114,7 @@ struct DiagnosticsView: View {
             }
             if !analyzer.output.isEmpty {
                 Text(analyzer.output)
-                    .font(.system(size: 13))
+                    .scaledFont(size: 13)
                     .textSelection(.enabled)
             }
             if let err = analyzer.error {
@@ -130,7 +137,7 @@ struct DiagnosticsView: View {
     private var snapshotSection: some View {
         Section {
             Text(snapshot)
-                .font(.system(size: 11, design: .monospaced))
+                .scaledFont(size: 11, design: .monospaced)
                 .textSelection(.enabled)
         } header: { Text("System") }
     }
@@ -150,17 +157,17 @@ struct DiagnosticsView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             } else {
                 ForEach(entries) { e in
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: Space.hair) {
+                        HStack(spacing: Space.xs) {
                             Text(e.level.label)
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .scaledFont(size: 9, weight: .bold, design: .monospaced)
                                 .foregroundStyle(color(for: e.level))
                             Text(e.category)
-                                .font(.system(size: 9, design: .monospaced))
+                                .scaledFont(size: 9, design: .monospaced)
                                 .foregroundStyle(.tertiary)
                         }
                         Text(e.message)
-                            .font(.system(size: 11, design: .monospaced))
+                            .scaledFont(size: 11, design: .monospaced)
                     }
                 }
             }
@@ -170,12 +177,12 @@ struct DiagnosticsView: View {
     private var metricSection: some View {
         Section {
             ForEach(metric.entries) { e in
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: Space.hair) {
                     Text(e.kind.uppercased())
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .scaledFont(size: 9, weight: .bold, design: .monospaced)
                         .foregroundStyle(e.kind == "crash" ? .red : .secondary)
                     Text(e.summary)
-                        .font(.system(size: 11, design: .monospaced))
+                        .scaledFont(size: 11, design: .monospaced)
                 }
             }
         } header: { Text("MetricKit reports") }

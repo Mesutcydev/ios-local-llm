@@ -20,8 +20,11 @@ concurrency:
 jobs:
   swift:
     name: Swift security analysis
-    runs-on: macos-15
+    # The app needs the iOS 27.1 SDK, which the macos-26 image does not have.
+    runs-on: xcode-27
     timeout-minutes: 120
+    env:
+      ALLOW_MISSING_IMAGE_SAFETY_MODEL_FOR_CI: "1"
     permissions:
       contents: read
       security-events: write
@@ -31,15 +34,33 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
+          persist-credentials: false
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Select Xcode toolchain
+        run: |
+          # Prefer Xcode 27.1+ when installed on the runner (required for iOS 27 SDK APIs),
+          # falling back to the newest available Xcode if that exact path is absent.
+          if [[ -d /Applications/Xcode_27.1.app/Contents/Developer ]]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer" >> "$GITHUB_ENV"
+          else
+            fallback="$(ls -d /Applications/Xcode*.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "$fallback" ]]; then
+              echo "DEVELOPER_DIR=$fallback" >> "$GITHUB_ENV"
+            fi
+          fi
+      - name: Check toolchain
+        run: xcodebuild -version
+      - name: Install build tools
+        run: |
+          brew install xcodegen cmake
+          sudo gem install cocoapods --version 1.17.0 --no-document
 
-      - name: Generate the Xcode project
-        run: xcodegen generate
-
-      - name: Install locked CocoaPods dependencies
-        run: pod install --deployment
+      - name: Fetch mlx-c from its upstream
+        run: |
+          # The pinned MLX fork names an mlx-c repository that is no longer
+          # public. Upstream has the same commit.
+          git config --global url."https://github.com/ml-explore/mlx-c.git".insteadOf \
+            "https://github.com/PrismML-Eng/mlx-c.git"
 
       - name: Derive the native framework cache key
         id: native-cache-key
@@ -48,7 +69,7 @@ jobs:
             {
               git submodule status
               git hash-object \
-                Patches/llama.cpp-ios-only-xcframework.patch \
+                Patches/llama.cpp-*.patch \
                 scripts/build_native_frameworks.sh \
                 scripts/native/build_whisper_ios.sh
             } | shasum -a 256 | awk '{ print $1 }'
@@ -68,6 +89,14 @@ jobs:
         if: steps.native-cache.outputs.cache-hit != 'true'
         run: ./scripts/build_native_frameworks.sh
 
+      - name: Fetch vendored ONNX Runtime pods
+        run: ./scripts/fetch_onnxruntime_pods.sh
+
+      - name: Generate workspace using locked dependencies
+        run: |
+          xcodegen generate
+          pod install --deployment
+
       - name: Initialize CodeQL
         uses: github/codeql-action/init@8aad20d150bbac5944a9f9d289da16a4b0d87c1e # v4.36.2
         with:
@@ -78,8 +107,8 @@ jobs:
       - name: Build the iOS app for analysis
         run: |
           xcodebuild \
-            -workspace OnDeviceLAS.xcworkspace \
-            -scheme OnDeviceLAS \
+            -workspace IOSLocalLLM.xcworkspace \
+            -scheme IOSLocalLLM \
             -configuration Debug \
             -sdk iphonesimulator \
             -destination "generic/platform=iOS Simulator" \

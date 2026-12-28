@@ -25,8 +25,7 @@ final class MetricKitHandler: NSObject, ObservableObject, MXMetricManagerSubscri
         let json: String          // raw JSON payload for debugging
     }
 
-    /// UserDefaults key for cached MetricKit entries, shared with `WipeAllDataService`.
-    static let storageKey = "ioslocalllm.metrickit.entries.v1"
+    private let storageKey = "codelens.metrickit.entries.v1"
 
     override private init() {
         super.init()
@@ -88,7 +87,7 @@ final class MetricKitHandler: NSObject, ObservableObject, MXMetricManagerSubscri
     }
 
     private func load() {
-        guard let data = UserDefaults.standard.data(forKey: Self.storageKey),
+        guard let data = UserDefaults.standard.data(forKey: storageKey),
               let decoded = try? JSONDecoder().decode([Entry].self, from: data)
         else { return }
         entries = decoded
@@ -96,12 +95,12 @@ final class MetricKitHandler: NSObject, ObservableObject, MXMetricManagerSubscri
 
     private func save() {
         guard let data = try? JSONEncoder().encode(entries) else { return }
-        UserDefaults.standard.set(data, forKey: Self.storageKey)
+        UserDefaults.standard.set(data, forKey: storageKey)
     }
 
     func clear() {
         entries = []
-        UserDefaults.standard.removeObject(forKey: Self.storageKey)
+        UserDefaults.standard.removeObject(forKey: storageKey)
     }
 
     // MARK: - Helpers

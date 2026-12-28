@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 // MARK: - HFSearchService
 // Queries the public Hugging Face Hub search API for models.
@@ -12,19 +13,29 @@ import Foundation
 @MainActor
 final class HFSearchService: ObservableObject {
 
-    static let shared = HFSearchService()
+    enum SearchErrorKind: Equatable {
+        case none
+        case generic
+        case rateLimited(retryAfterSeconds: Int?)
+        case authRequired
+    }
 
     // MARK: - Published state
 
     @Published private(set) var results: [HFModelSummary] = []
     @Published private(set) var isSearching = false
     @Published private(set) var lastError: String?
+    @Published private(set) var lastErrorKind: SearchErrorKind = .none
     @Published private(set) var lastQuery: String = ""
 
-    /// Monotonic request identity. Search text changes can cancel the view's
-    /// task while URLSession is still unwinding; without an identity check an
-    /// older response can replace the results for the newest query.
-    private var searchGeneration: UInt64 = 0
+    private var activeSearchID = UUID()
+    private let fetch: (URLRequest) async throws -> (Data, URLResponse)
+
+    init(fetch: @escaping (URLRequest) async throws -> (Data, URLResponse) = {
+        try await URLSession.shared.data(for: $0)
+    }) {
+        self.fetch = fetch
+    }
 
     // MARK: - Filter options
 
@@ -46,202 +57,191 @@ final class HFSearchService: ObservableObject {
             case .all:     return []
             case .mlx:     return ["mlx"]
             case .coreml:  return ["coreml"]
-            case .textGen, .vlm, .tts, .asr: return []
-            }
-        }
-
-        /// Tasks are first-class `pipeline_tag` parameters in the Hub API.
-        /// Sending them as generic `filter` tags works inconsistently and was
-        /// the reason category searches could return an empty list.
-        var pipelineTag: String? {
-            switch self {
-            case .textGen: return "text-generation"
-            case .vlm:     return "image-text-to-text"
-            case .tts:     return "text-to-speech"
-            case .asr:     return "automatic-speech-recognition"
-            case .all, .mlx, .coreml: return nil
+            case .textGen: return ["text-generation"]
+            case .vlm:     return ["image-text-to-text"]
+            case .tts:     return ["text-to-speech"]
+            case .asr:     return ["automatic-speech-recognition"]
             }
         }
     }
 
     // MARK: - Search
 
+    /// Turns a pasted model link into the `owner/repo` the search API expects.
+    /// Anything else is only trimmed.
+    nonisolated static func normalizedQuery(_ raw: String) -> String {
+        let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let link = query.contains("://") ? query : "https://" + query
+        guard let url = URL(string: link),
+              let host = url.host?.lowercased(),
+              ["huggingface.co", "www.huggingface.co", "hf.co"].contains(host) else { return query }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        // Two-part paths that aren't models, such as /datasets/name.
+        let sections = ["datasets", "spaces", "collections", "docs", "papers", "blog", "api", "learn"]
+        guard parts.count >= 2, !sections.contains(parts[0].lowercased()) else { return query }
+        let repo = parts[1].hasSuffix(".git") ? String(parts[1].dropLast(4)) : parts[1]
+        return "\(parts[0])/\(repo)"
+    }
+
     func search(query: String, filter: Filter = .all, limit: Int = 30) async {
+        let searchID = UUID()
+        activeSearchID = searchID
         let trimmed = Self.normalizedQuery(query)
+        lastError = nil
+        lastErrorKind = .none
+        lastQuery = trimmed
         // Allow filter-only browsing (empty query) when the caller has picked
         // a non-.all filter — that's how the download manager's "browse visual
         // models" / "browse audio models" landing pages populate without
         // forcing the user to type a keyword first.
-        if trimmed.isEmpty && filter.hfFilters.isEmpty && filter.pipelineTag == nil {
-            clear()
+        if trimmed.isEmpty && filter.hfFilters.isEmpty {
+            results = []
+            isSearching = false
             return
         }
 
-        searchGeneration &+= 1
-        let generation = searchGeneration
         isSearching = true
-        lastError  = nil
-        lastQuery  = trimmed
+        defer {
+            if activeSearchID == searchID { isSearching = false }
+        }
 
         do {
-            guard let url = Self.searchURL(query: trimmed, filter: filter, limit: limit) else {
-                throw HFSearchError.invalidQuery
+            var components = URLComponents(string: "https://huggingface.co/api/models")!
+            var items: [URLQueryItem] = [
+                URLQueryItem(name: "limit",  value: String(limit)),
+                URLQueryItem(name: "sort",   value: "downloads"),
+                URLQueryItem(name: "direction", value: "-1"),
+                URLQueryItem(name: "full",   value: "true"),
+            ]
+            if !trimmed.isEmpty {
+                items.append(URLQueryItem(name: "search", value: trimmed))
             }
+            for f in filter.hfFilters {
+                items.append(URLQueryItem(name: "filter", value: f))
+            }
+            components.queryItems = items
+            guard let url = components.url else { throw URLError(.badURL) }
 
             var request = URLRequest(url: url)
             request.timeoutInterval = 20
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
-            request.setValue("OnDeviceLAS/3.2.6 (iOS; Hugging Face model search)", forHTTPHeaderField: "User-Agent")
             // Attach HF token when present + enabled — lets the user
             // discover gated repos they have access to.
             HFTokenStore.authorize(&request)
-            let (data, response) = try await URLSession.shared.data(for: request)
-            try Self.validate(response: response, data: data)
-            var decoded = try Self.decodeResults(data)
-
-            // A pasted owner/repository path should work even when ranked
-            // search returns nothing. Query the canonical model endpoint and
-            // prepend the exact match when it exists.
-            if trimmed.contains("/"),
-               let exact = try await Self.fetchExactRepo(trimmed),
-               !decoded.contains(where: { $0.id.caseInsensitiveCompare(exact.id) == .orderedSame }) {
-                decoded.insert(exact, at: 0)
-            }
-
+            let (data, response) = try await fetch(request)
+            guard activeSearchID == searchID else { return }
             try Task.checkCancellation()
-            guard generation == searchGeneration else { return }
-            results = Self.deduplicated(decoded)
-            isSearching = false
+            guard let http = response as? HTTPURLResponse else {
+                throw URLError(.badServerResponse)
+            }
+            if http.statusCode == 429 {
+                let retryAfter = Self.parseRetryAfter(http.value(forHTTPHeaderField: "Retry-After"))
+                lastErrorKind = .rateLimited(retryAfterSeconds: retryAfter)
+                if let retryAfter {
+                    let wait = Self.formatRetryAfter(retryAfter)
+                    lastError = LocalizationService.shared.t("Rate-limited. Retry after \(wait).")
+                } else {
+                    lastError = LocalizationService.shared.t("Hugging Face HTTP \(http.statusCode)")
+                }
+                results = []
+                return
+            }
+            if http.statusCode == 401 || http.statusCode == 403 {
+                lastErrorKind = .authRequired
+                let sentToken = request.value(forHTTPHeaderField: "Authorization") != nil
+                lastError = sentToken
+                    ? LocalizationService.shared.t("Check your Hugging Face token and accept the model's terms on its repository page.")
+                    : LocalizationService.shared.t("Hugging Face returned 401/403. Add an access token for gated repos.")
+                results = []
+                return
+            }
+            guard http.statusCode == 200 else {
+                lastErrorKind = .generic
+                lastError = LocalizationService.shared.t("Hugging Face HTTP \(http.statusCode)")
+                results = []
+                return
+            }
 
-        } catch is CancellationError {
-            guard generation == searchGeneration else { return }
-            isSearching = false
-        } catch let error as URLError where error.code == .cancelled {
-            guard generation == searchGeneration else { return }
-            isSearching = false
+            let raw = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] ?? []
+            results = raw.map(HFModelSummary.init(json:))
+
         } catch {
-            guard generation == searchGeneration else { return }
-            lastError = (error as? LocalizedError)?.errorDescription
-                ?? error.localizedDescription
+            guard activeSearchID == searchID else { return }
+            // Typing another query or closing search is not a network failure.
+            guard !Task.isCancelled, !(error is CancellationError),
+                  (error as? URLError)?.code != .cancelled else { return }
+            lastErrorKind = .generic
+            lastError = error.localizedDescription
             results = []
-            isSearching = false
         }
     }
 
-    func clear() {
-        searchGeneration &+= 1
-        results = []
-        isSearching = false
-        lastError = nil
-        lastQuery = ""
-    }
-
-    /// Accept a plain term, `owner/repository`, or a copied Hub model URL.
-    static nonisolated func normalizedQuery(_ rawValue: String) -> String {
-        var value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return "" }
-
-        if !value.contains("://"), value.lowercased().hasPrefix("huggingface.co/") {
-            value = "https://" + value
+    static func parseRetryAfter(_ header: String?) -> Int? {
+        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        if let seconds = Int(raw), seconds > 0 {
+            return seconds
         }
-        if let url = URL(string: value),
-           let host = url.host?.lowercased(),
-           host == "huggingface.co" || host == "www.huggingface.co" {
-            let parts = url.pathComponents.filter { $0 != "/" }
-            if parts.count >= 2 {
-                return stripGitSuffix("\(parts[0])/\(parts[1])")
+        if let secondsDouble = Double(raw), secondsDouble > 0 {
+            return Int(ceil(secondsDouble))
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        for format in [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        ] {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: raw) {
+                let delta = Int(ceil(date.timeIntervalSinceNow))
+                return delta > 0 ? delta : nil
             }
         }
-        return stripGitSuffix(
-            value.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        )
+        return nil
     }
 
-    private static nonisolated func stripGitSuffix(_ value: String) -> String {
-        value.hasSuffix(".git") ? String(value.dropLast(4)) : value
-    }
-
-    static nonisolated func searchURL(
-        query: String,
-        filter: Filter,
-        limit: Int
-    ) -> URL? {
-        var components = URLComponents(string: "https://huggingface.co/api/models")
-        var items: [URLQueryItem] = [
-            URLQueryItem(name: "limit", value: String(min(max(limit, 1), 100))),
-            URLQueryItem(name: "sort", value: "downloads"),
-            URLQueryItem(name: "direction", value: "-1"),
-            URLQueryItem(name: "full", value: "true")
-        ]
-        if !query.isEmpty {
-            items.append(URLQueryItem(name: "search", value: query))
+    private static func formatRetryAfter(_ seconds: Int) -> String {
+        if seconds >= 60 {
+            let mins = Int(ceil(Double(seconds) / 60.0))
+            return "\(mins)m"
         }
-        items.append(contentsOf: filter.hfFilters.map {
-            URLQueryItem(name: "filter", value: $0)
-        })
-        if let pipelineTag = filter.pipelineTag {
-            items.append(URLQueryItem(name: "pipeline_tag", value: pipelineTag))
-        }
-        components?.queryItems = items
-        return components?.url
-    }
-
-    static nonisolated func decodeResults(_ data: Data) throws -> [HFModelSummary] {
-        guard let raw = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            throw HFSearchError.invalidResponse
-        }
-        return raw.map(HFModelSummary.init(json:)).filter { $0.id != "unknown" }
-    }
-
-    private static nonisolated func validate(response: URLResponse, data: Data) throws {
-        guard let http = response as? HTTPURLResponse else {
-            throw HFSearchError.invalidResponse
-        }
-        switch http.statusCode {
-        case 200..<300:
-            return
-        case 401, 403:
-            throw HFSearchError.authenticationRequired
-        case 429:
-            throw HFSearchError.rateLimited
-        default:
-            let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            let serverMessage = payload?["error"] as? String
-                ?? payload?["message"] as? String
-            throw HFSearchError.server(status: http.statusCode, message: serverMessage)
-        }
-    }
-
-    private static func fetchExactRepo(_ repoID: String) async throws -> HFModelSummary? {
-        var components = URLComponents(string: "https://huggingface.co")
-        components?.path = "/api/models/\(repoID)"
-        guard let url = components?.url else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 20
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("OnDeviceLAS/3.2.6 (iOS; Hugging Face model search)", forHTTPHeaderField: "User-Agent")
-        HFTokenStore.authorize(&request)
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else { return nil }
-        if http.statusCode == 404 { return nil }
-        try validate(response: response, data: data)
-        guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw HFSearchError.invalidResponse
-        }
-        let result = HFModelSummary(json: raw)
-        return result.id == "unknown" ? nil : result
-    }
-
-    private static nonisolated func deduplicated(_ models: [HFModelSummary]) -> [HFModelSummary] {
-        var seen = Set<String>()
-        return models.filter { seen.insert($0.id.lowercased()).inserted }
+        return "\(seconds)s"
     }
 
     // MARK: - Repo file size estimate (for cards)
 
-    /// Cached size lookups so each scroll-into-view row doesn't fire a fresh
-    /// network call. Cache lives for the process lifetime.
-    private static var sizeCache: [String: Int64] = [:]
+    /// Bounded size cache so each scroll-into-view row doesn't fire a fresh
+    /// network call while keeping memory bounded under long browsing sessions.
+    private static let sizeCache: NSCache<NSString, NSNumber> = {
+        let cache = NSCache<NSString, NSNumber>()
+        cache.countLimit = 200
+        return cache
+    }()
+
+    /// Percent-encodes each path segment of `repoID` while preserving `/`.
+    static func encodedRepoPath(_ repoID: String) -> String? {
+        let parts = repoID.split(separator: "/", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return nil }
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/")
+        var encoded: [String] = []
+        encoded.reserveCapacity(parts.count)
+        for part in parts {
+            let segment = String(part)
+            guard !segment.isEmpty, segment != ".", segment != ".." else { return nil }
+            guard let escaped = segment.addingPercentEncoding(withAllowedCharacters: allowed) else {
+                return nil
+            }
+            encoded.append(escaped)
+        }
+        return encoded.joined(separator: "/")
+    }
+
+    /// Instance variant that uses this service's injected `fetch` closure.
+    func estimatedSize(for repoID: String) async -> Int64? {
+        await Self.estimatedSize(for: repoID, fetch: fetch)
+    }
 
     /// Fetches an estimated total file size by listing the repo's file tree.
     /// Returns nil if the call fails or the repo is private.
@@ -254,12 +254,21 @@ final class HFSearchService: ObservableObject {
     // `static` so HFSearchRow doesn't instantiate a throwaway @MainActor
     // ObservableObject per visible row just to read this. Stays @MainActor via
     // the class isolation, so the static `sizeCache` access remains serialized.
-    static func estimatedSize(for repoID: String) async -> Int64? {
-        // Fast path: process-lifetime cache. Prevents the per-row network
+    static func estimatedSize(
+        for repoID: String,
+        fetch: @escaping (URLRequest) async throws -> (Data, URLResponse) = {
+            try await URLSession.shared.data(for: $0)
+        }
+    ) async -> Int64? {
+        let cacheKey = repoID as NSString
+        // Fast path: bounded process-lifetime cache. Prevents the per-row network
         // storm when the user scrolls through HF search results.
-        if let cached = Self.sizeCache[repoID] { return cached }
+        if let cached = Self.sizeCache.object(forKey: cacheKey) {
+            return cached.int64Value
+        }
 
-        let urlString = "https://huggingface.co/api/models/\(repoID)/tree/main?recursive=true&expand=true"
+        guard let encodedPath = encodedRepoPath(repoID) else { return nil }
+        let urlString = "https://huggingface.co/api/models/\(encodedPath)/tree/main?recursive=true&expand=true"
         guard let url = URL(string: urlString) else { return nil }
 
         var request = URLRequest(url: url)
@@ -269,7 +278,7 @@ final class HFSearchService: ObservableObject {
         HFTokenStore.authorize(&request)
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await fetch(request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200,
                   let raw = try? JSONSerialization.jsonObject(with: data)
             else { return nil }
@@ -281,30 +290,26 @@ final class HFSearchService: ObservableObject {
                     let t = d["tree"] as? [[String: Any]]   { arr = t }
             else                                            { arr = [] }
 
-            let total = arr.reduce(Int64(0)) { sum, item in
+            let files = arr.compactMap { item -> HFModelDownloadManager.HFFileMeta? in
                 // HF uses "file" / "directory" (not Git's "blob" / "tree")
                 if let type_ = item["type"] as? String,
-                   type_ == "directory" || type_ == "tree" { return sum }
-                // size can be Int, NSNumber, or nested in lfs
-                let s: Int64 = {
-                    if let n = item["size"] as? NSNumber { return n.int64Value }
-                    if let n = item["size"] as? Int      { return Int64(n) }
-                    if let lfs = item["lfs"] as? [String: Any] {
-                        if let n = lfs["size"] as? NSNumber { return n.int64Value }
-                        if let n = lfs["size"] as? Int      { return Int64(n) }
-                    }
-                    return 0
-                }()
-                return sum + s
+                   type_ == "directory" || type_ == "tree" { return nil }
+                guard let path = item["path"] as? String else { return nil }
+                let s = extractFileSize(from: item)
+                return .init(path: path, name: URL(fileURLWithPath: path).lastPathComponent, size: s)
             }
+            // Count what a download fetches: one quantization of a GGUF
+            // repo, not the dozen variants it publishes.
+            let total = HFModelDownloadManager.selectingOneGGUFVariant(from: files)
+                .reduce(Int64(0)) { $0 + $1.size }
 
             if total > 0 {
-                Self.sizeCache[repoID] = total
+                Self.sizeCache.setObject(NSNumber(value: total), forKey: cacheKey)
                 return total
             }
             // Fallback: siblings endpoint can have sizes when tree returns 0
-            if let sib = await siblingsSize(for: repoID) {
-                Self.sizeCache[repoID] = sib
+            if let sib = await siblingsSize(for: repoID, fetch: fetch) {
+                Self.sizeCache.setObject(NSNumber(value: sib), forKey: cacheKey)
                 return sib
             }
             return nil
@@ -314,52 +319,48 @@ final class HFSearchService: ObservableObject {
     }
 
     /// Last-resort size estimate via /api/models/{repo} siblings list.
-    private static func siblingsSize(for repoID: String) async -> Int64? {
-        let urlString = "https://huggingface.co/api/models/\(repoID)"
+    private static func siblingsSize(
+        for repoID: String,
+        fetch: @escaping (URLRequest) async throws -> (Data, URLResponse)
+    ) async -> Int64? {
+        guard let encodedPath = encodedRepoPath(repoID) else { return nil }
+        let urlString = "https://huggingface.co/api/models/\(encodedPath)"
         guard let url = URL(string: urlString) else { return nil }
         var request = URLRequest(url: url)
         request.setValue("ios-local-llm/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         HFTokenStore.authorize(&request)
         do {
-            let (data, _) = try await URLSession.shared.data(for: request)
-            guard let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let (data, response) = try await fetch(request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let siblings = dict["siblings"] as? [[String: Any]] else { return nil }
-            let total = siblings.reduce(Int64(0)) { sum, s in
-                if let n = s["size"] as? NSNumber { return sum + n.int64Value }
-                if let n = s["size"] as? Int      { return sum + Int64(n) }
-                return sum
+            let files = siblings.compactMap { s -> HFModelDownloadManager.HFFileMeta? in
+                guard let path = (s["rfilename"] as? String) ?? (s["path"] as? String) else {
+                    return nil
+                }
+                return .init(
+                    path: path,
+                    name: URL(fileURLWithPath: path).lastPathComponent,
+                    size: extractFileSize(from: s)
+                )
             }
+            let total = HFModelDownloadManager.selectingOneGGUFVariant(from: files)
+                .reduce(Int64(0)) { $0 + $1.size }
             return total > 0 ? total : nil
         } catch {
             return nil
         }
     }
-}
 
-enum HFSearchError: LocalizedError {
-    case invalidQuery
-    case invalidResponse
-    case authenticationRequired
-    case rateLimited
-    case server(status: Int, message: String?)
-
-    var errorDescription: String? {
-        switch self {
-        case .invalidQuery:
-            return "The Hugging Face search query could not be encoded."
-        case .invalidResponse:
-            return "Hugging Face returned an unreadable model list."
-        case .authenticationRequired:
-            return "Hugging Face rejected this search. Add or update your token, then retry."
-        case .rateLimited:
-            return "Hugging Face is rate-limiting searches. Wait a moment, then retry."
-        case .server(let status, let message):
-            if let message, !message.isEmpty {
-                return "Hugging Face search failed (HTTP \(status)): \(message)"
-            }
-            return "Hugging Face search failed with HTTP \(status)."
+    private static func extractFileSize(from item: [String: Any]) -> Int64 {
+        if let n = item["size"] as? NSNumber, n.int64Value > 0 { return n.int64Value }
+        if let n = item["size"] as? Int, n > 0 { return Int64(n) }
+        if let lfs = item["lfs"] as? [String: Any] {
+            if let n = lfs["size"] as? NSNumber, n.int64Value > 0 { return n.int64Value }
+            if let n = lfs["size"] as? Int, n > 0 { return Int64(n) }
         }
+        return 0
     }
 }
 
@@ -375,6 +376,25 @@ struct HFModelSummary: Identifiable, Hashable {
     let tags: [String]
     let pipelineTag: String?
 
+    private static let dateFormatterLock = NSLock()
+    private static let isoFormatterWithFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoFormatterStandard: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    static func parseLastModified(_ timestamp: String) -> Date? {
+        dateFormatterLock.lock()
+        defer { dateFormatterLock.unlock() }
+        return isoFormatterWithFractional.date(from: timestamp)
+            ?? isoFormatterStandard.date(from: timestamp)
+    }
+
     init(json: [String: Any]) {
         let repoID = (json["modelId"] as? String)
                    ?? (json["id"]      as? String) ?? "unknown"
@@ -387,9 +407,10 @@ struct HFModelSummary: Identifiable, Hashable {
         self.tags        = (json["tags"]      as? [String]) ?? []
         self.pipelineTag = json["pipeline_tag"] as? String
         if let ts = json["lastModified"] as? String {
-            let f = ISO8601DateFormatter()
-            self.lastModified = f.date(from: ts)
-        } else { self.lastModified = nil }
+            self.lastModified = Self.parseLastModified(ts)
+        } else {
+            self.lastModified = nil
+        }
     }
 
     // MARK: - Convenience
@@ -402,7 +423,7 @@ struct HFModelSummary: Identifiable, Hashable {
 
     /// True when the repo is plausibly on-device usable on iOS.
     var isLikelyOnDeviceCompatible: Bool {
-        isMLX || isCoreML
+        isMLX || isCoreML || isGGUF
     }
 
     /// License tag if present (e.g. "license:apache-2.0").

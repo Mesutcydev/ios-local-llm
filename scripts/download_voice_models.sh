@@ -22,21 +22,43 @@ set -euo pipefail
 VOICE_DOWNLOAD_TEMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$VOICE_DOWNLOAD_TEMP_ROOT"' EXIT
 
-VARIANT="${1:-nano}"
+VARIANT="nano"
 DOWNLOAD_KOKORO=false
 STAGING_DIR=""
 
-# Parse flags
-for arg in "$@"; do
-  case "$arg" in
-    --kokoro)       DOWNLOAD_KOKORO=true ;;
-    --staging-dir=*) STAGING_DIR="${arg#*=}" ;;
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    nano|mini)
+      VARIANT="$1"
+      shift
+      ;;
+    --kokoro)
+      DOWNLOAD_KOKORO=true
+      shift
+      ;;
+    --staging-dir=*)
+      STAGING_DIR="${1#*=}"
+      shift
+      ;;
+    --staging-dir)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --staging-dir requires a path argument" >&2
+        exit 2
+      fi
+      STAGING_DIR="$2"
+      shift 2
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      exit 2
+      ;;
   esac
 done
 
 # Find simulator app Documents directory (latest booted iPhone sim)
 find_sim_docs() {
-  xcrun simctl get_app_container booted com.mesutcydev.ioslocalllm.IOSLocalLLM data 2>/dev/null \
+  xcrun simctl get_app_container booted com.codelens.CodeLens data 2>/dev/null \
     | sed 's|$|/Documents|' || echo ""
 }
 
@@ -44,7 +66,7 @@ if [ -z "$STAGING_DIR" ]; then
   SIM_DOCS=$(find_sim_docs)
   if [ -z "$SIM_DOCS" ]; then
     echo "⚠️  No booted simulator found. Using local ./VoiceModels/ staging dir."
-    STAGING_DIR="$(pwd)/VoiceModels"
+    STAGING_DIR="$(pwd)"
   else
     STAGING_DIR="$SIM_DOCS"
   fi

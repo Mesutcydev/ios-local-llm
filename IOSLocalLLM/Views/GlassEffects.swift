@@ -7,11 +7,10 @@ enum GlassRole {
 
     var radius: CGFloat {
         switch self {
-        case .hero: 24
-        case .card, .listRow: 18
-        case .button: 16
+        case .hero: Radius.panel
+        case .card, .listRow: Radius.card
+        case .button, .icon, .toolbarButton: Radius.control
         case .capsule, .badge: 999
-        case .icon, .toolbarButton: 14
         case .tabBar: 30
         }
     }
@@ -44,13 +43,19 @@ private struct GlassSurfaceModifier: ViewModifier {
     let cornerRadius: CGFloat?
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.koduTheme) private var theme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     @ViewBuilder
     func body(content: Content) -> some View {
         let radius = cornerRadius ?? role.radius
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
 
-        if #available(iOS 26.0, *), !reduceTransparency {
+        if theme.isDark || reduceTransparency || contrast == .increased {
+            content
+                .background(theme.isDark ? theme.surface : Color(uiColor: .secondarySystemBackground), in: shape)
+                .overlay(shape.strokeBorder(contrast == .increased ? theme.rule2 : theme.rule, lineWidth: 1))
+        } else if #available(iOS 26.0, *) {
             // Geometry-lock the optical layer so iOS 27 cannot use the glass'
             // ideal bounds to expand a flexible row or button. Only this
             // background is translucent; foreground content stays fully opaque.
@@ -133,10 +138,16 @@ private struct ShapeGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
     let role: GlassRole
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.koduTheme) private var theme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *), !reduceTransparency {
+        if theme.isDark || reduceTransparency || contrast == .increased {
+            content
+                .background(theme.isDark ? theme.surface : Color(uiColor: .secondarySystemBackground), in: shape)
+                .overlay(shape.strokeBorder(contrast == .increased ? theme.rule2 : theme.rule, lineWidth: 1))
+        } else if #available(iOS 26.0, *) {
             content.background {
                 GeometryReader { geometry in
                     Color.clear
@@ -152,26 +163,6 @@ private struct ShapeGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
 }
 
 // MARK: - Container
-
-/// Wraps a group of glass elements so iOS can morph them as one shape during
-/// transitions. No-op pre-iOS 26.
-struct KGlassContainer<Content: View>: View {
-    let spacing: CGFloat
-    @ViewBuilder let content: () -> Content
-
-    init(spacing: CGFloat = 0, @ViewBuilder content: @escaping () -> Content) {
-        self.spacing = spacing
-        self.content = content
-    }
-
-    var body: some View {
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: spacing) { content() }
-        } else {
-            content()
-        }
-    }
-}
 
 // MARK: - Shimmer
 //
@@ -208,18 +199,18 @@ private struct ShimmerModifier: ViewModifier {
     let duration: Double
     let intensity: Double
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var phase: CGFloat = -1.0
 
+    private var shouldAnimate: Bool { isActive && !reduceMotion }
+
+    @ViewBuilder
     func body(content: Content) -> some View {
-        content
-            .overlay {
-                if isActive {
+        if shouldAnimate {
+            content
+                .overlay {
                     GeometryReader { geo in
                         let width = geo.size.width
-                        // Width of the highlight band relative to the host.
-                        // 0.65 lets the band feel like a deliberate sweep
-                        // rather than a thin streak (which can read as a
-                        // rendering glitch on small surfaces).
                         let bandWidth = width * 0.65
                         LinearGradient(
                             stops: [
@@ -231,33 +222,30 @@ private struct ShimmerModifier: ViewModifier {
                             endPoint: .trailing
                         )
                         .frame(width: bandWidth)
-                        // Phase goes -1 → 1; multiply by (width + bandWidth)
-                        // so the band fully clears the host on both sides.
-                        // Without this, on narrow surfaces the band's tail
-                        // would still be visible at the wrap point and the
-                        // loop would read as a snap.
                         .offset(x: phase * (width + bandWidth))
                         .blendMode(.softLight)
                     }
                     .allowsHitTesting(false)
                 }
-            }
-            .mask(content)
-            .onAppear {
-                guard isActive else { return }
-                withAnimation(
-                    .linear(duration: duration).repeatForever(autoreverses: false)
-                ) { phase = 1.0 }
-            }
-            .onChange(of: isActive) { _, nowActive in
-                if nowActive {
+                .mask(content)
+                .onAppear {
                     phase = -1.0
                     withAnimation(
                         .linear(duration: duration).repeatForever(autoreverses: false)
                     ) { phase = 1.0 }
-                } else {
-                    withAnimation(.easeOut(duration: 0.2)) { phase = -1.0 }
                 }
-            }
+                .onChange(of: shouldAnimate) { _, nowActive in
+                    if nowActive {
+                        phase = -1.0
+                        withAnimation(
+                            .linear(duration: duration).repeatForever(autoreverses: false)
+                        ) { phase = 1.0 }
+                    } else {
+                        withAnimation(.easeOut(duration: 0.2)) { phase = -1.0 }
+                    }
+                }
+        } else {
+            content
+        }
     }
 }

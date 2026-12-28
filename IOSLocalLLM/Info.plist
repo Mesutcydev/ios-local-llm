@@ -2,10 +2,14 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).continued-gpu.*</string>
+	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>On Device: LAS</string>
+	<string>OnDevice LLM</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -17,34 +21,87 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.2.6</string>
+	<string>3.11.5</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.mesutcydev.ioslocalllm.scheme</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>ios-local-llm</string>
+				<string>codelens</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_localllm._tcp</string>
+		<string>_mcp._tcp</string>
+	</array>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>OnDevice LLM reads your calendar only when you approve an assistant request to look at your schedule. Events stay on your device.</string>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>OnDevice LLM adds an event to your calendar only when you approve an assistant request.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>OnDevice LLM uses the camera to recognize text and analyze images locally in Lens.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>OnDevice LLM uses Face ID only to confirm that you own this device when you reset a forgotten parental PIN.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>On Device: LAS exposes your selected on-device language model to trusted computers on your local network.</string>
+	<string>OnDevice LLM uses your local network to connect to your paired Mac, user-configured local MCP servers, and trusted computers when you enable the Mac Bridge or Local API Server.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>OnDevice LLM uses the microphone for dictation and voice conversations. Speech is transcribed on your device.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>OnDevice LLM saves generated images to your photo library only when you choose to save them.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>OnDevice LLM lets you choose photos to analyze locally or attach to a conversation.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>OnDevice LLM adds a reminder only when you approve an assistant request.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>OnDevice LLM uses on-device speech recognition to turn your voice into text for dictation and voice conversations.</string>
+	<key>UIAppFonts</key>
+	<array>
+		<string>OpenMono-Regular.ttf</string>
+		<string>OpenMono-Medium.ttf</string>
+		<string>OpenMono-SemiBold.ttf</string>
+		<string>OpenMono-Bold.ttf</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<false/>
 	</dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>processing</string>
+	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>
-		<string></string>
+		<string>LaunchBackground</string>
 	</dict>
 	<key>UIRequiresFullScreen</key>
-	<true/>
+	<false/>
 	<key>UIStatusBarStyle</key>
 	<string>UIStatusBarStyleDarkContent</string>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>UIViewControllerBasedStatusBarAppearance</key>
 	<false/>

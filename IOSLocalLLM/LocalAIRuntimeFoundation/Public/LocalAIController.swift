@@ -19,6 +19,7 @@ public final class LocalAIController {
     @ObservationIgnored private let config: LocalAIFoundationConfig
     @ObservationIgnored private let session = InferenceSessionActor()
     @ObservationIgnored private let assistant = CodingAssistantService.shared
+    @ObservationIgnored private var replyOwner: UUID?
 
     public init(
         config: LocalAIFoundationConfig = .default,
@@ -67,6 +68,8 @@ public final class LocalAIController {
         options: GenerationOptions = .default
     ) -> AsyncThrowingStream<TokenEvent, Error> {
         AsyncThrowingStream { continuation in
+            let completionBox = LocalAICompletionBox()
+            let owner = UUID()
             let task = Task { [weak self] in
                 guard let self else {
                     continuation.finish(throwing: RuntimeError.noActiveModel)
@@ -103,13 +106,16 @@ public final class LocalAIController {
                             let completion = SingleFire {
                                 done.resume()
                             }
+                            completionBox.install { completion.fire() }
                             Task { @MainActor [weak self] in
                                 guard let self else {
                                     completion.fire()
                                     return
                                 }
+                                self.replyOwner = owner
                                 self.assistant.generate(
                                     messages: messages,
+                                    owner: owner,
                                     maxTokensOverride: options.maxTokens,
                                     temperatureOverride: options.temperature,
                                     topPOverride: options.topP,
@@ -119,7 +125,7 @@ public final class LocalAIController {
                                     onToken: { token in
                                         continuation.yield(.token(token))
                                     },
-                                    onComplete: { rate in
+                                    onComplete: { [self] rate in
                                         continuation.yield(.usage(
                                             tokensPerSecond: rate,
                                             inputTokens: nil,
@@ -162,11 +168,15 @@ public final class LocalAIController {
                 }
             }
 
-            continuation.onTermination = { @Sendable _ in
+            continuation.onTermination = { @Sendable [self] _ in
                 task.cancel()
                 Task { @MainActor [weak self] in
-                    self?.cancelGeneration()
+                    self?.cancelGeneration(owner: owner)
                 }
+                // Bound the teardown: if the backend never invokes
+                // onComplete after cancellation, resume anyway so the
+                // stream (and the session slot) cannot hang forever.
+                completionBox.fireAfterCancellationDelay()
             }
         }
     }
@@ -199,6 +209,8 @@ public final class LocalAIController {
                             Task { @MainActor in
                                 do {
                                     switch target.runtime {
+                                    case .coreAI:
+                                        throw RuntimeError.unsupportedOperation("Core AI image input is unavailable.")
                                     case .llamaCpp:
                                         if LlamaCppVLMService.shared.activeRepoID != target.repoID {
                                             throw RuntimeError.modelNotLoaded(target.repoID)
@@ -249,7 +261,7 @@ public final class LocalAIController {
                 }
             }
 
-            continuation.onTermination = { @Sendable _ in
+            continuation.onTermination = { @Sendable [self] _ in
                 task.cancel()
                 Task { @MainActor [weak self] in
                     self?.cancelGeneration()
@@ -280,10 +292,21 @@ public final class LocalAIController {
             )
             let repoID = LocalModelRegistry.persistedVisionRepoID(for: modelID)
             switch runtime {
+            case .coreAI:
+                preheatStatus = .failed("Core AI image input is unavailable.")
+                return
             case .llamaCpp:
                 await LlamaCppVLMService.shared.switchTo(repoID: repoID)
+                if case .failed(let message) = LlamaCppVLMService.shared.state {
+                    preheatStatus = .failed(message)
+                    return
+                }
             case .mlx:
                 await MLXVisionService.shared.switchTo(repoID: repoID)
+                if case .failed(let message) = MLXVisionService.shared.state {
+                    preheatStatus = .failed(message)
+                    return
+                }
             }
             preheatStatus = .ready(target)
         }
@@ -340,8 +363,12 @@ public final class LocalAIController {
     }
 
     public func cancelGeneration() {
+        cancelGeneration(owner: replyOwner)
+    }
+
+    private func cancelGeneration(owner: UUID?) {
         generationState = .cancelling
-        assistant.stopGeneration()
+        assistant.stopGeneration(owner: owner)
         MLXVisionService.shared.cancelCurrentInference()
         LlamaCppVLMService.shared.cancelCurrentInference()
         Task {
@@ -370,9 +397,8 @@ public final class LocalAIController {
                 "Text generation through \(model.runtime.label) is not wired behind LocalAIController yet."
             )
         }
-        if let preset = AssistantModelCatalog.presets.first(where: {
-            $0.id == model.id || $0.repoID == model.repoID
-        }) {
+        if let preset = AssistantModelCatalog.model(forID: model.id)
+            ?? AssistantModelCatalog.presets.first(where: { $0.repoID == model.repoID }) {
             return preset
         }
         return AssistantModel(
@@ -390,8 +416,8 @@ public final class LocalAIController {
     }
 
     private func localAssistantModel(id: String) -> LocalModel? {
-        AssistantModelCatalog.presets
-            .first(where: { $0.id == id || $0.repoID == id })
+        (AssistantModelCatalog.model(forID: id)
+            ?? AssistantModelCatalog.presets.first(where: { $0.repoID == id }))
             .map { LocalModel(assistantModel: $0, config: config) }
     }
 
@@ -436,6 +462,32 @@ private final class SingleFire: @unchecked Sendable {
         lock.unlock()
         if shouldFire {
             body()
+        }
+    }
+}
+
+/// Holds the single-fire completion created deep inside the generation
+/// continuation so the stream's `onTermination` can resume it after a bounded
+/// grace period even when a backend never reports completion.
+private final class LocalAICompletionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fire: (() -> Void)?
+
+    func install(_ body: @escaping () -> Void) {
+        lock.lock()
+        fire = body
+        lock.unlock()
+    }
+
+    func fireAfterCancellationDelay() {
+        Task {
+            try? await Task.sleep(for: .seconds(5))
+            let body = self.lock.withLock {
+                let body = self.fire
+                self.fire = nil
+                return body
+            }
+            body?()
         }
     }
 }

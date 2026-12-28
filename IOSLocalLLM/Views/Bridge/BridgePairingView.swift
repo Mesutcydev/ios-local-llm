@@ -22,6 +22,12 @@ struct BridgePairingView: View {
     @Environment(\.koduTheme) private var T
 
     @State private var showScanner = false
+    @State private var pendingPairing: BridgeManager.PendingPairing?
+    @State private var pendingVzrmcpQR: MCPPairingQRPayload?
+    @State private var vzrmcpErrorMessage: String?
+    @State private var showForgetAllConfirm = false
+    @State private var pendingRevoke: BridgePairingStore.Client?
+    @State private var showQuickHelp = false
 
     /// Copy for the orange banner shown when the assistant isn't
     /// ready to serve Mac-bound inference. Per-state so users get an
@@ -31,11 +37,11 @@ struct BridgePairingView: View {
     private var bannerCopy: String {
         switch assistant.state {
         case .unloaded:
-            return "Load a model first — the Mac needs a model resident in memory to run inference."
-        case .loading(let msg):
-            return "Model loading… \(msg). The Mac can pair now but inference will queue until ready."
-        case .failed(let err):
-            return "Model failed to load: \(err). Open the Assistant tab to retry."
+            return LocalizationService.shared.t("Load a model first. The Mac runs its prompts on it.")
+        case .loading:
+            return LocalizationService.shared.t("The model is loading. The Mac can pair now; its prompts wait until the model is ready.")
+        case .failed:
+            return LocalizationService.shared.t("The model didn't load. Load it again in the assistant.")
         case .ready, .generating:
             // Should never display in these states — isModelLoaded
             // guards the banner — but kept for exhaustiveness so a
@@ -51,13 +57,15 @@ struct BridgePairingView: View {
         // still owns its scroll axis.
         NavigationStack {
             ScrollView {
-                VStack(spacing: 20) {
+                VStack(spacing: Space.cardGap) {
                     header
+                    InlineGuidanceBanner(screen: .macBridge) {
+                        showQuickHelp = true
+                    }
                     serverStatusRow
                     LocalAPIServerCard()
                     macBridgeIntegrationCard
                     pairingCard
-                    insecurePairingCard
                     pairedClientsCard
                     // Phase-1 agent surface. Only renders when at least
                     // one paired Mac has issued an agent bearer to us —
@@ -69,49 +77,145 @@ struct BridgePairingView: View {
                         argentRemoteRow
                     }
                 }
-                .padding(20)
+                .padding(Space.m)
             }
             .background(LiquidPinkBackdrop())
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        HapticManager.impact(.light)
+                        showQuickHelp = true
+                    } label: {
+                        Image(systemName: "questionmark.circle")
+                    }
+                    .accessibilityLabel("Mac Bridge guide")
+                    .accessibilityIdentifier("bridge.help")
+                }
+            }
+            .sheet(isPresented: $showQuickHelp) {
+                QuickHelpSheet(screen: .macBridge)
+                    .preferredColorScheme(settings.resolvedColorScheme)
+            }
             // Start the iPhone's inference server as soon as the tab opens so it's
             // ready by the time the QR is scanned and the Mac tries to connect.
             .task {
                 if manager.serverState == .stopped { await manager.start() }
             }
             .sheet(isPresented: $showScanner) {
-                ScannerSheet(showScanner: $showScanner)
+                ScannerSheet(showScanner: $showScanner) { payload in
+                    if let mcpPayload = MCPPairingQRPayload.parse(payload) {
+                        manager.pairingPhase = .idle
+                        pendingVzrmcpQR = mcpPayload
+                    } else if let pending = manager.pendingPairing(from: payload) {
+                        pendingPairing = pending
+                    } else {
+                        manager.pairingPhase = .failed(
+                            "Unrecognised QR — scan an iOS Local LLM Mac QR or vzrmcp QR.")
+                    }
+                }
+            }
+            .alert(
+                "Add vzrmcp server?",
+                isPresented: Binding(
+                    get: { pendingVzrmcpQR != nil },
+                    set: { if !$0 { pendingVzrmcpQR = nil } }
+                )
+            ) {
+                Button("Cancel", role: .cancel) { pendingVzrmcpQR = nil }
+                Button("Connect") {
+                    guard let payload = pendingVzrmcpQR else { return }
+                    pendingVzrmcpQR = nil
+                    switch MCPManager.shared.upsertFromPairingQR(payload, willReconnectImmediately: true) {
+                    case .success(let serverID):
+                        Task { await MCPManager.shared.connect(serverID: serverID) }
+                        ToastCenter.shared.success("\(payload.name) added", detail: "Connecting in MCP Servers.")
+                    case .failure(let error):
+                        vzrmcpErrorMessage = error.localizedDescription
+                    }
+                }
+            } message: {
+                if let payload = pendingVzrmcpQR {
+                    Text(
+                        payload.isPlainHTTP
+                            ? "\(payload.name)\n\(payload.urlString)\n\nPlain HTTP on your local network is unencrypted. Only continue on a trusted network."
+                            : "\(payload.name)\n\(payload.urlString)"
+                    )
+                }
+            }
+            .alert(
+                "vzrmcp QR Pairing",
+                isPresented: Binding(
+                    get: { vzrmcpErrorMessage != nil },
+                    set: { if !$0 { vzrmcpErrorMessage = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) { vzrmcpErrorMessage = nil }
+            } message: {
+                if let vzrmcpErrorMessage {
+                    Text(vzrmcpErrorMessage)
+                }
+            }
+            .alert(
+                "Pair with this Mac?",
+                isPresented: Binding(
+                    get: { pendingPairing != nil },
+                    set: { if !$0 { pendingPairing = nil } }
+                )
+            ) {
+                Button("Cancel", role: .cancel) { pendingPairing = nil }
+                Button("Pair") {
+                    guard let pending = pendingPairing else { return }
+                    pendingPairing = nil
+                    Task { await manager.pairWithMac(qrJSON: pending.qrJSON) }
+                }
+            } message: {
+                if let pending = pendingPairing {
+                    Text(pairingConfirmationMessage(pending))
+                }
+            }
+            .confirmationDialog(
+                "Forget all paired Macs?",
+                isPresented: $showForgetAllConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Forget All", role: .destructive) { manager.forgetAllClients() }
+            } message: {
+                Text("Their bearer tokens are deleted from this device. Re-pair each Mac to reconnect.")
+            }
+            .confirmationDialog(
+                "Forget \(pendingRevoke?.clientName ?? "this Mac")?",
+                isPresented: Binding(
+                    get: { pendingRevoke != nil },
+                    set: { if !$0 { pendingRevoke = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Forget", role: .destructive) {
+                    if let client = pendingRevoke {
+                        manager.forgetClient(token: client.token)
+                    }
+                    pendingRevoke = nil
+                }
+            } message: {
+                Text("Its bearer token is deleted from this device. Re-pair to reconnect.")
             }
         }
     }
 
-    // MARK: - Insecure pairing opt-in
-    //
-    // A Mac that doesn't advertise a TLS cert fingerprint pairs over plaintext
-    // http, so the nonce + bearer travel in the clear on the LAN. pairWithMac()
-    // refuses such a Mac unless this is on; surfaced here so the opt-in the
-    // failure message points to actually exists and is discoverable.
+    // MARK: - Encrypted pairing confirmation
 
-    private var insecurePairingCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: $settings.allowInsecureBridgePairing) {
-                HStack(spacing: 10) {
-                    Image(systemName: "lock.open.trianglebadge.exclamationmark")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundColor(settings.allowInsecureBridgePairing ? T.warn : T.ink3)
-                    Text("Allow insecure pairing")
-                        .font(T.sans(15, .semibold))
-                        .foregroundColor(T.ink)
-                }
+    private func pairingConfirmationMessage(_ pending: BridgeManager.PendingPairing) -> String {
+        if let fp = pending.fingerprint {
+            let display: String
+            if fp.lowercased().hasPrefix("sha256:") {
+                let hex = fp.dropFirst(7)
+                display = "sha256:\(hex.prefix(24))\(hex.count > 24 ? "…" : "")"
+            } else {
+                display = "\(fp.prefix(24))\(fp.count > 24 ? "…" : "")"
             }
-            .tint(T.accent)
-
-            Text("Only for older Mac apps without encrypted pairing. When on, the pairing handshake (including the access token) is sent over plaintext on your local network. Leave off unless a Mac fails to pair.")
-                .font(T.sans(12))
-                .foregroundColor(T.ink3)
-                .fixedSize(horizontal: false, vertical: true)
+            return "\(pending.macName)\nCertificate \(display)\nOnly continue if this is the Mac you are pairing with."
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .kGlass(cornerRadius: 16, fallbackFill: T.surface)
+        return "\(pending.macName)\nThis Mac has no certificate. Update the Mac app to support encrypted pairing."
     }
 
     // MARK: - Mac bridge integration guide
@@ -127,39 +231,32 @@ struct BridgePairingView: View {
             }
             HapticManager.impact(.light)
         } label: {
-            HStack(spacing: 14) {
+            HStack(spacing: Space.s) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [T.accent.opacity(0.22),
-                                         T.accent.opacity(0.08)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
+                    RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                        .fill(T.accentSofter)
                     Image(systemName: "book.closed.fill")
-                        .font(.system(size: 22, weight: .semibold))
+                        .font(.system(.title2, weight: .semibold))
                         .foregroundColor(T.accent)
                 }
-                .frame(width: 48, height: 48)
+                .frame(width: Size.feature, height: Size.feature)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    HStack(spacing: Space.xs) {
                         Text("Mac bridge integration")
-                            .font(T.mono(13, .semibold))
+                            .font(T.sans(13, .semibold))
                             .foregroundColor(T.ink)
                         Text("OPEN GUIDE")
-                            .font(T.mono(9, .semibold))
+                            .font(T.sans(9, .semibold))
                             .foregroundColor(T.ink3)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
+                            .padding(.horizontal, Space.xs)
+                            .padding(.vertical, Space.hair)
                             .background(
                                 Capsule().fill(T.surface3)
                             )
                     }
                     Text("Review the public pairing protocol, security boundaries, and client implementation notes.")
-                        .font(T.mono(10.5))
+                        .font(T.sans(10.5))
                         .foregroundColor(T.ink3)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
@@ -168,12 +265,12 @@ struct BridgePairingView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 Image(systemName: "arrow.up.right.square")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(.subheadline, weight: .semibold))
                     .foregroundColor(T.ink3)
             }
-            .padding(16)
+            .padding(Space.m)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .kGlass(cornerRadius: 14, fallbackFill: T.surface)
+            .kGlass(cornerRadius: Radius.card, fallbackFill: T.surface)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Open Mac bridge integration guide")
@@ -193,94 +290,64 @@ struct BridgePairingView: View {
         NavigationLink {
             ArgentRemoteView()
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: Space.s) {
                 Image(systemName: "iphone.gen3.radiowaves.left.and.right")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(.callout, weight: .semibold))
                     .foregroundColor(T.accent)
                     .frame(width: 28)
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: Space.xxs) {
                     Text("Argent Remote")
-                        .font(T.mono(13, .semibold))
+                        .font(T.sans(13, .semibold))
                         .foregroundColor(T.ink)
                     Text("One-tap simulator control — screenshot, tap, swipe, launch app, …")
-                        .font(T.mono(10.5))
+                        .font(T.sans(10.5))
                         .foregroundColor(T.ink3)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                 }
                 Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
+                Image(systemName: "chevron.forward")
+                    .font(.system(.caption2, weight: .semibold))
                     .foregroundColor(T.ink3)
             }
-            .padding(16)
+            .padding(Space.m)
             .frame(maxWidth: .infinity)
-            .kGlass(cornerRadius: 14, fallbackFill: T.surface)
+            .kGlass(cornerRadius: Radius.card, fallbackFill: T.surface)
         }
         .buttonStyle(.plain)
     }
 
     // MARK: - Header
 
-    // Design-language hero (matches Home / the local LLM foundation handoff). The
-    // Mac tab isn't in the design files, so this is built from the same
-    // primitives: pink gradient, white type, a live status dot, soft bloom.
     private var header: some View {
-        let running: Bool = { if case .running = manager.serverState { return true } else { return false } }()
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(running ? T.good : Color.white.opacity(0.7))
-                    .frame(width: 7, height: 7)
-                    .shadow(color: running ? T.good.opacity(0.9) : .clear, radius: 4)
-                Text("MAC BRIDGE")
-                    .font(T.sans(12, .bold)).tracking(0.8)
-                    .foregroundColor(.white)
-                Spacer()
-                Image(systemName: "desktopcomputer")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.92))
-            }
+        VStack(alignment: .leading, spacing: Space.xxs) {
             Text("Control from your Mac")
                 .font(T.display(23, .bold))
-                .foregroundColor(.white)
-                .padding(.top, 12)
+                .foregroundStyle(T.ink)
+                .accessibilityAddTraits(.isHeader)
             Text("Pair a Mac to run its prompts on this iPhone — nothing leaves your devices.")
                 .font(T.sans(14))
-                .foregroundColor(.white.opacity(0.92))
-                .padding(.top, 3)
+                .foregroundStyle(T.ink2)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(LinearGradient(colors: [T.roseHi, T.accent, T.accentStrong],
-                                         startPoint: .topLeading, endPoint: .bottomTrailing))
-                Circle().fill(Color.white.opacity(0.16))
-                    .frame(width: 150, height: 150).blur(radius: 6)
-                    .offset(x: 120, y: -70)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        )
     }
 
     // MARK: - Server status row
 
     private var serverStatusRow: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: Space.s) {
             Circle()
                 .fill(statusColor)
                 .frame(width: 8, height: 8)
             Text(statusLabel)
-                .font(T.mono(13, .regular))
+                .font(T.sans(13, .regular))
                 .foregroundColor(T.ink2)
                 .lineLimit(1)
             Spacer()
         }
-        .padding(12)
-        .kGlass(cornerRadius: 10, fallbackFill: T.surface)
+        .padding(Space.s)
+        .kGlass(cornerRadius: Radius.control, fallbackFill: T.surface)
     }
 
     private var statusColor: Color {
@@ -295,13 +362,13 @@ struct BridgePairingView: View {
     private var statusLabel: String {
         switch manager.serverState {
         case .running(let host, let port):
-            return "Mac pairing bridge (TLS) · \(host):\(port)"
+            return LocalizationService.shared.t("Mac pairing bridge (TLS) · \(host):\(port)")
         case .starting:
-            return "Mac pairing bridge starting…"
+            return LocalizationService.shared.t("Mac pairing bridge starting…")
         case .failed(let msg):
-            return "Mac pairing bridge error: \(msg)"
+            return LocalizationService.shared.t("Mac pairing bridge error: \(msg)")
         case .stopped:
-            return "Mac pairing bridge stopped"
+            return LocalizationService.shared.t("Mac pairing bridge stopped")
         }
     }
 
@@ -309,7 +376,7 @@ struct BridgePairingView: View {
 
     @ViewBuilder
     private var pairingCard: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: Space.m) {
             switch manager.pairingPhase {
 
             case .idle, .scanning:
@@ -326,24 +393,24 @@ struct BridgePairingView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(16)
-        .kGlass(cornerRadius: 14, fallbackFill: T.surface)
+        .padding(Space.m)
+        .kGlass(cornerRadius: Radius.card, fallbackFill: T.surface)
     }
 
     // ── Idle: prompt to scan ──────────────────────────────────────────────
 
     private var idleContent: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: Space.m) {
             Image(systemName: "qrcode.viewfinder")
-                .font(.system(size: 52, weight: .thin))
+                .font(.system(size: Space.xl, weight: .thin))
                 .foregroundColor(T.ink3)
 
-            VStack(spacing: 6) {
+            VStack(spacing: Space.xs) {
                 Text("Pair with Mac")
-                    .font(T.mono(15, .semibold))
+                    .font(T.sans(15, .semibold))
                     .foregroundColor(T.ink)
                 Text("Open iOS Local LLM Bridge on your Mac, click \"Show QR\", then scan it here.")
-                    .font(T.mono(12, .regular))
+                    .font(T.sans(12, .regular))
                     .foregroundColor(T.ink3)
                     .multilineTextAlignment(.center)
             }
@@ -360,7 +427,7 @@ struct BridgePairingView: View {
             if !assistant.isModelLoaded {
                 Label(bannerCopy,
                       systemImage: "exclamationmark.triangle")
-                    .font(T.mono(11, .regular))
+                    .font(T.sans(11, .regular))
                     .foregroundColor(.orange)
                     .multilineTextAlignment(.center)
             }
@@ -371,17 +438,15 @@ struct BridgePairingView: View {
                     showScanner = true
                 }
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: Space.s) {
                     Image(systemName: "camera")
                     Text("Scan Mac QR")
                 }
-                .font(T.mono(13, .semibold))
-                .foregroundColor(.white)
+                .font(T.sans(13, .semibold))
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .background(RoundedRectangle(cornerRadius: 10).fill(T.accent))
             }
-            .buttonStyle(.plain)
+            .glassButton(prominent: true)
+            .controlSize(.large)
             .disabled(!BridgeQRScannerView.isAvailable)
         }
     }
@@ -389,31 +454,31 @@ struct BridgePairingView: View {
     // ── Pairing in progress ───────────────────────────────────────────────
 
     private var pairingContent: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: Space.s) {
             ProgressView()
                 .progressViewStyle(.circular)
                 .tint(T.accent)
             Text("Pairing with Mac…")
-                .font(T.mono(13, .regular))
+                .font(T.sans(13, .regular))
                 .foregroundColor(T.ink2)
         }
-        .padding(.vertical, 24)
+        .padding(.vertical, Space.l)
     }
 
     // ── Paired ───────────────────────────────────────────────────────────
 
     private func pairedContent(macName: String) -> some View {
-        VStack(spacing: 14) {
+        VStack(spacing: Space.m) {
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 44))
+                .font(.system(size: Space.xl))
                 .foregroundColor(T.good)
 
-            VStack(spacing: 4) {
+            VStack(spacing: Space.xxs) {
                 Text("Paired with \(macName)")
-                    .font(T.mono(14, .semibold))
+                    .font(T.sans(14, .semibold))
                     .foregroundColor(T.ink)
                 Text("The Mac can now send inference requests to this iPhone.")
-                    .font(T.mono(11, .regular))
+                    .font(T.sans(11, .regular))
                     .foregroundColor(T.ink3)
                     .multilineTextAlignment(.center)
             }
@@ -421,467 +486,151 @@ struct BridgePairingView: View {
             Button("Pair Another Mac") {
                 manager.pairingPhase = .idle
             }
-            .font(T.mono(12, .regular))
+            .font(T.sans(12, .regular))
             .foregroundColor(T.accent)
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, Space.s)
     }
 
     // ── Failed ────────────────────────────────────────────────────────────
 
     private func failedContent(msg: String) -> some View {
-        VStack(spacing: 12) {
+        VStack(spacing: Space.s) {
             Image(systemName: "xmark.circle")
                 .font(.largeTitle)
                 .foregroundColor(T.bad)
 
             Text(msg)
-                .font(T.mono(12, .regular))
+                .font(T.sans(12, .regular))
                 .foregroundColor(T.ink3)
                 .multilineTextAlignment(.center)
 
             Button("Try Again") {
                 manager.pairingPhase = .idle
             }
-            .font(T.mono(13, .medium))
+            .font(T.sans(13, .medium))
             .foregroundColor(T.accent)
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, Space.s)
     }
 
     // MARK: - Paired clients card
 
     @ViewBuilder
     private var pairedClientsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Space.s) {
             HStack {
                 Text("PAIRED MACS")
-                    .font(T.mono(11, .semibold))
+                    .font(T.sans(11, .semibold))
                     .foregroundColor(T.ink4)
                 Spacer()
                 if !manager.pairedClients.isEmpty {
-                    Button("Forget All") { manager.forgetAllClients() }
-                        .font(T.mono(12, .regular))
+                    Button("Forget All") { showForgetAllConfirm = true }
+                        .font(T.sans(12, .regular))
                         .foregroundColor(.red)
                 }
             }
 
             if manager.pairedClients.isEmpty {
                 Text("No Macs paired yet. Scan a Mac QR above.")
-                    .font(T.mono(12, .regular))
+                    .font(T.sans(12, .regular))
                     .foregroundColor(T.ink3)
             } else {
                 ForEach(manager.pairedClients, id: \.token) { client in
-                    HStack(spacing: 10) {
+                    HStack(spacing: Space.s) {
                         Image(systemName: "desktopcomputer")
                             .foregroundColor(T.accent)
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: Space.hair) {
                             Text(client.clientName)
-                                .font(T.mono(13, .medium))
+                                .font(T.sans(13, .medium))
                                 .foregroundColor(T.ink)
                             Text("Paired \(client.pairedAt.formatted(date: .abbreviated, time: .omitted))")
-                                .font(T.mono(11, .regular))
+                                .font(T.sans(11, .regular))
                                 .foregroundColor(T.ink3)
                         }
+                        Spacer(minLength: 0)
+                        Button {
+                            pendingRevoke = client
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(.footnote))
+                                .foregroundColor(T.bad)
+                                .minimumInteractiveSize()
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Forget \(client.clientName)")
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, Space.xxs)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .kGlass(cornerRadius: 14, fallbackFill: T.surface)
+        .padding(Space.m)
+        .kGlass(cornerRadius: Radius.card, fallbackFill: T.surface)
     }
 }
 
 // MARK: - Cross-platform local API
 
+/// Compact entry point keeps the Mac bridge focused on pairing. The local API
+/// has its own opt-in controls and connection workspace.
 private struct LocalAPIServerCard: View {
     @ObservedObject private var manager = LocalAPIManager.shared
-    @ObservedObject private var settings = AppSettings.shared
-    @ObservedObject private var assistant = CodingAssistantService.shared
     @Environment(\.koduTheme) private var theme
 
-    @State private var portText = String(AppSettings.shared.localAPIPort)
-    @State private var revealsKey = false
-    @State private var showDownloadedModelPicker = false
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            header
-            Toggle("Enable Local API Server", isOn: enabledBinding)
-                .font(theme.sans(14, .semibold))
-                .tint(theme.accent)
-            status
-            modelStatus
-            Toggle("Keep screen awake while server runs", isOn: keepAwakeBinding)
-                .font(theme.sans(13, .medium))
-                .tint(theme.accent)
-            portEditor
-            if case .running(let port) = manager.state {
-                endpointList(port: port)
-                keyControls
-                setupExamples(port: port)
-            }
-            warning
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .kGlass(cornerRadius: 16, fallbackFill: theme.surface)
-        .onAppear {
-            portText = String(settings.localAPIPort)
-            manager.refreshAddresses()
-        }
-        .sheet(isPresented: $showDownloadedModelPicker) {
-            AssistantModelPickerView(downloadedOnly: true)
-        }
-    }
-
-    private var keepAwakeBinding: Binding<Bool> {
-        Binding(
-            get: { settings.localAPIKeepScreenAwake },
-            set: { enabled in
-                settings.localAPIKeepScreenAwake = enabled
-                manager.refreshIdleTimerPolicy()
-            }
-        )
-    }
-
-    private var modelStatus: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: modelStatusSymbol)
-                .foregroundColor(modelStatusColor)
-                .frame(width: 18)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(assistant.activeModel.displayName)
-                    .font(theme.sans(13, .semibold))
-                    .foregroundColor(theme.ink)
-                Text(modelStatusText)
-                    .font(theme.mono(10))
-                    .foregroundColor(modelStatusColor)
-            }
-            Spacer()
-            if canLoadModel {
-                Button {
-                    Task { await assistant.load() }
-                    HapticManager.impact(.medium)
-                } label: {
-                    Text("Load")
-                        .font(theme.mono(10, .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(theme.accent))
+        NavigationLink {
+            LocalAPIServerView()
+        } label: {
+            VStack(alignment: .leading, spacing: Space.s) {
+                HStack(alignment: .top, spacing: Space.s) {
+                    Image(systemName: "network")
+                        .font(.system(.title2, weight: .medium))
+                        .foregroundStyle(theme.accent)
+                        .frame(width: 36, height: 40)
+                    VStack(alignment: .leading, spacing: Space.xxs) {
+                        Text("Local API Server")
+                            .font(theme.sans(17, .semibold)).foregroundStyle(theme.ink)
+                        Text("OpenAI · Anthropic · Ollama")
+                            .font(theme.mono(11)).foregroundStyle(theme.ink2)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.forward")
+                        .font(.system(.footnote, weight: .semibold)).foregroundStyle(theme.ink3)
                 }
-                .buttonStyle(.plain)
-            }
-            Button {
-                showDownloadedModelPicker = true
-                HapticManager.impact(.light)
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(theme.ink)
-                    .frame(width: 30, height: 30)
-                    .background(Circle().fill(theme.surface2))
-            }
-            .buttonStyle(.plain)
-            .disabled(isModelBusy)
-            .accessibilityLabel("Choose downloaded model")
-        }
-    }
-
-    private var canLoadModel: Bool {
-        switch assistant.state {
-        case .unloaded, .failed: true
-        default: false
-        }
-    }
-
-    private var isModelBusy: Bool {
-        switch assistant.state {
-        case .loading, .generating: true
-        default: false
-        }
-    }
-
-    private var modelStatusText: String {
-        switch assistant.state {
-        case .unloaded: return "Not loaded"
-        case .loading(let detail): return detail.isEmpty ? "Loading…" : "Loading · \(detail)"
-        case .ready: return "Ready for API requests"
-        case .generating: return "Generating · server busy"
-        case .failed(let message): return "Load failed · \(message)"
-        }
-    }
-
-    private var modelStatusSymbol: String {
-        switch assistant.state {
-        case .ready: return "checkmark.circle.fill"
-        case .generating: return "waveform"
-        case .loading: return "arrow.triangle.2.circlepath"
-        case .failed: return "exclamationmark.triangle.fill"
-        case .unloaded: return "circle.dashed"
-        }
-    }
-
-    private var modelStatusColor: Color {
-        switch assistant.state {
-        case .ready: return theme.good
-        case .generating, .loading: return theme.warn
-        case .failed: return theme.bad
-        case .unloaded: return theme.ink3
-        }
-    }
-
-    private var header: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "network")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundColor(theme.accent)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Local API Server")
-                    .font(theme.sans(16, .bold))
-                    .foregroundColor(theme.ink)
-                Text("OpenAI + Anthropic + Ollama · separate from the Mac pairing bridge")
-                    .font(theme.mono(9.5))
-                    .foregroundColor(theme.ink3)
-            }
-            Spacer()
-        }
-    }
-
-    private var enabledBinding: Binding<Bool> {
-        Binding(
-            get: { settings.localAPIEnabled },
-            set: { enabled in
-                settings.localAPIEnabled = enabled
-                Task {
-                    if enabled { await manager.start() }
-                    else { await manager.stop() }
+                HStack(spacing: Space.xs) {
+                    Circle().fill(statusColor).frame(width: 6, height: 6)
+                    Text(LocalizationService.shared.t(status)).font(theme.sans(12)).foregroundStyle(theme.ink2)
                 }
+                Text("Serve a local model over HTTPS. Manage the server, keys, and client setup.")
+                    .font(theme.sans(13)).foregroundStyle(theme.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-        )
+            .padding(Space.m).frame(maxWidth: .infinity, alignment: .leading)
+            .kGlass(cornerRadius: Radius.card, fallbackFill: theme.surface)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("api.workspace.open")
     }
 
-    private var status: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 7, height: 7)
-            Text(statusText)
-                .font(theme.mono(10.5))
-                .foregroundColor(theme.ink2)
-                .textSelection(.enabled)
-            Spacer()
-            if settings.localAPIEnabled {
-                Button("Restart") {
-                    Task { await manager.restart() }
-                }
-                .font(theme.mono(10, .semibold))
-                .foregroundColor(theme.accent)
-            }
+    private var status: String {
+        switch manager.state {
+        case .stopped: "Server stopped"
+        case .starting: "Starting…"
+        case .running(let port): "Listening on port \(port)"
+        case .failed: "Server needs attention"
         }
     }
 
     private var statusColor: Color {
         switch manager.state {
-        case .running: return theme.good
-        case .starting: return theme.warn
-        case .failed: return theme.bad
-        case .stopped: return theme.ink4
+        case .stopped: theme.ink3
+        case .starting: theme.warn
+        case .running: theme.good
+        case .failed: theme.bad
         }
-    }
-
-    private var statusText: String {
-        switch manager.state {
-        case .running(let port): return "running on port \(port)"
-        case .starting: return "starting…"
-        case .failed(let message): return "error: \(message)"
-        case .stopped: return "stopped"
-        }
-    }
-
-    private var portEditor: some View {
-        HStack(spacing: 10) {
-            Text("Port")
-                .font(theme.sans(13, .medium))
-                .foregroundColor(theme.ink2)
-            TextField("11434", text: $portText)
-                .keyboardType(.numberPad)
-                .textFieldStyle(.roundedBorder)
-                .font(theme.mono(12))
-            Button("Apply") {
-                guard let port = Int(portText),
-                      LocalAPIValidation.validPort(port) != nil else {
-                    ToastCenter.shared.error("Invalid port", detail: "Use a port from 1024 through 65535.")
-                    return
-                }
-                // Persist first so app lifecycle restarts and the listener both
-                // read the same value. Previously this happened inside the
-                // asynchronous restart task, making Apply appear to do nothing.
-                settings.localAPIPort = port
-                portText = String(port)
-                if settings.localAPIEnabled {
-                    Task {
-                        await manager.restart()
-                        if case .running(let activePort) = manager.state,
-                           activePort == UInt16(port) {
-                            ToastCenter.shared.success(
-                                "Local API port changed",
-                                detail: "Now listening on \(activePort)."
-                            )
-                        }
-                    }
-                } else {
-                    ToastCenter.shared.success(
-                        "Local API port saved",
-                        detail: "The server will use \(port) when enabled."
-                    )
-                }
-            }
-            .font(theme.mono(10, .semibold))
-            .foregroundColor(theme.accent)
-        }
-    }
-
-    private func endpointList(port: UInt16) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("CONNECTION URLS")
-                .font(theme.mono(9, .bold))
-                .tracking(0.6)
-                .foregroundColor(theme.ink3)
-            if manager.addresses.isEmpty {
-                Text("No reachable local IPv4 address. Connect both devices to the same network.")
-                    .font(theme.sans(12))
-                    .foregroundColor(theme.warn)
-            } else {
-                ForEach(Array(connectionEntries(port: port).enumerated()), id: \.offset) { _, entry in
-                    CopyableAPIEndpoint(
-                        label: entry.label,
-                        value: entry.value,
-                        theme: theme
-                    )
-                }
-            }
-        }
-    }
-
-    private func connectionEntries(port: UInt16) -> [(label: String, value: String)] {
-        var seen = Set<String>()
-        var entries: [(label: String, value: String)] = []
-        for address in manager.addresses {
-            let openAI = "http://\(address):\(port)/v1"
-            let localBase = "http://\(address):\(port)"
-            if seen.insert(openAI).inserted {
-                entries.append(("OpenAI", openAI))
-            }
-            if seen.insert(localBase).inserted {
-                entries.append(("Ollama · Anthropic", localBase))
-            }
-        }
-        return entries
-    }
-
-    private var keyControls: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("API KEY")
-                .font(theme.mono(9, .bold))
-                .tracking(0.6)
-                .foregroundColor(theme.ink3)
-            HStack(spacing: 8) {
-                Text(revealsKey ? manager.apiKey : String(repeating: "•", count: 24))
-                    .font(theme.mono(10))
-                    .foregroundColor(theme.ink2)
-                    .lineLimit(1)
-                    .textSelection(.enabled)
-                Spacer()
-                Button(revealsKey ? "Hide" : "Reveal") { revealsKey.toggle() }
-                Button("Copy") {
-                    UIPasteboard.general.string = manager.apiKey
-                    ToastCenter.shared.success("API key copied")
-                }
-                Button("Rotate") {
-                    manager.rotateKey()
-                    ToastCenter.shared.info("API key rotated", detail: "Update clients before their next request.")
-                }
-            }
-            .font(theme.mono(9.5, .semibold))
-            .foregroundColor(theme.accent)
-        }
-    }
-
-    private func setupExamples(port: UInt16) -> some View {
-        let host = manager.addresses.first ?? "IPHONE_IP"
-        let command = """
-        export OPENAI_BASE_URL=http://\(host):\(port)/v1
-        export OPENAI_API_KEY=\(manager.apiKey)
-        curl "$OPENAI_BASE_URL/models" -H "Authorization: Bearer $OPENAI_API_KEY"
-        """
-        return VStack(alignment: .leading, spacing: 7) {
-            Text("LINUX QUICK START")
-                .font(theme.mono(9, .bold))
-                .tracking(0.6)
-                .foregroundColor(theme.ink3)
-            Text(command)
-                .font(theme.mono(9.5))
-                .foregroundColor(theme.ink2)
-                .textSelection(.enabled)
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(theme.surface3, in: RoundedRectangle(cornerRadius: 8))
-            Button("Copy setup commands") {
-                UIPasteboard.general.string = command
-                ToastCenter.shared.success("Linux setup copied")
-            }
-            .font(theme.mono(10, .semibold))
-            .foregroundColor(theme.accent)
-            Text("For Ollama SDKs, use the Ollama URL above as the host and send the same Authorization bearer header.")
-                .font(theme.sans(11))
-                .foregroundColor(theme.ink3)
-        }
-    }
-
-    private var warning: some View {
-        Label {
-            Text("HTTP traffic is not encrypted. Enable this only on a trusted LAN. The server stops when iOS backgrounds the app.")
-                .font(theme.sans(11))
-                .foregroundColor(theme.ink3)
-        } icon: {
-            Image(systemName: "exclamationmark.shield")
-                .foregroundColor(theme.warn)
-        }
-    }
-}
-
-private struct CopyableAPIEndpoint: View {
-    let label: String
-    let value: String
-    let theme: KoduTheme
-
-    var body: some View {
-        Button {
-            UIPasteboard.general.string = value
-            ToastCenter.shared.success("\(label) URL copied")
-        } label: {
-            HStack(spacing: 8) {
-                Text(label)
-                    .font(theme.mono(9, .bold))
-                    .foregroundColor(theme.accent)
-                    .frame(width: 45, alignment: .leading)
-                Text(value)
-                    .font(theme.mono(9.5))
-                    .foregroundColor(theme.ink2)
-                    .lineLimit(1)
-                Spacer()
-                Image(systemName: "doc.on.doc")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(theme.ink3)
-            }
-            .padding(9)
-            .background(theme.surface3, in: RoundedRectangle(cornerRadius: 8))
-        }
-        .buttonStyle(.plain)
     }
 }
 
@@ -889,30 +638,54 @@ private struct CopyableAPIEndpoint: View {
 
 private struct ScannerSheet: View {
     @Binding var showScanner: Bool
+    let onScanned: (String) -> Void
     @ObservedObject private var manager = BridgeManager.shared
+    @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.koduTheme) private var T
+    @State private var cameraReady = false
+    @State private var scannerStatusMessage: String?
 
     var body: some View {
         ZStack(alignment: .top) {
-            if BridgeQRScannerView.isAvailable {
-                BridgeQRScannerView { payload in
-                    showScanner = false
-                    Task { await manager.pairWithMac(qrJSON: payload) }
-                }
-                .ignoresSafeArea()
-                // Belt-and-suspenders: if dismantleUIViewController doesn't
-                // fire (e.g. SwiftUI keeps the VC alive across a sheet
-                // animation), the .id() forces a fresh instance every time
-                // the sheet opens so a leaked previous instance can't bleed
-                // its overlay into the next presentation.
-                .id(showScanner ? "scanner-on" : "scanner-off")
-            } else {
+            if !BridgeQRScannerView.isAvailable {
                 LiquidPinkBackdrop()
                 Text("Camera scanner not available on this device.")
-                    .font(T.mono(14, .regular))
+                    .font(T.sans(14, .regular))
                     .foregroundColor(T.ink2)
                     .multilineTextAlignment(.center)
-                    .padding()
+                    .padding(Space.m)
+            } else if let status = scannerStatusMessage {
+                LiquidPinkBackdrop()
+                Text(verbatim: status)
+                    .font(T.sans(14, .regular))
+                    .foregroundColor(T.ink2)
+                    .multilineTextAlignment(.center)
+                    .padding(Space.m)
+            } else if showScanner && cameraReady {
+                BridgeQRScannerView(
+                    onScanned: { payload in
+                        Diagnostics.shared.breadcrumb("QR scanner matched · source=bridge", category: "assistant")
+                        showScanner = false
+                        onScanned(payload)
+                    },
+                    onStatusMessage: { message in
+                        scannerStatusMessage = message
+                    }
+                )
+                .ignoresSafeArea()
+            } else {
+                Color.black.ignoresSafeArea()
+                if showScanner {
+                    VStack(spacing: Space.s) {
+                        Spacer()
+                        ProgressView()
+                            .tint(.white)
+                        Text(loc.t("Preparing…"))
+                            .font(T.sans(13))
+                            .foregroundColor(.white.opacity(0.85))
+                        Spacer()
+                    }
+                }
             }
 
             // Dismiss button
@@ -923,25 +696,43 @@ private struct ScannerSheet: View {
                     manager.pairingPhase = .idle
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 28))
+                        .font(.system(.title))
                         .foregroundColor(.white.opacity(0.85))
                         .shadow(radius: 4)
+                        .frame(width: Size.control, height: Size.control)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(20)
+                .accessibilityLabel(LocalizationService.shared.t("Close"))
+                .padding(Space.xs)
             }
 
             // Instruction overlay
             VStack {
                 Spacer()
                 Text("Point at the QR code on your Mac")
-                    .font(T.mono(13, .semibold))
+                    .font(T.sans(13, .semibold))
                     .foregroundColor(.white)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.s)
                     .background(Color.black.opacity(0.55).clipShape(Capsule()))
                     .padding(.bottom, 60)
             }
+        }
+        .task {
+            Diagnostics.shared.breadcrumb(
+                "QR scanner open · source=bridge · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
+                category: "assistant"
+            )
+            await CodingAssistantService.shared.pauseBackgroundWorkForCamera(reason: "bridge-qr")
+            guard !Task.isCancelled else { return }
+            cameraReady = true
+        }
+        .onDisappear {
+            Diagnostics.shared.breadcrumb(
+                "QR scanner closed · source=bridge · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
+                category: "assistant"
+            )
         }
     }
 }

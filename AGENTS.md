@@ -48,6 +48,7 @@ XCFrameworks, signed apps, and installers.
 | `Docs/REUSABLE_COMPONENTS.md` | File-level reuse and extraction catalog |
 | `Docs/CODING_AGENT_IMPLEMENTATION.md` | Shareable implementation brief and acceptance criteria |
 | `IOSLocalLLMTests/` | Unit and policy tests |
+| `Packages/MCPCore/` | Zero-dependency Swift package for the MCP client stack |
 | `Packages/VoiceAgentOrb/` | Standalone Swift package with its own tests |
 | `project.yml` | Source of truth for generated Xcode project settings |
 | `ThirdParty/llama.cpp/` | Upstream Git submodule |
@@ -79,6 +80,7 @@ Fast repository validation:
 ```bash
 ./scripts/validate_open_source.sh
 swift test --package-path Packages/VoiceAgentOrb
+swift test --package-path Packages/MCPCore
 ```
 
 App tests, after native dependencies and CocoaPods are available:
@@ -106,6 +108,10 @@ repository validator.
 - Treat `ThirdParty/llama.cpp` and `ThirdParty/whisper.cpp` as independent
   upstream repositories. Do not absorb incidental submodule changes into an
   iOS Local LLM commit.
+- Take spacing, radii, tile sizes, text sizes and caps tracking from the
+  `Space`, `Radius`, `Size` and `TextScale` tokens in
+  `IOSLocalLLM/Views/AppDesignSystem.swift`, never literals.
+  `scripts/audit_ui_metrics.py` (run by the validator) enforces this.
 - Preserve accessibility labels and identifiers. Validate visible UI changes
   with an iOS Simulator when available.
 
@@ -131,9 +137,12 @@ runtime:
 - OpenAI-style `GET /v1/models` and `POST /v1/chat/completions`
 - OpenAI Responses compatibility at `POST /v1/responses`
 - Anthropic Messages compatibility at `POST /v1/messages`
+- Embeddings at `POST /v1/embeddings`, `/api/embed`, `/api/embeddings`
+  (Apple NaturalLanguage sentence vectors, English space, any `model` accepted)
 - Ollama-compatible model, chat, and generation routes under `/api`
 - OpenAI/Anthropic-style tool-call decoding for supported text-chat routes
 - Authenticated iPhone-to-Mac tool calls under `/v1/agent/*`
+- Opt-in external MCP client (`Packages/MCPCore` + `IOSLocalLLM/Services/MCP/`) supporting Streamable HTTP, legacy HTTP+SSE fallback, OAuth 2.1 + PKCE, and user-gated sampling/elicitation/roots
 
 Compatibility is intentionally scoped rather than a promise of complete API
 parity. Use `Docs/AGENT_INTEGRATION.md` and the implementation in

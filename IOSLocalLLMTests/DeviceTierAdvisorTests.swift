@@ -1,9 +1,5 @@
 import XCTest
-#if canImport(OnDeviceLAS)
-@testable import OnDeviceLAS
-#else
 @testable import IOSLocalLLM
-#endif
 
 // MARK: - DeviceTierAdvisorTests
 //
@@ -13,6 +9,26 @@ import XCTest
 // tier-specific outputs for each known tier.
 
 final class DeviceTierAdvisorTests: XCTestCase {
+    func testSyntheticMemoryCeilingRequiresEntitlementAndNormalPowerMode() {
+        for entitled in [false, true] {
+            for lowPower in [false, true] {
+                let ceiling = MemoryAdvisor.resolvedProcessCeilingCandidate(
+                    kernelCeiling: 4_000_000_000, entitlementCeiling: 8_000_000_000,
+                    hasIncreasedMemoryEntitlement: entitled, lowPowerMode: lowPower
+                )
+                XCTAssertEqual(ceiling, 4_000_000_000, "a reported kernel limit always wins")
+                let unreported = MemoryAdvisor.resolvedProcessCeilingCandidate(
+                    kernelCeiling: 0, entitlementCeiling: 8_000_000_000,
+                    hasIncreasedMemoryEntitlement: entitled, lowPowerMode: lowPower
+                )
+                XCTAssertEqual(unreported, entitled && !lowPower ? 8_000_000_000 : 0)
+            }
+        }
+        XCTAssertEqual(MemoryAdvisor.resolvedProcessCeilingCandidate(
+            kernelCeiling: 0, entitlementCeiling: 8_000_000_000,
+            hasIncreasedMemoryEntitlement: false, lowPowerMode: false), 0)
+    }
+
 
     // MARK: - Tier labels
 
@@ -146,54 +162,6 @@ final class DeviceTierAdvisorTests: XCTestCase {
         )
     }
 
-    func test_processCeilingDoesNotUseSyntheticBudgetWithoutEntitlement() {
-        XCTAssertEqual(
-            MemoryAdvisor.resolvedProcessCeilingCandidate(
-                kernelCeiling: 3_540_000_000,
-                entitlementCeiling: 9_200_000_000,
-                hasIncreasedMemoryEntitlement: false,
-                lowPowerMode: false
-            ),
-            3_540_000_000
-        )
-    }
-
-    func test_entitlementNeverOverridesReportedKernelLimit() {
-        XCTAssertEqual(
-            MemoryAdvisor.resolvedProcessCeilingCandidate(
-                kernelCeiling: 6_979_321_856,
-                entitlementCeiling: 9_200_000_000,
-                hasIncreasedMemoryEntitlement: true,
-                lowPowerMode: false
-            ),
-            6_979_321_856
-        )
-    }
-
-    func test_entitledBudgetOnlyWhenKernelReportsNothing() {
-        XCTAssertEqual(
-            MemoryAdvisor.resolvedProcessCeilingCandidate(
-                kernelCeiling: 0,
-                entitlementCeiling: 9_200_000_000,
-                hasIncreasedMemoryEntitlement: true,
-                lowPowerMode: false
-            ),
-            9_200_000_000
-        )
-    }
-
-    func test_lowPowerModeFallsBackToKernelCeiling() {
-        XCTAssertEqual(
-            MemoryAdvisor.resolvedProcessCeilingCandidate(
-                kernelCeiling: 3_540_000_000,
-                entitlementCeiling: 9_200_000_000,
-                hasIncreasedMemoryEntitlement: true,
-                lowPowerMode: true
-            ),
-            3_540_000_000
-        )
-    }
-
     func test_ornithEnvelopeFitsOnlyHighMemoryIPhoneTier() {
         let ornithRequired: Int64 = 7_800_000_000
         let highMemoryCeiling = MemoryAdvisor.clampedProcessCeiling(
@@ -249,7 +217,10 @@ final class DeviceTierAdvisorTests: XCTestCase {
             architecture: "gemma3"
         )
         XCTAssertEqual(profile.cacheLimitBytes, 0)
-        XCTAssertEqual(profile.maxOutputTokens, 192)
+        XCTAssertNil(
+            profile.maxOutputTokens,
+            "The rotating 512-token KV cache bounds memory; answer length follows the caller and thermal advisor"
+        )
         XCTAssertEqual(profile.maxKVSize, 512)
         XCTAssertEqual(profile.kvBits, 4)
         XCTAssertTrue(profile.requiresSingleResidency)
@@ -261,12 +232,24 @@ final class DeviceTierAdvisorTests: XCTestCase {
         )
         let profile = MLXAssistantExecutionProfile.resolve(repoID: model.repoID)
 
-        XCTAssertEqual(profile.maxContextTokens, 32_768)
-        XCTAssertEqual(profile.maxOutputTokens, 2_048)
-        XCTAssertEqual(profile.maxKVSize, 32_768)
+        XCTAssertEqual(profile.maxContextTokens, 2_048)
+        XCTAssertNil(
+            profile.maxOutputTokens,
+            "The rotating 2K KV cache bounds memory on its own; a fixed output cap truncated every Bonsai 27B reply mid-sentence"
+        )
+        XCTAssertEqual(profile.maxKVSize, 2_048)
         XCTAssertEqual(profile.kvBits, 4)
         XCTAssertEqual(profile.prefillStepSize, 128)
         XCTAssertEqual(profile.cacheLimitBytes, 0)
+        XCTAssertEqual(
+            profile.inputBudget(
+                modelContextWindowTokens: 32_768,
+                deviceContextCap: 8_192,
+                requestedOutputTokens: 2_048
+            ),
+            1_536,
+            "Uncapped output must not shrink the prompt budget below the rotating-cache reserve"
+        )
         XCTAssertLessThanOrEqual(
             model.approxRAMBytes + MemoryAdvisor.loadHeadroomReserve,
             MemoryAdvisor.maximumIPhoneProcessCeiling,
@@ -279,52 +262,15 @@ final class DeviceTierAdvisorTests: XCTestCase {
             repoID: "mlx-community/Ornith-1.0-9B-4bit"
         )
 
-        XCTAssertEqual(profile.maxContextTokens, 65_536)
-        XCTAssertEqual(profile.maxOutputTokens, 4_096)
-        XCTAssertEqual(profile.maxKVSize, 65_536)
+        XCTAssertEqual(profile.maxContextTokens, 4_096)
+        XCTAssertNil(
+            profile.maxOutputTokens,
+            "The rotating 4K KV cache bounds memory; answer length follows the user's response-length setting"
+        )
+        XCTAssertEqual(profile.maxKVSize, 4_096)
         XCTAssertEqual(profile.kvBits, 4)
         XCTAssertEqual(profile.prefillStepSize, 128)
         XCTAssertEqual(profile.cacheLimitBytes, 0)
-    }
-
-    func test_modelCapabilityProfilesExposeRealAgentContextAndParsers() {
-        let qwen = ModelCapabilityProfile.resolve(repoID: "mlx-community/Qwen3-8B-4bit")
-        XCTAssertEqual(qwen.configuredContextLength, 65_536)
-        XCTAssertEqual(qwen.maximumKVCacheTokens, 65_536)
-        XCTAssertGreaterThan(qwen.estimatedKVCacheBytes, 0)
-        XCTAssertGreaterThanOrEqual(
-            MemoryAdvisor.estimatedPeakFootprint(
-                weightBytes: 4_000_000_000,
-                profile: qwen
-            ),
-            4_000_000_000 + qwen.estimatedKVCacheBytes,
-            "The bounded 65K KV cache must be included in admission estimates"
-        )
-        XCTAssertEqual(qwen.toolParser, .hermes)
-        XCTAssertTrue(qwen.requiresYaRNContextExtension)
-
-        let ornith = ModelCapabilityProfile.resolve(repoID: "mlx-community/Ornith-1.0-9B-4bit")
-        XCTAssertEqual(ornith.toolParser, .qwen3XML)
-        XCTAssertEqual(ornith.reasoningParser, .qwen3)
-        XCTAssertEqual(ornith.effectiveParallelLimit(requestAllowsParallel: true, globalEnabled: true), 2)
-        XCTAssertEqual(
-            ornith.effectiveParallelLimit(
-                requestAllowsParallel: true,
-                globalEnabled: true,
-                configuredMaximumCalls: 1
-            ),
-            1
-        )
-        XCTAssertEqual(
-            ornith.effectiveParallelLimit(
-                requestAllowsParallel: true,
-                globalEnabled: true,
-                configuredMaximumCalls: 4
-            ),
-            2,
-            "The user ceiling must not exceed the active model profile's safety cap"
-        )
-        XCTAssertTrue(ornith.isHermesContextCompatible)
     }
 
     func test_dottedQwen35AssistantProfileBoundsMemoryWithoutTruncatingReplies() {
@@ -332,9 +278,12 @@ final class DeviceTierAdvisorTests: XCTestCase {
             repoID: "local/MLX-Qwen3.5-9B-Claude-Reasoning-Distilled-v2-4bit"
         )
 
-        XCTAssertEqual(profile.maxContextTokens, 65_536)
-        XCTAssertEqual(profile.maxOutputTokens, 4_096)
-        XCTAssertEqual(profile.maxKVSize, 65_536)
+        XCTAssertEqual(profile.maxContextTokens, 2_048)
+        XCTAssertNil(
+            profile.maxOutputTokens,
+            "Reasoning and visible answer tokens must follow the user's response-length setting"
+        )
+        XCTAssertEqual(profile.maxKVSize, 2_048)
         XCTAssertEqual(profile.kvBits, 4)
         XCTAssertEqual(profile.prefillStepSize, 128)
         XCTAssertEqual(profile.cacheLimitBytes, 0)
@@ -344,8 +293,8 @@ final class DeviceTierAdvisorTests: XCTestCase {
                 deviceContextCap: 8_192,
                 requestedOutputTokens: 2_048
             ),
-            5_888,
-            "The caller-provided 8K cap must retain prompt room after a 2K response allowance"
+            1_536,
+            "A rotating cache must retain meaningful prompt history even when the response allowance is 2K"
         )
     }
 
@@ -553,7 +502,7 @@ final class DeviceTierAdvisorTests: XCTestCase {
         XCTAssertEqual(policy.cacheLimitBytes, 0)
     }
 
-    func test_standardMLXPolicyUsesNativeAllocatorDefaults() {
+    func test_disabledMLXLowMemoryPolicyLeavesAllocatorUntouched() {
         let policy = MLXLowMemoryPolicy.resolve(
             enabled: false,
             physicalMemoryBytes: 8_000_000_000,
@@ -591,20 +540,6 @@ final class DeviceTierAdvisorTests: XCTestCase {
         XCTAssertTrue(MemoryAdvisor.isHardCapacityFailure(message))
     }
 
-    func test_unentitledMLXHardCeilingExplainsSigningRequirement() {
-        let message = MemoryAdvisor.hardCeilingMessage(
-            neededBytes: 7_800_000_000,
-            ceilingBytes: 3_540_000_000,
-            runtime: .mlx,
-            lowMemoryEnabled: true,
-            hasIncreasedMemoryEntitlement: false
-        )
-
-        XCTAssertTrue(message.contains("missing the iOS Increased Memory Limit entitlement"))
-        XCTAssertTrue(message.contains("provisioning profile"))
-        XCTAssertTrue(MemoryAdvisor.isHardCapacityFailure(message))
-    }
-
     func test_transientLoadFailureRemainsRetryable() {
         XCTAssertFalse(
             MemoryAdvisor.isHardCapacityFailure(
@@ -613,126 +548,32 @@ final class DeviceTierAdvisorTests: XCTestCase {
         )
     }
 
-    func test_entitledNearFitAllowsReserveOnlyDeficit() {
-        XCTAssertTrue(
-            MemoryAdvisor.entitledNearFitAllowed(
-                neededBytes: 9_200_000_000,
-                availableBytes: 9_120_000_000,
-                measuredPeakBytes: 8_700_000_000,
-                runtime: .mlx,
-                hasEntitlement: true,
-                peakIsCalibrated: true
-            )
+    func test_tightFitKeepsPositiveReserveAndRejectsOversizedFootprint() {
+        let available: Int64 = 4_000_000_000
+        XCTAssertGreaterThan(MemoryAdvisor.edgeHeadroomReserve, 0)
+        XCTAssertLessThan(MemoryAdvisor.edgeHeadroomReserve, MemoryAdvisor.loadHeadroomReserve)
+        XCTAssertGreaterThan(
+            MemoryAdvisor.requiredLoadMemory(footprint: available + 1, reserve: MemoryAdvisor.edgeHeadroomReserve),
+            available
+        )
+        XCTAssertLessThanOrEqual(
+            MemoryAdvisor.requiredLoadMemory(footprint: 3_800_000_000, reserve: MemoryAdvisor.edgeHeadroomReserve),
+            available
+        )
+        XCTAssertGreaterThan(
+            MemoryAdvisor.requiredLoadMemory(footprint: 3_800_000_000, reserve: MemoryAdvisor.loadHeadroomReserve),
+            available
         )
     }
 
-    func test_build116GemmaEstimateCannotBypassStrictVerdict() {
-        // Exact envelope exported by the affected iPhone18,2. Build 116 treated
-        // weights × 1.3 as a measured peak, admitted the model, and iOS killed
-        // the app twice during loading-local-weights before MLX reported any
-        // allocation. An uncalibrated estimate must not unlock near-fit.
-        XCTAssertTrue(
-            MemoryAdvisor.strictVerdictBlocks(
-                neededBytes: 9_210_000_000,
-                availableBytes: 9_150_000_000,
-                measuredPeakBytes: 8_710_000_000,
-                allowTightFit: false,
-                runtime: .mlx,
-                hasEntitlement: true,
-                peakIsCalibrated: false
-            )
+    func test_unknownAndOverflowingFootprintsCannotBypassAdmission() {
+        XCTAssertEqual(
+            MemoryAdvisor.requiredLoadMemory(footprint: 0, reserve: MemoryAdvisor.edgeHeadroomReserve),
+            MemoryAdvisor.unknownFootprintFloor + MemoryAdvisor.edgeHeadroomReserve
         )
-        XCTAssertTrue(
-            MemoryAdvisor.strictVerdictBlocks(
-                neededBytes: 9_210_000_000,
-                availableBytes: 9_150_000_000,
-                measuredPeakBytes: 8_710_000_000,
-                allowTightFit: true,
-                runtime: .mlx,
-                hasEntitlement: true,
-                peakIsCalibrated: false
-            ),
-            "MLX low-memory mode cannot page weights and must not bypass an uncalibrated load reserve"
-        )
-    }
-
-    func test_strictVerdictStillBlocksUnsafeOrUnentitledNearFits() {
-        XCTAssertTrue(
-            MemoryAdvisor.strictVerdictBlocks(
-                neededBytes: 9_210_000_000,
-                availableBytes: 9_150_000_000,
-                measuredPeakBytes: 9_170_000_000,
-                allowTightFit: false,
-                runtime: .mlx,
-                hasEntitlement: true,
-                peakIsCalibrated: true
-            ),
-            "A peak above live memory must remain blocked"
-        )
-        XCTAssertTrue(
-            MemoryAdvisor.strictVerdictBlocks(
-                neededBytes: 9_210_000_000,
-                availableBytes: 9_150_000_000,
-                measuredPeakBytes: 8_710_000_000,
-                allowTightFit: false,
-                runtime: .mlx,
-                hasEntitlement: false,
-                peakIsCalibrated: true
-            ),
-            "The reserve override requires the entitlement"
-        )
-    }
-
-    func test_nearFitNeverAllowsPeakOrNonMLXToExceedAvailableMemory() {
-        XCTAssertFalse(
-            MemoryAdvisor.entitledNearFitAllowed(
-                neededBytes: 9_200_000_000,
-                availableBytes: 9_120_000_000,
-                measuredPeakBytes: 9_150_000_000,
-                runtime: .mlx,
-                hasEntitlement: true,
-                peakIsCalibrated: true
-            )
-        )
-        XCTAssertFalse(
-            MemoryAdvisor.entitledNearFitAllowed(
-                neededBytes: 9_200_000_000,
-                availableBytes: 9_120_000_000,
-                measuredPeakBytes: 8_700_000_000,
-                runtime: .llamaCpp,
-                hasEntitlement: true,
-                peakIsCalibrated: true
-            )
-        )
-    }
-
-    @MainActor
-    func test_userConfirmedUnsafeLoadBypassesCapacityAdmission() {
-        XCTAssertNil(
-            MemoryAdvisor.safetyBlocker(
-                for: "qwen3-8b",
-                runtime: .mlx,
-                allowUnsafeMemoryLoad: true
-            )
-        )
-    }
-
-    @MainActor
-    func test_measuredImportedFootprintCannotFallBackToUnknownModelFloor() {
-        let ceiling = MemoryAdvisor.processMemoryCeiling
-        guard ceiling > 0 else { return }
-
-        let blocker = MemoryAdvisor.safetyBlocker(
-            for: "imported:local/local_7-Qwopus3",
-            runtime: .mlx,
-            measuredFootprintBytes: ceiling + 1_000_000_000
-        )
-
-        XCTAssertNotNil(blocker)
-        let normalized = blocker?.lowercased() ?? ""
-        XCTAssertTrue(
-            normalized.contains("too large")
-                || normalized.contains("needs")
+        XCTAssertEqual(
+            MemoryAdvisor.requiredLoadMemory(footprint: Int64.max, reserve: MemoryAdvisor.edgeHeadroomReserve),
+            Int64.max
         )
     }
 
@@ -783,7 +624,10 @@ final class DeviceTierAdvisorTests: XCTestCase {
             repoID: "ggml-org/gemma-3-4b-it-GGUF"
         )
         XCTAssertEqual(profile.contextSize, 1_024)
-        XCTAssertEqual(profile.maxOutputTokens, 192)
+        XCTAssertNil(
+            profile.maxOutputTokens,
+            "The preallocated 1K context bounds memory; answer length follows the caller and thermal advisor"
+        )
         XCTAssertTrue(profile.requiresSingleResidency)
     }
 
@@ -847,7 +691,8 @@ final class DeviceTierAdvisorTests: XCTestCase {
     func test_normalGGUFModeKeepsSmallModelsFullyAccelerated() {
         let policy = GGUFLoadPolicy.resolve(
             fileBytes: 2 * 1_024 * 1_024 * 1_024,
-            pagingEnabled: false
+            pagingEnabled: false,
+            metalBudget: 0
         )
 
         XCTAssertEqual(policy.gpuLayers, 999)
@@ -858,17 +703,73 @@ final class DeviceTierAdvisorTests: XCTestCase {
     func test_normalGGUFModeBoundsMetalOffloadForLargeModels() {
         let policy = GGUFLoadPolicy.resolve(
             fileBytes: 8 * 1_024 * 1_024 * 1_024,
-            pagingEnabled: false
+            pagingEnabled: false,
+            metalBudget: 0
         )
 
+        #if targetEnvironment(macCatalyst)
+        // Mac keeps all layers on Metal; the partial-offload cap is iOS-only.
+        XCTAssertEqual(policy.gpuLayers, 999)
+        #else
         XCTAssertEqual(policy.gpuLayers, 12)
+        #endif
         XCTAssertFalse(policy.storageBacked)
+    }
+
+    func test_ggufWithinMetalBudgetRunsFullyOnGPUFromTheMappedFile() {
+        // Bonsai 2.5 PTQ1_0 (6.0 GB) against a 12 GB iPhone's 6.8 GB budget.
+        for paging in [false, true] {
+            let policy = GGUFLoadPolicy.resolve(
+                fileBytes: 5_993_834_848,
+                pagingEnabled: paging,
+                metalBudget: 6_800_000_000
+            )
+            XCTAssertEqual(policy.gpuLayers, 999)
+            XCTAssertTrue(policy.storageBacked)
+            XCTAssertEqual(policy.minimumAvailableBytes, GGUFLoadPolicy.storageBackedHeadroom)
+        }
+    }
+
+    func test_ggufKVBytesPerTokenCountsOnlyLayersWithAttention() {
+        // LFM3 1.7B header: 24 blocks, KV heads [0,0,4,0,4,…], key/value 128.
+        let lfm3 = [0, 0] + Array(repeating: [4, 0], count: 11).flatMap { $0 }
+        XCTAssertEqual(lfm3.count, 24)
+        let perToken = LlamaCppVLM.kvBytesPerToken(kvHeadsPerLayer: lfm3, keyLength: 128, valueLength: 128)
+        XCTAssertEqual(perToken, 11_968)
+        // A 12 GB iPhone's budget takes it to the 16K cap instead of the 4K floor.
+        XCTAssertEqual(LlamaCppVLM.kvSizedContext(perTokenBytes: perToken, kvBudgetBytes: 2_000_000_000,
+                                                  floor: 4_096, ceiling: 16_384, trainedContext: 262_144), 16_384)
+        // Same count in every layer, as before: 36 layers × 8 heads.
+        XCTAssertEqual(LlamaCppVLM.kvBytesPerToken(
+            kvHeadsPerLayer: Array(repeating: 8, count: 36), keyLength: 128, valueLength: 128), 78_336)
+        XCTAssertEqual(LlamaCppVLM.kvBytesPerToken(kvHeadsPerLayer: [], keyLength: 128, valueLength: 128), 0)
+    }
+
+    func test_ggufPromptThatFitsTheWindowIsNotCut() {
+        // 2,204- and 3,581-token prompts in a 4K window (phone log, 2026-11-29)
+        // were both cut to 2,047, losing the system header.
+        XCTAssertEqual(GGUFPrefixCache.promptTokenLimit(contextSize: 4_096, maxTokens: 2_048), 3_583)
+        XCTAssertEqual(GGUFPrefixCache.promptTokenLimit(contextSize: 4_096, maxTokens: 16), 4_079)
+        XCTAssertEqual(GGUFPrefixCache.promptTokenLimit(contextSize: 16_384, maxTokens: 8_192), 14_335)
+        XCTAssertEqual(GGUFPrefixCache.promptTokenLimit(contextSize: 0, maxTokens: 0), 1)
+    }
+
+    func test_ggufKVBudgetOnMetalIsHalfWhatTheWeightsLeave() {
+        // Bonsai 2.5 on a 12 GB iPhone: 4.9 GB of process memory spare, but
+        // only 1.3 GB of the 7.3 GB Metal budget left after the weights.
+        XCTAssertEqual(GGUFLoadPolicy.kvBudget(
+            spareMemory: 4_900_000_000, spareMetal: 7_301_444_403 - 5_993_834_848), 653_804_777)
+        XCTAssertEqual(GGUFLoadPolicy.kvBudget(spareMemory: 300_000_000, spareMetal: 2_000_000_000), 300_000_000)
+        XCTAssertEqual(GGUFLoadPolicy.kvBudget(spareMemory: 4_900_000_000, spareMetal: nil), 4_900_000_000)
+        XCTAssertEqual(GGUFLoadPolicy.kvBudget(spareMemory: -1, spareMetal: nil), 0)
+        XCTAssertEqual(GGUFLoadPolicy.kvBudget(spareMemory: 4_900_000_000, spareMetal: -1), 0)
     }
 
     func test_storageBackedGGUFModeUsesFixedHeadroomAndNoMetalLayers() {
         let policy = GGUFLoadPolicy.resolve(
             fileBytes: 18 * 1_024 * 1_024 * 1_024,
-            pagingEnabled: true
+            pagingEnabled: true,
+            metalBudget: 0
         )
 
         XCTAssertEqual(policy.gpuLayers, 0)
@@ -879,20 +780,782 @@ final class DeviceTierAdvisorTests: XCTestCase {
         )
     }
 
-    func test_normalGGUFNearFitGraceRequiresEntitlement() {
-        let policy = GGUFLoadPolicy.resolve(
-            fileBytes: 7_505_194_272,
-            pagingEnabled: false
+    func test_qwen4NVFP4KeepsHotExpertCacheOn12GBiPhone() {
+        // Logged on iPhone19,3 (build 195): Hugme06/Qwen4-35B-A3B-NVFP4-GGUF has a
+        // BF16 trunk whose 1.02 GB input embedding stays on the CPU.
+        let layout = GGUFWeightLayout(
+            totalFileBytes: 46_025_671_072,
+            lazyTensorBytes: 20_480_458_752,
+            moeExpertBytes: 19_730_251_776,
+            denseNonExpertBytes: 5_803_941_380,
+            cpuInputEmbeddingBytes: 1_017_118_720
         )
-        let available = policy.minimumAvailableBytes - 40_000_000
+        let metalBudget: Int64 = 7_301_458_328
+        let policy = GGUFLoadPolicy.resolve(
+            layout: layout, pagingEnabled: false,
+            allowsAutomaticMoEStreaming: true, metalBudget: metalBudget
+        )
+        XCTAssertTrue(policy.streamMoEExpertsFromStorage)
+        let spare = metalBudget - policy.gpuResidentWeightBytes(for: layout)
+        // Build 195 charged the embedding to Metal: 1.4975 GB spare, no cache.
+        XCTAssertEqual(spare, metalBudget - layout.denseNonExpertBytes + layout.cpuInputEmbeddingBytes)
+        XCTAssertGreaterThan(GGUFLoadPolicy.moeCacheBudget(spareMetal: spare), 1_500_000_000)
+        // Full-Metal accounting is unchanged.
+        let fullMetal = GGUFLoadPolicy(minimumAvailableBytes: 0, gpuLayers: 999, storageBacked: true)
+        XCTAssertEqual(fullMetal.gpuResidentWeightBytes(for: layout), layout.residentWeightBytes)
+    }
 
-        XCTAssertTrue(policy.canAdmit(
-            availableBytes: available,
-            hasIncreasedMemoryEntitlement: true
+    func test_qwen4MoEStreamsExpertsAndLazyPLEOn12GBiPhoneAndRunsFullMetalOnMac() {
+        // Mirrors unsloth/Qwen4-35B-A3B-GGUF UD-IQ1_S:
+        // 9.75 GB MoE trunk (~2.2 GB dense + ~7.55 GB routed experts) + 11.52 GB lazy PLE.
+        let layout = GGUFWeightLayout(
+            totalFileBytes: 21_272_334_624,
+            lazyTensorBytes: 11_520_258_240,
+            moeExpertBytes: 7_550_000_000,
+            denseNonExpertBytes: 2_202_076_384
+        )
+        XCTAssertEqual(layout.residentWeightBytes, 9_752_076_384)
+
+        // 12 GB iPhone (~6.8 GiB Metal budget): dense layers stay on Metal,
+        // routed experts stream from clean mmap'd storage, PLE is lazy.
+        let iPhone12GB = GGUFLoadPolicy.resolve(
+            layout: layout,
+            pagingEnabled: false,
+            allowsAutomaticMoEStreaming: true,
+            metalBudget: 7_301_444_403
+        )
+        XCTAssertEqual(iPhone12GB.gpuLayers, 999)
+        XCTAssertTrue(iPhone12GB.storageBacked)
+        XCTAssertTrue(iPhone12GB.streamMoEExpertsFromStorage)
+        XCTAssertTrue(iPhone12GB.lazyModeOn)
+        XCTAssertEqual(iPhone12GB.minimumAvailableBytes, GGUFLoadPolicy.storageBackedHeadroom)
+        XCTAssertEqual(iPhone12GB.gpuResidentWeightBytes(for: layout), layout.denseNonExpertBytes)
+        let spareMetal = 7_301_444_403 - layout.denseNonExpertBytes
+        let moeCache = GGUFLoadPolicy.moeCacheBudget(
+            spareMetal: spareMetal,
+            physicalMemoryBytes: 12_000_000_000
+        )
+        // 3/4 of spare Metal plain (4/5 DFlash2), capped at 3,584 MiB plain /
+        // 3,328 MiB DFlash2 on 12 GB iOS, 4,096 MiB on 16 GB+ devices, zero
+        // below a 1e9-byte floor.
+        XCTAssertEqual(moeCache, min(spareMetal * 3 / 4, 3_758_096_384))
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 999_999_999, physicalMemoryBytes: 12_000_000_000), 0)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 1_000_000_000, physicalMemoryBytes: 12_000_000_000), 750_000_000)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 4_000_000_000, physicalMemoryBytes: 12_000_000_000), 3_000_000_000)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 4_000_000_000, hasDFlashDraft: true, physicalMemoryBytes: 12_000_000_000), 3_200_000_000)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 8_000_000_000, physicalMemoryBytes: 12_000_000_000), 3_758_096_384)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 8_000_000_000, hasDFlashDraft: true, physicalMemoryBytes: 12_000_000_000), 3_489_660_928)
+        XCTAssertEqual(GGUFLoadPolicy.moeCacheBudget(spareMetal: 8_000_000_000, physicalMemoryBytes: 16_000_000_000), 4_294_967_296)
+        XCTAssertEqual(GGUFLoadPolicy.moeStreamingDFlashContextCap(physicalMemoryBytes: 12_000_000_000), 8_192)
+        XCTAssertNil(GGUFLoadPolicy.moeStreamingDFlashContextCap(physicalMemoryBytes: 16_000_000_000))
+
+        // 16 GB+ Mac (~10.5 GiB Metal budget): entire 9.75 GB trunk fits Metal
+        // without expert offload; PLE still stays lazy on SSD.
+        let mac16GB = GGUFLoadPolicy.resolve(
+            layout: layout,
+            pagingEnabled: false,
+            allowsAutomaticMoEStreaming: true,
+            metalBudget: 11_274_289_152
+        )
+        XCTAssertEqual(mac16GB.gpuLayers, 999)
+        XCTAssertTrue(mac16GB.storageBacked)
+        XCTAssertFalse(mac16GB.streamMoEExpertsFromStorage)
+        XCTAssertTrue(mac16GB.lazyModeOn)
+        XCTAssertEqual(mac16GB.gpuResidentWeightBytes(for: layout), layout.residentWeightBytes)
+
+        // Lower-memory iPhone with paging off refuses automatically.
+        let iPhone8GB = GGUFLoadPolicy.resolve(
+            layout: layout,
+            pagingEnabled: false,
+            allowsAutomaticMoEStreaming: false,
+            metalBudget: 4_500_000_000
+        )
+        XCTAssertFalse(iPhone8GB.storageBacked)
+        XCTAssertFalse(iPhone8GB.streamMoEExpertsFromStorage)
+        XCTAssertFalse(iPhone8GB.admits(availableBytes: 4_000_000_000))
+    }
+}
+
+// MARK: - Model limit maximization (measured peaks, memory-sized context)
+
+final class ModelLimitSizingTests: XCTestCase {
+    func test_measuredPeak_exactReplacesEstimateBoundOnlyLowersIt() {
+        // Lifetime peak rose during the run → exact peak (raises or lowers).
+        let exact = MemoryAdvisor.updatedMeasurement(
+            [:], baseline: 500, peakBefore: 1_000, peakAfter: 5_500)
+        XCTAssertEqual(exact["exact"], 5_000)
+        // Peak did not rise → only an upper bound; keeps the smallest.
+        let bound = MemoryAdvisor.updatedMeasurement(
+            ["bound": 4_000], baseline: 1_000, peakBefore: 9_000, peakAfter: 9_000)
+        XCTAssertEqual(bound["bound"], 4_000)
+
+        let gb: Int64 = 1_000_000_000
+        // Exact peak above the estimate raises it (with margin).
+        XCTAssertEqual(MemoryAdvisor.footprint(staticEstimate: 4 * gb, measurement: ["exact": 5 * gb]),
+                       5_500_000_000)
+        // A bound never raises an estimate.
+        XCTAssertEqual(MemoryAdvisor.footprint(staticEstimate: 4 * gb, measurement: ["bound": 6 * gb]), 4 * gb)
+        // Lowering stops at 75% of the estimate.
+        XCTAssertEqual(MemoryAdvisor.footprint(staticEstimate: 8 * gb, measurement: ["exact": 1 * gb]), 6 * gb)
+        // No measurement: estimate unchanged.
+        XCTAssertEqual(MemoryAdvisor.footprint(staticEstimate: 3 * gb, measurement: [:]), 3 * gb)
+    }
+
+    func test_kvShape_qwen3AndHybridConfigs() throws {
+        let qwen3 = try XCTUnwrap(KVCacheShape(config: [
+            "num_hidden_layers": 36, "num_attention_heads": 32,
+            "num_key_value_heads": 8, "head_dim": 128, "hidden_size": 2560,
+        ]))
+        XCTAssertEqual(qwen3, KVCacheShape(attentionLayers: 36, kvHeads: 8, headDim: 128))
+        // 36 × 8 × 128 × 2 = 73,728 elements/token; fp16 2 B, 8-bit 1.0625 B.
+        XCTAssertEqual(qwen3.bytesPerToken(kvBits: nil), 147_456)
+        XCTAssertEqual(qwen3.bytesPerToken(kvBits: 8), 78_336)
+        XCTAssertEqual(qwen3.bytesPerToken(kvBits: 4), 41_472)
+
+        let hybrid = try XCTUnwrap(KVCacheShape(config: ["text_config": [
+            "num_hidden_layers": 8, "num_attention_heads": 16, "num_key_value_heads": 4,
+            "head_dim": 256,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention",
+                            "linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        ] as [String: Any]]))
+        XCTAssertEqual(hybrid.attentionLayers, 2)
+        let interval = try XCTUnwrap(KVCacheShape(config: [
+            "num_hidden_layers": 48, "num_attention_heads": 16, "head_dim": 128, "full_attention_interval": 4,
+        ]))
+        XCTAssertEqual(interval.attentionLayers, 12)
+        XCTAssertEqual(interval.kvHeads, 16)
+        XCTAssertNil(KVCacheShape(config: ["hidden_size": 1024]))
+    }
+
+    func test_sizedProfile_followsMemoryWithinCaps() {
+        let shape = KVCacheShape(attentionLayers: 36, kvHeads: 8, headDim: 128)
+        let base = MLXAssistantExecutionProfile.resolve(repoID: "mlx-community/Qwen3-4B-4bit")
+        // Plenty of memory: full cap at 8-bit.
+        let roomy = base.sized(shape: shape, headroomBytes: 3_000_000_000, contextCap: 16_384)
+        XCTAssertEqual(roomy.maxContextTokens, 16_384)
+        XCTAssertEqual(roomy.kvBits, 8)
+        XCTAssertNil(roomy.maxKVSize)
+        // Tight: 8-bit can't reach the cap → 4-bit, window from memory.
+        let tight = base.sized(shape: shape, headroomBytes: 400_000_000, contextCap: 16_384)
+        XCTAssertEqual(tight.kvBits, 4)
+        XCTAssertEqual(tight.maxContextTokens, 9_472)  // 400 MB / 41,472 B → 9,645 → 256-aligned
+        // No memory left: never below the 2K floor.
+        XCTAssertEqual(base.sized(shape: shape, headroomBytes: -5, contextCap: 16_384).maxContextTokens, 2_048)
+        // Unknown shape: profile unchanged.
+        XCTAssertEqual(base.sized(shape: nil, headroomBytes: 9_000_000_000, contextCap: 16_384), base)
+
+        // Rotating profile: window grows with memory but never below its own.
+        let qwen35 = MLXAssistantExecutionProfile.resolve(repoID: "local/MLX-Qwen3.5-4B-4bit")
+        let hybrid = KVCacheShape(attentionLayers: 8, kvHeads: 4, headDim: 256)
+        let grown = qwen35.sized(shape: hybrid, headroomBytes: 1_000_000_000, contextCap: 16_384)
+        XCTAssertEqual(grown.maxContextTokens, 16_384)
+        XCTAssertEqual(grown.maxKVSize, 16_384)
+        XCTAssertEqual(qwen35.sized(shape: hybrid, headroomBytes: 0, contextCap: 16_384).maxKVSize, 2_048)
+    }
+
+    func test_outputCap_growingCacheKeepsHalfTheWindow() {
+        let growing = MLXAssistantExecutionProfile.resolve(repoID: "mlx-community/Qwen3-4B-4bit")
+        XCTAssertEqual(growing.outputCap(contextLimit: 4_096), 2_048)
+        XCTAssertEqual(
+            growing.inputBudget(modelContextWindowTokens: 32_768, deviceContextCap: 4_096,
+                                requestedOutputTokens: 8_192),
+            1_792)
+        let rotating = MLXAssistantExecutionProfile.resolve(repoID: "mlx-community/Ornith-1.0-9B-4bit")
+        XCTAssertNil(rotating.outputCap(contextLimit: 4_096), "a rotating window doesn't grow with the reply")
+    }
+
+    func test_ggufContext_sizedFromBudgetWithinFloorAndTrainedLength() {
+        // 1 MB/token, 6 GB budget → 6,000 → 5,888; under the 16K cap.
+        XCTAssertEqual(LlamaCppVLM.kvSizedContext(perTokenBytes: 1_000_000, kvBudgetBytes: 6_000_000_000,
+                                                  floor: 4_096, ceiling: 16_384, trainedContext: 32_768), 5_888)
+        XCTAssertEqual(LlamaCppVLM.kvSizedContext(perTokenBytes: 1_000, kvBudgetBytes: 6_000_000_000,
+                                                  floor: 4_096, ceiling: 16_384, trainedContext: 8_192), 8_192)
+        XCTAssertEqual(LlamaCppVLM.kvSizedContext(perTokenBytes: 1_000_000, kvBudgetBytes: 0,
+                                                  floor: 4_096, ceiling: 16_384, trainedContext: 32_768), 4_096)
+    }
+
+    func test_pccInputBudget_longReplySettingKeepsPromptRoom() {
+        XCTAssertEqual(ApplePrivateCloud.inputBudget(contextSize: 4_096, maximumResponseTokens: 8_192), 1_536)
+    }
+
+    func test_memoryAdvisor_zeroAvailableAtPhysicalOOMWallDoesNotInvertToEntitlementCeiling() {
+        let sixPointSixGB: Int64 = 6_600_000_000
+        let twelveGB: Int64 = 12_000_000_000
+        // Physical iOS: avail == 0 with live footprint means 0 bytes left before Jetsam.
+        let physicalCeiling = MemoryAdvisor.resolvedKernelCeiling(
+            avail: 0,
+            footprint: sixPointSixGB,
+            totalRAM: twelveGB,
+            isPhysicalIOS: true
+        )
+        XCTAssertEqual(physicalCeiling, sixPointSixGB)
+        let resolved = MemoryAdvisor.resolvedProcessCeilingCandidate(
+            kernelCeiling: physicalCeiling,
+            entitlementCeiling: 8_500_000_000,
+            hasIncreasedMemoryEntitlement: true,
+            lowPowerMode: false
+        )
+        XCTAssertEqual(resolved, sixPointSixGB)
+        XCTAssertEqual(max(0, resolved - sixPointSixGB), 0)
+
+        // Simulator / non-physical: avail == 0 falls back to 0 so entitlement/synthetic estimate applies.
+        let simCeiling = MemoryAdvisor.resolvedKernelCeiling(
+            avail: 0,
+            footprint: sixPointSixGB,
+            totalRAM: twelveGB,
+            isPhysicalIOS: false
+        )
+        XCTAssertEqual(simCeiling, 0)
+    }
+
+    func test_ggufLoadPolicy_zeroFileBytesDoesNotMatchMetalBudget() {
+        let policy = GGUFLoadPolicy.resolve(fileBytes: 0, pagingEnabled: false, metalBudget: 0)
+        XCTAssertFalse(policy.storageBacked)
+    }
+
+    /// A cut-off GGUF must fail import; a whole one must pass.
+    func test_ggufFileIsComplete_rejectsTruncatedData() throws {
+        // GGUF v3, 1 tensor, 0 KVs: "t" F32 [32] at offset 0, 32-byte aligned.
+        var d = Data("GGUF".utf8)
+        func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        func u64(_ v: UInt64) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        u32(3); u64(1); u64(0)
+        u64(1); d.append(contentsOf: Array("t".utf8))   // name
+        u32(1); u64(32); u32(0); u64(0)                   // dims, ne0, F32, offset
+        while d.count % 32 != 0 { d.append(0) }
+        d.append(Data(count: 32 * 4))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let whole = dir.appendingPathComponent("whole.gguf")
+        let cut = dir.appendingPathComponent("cut.gguf")
+        try d.write(to: whole)
+        try d.dropLast(1).write(to: cut)
+        XCTAssertTrue(LlamaCppVLM.ggufFileIsComplete(whole))
+        XCTAssertFalse(LlamaCppVLM.ggufFileIsComplete(cut))
+        try Data("GGUF".utf8).write(to: cut)
+        XCTAssertFalse(LlamaCppVLM.ggufFileIsComplete(cut))
+    }
+
+    func test_moeCacheOverride_clampsToDirtyAndMetalCeilings() {
+        // 0 = Auto → nil
+        XCTAssertNil(GGUFLoadPolicy.moeCacheOverride(
+            overrideGiB: 0, available: 6_000_000_000, minimumNeeded: 1_500_000_000,
+            gpuWeightBytes: 3_000_000_000, metalBudget: 7_300_000_000
         ))
-        XCTAssertFalse(policy.canAdmit(
-            availableBytes: available,
-            hasIncreasedMemoryEntitlement: false
+        // Requested 2 GiB fits cleanly inside both ceilings.
+        let twoGiB: Int64 = 2 * 1_073_741_824
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 2, available: 6_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 3_000_000_000, metalBudget: 7_300_000_000
+            ),
+            twoGiB
+        )
+        // Oversized 4 GiB clamps to dirtyCap = available - minimumNeeded - 250 MB.
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 4, available: 4_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 2_000_000_000, metalBudget: 7_300_000_000
+            ),
+            2_250_000_000
+        )
+        // Oversized 4 GiB clamps to metalCap = metalBudget - gpuWeightBytes - 250 MB.
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 4, available: 8_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 5_000_000_000, metalBudget: 6_500_000_000
+            ),
+            1_250_000_000
+        )
+        // 5 GiB override fits when headroom allows, and clamps cleanly otherwise.
+        let fiveGiB: Int64 = 5 * 1_073_741_824
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 5, available: 8_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 1_500_000_000, metalBudget: 7_300_000_000
+            ),
+            fiveGiB
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 5, available: 5_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 1_500_000_000, metalBudget: 7_300_000_000
+            ),
+            3_250_000_000
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 5, available: 9_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 3_000_000_000, metalBudget: 7_300_000_000
+            ),
+            4_050_000_000
+        )
+        // Exhausted headroom returns nil instead of negative/zero.
+        XCTAssertNil(GGUFLoadPolicy.moeCacheOverride(
+            overrideGiB: 2, available: 1_600_000_000, minimumNeeded: 1_500_000_000,
+            gpuWeightBytes: 3_000_000_000, metalBudget: 7_300_000_000
         ))
+        // DFlash2 reserve is preserved on manual overrides too.
+        let dflashReserve: Int64 = 640 * 1_024 * 1_024
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 4, available: 5_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 2_000_000_000, metalBudget: 7_300_000_000,
+                dflashReserve: dflashReserve
+            ),
+            5_000_000_000 - 1_500_000_000 - 250_000_000 - dflashReserve
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 4, available: 9_000_000_000, minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 4_000_000_000, metalBudget: 7_000_000_000,
+                dflashReserve: dflashReserve
+            ),
+            7_000_000_000 - 4_000_000_000 - 250_000_000 - dflashReserve
+        )
+        XCTAssertNil(GGUFLoadPolicy.moeCacheOverride(
+            overrideGiB: 2, available: 2_300_000_000, minimumNeeded: 1_500_000_000,
+            gpuWeightBytes: 2_000_000_000, metalBudget: 7_300_000_000,
+            dflashReserve: dflashReserve
+        ))
+        // Picker options cap at 2–4 GiB on <16 GB iOS while preserving saved overrides.
+        XCTAssertEqual(GGUFLoadPolicy.expertCacheOverrideOptionsGiB(physicalMemoryBytes: 12_000_000_000), [2, 3, 4])
+        XCTAssertEqual(GGUFLoadPolicy.expertCacheOverrideOptionsGiB(physicalMemoryBytes: 12_000_000_000, selectedGiB: 5), [2, 3, 4, 5])
+        XCTAssertEqual(GGUFLoadPolicy.expertCacheOverrideOptionsGiB(physicalMemoryBytes: 16_000_000_000), [2, 3, 4, 5])
+    }
+
+    // MARK: - Vision routing policy
+
+    func test_nativeMLXVisionLoadsIndependentlyOfLensSelection() {
+        XCTAssertTrue(
+            DualRoleModelPolicy.shouldLoadNativeMLXVision(
+                supportsVision: true,
+                isCompatibleWithMLXVLM: true,
+                requiredVisionBytes: 3_200_000_000,
+                availableBytes: 5_500_000_000
+            ),
+            "Vision-capable MLX assistant should load with VLM runtime even when Lens uses SmolVLM2"
+        )
+        XCTAssertFalse(
+            DualRoleModelPolicy.shouldLoadNativeMLXVision(
+                supportsVision: true,
+                isCompatibleWithMLXVLM: false,
+                requiredVisionBytes: 900_000_000,
+                availableBytes: 5_500_000_000
+            ),
+            "Incompatible MLX architectures (SmolVLM/Idefics3) must stay blocked"
+        )
+        XCTAssertFalse(
+            DualRoleModelPolicy.shouldLoadNativeMLXVision(
+                supportsVision: true,
+                isCompatibleWithMLXVLM: true,
+                requiredVisionBytes: 8_700_000_000,
+                availableBytes: 6_080_000_000
+            ),
+            "Oversized vision models must degrade to bounded text runtime instead of OOMing"
+        )
+        XCTAssertFalse(
+            DualRoleModelPolicy.shouldLoadNativeMLXVision(
+                supportsVision: false,
+                isCompatibleWithMLXVLM: true,
+                requiredVisionBytes: 2_000_000_000,
+                availableBytes: 6_000_000_000
+            )
+        )
+    }
+
+    func test_chatImageRoute_prefersNativeVisionAndLoadsUnloadedVisionModelFirst() {
+        XCTAssertEqual(
+            VisionRoutingPolicy.chatImageRoute(
+                isVisionChatCapable: true,
+                isLocalDownloaded: true,
+                isResident: true,
+                activeModelSupportsVision: true
+            ),
+            .nativeActiveModel
+        )
+        XCTAssertEqual(
+            VisionRoutingPolicy.chatImageRoute(
+                isVisionChatCapable: false,
+                isLocalDownloaded: true,
+                isResident: false,
+                activeModelSupportsVision: true
+            ),
+            .loadActiveModelFirst,
+            "An unloaded vision-capable local model must load first instead of falling back to SmolVLM2"
+        )
+        XCTAssertEqual(
+            VisionRoutingPolicy.chatImageRoute(
+                isVisionChatCapable: false,
+                isLocalDownloaded: true,
+                isResident: true,
+                activeModelSupportsVision: true
+            ),
+            .externalGrounding,
+            "A resident vision model that had to load text-only should ground externally"
+        )
+        XCTAssertEqual(
+            VisionRoutingPolicy.chatImageRoute(
+                isVisionChatCapable: false,
+                isLocalDownloaded: true,
+                isResident: false,
+                activeModelSupportsVision: false
+            ),
+            .externalGrounding
+        )
+        XCTAssertEqual(
+            VisionRoutingPolicy.chatImageRoute(
+                isVisionChatCapable: false,
+                isLocalDownloaded: false,
+                isResident: false,
+                activeModelSupportsVision: true
+            ),
+            .externalGrounding
+        )
+    }
+
+    func test_groundingCandidates_deprioritizeBundledSmolVLMBelowFittingInstalledVLMs() {
+        let smol = VisionRoutingPolicy.VisionCandidate(
+            repoID: BundledVLMInstaller.bundledRepoID,
+            runtime: .llamaCpp,
+            requiredBytes: 900_000_000,
+            isBundledFallback: true,
+            isSelectedLensModel: true
+        )
+        let lfm3VL = VisionRoutingPolicy.VisionCandidate(
+            repoID: "LiquidAI/LFM3-VL-2B-GGUF",
+            runtime: .llamaCpp,
+            requiredBytes: 1_900_000_000,
+            isBundledFallback: false,
+            isSelectedLensModel: false
+        )
+        let qwen4B = VisionRoutingPolicy.VisionCandidate(
+            repoID: "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+            runtime: .mlx,
+            requiredBytes: 4_600_000_000,
+            isBundledFallback: false,
+            isSelectedLensModel: false
+        )
+        let bonsai27 = VisionRoutingPolicy.VisionCandidate(
+            repoID: "prism-ml/Bonsai-27B-mlx-1bit",
+            runtime: .mlx,
+            requiredBytes: 8_700_000_000,
+            isBundledFallback: false,
+            isSelectedLensModel: false
+        )
+        let brokenMLXSmol = VisionRoutingPolicy.VisionCandidate(
+            repoID: "HuggingFaceTB/SmolVLM2-500M-Video-Instruct-mlx",
+            runtime: .mlx,
+            requiredBytes: 1_200_000_000,
+            isBundledFallback: false,
+            isSelectedLensModel: false,
+            isMLXVLMCompatible: false
+        )
+
+        // Even when SmolVLM2 is the stored Lens default, installed fitting VLMs
+        // take priority; oversized Bonsai 27B and broken MLX SmolVLM are skipped.
+        let ordered = VisionRoutingPolicy.orderedGroundingCandidates(
+            candidates: [smol, lfm3VL, qwen4B, bonsai27, brokenMLXSmol],
+            availableBytes: 5_500_000_000
+        )
+        XCTAssertEqual(ordered.map(\.repoID), [
+            "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+            "LiquidAI/LFM3-VL-2B-GGUF",
+            BundledVLMInstaller.bundledRepoID,
+        ])
+
+        // When user explicitly selected LFM3-VL in Lens, it beats Qwen3-VL-4B.
+        let lfm3Selected = VisionRoutingPolicy.VisionCandidate(
+            repoID: "LiquidAI/LFM3-VL-2B-GGUF",
+            runtime: .llamaCpp,
+            requiredBytes: 1_900_000_000,
+            isBundledFallback: false,
+            isSelectedLensModel: true
+        )
+        let orderedWithSelection = VisionRoutingPolicy.orderedGroundingCandidates(
+            candidates: [smol, lfm3Selected, qwen4B],
+            availableBytes: 5_500_000_000
+        )
+        XCTAssertEqual(orderedWithSelection.map(\.repoID), [
+            "LiquidAI/LFM3-VL-2B-GGUF",
+            "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+            BundledVLMInstaller.bundledRepoID,
+        ])
+
+        // Tight memory: only SmolVLM2 fits, so it serves cleanly as fallback.
+        let tightOrdered = VisionRoutingPolicy.orderedGroundingCandidates(
+            candidates: [smol, lfm3VL, qwen4B],
+            availableBytes: 1_200_000_000
+        )
+        XCTAssertEqual(tightOrdered.map(\.repoID), [BundledVLMInstaller.bundledRepoID])
+    }
+
+    func test_lensMemoryFallback_prefersFittingInstalledVLMOverSmolVLM() {
+        let smol = VisionRoutingPolicy.VisionCandidate(
+            repoID: BundledVLMInstaller.bundledRepoID,
+            runtime: .llamaCpp,
+            requiredBytes: 900_000_000,
+            isBundledFallback: true
+        )
+        let qwen2B = VisionRoutingPolicy.VisionCandidate(
+            repoID: "mlx-community/Qwen3-VL-2B-Instruct-4bit",
+            runtime: .mlx,
+            requiredBytes: 3_000_000_000
+        )
+        let bonsai27 = VisionRoutingPolicy.VisionCandidate(
+            repoID: "prism-ml/Bonsai-27B-mlx-1bit",
+            runtime: .mlx,
+            requiredBytes: 8_700_000_000
+        )
+
+        XCTAssertEqual(
+            VisionRoutingPolicy.lensMemoryFallbackSelection(
+                requestedRepoID: bonsai27.repoID,
+                candidates: [bonsai27, smol, qwen2B],
+                availableBytes: 4_000_000_000,
+                defaultVisionSelectionID: LocalModelRegistry.defaultVisionSelectionID
+            ),
+            qwen2B.repoID
+        )
+        XCTAssertEqual(
+            VisionRoutingPolicy.lensMemoryFallbackSelection(
+                requestedRepoID: bonsai27.repoID,
+                candidates: [bonsai27, smol, qwen2B],
+                availableBytes: 1_200_000_000,
+                defaultVisionSelectionID: LocalModelRegistry.defaultVisionSelectionID
+            ),
+            BundledVLMInstaller.bundledRepoID
+        )
+        XCTAssertEqual(
+            VisionRoutingPolicy.lensMemoryFallbackSelection(
+                requestedRepoID: bonsai27.repoID,
+                candidates: [bonsai27],
+                availableBytes: 1_200_000_000,
+                defaultVisionSelectionID: LocalModelRegistry.defaultVisionSelectionID
+            ),
+            LocalModelRegistry.defaultVisionSelectionID
+        )
+    }
+
+    func test_greedyTopTokenProbability_matchesNaiveDoubleSoftmax() {
+        func naive(_ vals: [Float], pMin: Float) -> (token: Int32, probability: Float)? {
+            guard !vals.isEmpty else { return nil }
+            var bestIdx = 0
+            var bestVal = vals[0]
+            for i in 1..<vals.count where vals[i] > bestVal {
+                bestVal = vals[i]
+                bestIdx = i
+            }
+            guard bestVal.isFinite else { return nil }
+            var sum = 0.0
+            for v in vals { sum += exp(Double(v) - Double(bestVal)) }
+            guard sum > 0 && sum.isFinite else { return nil }
+            let p = Float(1.0 / sum)
+            return p >= pMin ? (Int32(bestIdx), p) : nil
+        }
+
+        let cases: [[Float]] = [
+            [1.0, 2.5, 0.2, -1.0, 1.3],                  // normal
+            [-5.0, -4.0, -3.5, -10.0],                   // all negative
+            [10.0, 1.0, 0.0, -2.0],                      // strongly peaked
+            [1.0, 1.0, 1.0, 1.0],                        // flat tie
+            [0.9, 0.85, 0.1, 0.0],                       // close top-2
+            [42.0],                                      // single element
+            [1.0, .nan, 2.0],                            // NaN in non-max
+            [.infinity, 1.0, 2.0],                       // Inf max
+        ]
+        for vals in cases {
+            for pMin: Float in [0.0, 0.55, 0.75] {
+                let got = vals.withUnsafeBufferPointer { buf in
+                    LlamaCppVLM.greedyTopTokenProbability(logits: buf.baseAddress!, count: buf.count, pMin: pMin)
+                }
+                let expResult = naive(vals, pMin: pMin)
+                if vals.contains(where: { !$0.isFinite }) {
+                    // Any non-finite max yields nil; NaN non-max yields nil when sum is non-finite.
+                    if let g = got {
+                        XCTAssertTrue(g.probability.isFinite && g.probability >= pMin)
+                    }
+                    continue
+                }
+                XCTAssertEqual(got?.token, expResult?.token, "token mismatch for \(vals) pMin=\(pMin)")
+                if let g = got, let e = expResult {
+                    XCTAssertEqual(g.probability, e.probability, accuracy: 1e-5, "prob mismatch for \(vals) pMin=\(pMin)")
+                } else {
+                    XCTAssertNil(got)
+                    XCTAssertNil(expResult)
+                }
+            }
+        }
+        // Empty input returns nil.
+        var dummy: Float = 0
+        XCTAssertNil(LlamaCppVLM.greedyTopTokenProbability(logits: &dummy, count: 0, pMin: 0.55))
+    }
+
+    func test_dflashDraftMaxTokens_matchesMMATileForSSDStreamedMoE() {
+        let spare: Int64 = 3_000_000_000
+        let draftBytes: Int64 = 431_124_960
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 8,
+                nRsSeq: 0,
+                usesGPU: true,
+                spareMemoryBytes: spare,
+                draftFileBytes: draftBytes,
+                streamMoEExpertsFromStorage: false
+            ),
+            7
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 8,
+                nRsSeq: 0,
+                usesGPU: true,
+                spareMemoryBytes: spare,
+                draftFileBytes: draftBytes,
+                streamMoEExpertsFromStorage: true
+            ),
+            5
+        )
+        // Coverage-aware cap: NVFP4 Fast (29.7% coverage) keeps 5; 44 GB Q8T (17.9%) uses 4.
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashMoEStreamingMaxDraftTokens(
+                moeCacheBytes: 3_391_600_557,
+                moeExpertBytes: 11_425_529_856
+            ),
+            5
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashMoEStreamingMaxDraftTokens(
+                moeCacheBytes: 3_391_600_557,
+                moeExpertBytes: 18_975_277_056
+            ),
+            4
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 8,
+                nRsSeq: 0,
+                usesGPU: true,
+                spareMemoryBytes: spare,
+                draftFileBytes: draftBytes,
+                streamMoEExpertsFromStorage: true,
+                moeCacheBytes: 3_391_600_557,
+                moeExpertBytes: 11_425_529_856
+            ),
+            5
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 8,
+                nRsSeq: 0,
+                usesGPU: true,
+                spareMemoryBytes: spare,
+                draftFileBytes: draftBytes,
+                streamMoEExpertsFromStorage: true,
+                moeCacheBytes: 3_391_600_557,
+                moeExpertBytes: 18_975_277_056
+            ),
+            4
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashDraftMaxTokens(
+                blockSize: 8,
+                nRsSeq: 0,
+                usesGPU: true,
+                spareMemoryBytes: draftBytes + 400_000_000,
+                draftFileBytes: draftBytes,
+                streamMoEExpertsFromStorage: true
+            ),
+            0
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 7,
+                frontier: 1024,
+                isSampled: true,
+                lastAcceptedDrafts: 0,
+                ewmaAcceptedDrafts: 0.2,
+                preferFullBlock: false
+            ),
+            GGUFLoadPolicy.dflashBaseDraftTokens
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashAdaptiveRoundDraftCap(
+                maxDraft: 7,
+                frontier: 1024,
+                isSampled: true,
+                lastAcceptedDrafts: 4,
+                ewmaAcceptedDrafts: 2.5,
+                preferFullBlock: false
+            ),
+            7
+        )
+    }
+
+    func test_qwen4DFlash2CatalogPresets() {
+        let expected: [(id: String, baseID: String)] = [
+            ("qwen4-35b-a3b-nvfp4-dflash2-gguf", "qwen4-35b-a3b-nvfp4-gguf"),
+            ("qwen4-35b-a3b-nvfp4-fast-dflash2-gguf", "qwen4-35b-a3b-nvfp4-fast-gguf"),
+            ("pack-of-pups-q2k-dflash2-gguf", "pack-of-pups-q2k-gguf"),
+            ("qwen4-35b-a3b-iq2-dflash2-gguf", "qwen4-35b-a3b-iq2-gguf"),
+            ("qwen4-35b-a3b-iq1-dflash2-gguf", "qwen4-35b-a3b-iq1-gguf"),
+            ("qwen4-35b-a3b-dflash2-gguf", "qwen4-35b-a3b-gguf"),
+        ]
+        for pair in expected {
+            guard let dflash = AssistantModelCatalog.model(forID: pair.id),
+                  let base = AssistantModelCatalog.model(forID: pair.baseID) else {
+                XCTFail("Missing catalog preset pair \(pair.id) / \(pair.baseID)")
+                continue
+            }
+            XCTAssertTrue(dflash.isDFlash2)
+            XCTAssertEqual(dflash.repoID, base.repoID)
+            XCTAssertEqual(dflash.downloadRevision, base.downloadRevision)
+            XCTAssertEqual(dflash.platformCompatibility, base.platformCompatibility)
+            XCTAssertEqual(
+                dflash.companionDrafter?.primaryGGUFRelativePath,
+                "DFlash2/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
+            )
+            XCTAssertTrue(
+                dflash.companionDrafter?.allowedGGUFRelativePaths.contains("DFlash2/Qwen4-35B-A3B-DFlash2-Q8_0.gguf") == true
+            )
+            XCTAssertEqual(dflash.companionDrafter?.repoID, Qwen4DFlash2Catalog.repoID)
+        }
+
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashMoECacheReserveBytes(draftFileBytes: 240_358_912),
+            512 * 1_024 * 1_024
+        )
+        XCTAssertGreaterThan(
+            GGUFLoadPolicy.dflashMoECacheReserveBytes(draftFileBytes: 431_124_960),
+            512 * 1_024 * 1_024
+        )
+        XCTAssertEqual(
+            GGUFLoadPolicy.dflashMoECacheReserveBytes(draftFileBytes: 0),
+            512 * 1_024 * 1_024
+        )
+        let metalReserve = GGUFLoadPolicy.dflashMetalRuntimeReserveBytes(draftFileBytes: 240_358_912)
+        XCTAssertEqual(metalReserve, 224 * 1_024 * 1_024)
+        XCTAssertEqual(
+            GGUFLoadPolicy.moeCacheOverride(
+                overrideGiB: 4,
+                available: 6_500_000_000,
+                minimumNeeded: 1_500_000_000,
+                gpuWeightBytes: 3_367_420_928,
+                metalBudget: 7_301_444_403,
+                dflashReserve: 512 * 1_024 * 1_024,
+                dflashMetalReserve: metalReserve
+            ),
+            7_301_444_403 - 3_367_420_928 - 250_000_000 - metalReserve
+        )
+    }
+
+    func test_moeRoutingBiasLevels() {
+        XCTAssertEqual(GGUFLoadPolicy.moeRoutingBias(forLevel: 0), 0.0)
+        XCTAssertEqual(GGUFLoadPolicy.moeRoutingBias(forLevel: 1), 0.015)
+        XCTAssertEqual(GGUFLoadPolicy.moeRoutingBias(forLevel: 2), 0.030)
+        XCTAssertEqual(GGUFLoadPolicy.moeRoutingBias(forLevel: 3), 0.060)
+        XCTAssertEqual(GGUFLoadPolicy.moeRoutingBias(forLevel: -1), 0.0)
+        XCTAssertEqual(GGUFLoadPolicy.moeRoutingBias(forLevel: 99), 0.0)
     }
 }

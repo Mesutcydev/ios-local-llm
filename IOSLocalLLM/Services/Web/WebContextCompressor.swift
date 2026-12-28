@@ -47,6 +47,7 @@ public struct WebContextCompressor: Sendable {
 
         for (idx, page) in pages.enumerated() {
             guard let chunks = picked[idx], !chunks.isEmpty else { continue }
+            guard WebSearchService.isValidWebURL(page.finalURL) else { continue }
             let sorted = chunks.sorted { $0.chunkIndex < $1.chunkIndex }
             var joined = ""
             var prevChunkIdx = -1
@@ -58,18 +59,27 @@ public struct WebContextCompressor: Sendable {
                 joined += "\n"
                 prevChunkIdx = c.chunkIndex
             }
+            let safeTitle = Self.sanitizeMetadataField(page.title, maxLength: 200)
+            let rawSite = page.siteName.isEmpty ? (page.finalURL.host ?? "") : page.siteName
+            let safeSite = Self.sanitizeMetadataField(rawSite, maxLength: 100)
+            let safeLang = page.language
+                .map { Self.sanitizeMetadataField($0, maxLength: 32) }
+                .flatMap { $0.isEmpty ? nil : $0 }
+            let safeURLString = page.finalURL.absoluteString
+                .replacingOccurrences(of: "[\\r\\n]+", with: "", options: .regularExpression)
+
             rendered += "Source [\(sourceNumber)]\n"
-            rendered += "Title: \(page.title)\n"
-            rendered += "URL: \(page.finalURL.absoluteString)\n"
-            rendered += "Site: \(page.siteName.isEmpty ? (page.finalURL.host ?? "") : page.siteName)\n"
+            rendered += "Title: \(safeTitle)\n"
+            rendered += "URL: \(safeURLString)\n"
+            rendered += "Site: \(safeSite)\n"
             rendered += "Fetched: \(iso.string(from: page.fetchedAt))\n"
-            if let lang = page.language { rendered += "Language: \(lang)\n" }
+            if let lang = safeLang { rendered += "Language: \(lang)\n" }
             rendered += "Excerpt:\n\(joined.trimmingCharacters(in: .whitespacesAndNewlines))\n\n"
             citations.append(WebSourceCitation(
                 index: sourceNumber,
-                title: page.title,
+                title: safeTitle,
                 url: page.finalURL,
-                siteName: page.siteName.isEmpty ? (page.finalURL.host ?? "") : page.siteName,
+                siteName: safeSite,
                 fetchedAt: page.fetchedAt
             ))
             sourceNumber += 1
@@ -81,6 +91,23 @@ public struct WebContextCompressor: Sendable {
             citations: citations,
             approxTokenCount: totalTokens
         )
+    }
+
+    /// Sanitizes single-line metadata fields (`title`, `siteName`, `language`)
+    /// so newlines, control characters, or prompt-injection delimiters cannot
+    /// forge extra `WEB CONTEXT` headers.
+    static func sanitizeMetadataField(_ raw: String, maxLength: Int = 200) -> String {
+        let sanitized = WebContentSanitizer().sanitize(raw).sanitized
+        let cleaned = String(sanitized.unicodeScalars.map { scalar -> Character in
+            if CharacterSet.newlines.contains(scalar) || CharacterSet.controlCharacters.contains(scalar) {
+                return " "
+            }
+            return Character(scalar)
+        })
+        let collapsed = cleaned
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(collapsed.prefix(maxLength))
     }
 
     // MARK: - Priority allowlist

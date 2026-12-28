@@ -25,21 +25,18 @@ agent channel.
 | Product | Status | What it is |
 | --- | --- | --- |
 | [**OnDevice LLM**](https://ondevice.fun/local-ai-studio/) | App Store · open source | Full iOS/macCatalyst workbench (this repository) |
-| [**OnDevice Local API Server**](https://ondevice.fun/iphone-local-api/) | Sideload build | Dedicated local API surface for agents and LAN clients |
-| **OnDevice CoreAI Local API Server** | Beta | CoreAI-backed local API server variant |
+| [**OnDevice Local API Server**](https://ondevice.fun/iphone-local-api/) | Separate branch | Dedicated local API surface for agents and LAN clients |
+| **OnDevice CoreAI Local API Server** | Separate branch | CoreAI-backed local API server variant |
 
 Repository slug remains `ios-local-llm` for stable links. Product name is
-**OnDevice LLM** in this source tree. See the [app website](https://ondevice.fun/local-ai-studio/) for the current app.
+**OnDevice LLM**. See the [app website](https://ondevice.fun/local-ai-studio/).
 
-The generated `OnDeviceLAS` target is the current server-only distribution of
-this source tree. It keeps local model loading, safety policy, and the
-authenticated API surface while omitting the assistant, lens, voice, and
-paired-Mac UI from the shipped app. The broader source catalog remains
-available for reuse and reference.
+The source of the two server-only apps is on the
+[`ondevice-las`](https://github.com/Mesutcydev/ios-local-llm/tree/ondevice-las) branch.
 
-[The App Store edition](https://apps.apple.com/app/id6770114399) is free on
-the App Store and requires iOS 18 or later. For the dedicated LAS build, see the
-[LAS download and setup guide](https://ondevice.fun/iphone-local-api/).
+The app is available on the
+[App Store](https://apps.apple.com/app/ondevice-local-ai-studio/id6770114399).
+This repository is its open-source source distribution.
 
 [![OnDevice LLM specification chart](Docs/Images/ios-local-llm-spec-chart.png)](Docs/Images/ios-local-llm-spec-chart.svg)
 
@@ -51,6 +48,8 @@ the App Store and requires iOS 18 or later. For the dedicated LAS build, see the
 | Models | Local vision onboarding |
 | <img src="Docs/Images/Screenshots/models.png" width="320" alt="Model discovery and management screen"> | <img src="Docs/Images/Screenshots/local-vision.png" width="320" alt="Local vision onboarding screen"> |
 
+Home was refreshed from the current Home view on iPhone 17 Simulator (4 September 2026), using an empty-history UI fixture. Other screenshots illustrate earlier builds.
+
 These are unedited iPhone Simulator captures from the open-source source build.
 They contain no user content, accounts, tokens, or model weights. Simulator UI
 validation does not substitute for physical-device thermal, memory, or
@@ -61,9 +60,14 @@ performance evidence; see [validation policy](Docs/VALIDATION.md).
 - On-device chat and code assistance with MLX models
 - Live camera and image analysis
 - Local voice activity detection, transcription, and speech synthesis
+- LFM3 Audio/Omni voice input and native speech, with native function calls
 - Local OpenAI-compatible API server and Mac bridge
+- Opt-in Model Context Protocol (MCP) client (`Packages/MCPCore`) with Streamable HTTP, legacy HTTP+SSE fallback, OAuth 2.1 + PKCE, and user-gated tools/resources/prompts/sampling/elicitation
+- Live preview in chat while a model works in the Linux VM of a connected MCP server
 - Model discovery and downloads from Hugging Face
 - iPhone and Apple-silicon Mac Catalyst targets
+- Adaptive iPhone Duo navigation, responsive cards, and fold-aware controls;
+  see [Duo support and validation](Docs/IPHONE_DUO.md)
 
 ## AI and agent integration
 
@@ -75,8 +79,12 @@ External development tools and agents can use the opt-in local server through:
 - Ollama-compatible model, chat, and generation routes
 - A versioned, pairing-authenticated iPhone-to-Mac tool protocol with explicit
   risk levels
+- An opt-in MCP client connecting to user-configured external servers over HTTPS
+  (or opt-in plain HTTP on local/LAN addresses only) with dedicated Keychain
+  credentials, tool schema pinning (rug-pull detection), and per-call approval
 
-The local API is bearer-authenticated HTTP intended for a trusted LAN and
+The local API is bearer-authenticated HTTPS (with an opt-in plain HTTP mode
+for clients that cannot pin the certificate) intended for a trusted LAN and
 stops when iOS backgrounds the app. Compatibility is intentionally scoped;
 unsupported options fail explicitly. See
 [AI and agent integration](Docs/AGENT_INTEGRATION.md) for routes, examples,
@@ -112,6 +120,9 @@ You do not need to adopt the whole application. The repository now includes:
   a ready-to-share prompt, workflow, and definition of done
 - [LocalAIRuntimeFoundation notes](IOSLocalLLM/LocalAIRuntimeFoundation/README.md)
   — the closest existing boundary to a future standalone Swift package
+- [MCPCore package](Packages/MCPCore/README.md) — zero-dependency Swift 6 MCP
+  client package (JSON-RPC 2.0, Streamable HTTP, legacy HTTP+SSE, OAuth 2.1 +
+  PKCE, SSRF/LAN URL policy, and schema compaction/sanitization)
 
 Components are labeled **Extractable**, **Adaptable**, or **Integrated** so
 developers and coding agents can distinguish small portable utilities from
@@ -127,7 +138,7 @@ setup, tests, accessibility, and documentation are especially welcome.
 ## Requirements
 
 - macOS with Apple silicon
-- Xcode 26 or newer
+- Xcode 27.1 or newer (iOS 18 remains the minimum runtime)
 - iOS 18 or newer
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen)
 - [CocoaPods](https://cocoapods.org/)
@@ -167,10 +178,10 @@ Generate the Xcode project and install CocoaPods:
 ```bash
 xcodegen generate
 pod install
-open OnDeviceLAS.xcworkspace
+open IOSLocalLLM.xcworkspace
 ```
 
-Select the `OnDeviceLAS` scheme and an iOS Simulator. For a physical device,
+Select the `IOSLocalLLM` scheme and an iOS Simulator. For a physical device,
 change the bundle identifiers and select your own development team in Xcode.
 See [SETUP_INSTRUCTIONS.md](SETUP_INSTRUCTIONS.md) and
 [fork configuration](Docs/FORK_CONFIGURATION.md) for every identifier,
@@ -178,23 +189,22 @@ capability, and optional model step.
 
 ## Releases
 
-Official releases are source-only. Starting with `v3.2.6`, each release
+Version-tagged source releases are source-only. Starting with `v3.2.6`, each source release
 includes a reproducible source archive, SHA-256 checksum, and GitHub/Sigstore
 provenance attestation. See
 [release verification](Docs/RELEASE_VERIFICATION.md) for the exact download
 and verification commands.
 
-Install the Studio app from the App Store or see the
-[LAS download and setup guide](https://ondevice.fun/iphone-local-api/) for the
-separate server IPA. The [retired AltStore source](altstore/README.md) remains
-empty for existing subscribers.
+Install the app from the App Store. Public sideload builds ended in October
+2026; the [retired AltStore source](altstore/README.md) remains empty for
+existing subscribers.
 
 ## Models and large files
 
 No AI model weights, compiled Core ML models, generated XCFrameworks, or app
 installers are distributed in this repository. They are intentionally ignored
-because they are large and often have terms different from the OnDevice Local
-AI Studio license.
+because they are large and often have terms different from the OnDevice LLM
+license.
 
 OnDevice LLM downloads supported models only after a user chooses them. Always
 review a model's license before downloading or redistributing it. In
@@ -205,7 +215,8 @@ of this open-source distribution.
 
 Inference and user data are local by default. Network access is used for
 explicit actions such as searching for or downloading models, optional web
-search, and communication with a paired local bridge. Review
+search, user-configured MCP servers, and communication with a paired local
+bridge. Review
 [PRIVACY_POLICY.md](PRIVACY_POLICY.md) and the app's privacy manifest before
 shipping a modified build.
 
@@ -219,7 +230,9 @@ reports should follow [SECURITY.md](SECURITY.md).
 
 Original project code and documentation are available under the
 [MIT License](LICENSE). Third-party code, data, models, and dependencies remain
-under their respective terms; see
+under their respective terms. In particular, `ThirdParty/lfm3-metal` is under
+Liquid AI's LFM Open License v1.0, which limits commercial use to entities with
+less than $10 million in annual revenue; see
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Names and compatibility
 references are explained in [TRADEMARKS.md](TRADEMARKS.md).
 

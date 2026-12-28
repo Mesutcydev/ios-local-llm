@@ -1,23 +1,7 @@
 import Foundation
 import os
-import Security
 #if canImport(UIKit)
 import UIKit
-#endif
-
-#if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst)
-// Security.framework exports these on iOS, but the Swift overlay does not
-// expose SecTask declarations. Keep the ABI bridge local and minimal so the
-// running code signature—not the source .entitlements file—is authoritative.
-@_silgen_name("SecTaskCreateFromSelf")
-private func LASCreateSecurityTask(_ allocator: CFAllocator?) -> CFTypeRef?
-
-@_silgen_name("SecTaskCopyValueForEntitlement")
-private func LASCopyEntitlementValue(
-    _ task: CFTypeRef,
-    _ entitlement: CFString,
-    _ error: UnsafeMutablePointer<Unmanaged<CFError>?>?
-) -> CFTypeRef?
 #endif
 
 // MARK: - MemoryAdvisor
@@ -65,17 +49,10 @@ enum MemoryAdvisor {
     // models — the transient is already inside the peak estimate.
     static let loadHeadroomReserve: Int64 = 500_000_000
 
-    // Reserve used by paging-capable runtimes in edge / developer mode.
-    // MLX always keeps `loadHeadroomReserve`: its weights materialize eagerly.
-    static let edgeHeadroomReserve: Int64 = 0
-
-    /// Rounding and kernel-accounting jitter can make a model with a previously
-    /// observed successful peak appear short by a few dozen MB. A disk-size
-    /// estimate is NOT sufficient: Build 116 proved that `weights × 1.3` can
-    /// understate an imported Gemma load transient and iOS will jetsam before
-    /// MLX reports allocator progress. The grace therefore requires a
-    /// calibrated successful peak in addition to the entitlement.
-    static let entitledNearFitGrace: Int64 = 128 * 1_024 * 1_024
+    // A smaller reserve for an explicit tight-fit attempt. Keep some room for
+    // UI/runtime allocations even when the user relaxes the normal margin.
+    // Estimates are approximate; neither setting guarantees against Jetsam.
+    static let edgeHeadroomReserve: Int64 = 150_000_000
 
     // Conservative footprint assumed when a model can't be sized (custom /
     // imported repos with no preset match and no readable on-disk folder).
@@ -176,6 +153,16 @@ enum MemoryAdvisor {
     /// VLM, switch to Assistant, Qwen3-4B is suddenly too large for this
     /// device" bug: the ceiling was polluted by the just-used VLM's GPU memory.
     static var physFootprint: Int64 {
+        taskVMInfo.map { Int64($0.phys_footprint) } ?? 0
+    }
+
+    /// Highest `phys_footprint` this process has reached since launch, kept by
+    /// the kernel's ledger, so short load spikes can't slip between samples.
+    static var physFootprintPeak: Int64 {
+        taskVMInfo.map { Int64($0.ledger_phys_footprint_peak) } ?? 0
+    }
+
+    private static var taskVMInfo: task_vm_info_data_t? {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(
             MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
@@ -184,17 +171,103 @@ enum MemoryAdvisor {
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
             }
         }
-        return kr == KERN_SUCCESS ? Int64(info.phys_footprint) : 0
+        return kr == KERN_SUCCESS ? info : nil
+    }
+
+    // MARK: - Measured model peaks
+    //
+    // Hand-tuned estimates decide which models load, and they are guesses in
+    // both directions. After a real load/reply, `lifetimePeak − footprint
+    // before the load` is always an UPPER bound on what the model needed; when
+    // the lifetime peak rose during that model's own run it is the model's
+    // actual peak. Actual peaks replace the estimate (up or down); bounds can
+    // only lower it. Keyed by app build so a runtime update re-measures.
+
+    /// Margin on a measured peak for longer prompts than the measured run.
+    static let measuredPeakMargin = 1.1
+    static let minimumMeasuredFraction = 0.75
+
+    struct PeakProbe: Sendable {
+        let modelID: String
+        let baseline: Int64
+        let peakBefore: Int64
+    }
+
+    static func beginPeakProbe(modelID: String) -> PeakProbe {
+        PeakProbe(modelID: modelID, baseline: physFootprint, peakBefore: physFootprintPeak)
+    }
+
+    private static var measuredPeaksKey: String {
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
+        return "measuredModelPeaks.\(build)"
+    }
+
+    /// Records the model's peak so far. Call after its load and each reply.
+    static func recordPeak(since probe: PeakProbe) {
+        let defaults = UserDefaults.standard
+        var stored = defaults.dictionary(forKey: measuredPeaksKey) as? [String: [String: Int64]] ?? [:]
+        let updated = updatedMeasurement(
+            stored[probe.modelID] ?? [:],
+            baseline: probe.baseline,
+            peakBefore: probe.peakBefore,
+            peakAfter: physFootprintPeak
+        )
+        guard updated != stored[probe.modelID] else { return }
+        stored[probe.modelID] = updated
+        defaults.set(stored, forKey: measuredPeaksKey)
+        _measuredCacheLock.lock(); _measuredCache = nil; _measuredCacheLock.unlock()
+    }
+
+    /// `["exact": …]` is the largest actual peak seen; `["bound": …]` the
+    /// smallest upper bound. Pure for unit tests.
+    static nonisolated func updatedMeasurement(
+        _ current: [String: Int64], baseline: Int64, peakBefore: Int64, peakAfter: Int64
+    ) -> [String: Int64] {
+        guard baseline > 0, peakAfter > baseline else { return current }
+        let bound = peakAfter - baseline
+        var next = current
+        if peakAfter > peakBefore {
+            next["exact"] = max(current["exact"] ?? 0, bound)
+        } else {
+            next["bound"] = min(current["bound"] ?? bound, bound)
+        }
+        return next
+    }
+
+    /// Applies a measurement to a static estimate. Pure for unit tests.
+    static nonisolated func footprint(staticEstimate: Int64, measurement: [String: Int64]) -> Int64 {
+        // A pressure dump of another runtime during the measured run would
+        // read low, so a measurement may lower an estimate by at most 25%.
+        let floor = Int64(Double(max(0, staticEstimate)) * minimumMeasuredFraction)
+        if let exact = measurement["exact"], exact > 0 {
+            return max(Int64(Double(exact) * measuredPeakMargin), floor)
+        }
+        if let bound = measurement["bound"], bound > 0, staticEstimate > 0 {
+            return min(staticEstimate, max(Int64(Double(bound) * measuredPeakMargin), floor))
+        }
+        return staticEstimate
+    }
+
+    private static let _measuredCacheLock = NSLock()
+    nonisolated(unsafe) private static var _measuredCache: [String: [String: Int64]]?
+
+    private static func measurement(for modelID: String) -> [String: Int64] {
+        _measuredCacheLock.lock(); defer { _measuredCacheLock.unlock() }
+        if _measuredCache == nil {
+            _measuredCache = UserDefaults.standard.dictionary(forKey: measuredPeaksKey)
+                as? [String: [String: Int64]] ?? [:]
+        }
+        return _measuredCache?[modelID] ?? [:]
     }
 
     // MARK: - Entitlement-aware ceiling
     //
     // IOSLocalLLM ships the `increased-memory-limit` entitlement. On some devices
     // `os_proc_available_memory()` under-reports, so we fuse that signal with
-    // an empirical per-tier fraction of physical RAM. The MLX allocator uses
-    // TokenAI's validated 0.74 physical-RAM limit; the process cap below keeps
-    // the UI/admission math in the same envelope without allowing the cache to
-    // grow unbounded. iPad and Mac keep the scalable estimate.
+    // an empirical per-tier fraction of physical RAM. The result still needs a
+    // platform cap: build 45 proved that a 12 GB iPhone can report ~9.2 GB of
+    // apparent headroom and then be Jetsam-killed around a 5.6 GB footprint.
+    // iPad and Mac keep the scalable estimate; iPhone uses the validated bound.
 
     /// Fraction of physical RAM the app can realistically use as a hard ceiling
     /// on this device class. Tuned empirically against the entitled per-process
@@ -217,31 +290,34 @@ enum MemoryAdvisor {
     static let maximumIPhoneProcessCeiling: Int64 = 6_200_000_000
 
     /// 12 GB Pro Max devices have a materially larger entitled process budget.
-    /// Keep the admission envelope aligned with TokenAI's 0.74 MLX allocator
-    /// limit (about 9.1 GB on the reference device) while retaining a small
-    /// rounding margin for UI and runtime bookkeeping.
-    static let maximumHighMemoryIPhoneProcessCeiling: Int64 = 9_200_000_000
+    /// Keep ~3.7 GB outside IOSLocalLLM while allowing a 5–6 GB quantized model
+    /// plus its measured load envelope. The previous universal 6.2 GB clamp
+    /// was introduced while stale MLX loads could overlap; after serializing
+    /// model loads it unnecessarily rejects Ornith 9B on this tier.
+    static let maximumHighMemoryIPhoneProcessCeiling: Int64 = 8_500_000_000
     static let highMemoryIPhoneRAMThreshold: Int64 = 10_000_000_000
 
-    /// Whether the entitlement is present in the signature iOS is actually
-    /// running. Declaring the key in the source entitlements file is not
-    /// sufficient: an unsigned IPA, or a sideloading profile that does not
-    /// grant it, runs with the normal process memory limit.
     static var hasIncreasedMemoryLimitEntitlement: Bool {
         #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst)
-        guard let task = LASCreateSecurityTask(nil),
-              let value = LASCopyEntitlementValue(
-                task,
-                "com.apple.developer.kernel.increased-memory-limit" as CFString,
-                nil
-              ) else {
-            return false
-        }
-        return (value as? Bool) == true
+        return EntitlementsProbe.hasEntitlement(EntitlementsProbe.increasedMemoryKey)
         #else
-        // Simulator and Catalyst are not governed by iOS Jetsam provisioning.
         return true
         #endif
+    }
+
+    static nonisolated func resolvedProcessCeilingCandidate(
+        kernelCeiling: Int64, entitlementCeiling: Int64,
+        hasIncreasedMemoryEntitlement: Bool, lowPowerMode: Bool
+    ) -> Int64 {
+        // A reported kernel limit is authoritative: on an entitled iPhone 17
+        // Pro Max (iOS 27.2) iOS killed the app at exactly its reported
+        // 6,656 MiB while this used max(kernel, 76% of RAM) = 8.5 GB, so the
+        // gate admitted loads iOS terminates. The RAM-fraction estimate is a
+        // fallback only for when the kernel reports nothing.
+        guard kernelCeiling <= 0, hasIncreasedMemoryEntitlement, !lowPowerMode else {
+            return kernelCeiling
+        }
+        return entitlementCeiling
     }
 
     private static var isIPhoneProcess: Bool {
@@ -268,28 +344,10 @@ enum MemoryAdvisor {
         return min(max(0, candidate), platformCap)
     }
 
-    /// Selects the ceiling signal. A reported kernel limit is authoritative:
-    /// on an entitled iPhone 17 Pro Max (iOS 27.2) iOS killed an app at exactly
-    /// its reported 6.5 GiB, so a physical-RAM estimate must never replace it,
-    /// or the UI admits a load that iOS terminates as weights materialize. The
-    /// entitlement estimate is used only when the kernel reports nothing.
-    static nonisolated func resolvedProcessCeilingCandidate(
-        kernelCeiling: Int64,
-        entitlementCeiling: Int64,
-        hasIncreasedMemoryEntitlement: Bool,
-        lowPowerMode: Bool
-    ) -> Int64 {
-        guard kernelCeiling <= 0, hasIncreasedMemoryEntitlement, !lowPowerMode else {
-            return kernelCeiling
-        }
-        return entitlementCeiling
-    }
-
     /// Best estimate of this process's hard memory ceiling (the per-process
     /// limit iOS enforces), in bytes — independent of what is loaded right now.
     ///
-    /// Uses the kernel signal whenever it exists (see
-    /// `resolvedProcessCeilingCandidate`):
+    /// Uses the kernel signal whenever it exists (see `resolvedProcessCeilingCandidate`):
     ///   • Kernel: `os_proc_available_memory()` + current `phys_footprint`.
     ///     Both use the identical footprint accounting, so the sum recovers the
     ///     limit and is STABLE regardless of what is resident. (The previous
@@ -298,22 +356,59 @@ enum MemoryAdvisor {
     ///     switch to Assistant, 4B won't load" regression. See `physFootprint`.)
     ///   • Entitlement: `physicalRAM × tierFraction`, only when the kernel
     ///     reports nothing.
-    /// Clamped to `physicalRAM − 1.5 GB`; iPhone is additionally capped at its
-    /// entitlement-aware tier budget.
+    /// Clamped to `physicalRAM − 1.5 GB`; iPhone is additionally capped at
+    /// the empirically validated 6.2 GB process budget.
+    /// Resolves the kernel-reported process ceiling from `os_proc_available_memory()`
+    /// and `phys_footprint`. On physical iOS, `avail == 0` while `footprint > 0`
+    /// means the process is AT its hard Jetsam ceiling (0 bytes free), NOT that
+    /// the kernel reported nothing — returning `footprint` prevents falling back
+    /// to an optimistic entitlement estimate right before Jetsam SIGKILL.
+    static nonisolated func resolvedKernelCeiling(
+        avail: Int64,
+        footprint: Int64,
+        totalRAM: Int64,
+        nonResidentEstimate: Int64 = nonResidentRAMEstimate,
+        isPhysicalIOS: Bool
+    ) -> Int64 {
+        if avail > 0 && footprint > 0 {
+            return avail + footprint
+        }
+        if avail > 0 {
+            return avail + max(0, totalRAM - nonResidentEstimate)
+        }
+        if isPhysicalIOS && footprint > 0 {
+            return footprint
+        }
+        return 0
+    }
+
     static var processMemoryCeiling: Int64 {
         let avail = processAvailableMemory
         let footprint = physFootprint
-        let kernelCeiling: Int64 = (avail > 0 && footprint > 0)
-            ? avail + footprint
-            : (avail > 0 ? avail + max(0, deviceTotalRAM - nonResidentRAMEstimate) : 0)
+        #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst)
+        let isPhysicalIOS = true
+        #else
+        let isPhysicalIOS = false
+        #endif
+        let kernelCeiling = resolvedKernelCeiling(
+            avail: avail,
+            footprint: footprint,
+            totalRAM: deviceTotalRAM,
+            isPhysicalIOS: isPhysicalIOS
+        )
         let entitlementCeiling = Int64(Double(deviceTotalRAM) * entitlementCeilingFraction)
         let best = resolvedProcessCeilingCandidate(
-            kernelCeiling: kernelCeiling,
-            entitlementCeiling: entitlementCeiling,
+            kernelCeiling: kernelCeiling, entitlementCeiling: entitlementCeiling,
             hasIncreasedMemoryEntitlement: hasIncreasedMemoryLimitEntitlement,
             lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
         )
+        #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst)
+        // A missing kernel signal on an unentitled install must not become
+        // system-wide free RAM; that can exceed this process's actual budget.
+        let fallback = max(0, best)
+        #else
         let fallback = best > 0 ? best : availableRAM
+        #endif
         return clampedProcessCeiling(
             candidate: fallback,
             totalRAM: deviceTotalRAM,
@@ -356,12 +451,35 @@ enum MemoryAdvisor {
     /// to "will this run without an OOM crash." `.fits` keeps the full reserve;
     /// `.tight` would load only with the reserve dropped (edge mode); `.over`
     /// cannot load at all.
-    static func fit(forFootprint footprint: Int64) -> Fit {
+    static func fit(forFootprint footprint: Int64, runtime: ModelRuntime? = nil) -> Fit {
         guard footprint > 0 else { return .fits }
-        let avail = availableMemoryForModel > 0 ? availableMemoryForModel : availableRAM
-        if footprint + loadHeadroomReserve <= avail { return .fits }
-        if footprint <= avail { return .tight }
-        return .over
+        // Distinguish "process memory ceiling unavailable" (<= 0) from
+        // "exhausted" (ceiling > 0 && availableMemoryForModel == 0). Falling
+        // back to `availableRAM` when exhausted would falsely report `.fits`
+        // right before Jetsam SIGKILL.
+        let ceiling = processMemoryCeiling
+        let avail = ceiling > 0 ? availableMemoryForModel : availableRAM
+        #if os(macOS) || targetEnvironment(macCatalyst)
+        let isMacHost = true
+        #else
+        let isMacHost = false
+        #endif
+        return fit(footprint: footprint, available: avail, runtime: runtime, isMacHost: isMacHost)
+    }
+
+    /// Pure verdict behind `fit(forFootprint:runtime:)`, testable for both hosts.
+    ///
+    /// Only llama.cpp keeps weights file-backed. On a Mac (no Jetsam) an
+    /// oversized GGUF streams MoE experts / pages layers from storage via
+    /// `GGUFLoadPolicy`, which reports its own explicit refusal, so it is
+    /// `.tight` rather than `.over` (the macOnly Qwen4-35B-A3B Q4_K_M / Q8_0
+    /// tier depends on this). MLX, Core ML and every other runtime must hold
+    /// their weights resident, so they stay `.over` on every host.
+    static func fit(footprint: Int64, available: Int64, runtime: ModelRuntime?, isMacHost: Bool) -> Fit {
+        guard footprint > 0 else { return .fits }
+        if footprint + loadHeadroomReserve <= available { return .fits }
+        if footprint <= available { return .tight }
+        return isMacHost && runtime == .llamaCpp ? .tight : .over
     }
 
     /// Convenience: fit verdict for a model id, using its estimated peak.
@@ -377,6 +495,14 @@ enum MemoryAdvisor {
     /// on-disk-size × 1.6 estimate so downloaded / imported models are no
     /// longer reported as "0 — fits anywhere".
     static func estimatedFootprint(for modelID: String) -> Int64 {
+        footprint(staticEstimate: staticFootprint(for: modelID),
+                  measurement: measurement(for: modelID))
+    }
+
+    private static func staticFootprint(for modelID: String) -> Int64 {
+        if modelID.hasPrefix("coreai:"), let pack = CoreAIZooCatalog.model(forSelectionID: modelID) {
+            return Int64(Double(pack.approxDownloadBytes) * workingSetOverhead) + 500_000_000
+        }
         // 1. Built-ins with hand-tuned numbers
         switch modelID {
         case "qwen3-1.7b":       return 1_500_000_000   // ~1.5 GB peak
@@ -398,26 +524,9 @@ enum MemoryAdvisor {
         //    gate does not multiply it again.
         if let repoID = nonPresetRepoID(from: modelID),
            let onDisk = onDiskWeightsSize(forRepoID: repoID), onDisk > 0 {
-            return estimatedPeakFootprint(
-                weightBytes: onDisk,
-                profile: ModelCapabilityProfile.resolve(repoID: repoID)
-            )
+            return Int64(Double(onDisk) * workingSetOverhead)
         }
         return 0
-    }
-
-    /// Includes the fully populated, bounded KV cache in the peak estimate.
-    /// The weight-only multiplier remains the floor for models whose cache is
-    /// small; large-context profiles use the explicit cache estimate instead
-    /// of relying on a hidden generation-time allocation.
-    static func estimatedPeakFootprint(
-        weightBytes: Int64,
-        profile: ModelCapabilityProfile
-    ) -> Int64 {
-        guard weightBytes > 0 else { return 0 }
-        let weightWorkingSet = Int64(Double(weightBytes) * workingSetOverhead)
-        let cacheAwarePeak = weightBytes + max(0, profile.estimatedKVCacheBytes)
-        return max(weightWorkingSet, cacheAwarePeak)
     }
 
     /// Pulls the bare repoID out of `downloaded:…`, `imported:…`, `custom:…`.
@@ -457,34 +566,29 @@ enum MemoryAdvisor {
 
         let docs = FileManager.default
             .urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let flattened = repoID.replacingOccurrences(of: "/", with: "_")
+        let folder = repoID.replacingOccurrences(of: "/", with: "_")
         let tail = repoID.split(separator: "/").last.map(String.init) ?? repoID
-        let dashed = repoID.replacingOccurrences(of: "/", with: "--")
-        // Imports use `HFModels/<tail>` while catalog downloads generally use
-        // `HFModels/<author>_<repo>`. The old single-path probe knew only the
-        // latter, so a large imported model was treated as an unknown 3.5 GB
-        // model and admitted into MLX even when its actual weights exceeded
-        // the process ceiling. Probe the same storage layouts as the loader.
-        let candidates = [
+        let candidates: [URL] = [
             docs.appendingPathComponent("HFModels", isDirectory: true)
-                .appendingPathComponent(flattened, isDirectory: true),
+                .appendingPathComponent(folder, isDirectory: true),
             docs.appendingPathComponent("HFModels", isDirectory: true)
                 .appendingPathComponent(tail, isDirectory: true),
             docs.appendingPathComponent("LLMModels", isDirectory: true)
+                .appendingPathComponent(folder, isDirectory: true),
+            docs.appendingPathComponent("LLMModels", isDirectory: true)
                 .appendingPathComponent(tail, isDirectory: true),
-            docs.appendingPathComponent("huggingface", isDirectory: true)
-                .appendingPathComponent("models", isDirectory: true)
-                .appendingPathComponent(repoID, isDirectory: true),
-            docs.appendingPathComponent("huggingface", isDirectory: true)
-                .appendingPathComponent("hub", isDirectory: true)
-                .appendingPathComponent("models--\(dashed)", isDirectory: true),
+            docs.appendingPathComponent("huggingface/models", isDirectory: true)
+                .appendingPathComponent(repoID, isDirectory: true)
         ]
-        let result = candidates.lazy.compactMap { candidate -> Int64? in
-            guard FileManager.default.fileExists(atPath: candidate.path) else {
-                return nil
+        var result: Int64? = nil
+        for dest in candidates {
+            if FileManager.default.fileExists(atPath: dest.path),
+               let size = try? FileManager.default.allocatedSizeOfDirectory(at: dest),
+               size > 0 {
+                result = size
+                break
             }
-            return try? FileManager.default.allocatedSizeOfDirectory(at: candidate)
-        }.first(where: { $0 > 0 })
+        }
 
         _diskSizeLock.lock()
         _diskSizeCache[repoID] = result ?? -1
@@ -531,8 +635,8 @@ enum MemoryAdvisor {
         guard footprint > 0 else { return .fitsComfortably }
 
         let combined = footprint + alreadyLoadedFootprints.reduce(0, +)
-        let procAvail = availableMemoryForModel
-        let budget = procAvail > 0 ? procAvail : availableRAM
+        let ceiling = processMemoryCeiling
+        let budget = ceiling > 0 ? availableMemoryForModel : availableRAM
         let reserve = AppSettings.shared.showEdgeModels ? edgeHeadroomReserve : loadHeadroomReserve
         let needed = combined + reserve
 
@@ -596,9 +700,7 @@ enum MemoryAdvisor {
     static func safetyBlocker(
         for modelID: String,
         allowTightFit: Bool = false,
-        runtime: ModelRuntime? = nil,
-        allowUnsafeMemoryLoad: Bool = false,
-        measuredFootprintBytes: Int64? = nil
+        runtime: ModelRuntime? = nil
     ) -> String? {
         // Callers that can start MLX work must await
         // `MLXGenerationGate.clearCacheWhenIdle()` before entering this
@@ -612,47 +714,12 @@ enum MemoryAdvisor {
             return "Device is too hot to safely load this model. Let it cool for a minute, then retry."
         }
 
-        // An unentitled sideload cannot opt out of the kernel's hard process
-        // limit. Enforce this before the experimental-memory bypass so an MLX
-        // load cannot knowingly enter a guaranteed Jetsam path.
-        let measuredFootprint = max(
-            0,
-            measuredFootprintBytes ?? estimatedFootprint(for: modelID)
-        )
-
-        if runtime == .mlx, !hasIncreasedMemoryLimitEntitlement {
-            let footprint = measuredFootprint
-            let assumed = footprint > 0 ? footprint : unknownFootprintFloor
-            let reserve = (allowTightFit && runtime != .mlx)
-                ? edgeHeadroomReserve
-                : loadHeadroomReserve
-            let needed = assumed + reserve
-            let kernelBudget = availableMemoryForModel
-            if kernelBudget > 0, needed > kernelBudget {
-                return hardCeilingMessage(
-                    neededBytes: needed,
-                    ceilingBytes: processMemoryCeiling,
-                    runtime: runtime,
-                    lowMemoryEnabled: allowTightFit,
-                    hasIncreasedMemoryEntitlement: false
-                )
-            }
-        }
-
-        // A user-confirmed experimental attempt bypasses memory-capacity
-        // admission for this call only. Critical thermal protection remains:
-        // adding a known-oversized allocation while iOS is already throttling
-        // at its highest level is not a useful model test.
-        if allowUnsafeMemoryLoad {
-            return nil
-        }
-
         // 1b. Post-pressure cooldown. iOS recently hit CRITICAL memory pressure
         //     and we dumped weights; refuse heavy reloads briefly so we don't
         //     race the kernel's reclaim into a Jetsam kill. A small model that
         //     comfortably fits the live headroom is still allowed to recover.
         if let remaining = pressureCooldownRemaining {
-            let footprint = measuredFootprint
+            let footprint = estimatedFootprint(for: modelID)
             let assumed = footprint > 0 ? footprint : unknownFootprintFloor
             // A model may load during the cooldown if it COMFORTABLY fits the
             // live headroom right now, full reserve kept. The earlier gate also
@@ -675,32 +742,12 @@ enum MemoryAdvisor {
         //    reflects memory the kernel will actually grant, so ignoring it
         //    means a near-certain crash.
         if AppSettings.shared.strictMemoryGate {
-            if case .wontFit(let msg) = verdictWithCurrentlyLoaded(
-                forFootprint: measuredFootprint,
-                excludingModelID: modelID
-            ) {
-                let strictBudget = availableMemoryForModel
-                let strictReserve = AppSettings.shared.showEdgeModels && runtime != .mlx
-                    ? edgeHeadroomReserve
-                    : loadHeadroomReserve
-                let strictNeeded = measuredFootprint + strictReserve
-                let shouldBlock = strictVerdictBlocks(
-                    neededBytes: strictNeeded,
-                    availableBytes: strictBudget,
-                    measuredPeakBytes: measuredFootprint,
-                    allowTightFit: allowTightFit,
-                    runtime: runtime,
-                    hasEntitlement: hasIncreasedMemoryLimitEntitlement,
-                    peakIsCalibrated: false
-                )
-                if shouldBlock {
+            if case .wontFit(let msg) = verdictWithCurrentlyLoaded(for: modelID) {
+                let footprint = estimatedFootprint(for: modelID)
+                let fitsWithoutReserve = footprint > 0
+                    && footprint <= availableMemoryForModel
+                if !allowTightFit || !fitsWithoutReserve {
                     return msg
-                }
-                if strictNeeded > strictBudget {
-                    Diagnostics.shared.breadcrumb(
-                        "strict verdict near-fit override · deficit=\(strictNeeded - strictBudget) · peak=\(measuredFootprint) · available=\(strictBudget)",
-                        category: "memory"
-                    )
                 }
             }
         }
@@ -720,46 +767,10 @@ enum MemoryAdvisor {
         // os_proc_available_memory(): on entitled devices the latter
         // under-reports and refuses models that comfortably fit (the core
         // "device has RAM but the model won't load" report).
-        let hardCeilingFootprint = measuredFootprint > 0
-            ? measuredFootprint
-            : unknownFootprintFloor
-        // MLX low-memory mode bounds allocator/cache retention but cannot page
-        // eagerly materialized weights. Do not drop the load reserve merely
-        // because that mode is enabled; Build 116 demonstrated a jetsam during
-        // local weight materialization before MLX could report progress.
-        let hardCeilingReserve = ((AppSettings.shared.showEdgeModels || allowTightFit)
-            && runtime != .mlx)
-            ? edgeHeadroomReserve
-            : loadHeadroomReserve
-        let hardCeilingNeeded = hardCeilingFootprint + hardCeilingReserve
-        let hardCeiling = processMemoryCeiling
-        if hardCeiling > 0, hardCeilingNeeded > hardCeiling {
-            let nearFit = entitledNearFitAllowed(
-                neededBytes: hardCeilingNeeded,
-                availableBytes: hardCeiling,
-                measuredPeakBytes: hardCeilingFootprint,
-                runtime: runtime,
-                hasEntitlement: hasIncreasedMemoryLimitEntitlement,
-                peakIsCalibrated: false
-            )
-            if !nearFit {
-                return hardCeilingMessage(
-                    neededBytes: hardCeilingNeeded,
-                    ceilingBytes: hardCeiling,
-                    runtime: runtime,
-                    lowMemoryEnabled: allowTightFit,
-                    hasIncreasedMemoryEntitlement: hasIncreasedMemoryLimitEntitlement
-                )
-            }
-            Diagnostics.shared.breadcrumb(
-                "entitled near-fit grace · deficit=\(hardCeilingNeeded - hardCeiling) · peak=\(hardCeilingFootprint) · ceiling=\(hardCeiling)",
-                category: "memory"
-            )
-        }
-
+        let ceiling = processMemoryCeiling
         let procAvail = availableMemoryForModel
-        if procAvail > 0 {
-            let footprint = measuredFootprint
+        if ceiling > 0 {
+            let footprint = estimatedFootprint(for: modelID)
             let assumed = footprint > 0 ? footprint : unknownFootprintFloor
             // `assumed` is already the peak resident working set (it includes
             // the load transient — see `estimatedFootprint`). Add only a fixed
@@ -767,30 +778,13 @@ enum MemoryAdvisor {
             // is what previously inflated every estimate ~2.5× and refused
             // models that comfortably fit the per-process ceiling.
             //
-            // Edge / developer mode may drop the reserve for paging-capable
-            // runtimes. MLX keeps it because weights cannot be paged and the
-            // disk-derived peak is not a calibrated successful measurement.
-            let reserve = ((AppSettings.shared.showEdgeModels || allowTightFit)
-                && runtime != .mlx)
+            // An explicit tight-fit attempt reduces the margin. It never
+            // bypasses the process ceiling, cooldown, or critical heat refusal.
+            let reserve = (AppSettings.shared.showEdgeModels || allowTightFit)
                 ? edgeHeadroomReserve
                 : loadHeadroomReserve
-            let needed = assumed + reserve
+            let needed = requiredLoadMemory(footprint: assumed, reserve: reserve)
             if procAvail < needed {
-                let nearFit = entitledNearFitAllowed(
-                    neededBytes: needed,
-                    availableBytes: procAvail,
-                    measuredPeakBytes: assumed,
-                    runtime: runtime,
-                    hasEntitlement: hasIncreasedMemoryLimitEntitlement,
-                    peakIsCalibrated: false
-                )
-                if nearFit {
-                    Diagnostics.shared.breadcrumb(
-                        "entitled live near-fit grace · deficit=\(needed - procAvail) · peak=\(assumed) · available=\(procAvail)",
-                        category: "memory"
-                    )
-                    return nil
-                }
                 // Distinguish "too big for this device, period" from "would
                 // fit if you freed up what's resident right now." The hard
                 // ceiling (`processMemoryCeiling`) is what this process can
@@ -799,14 +793,12 @@ enum MemoryAdvisor {
                 // wrong — no amount of freeing helps, they need a smaller
                 // model. This is the common "Qwen2.5 7B won't load" case on
                 // 6 GB devices whose per-process ceiling sits below ~5 GB.
-                let ceiling = processMemoryCeiling
                 if needed > ceiling {
                     return hardCeilingMessage(
                         neededBytes: needed,
                         ceilingBytes: ceiling,
                         runtime: runtime,
-                        lowMemoryEnabled: allowTightFit,
-                        hasIncreasedMemoryEntitlement: hasIncreasedMemoryLimitEntitlement
+                        lowMemoryEnabled: allowTightFit
                     )
                 }
                 return String(
@@ -819,62 +811,11 @@ enum MemoryAdvisor {
         return nil
     }
 
-    static nonisolated func entitledNearFitAllowed(
-        neededBytes: Int64,
-        availableBytes: Int64,
-        measuredPeakBytes: Int64,
-        runtime: ModelRuntime?,
-        hasEntitlement: Bool,
-        peakIsCalibrated: Bool
-    ) -> Bool {
-        guard runtime == .mlx,
-              hasEntitlement,
-              peakIsCalibrated,
-              neededBytes > availableBytes,
-              availableBytes > 0,
-              measuredPeakBytes > 0,
-              measuredPeakBytes <= availableBytes else {
-            return false
-        }
-        return neededBytes - availableBytes <= entitledNearFitGrace
-    }
-
-    /// Resolves the conservative verdict gate before the hard/live ceiling
-    /// checks run. This must mirror the same entitled near-fit policy used by
-    /// those later checks; otherwise `verdictWithCurrentlyLoaded` returns its
-    /// reserve-inclusive warning first and makes the near-fit path unreachable.
-    ///
-    /// `allowTightFit` retains its existing edge-mode behavior: the reserve may
-    /// be dropped only when the measured model peak itself fits. Normal mode is
-    /// narrower and permits only the bounded entitled reserve deficit.
-    static nonisolated func strictVerdictBlocks(
-        neededBytes: Int64,
-        availableBytes: Int64,
-        measuredPeakBytes: Int64,
-        allowTightFit: Bool,
-        runtime: ModelRuntime?,
-        hasEntitlement: Bool,
-        peakIsCalibrated: Bool
-    ) -> Bool {
-        guard neededBytes > availableBytes else { return false }
-
-        let peakFits = availableBytes > 0
-            && measuredPeakBytes > 0
-            && measuredPeakBytes <= availableBytes
-        if allowTightFit,
-           peakFits,
-           runtime != .mlx || peakIsCalibrated {
-            return false
-        }
-
-        return !entitledNearFitAllowed(
-            neededBytes: neededBytes,
-            availableBytes: availableBytes,
-            measuredPeakBytes: measuredPeakBytes,
-            runtime: runtime,
-            hasEntitlement: hasEntitlement,
-            peakIsCalibrated: peakIsCalibrated
-        )
+    /// Keep admission arithmetic testable without the device's live RAM state.
+    static nonisolated func requiredLoadMemory(footprint: Int64, reserve: Int64) -> Int64 {
+        let assumed = footprint > 0 ? footprint : unknownFootprintFloor
+        let (needed, overflow) = assumed.addingReportingOverflow(max(0, reserve))
+        return overflow ? Int64.max : needed
     }
 
     /// Explains a hard process-ceiling refusal without implying that the
@@ -886,18 +827,10 @@ enum MemoryAdvisor {
         neededBytes: Int64,
         ceilingBytes: Int64,
         runtime: ModelRuntime?,
-        lowMemoryEnabled: Bool,
-        hasIncreasedMemoryEntitlement: Bool = true
+        lowMemoryEnabled: Bool
     ) -> String {
         let neededGB = Double(neededBytes) / 1_000_000_000
         let ceilingGB = Double(ceilingBytes) / 1_000_000_000
-        if runtime == .mlx, !hasIncreasedMemoryEntitlement {
-            return String(
-                format: "This installed build is missing the iOS Increased Memory Limit entitlement. The MLX model needs ~%.1f GB, but iOS currently grants this app only ~%.1f GB. Re-sign with a provisioning profile that grants com.apple.developer.kernel.increased-memory-limit, or choose a smaller MLX/GGUF model.",
-                neededGB,
-                ceilingGB
-            )
-        }
         if runtime == .mlx, lowMemoryEnabled {
             return String(
                 format: "This MLX model needs ~%.1f GB, but this app can use ~%.1f GB on this device. Low-memory mode cannot page MLX weights. Choose a smaller MLX model (4B or 1.7B), or import a GGUF quantization for storage-backed paging.",
@@ -919,7 +852,6 @@ enum MemoryAdvisor {
         let normalized = message.lowercased()
         return normalized.contains("this mlx model needs")
             || normalized.contains("model is too large for this device")
-            || normalized.contains("missing the ios increased memory limit entitlement")
     }
 
     // MARK: - Device summary

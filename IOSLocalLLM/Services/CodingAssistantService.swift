@@ -8,199 +8,6 @@ import MLXLMCommon
 import MLXLMTransformers  // default TransformersLoader for loadContainer(from:configuration:)
 import os                  // OSAllocatedUnfairLock
 
-struct AssistantGenerationResult: Sendable, Equatable {
-    enum StopReason: Sendable, Equatable {
-        case stop
-        case length
-        case cancelled
-    }
-
-    let promptTokenCount: Int
-    let completionTokenCount: Int
-    let stopReason: StopReason
-}
-
-// MARK: - Per-family Assistant execution policy
-
-/// Text generation has a very different memory envelope from image analysis,
-/// even when both roles come from one unified model package. Keep the large
-/// families useful in Assistant by bounding their context/KV cache instead of
-/// forcing every text load through Lens's much larger vision admission gate.
-struct MLXAssistantExecutionProfile: Equatable, Sendable {
-    let maxContextTokens: Int
-    let maxOutputTokens: Int?
-    let maxKVSize: Int?
-    let kvBits: Int
-    let prefillStepSize: Int
-    let cacheLimitBytes: Int
-
-    /// Prompt budget for this execution policy.
-    ///
-    /// A rotating KV cache bounds memory independently of total generation
-    /// length. For profiles that intentionally leave output uncapped, do not
-    /// subtract the user's entire response allowance from the prompt window;
-    /// doing so reduced Qwen 3.5 to the 512-token floor and discarded the
-    /// immediately preceding turn on ordinary follow-ups.
-    func inputBudget(
-        modelContextWindowTokens: Int,
-        deviceContextCap: Int,
-        requestedOutputTokens: Int
-    ) -> Int {
-        let contextLimit = min(
-            modelContextWindowTokens,
-            min(deviceContextCap, maxContextTokens)
-        )
-        if maxKVSize != nil, maxOutputTokens == nil {
-            return max(512, contextLimit - 512)
-        }
-        let safeOutput = maxOutputTokens.map {
-            min(requestedOutputTokens, $0)
-        } ?? requestedOutputTokens
-        return max(512, contextLimit - safeOutput - 256)
-    }
-
-    static func resolve(
-        repoID: String,
-        architecture: String? = nil,
-        catalogContextLength: Int = 32_768,
-        supportsThinking: Bool = false
-    ) -> Self {
-        let capability = ModelCapabilityProfile.resolve(
-            repoID: "\(repoID) \(architecture ?? "")",
-            catalogContextLength: catalogContextLength,
-            supportsThinking: supportsThinking
-        )
-        return .init(
-            maxContextTokens: capability.configuredContextLength,
-            maxOutputTokens: capability.maximumOutputTokens,
-            maxKVSize: capability.maximumKVCacheTokens,
-            kvBits: capability.kvBits,
-            prefillStepSize: capability.prefillStepSize,
-            cacheLimitBytes: capability.family == .generic
-                ? 64 * 1_024 * 1_024
-                : 0
-        )
-    }
-}
-
-/// TokenAI-style allocator policy for large MLX models. This is deliberately
-/// separate from GGUF paging: MLX still loads every weight, but its allocator
-/// is prevented from retaining a large reusable cache or exceeding the
-/// entitlement-aware process ceiling.
-struct MLXLowMemoryPolicy: Equatable, Sendable {
-    let memoryLimitBytes: Int?
-    let cacheLimitBytes: Int?
-
-    static func resolve(
-        enabled: Bool,
-        physicalMemoryBytes: UInt64,
-        processCeilingBytes: Int64
-    ) -> Self {
-        // Standard models use MLX's native allocator policy. Applying a
-        // synthetic process limit and
-        // cache cap to every load changed the residency characteristics of
-        // otherwise identical models and produced idle exits after a
-        // successful load. Keep the strict policy as an explicit option.
-        guard enabled else {
-            return .init(memoryLimitBytes: nil, cacheLimitBytes: nil)
-        }
-        let conservativePhysicalLimit = Int(Double(physicalMemoryBytes) * 0.74)
-        let appCeiling = processCeilingBytes > 0
-            ? Int(min(Int64(Int.max), processCeilingBytes))
-            : conservativePhysicalLimit
-        return .init(
-            memoryLimitBytes: max(0, min(conservativePhysicalLimit, appCeiling)),
-            cacheLimitBytes: 0
-        )
-    }
-}
-
-/// Chooses between the normal accelerated GGUF path and the opt-in,
-/// storage-backed path for models larger than the process memory ceiling.
-///
-/// llama.cpp memory-maps GGUF weights in both modes. Paging mode additionally
-/// keeps every transformer layer off Metal, allowing iOS to reclaim clean
-/// file-backed pages instead of retaining a second GPU copy of the weights.
-struct GGUFLoadPolicy: Equatable, Sendable {
-    let minimumAvailableBytes: Int64
-    let gpuLayers: Int32
-    let storageBacked: Bool
-
-    /// A freshly-unloaded mmap-backed GGUF can leave a few reclaimable pages
-    /// charged to the process briefly. The entitled build may admit that
-    /// narrow gap; larger deficits still fail before llama.cpp allocates.
-    static let entitledNearFitGraceBytes: Int64 = 128 * 1_024 * 1_024
-
-    /// Runtime, KV cache, sampler, and a bounded window of file-backed pages.
-    /// The full GGUF size is deliberately excluded in storage-backed mode:
-    /// clean mmap pages are reclaimable and do not need to remain resident.
-    static let storageBackedHeadroom: Int64 = 1_500_000_000
-
-    static func resolve(fileBytes: Int64, pagingEnabled: Bool) -> Self {
-        if pagingEnabled {
-            return .init(
-                minimumAvailableBytes: storageBackedHeadroom,
-                gpuLayers: 0,
-                storageBacked: true
-            )
-        }
-
-        let minimum = Int64(Double(fileBytes) * 1.15) + 500_000_000
-        let threeGiB = Int64(3 * 1_024 * 1_024 * 1_024)
-        return .init(
-            minimumAvailableBytes: minimum,
-            gpuLayers: fileBytes > threeGiB ? 12 : 999,
-            storageBacked: false
-        )
-    }
-
-    func canAdmit(
-        availableBytes: Int64,
-        hasIncreasedMemoryEntitlement: Bool
-    ) -> Bool {
-        guard availableBytes > 0 else { return true }
-        let grace = hasIncreasedMemoryEntitlement
-            ? Self.entitledNearFitGraceBytes
-            : 0
-        return availableBytes >= minimumAvailableBytes - grace
-    }
-}
-
-/// Describes which service-owned task handles an unload operation may await.
-/// A task must never await its own handle: model switches and direct loads
-/// both call into the shared unload path before installing a new runtime.
-struct AssistantUnloadDrainPolicy: Equatable, Sendable {
-    let loadTask: Bool
-    let transitionTask: Bool
-
-    /// Unload initiated by lifecycle/UI code outside a service-owned load.
-    static let external = Self(loadTask: true, transitionTask: true)
-    /// Cleanup entered by `startLoad` (which can itself run inside a switch).
-    static let loadOwned = Self(loadTask: false, transitionTask: false)
-    /// Cleanup entered by the transition task before loading its new model.
-    static let transitionOwned = Self(loadTask: true, transitionTask: false)
-}
-
-enum AssistantGenerationOwnership {
-    static func isCurrent(activeID: UUID?, completingID: UUID) -> Bool {
-        activeID == completingID
-    }
-}
-
-/// Model-agnostic tool information passed from the local API boundary to the
-/// MLX chat-template processor. This deliberately contains JSON text rather
-/// than Foundation `Any`, keeping the value safe across generation actors.
-struct AssistantNativeToolDefinition: Equatable, Sendable {
-    let name: String
-    let description: String?
-    let parametersJSON: String
-}
-
-enum AssistantNativeToolFormat: Sendable {
-    case hermesJSON
-    case qwenXML
-}
-
 // MARK: - CodingAssistantService
 // Runs whatever AssistantModel is selected (default: AssistantModelCatalog
 // .presets[0]) on-device via MLX Swift. On first use the model is loaded
@@ -216,56 +23,14 @@ enum AssistantNativeToolFormat: Sendable {
 final class CodingAssistantService: ObservableObject {
     static let shared = CodingAssistantService()
 
-    /// Transfers the final strong reference to a loaded MLX container away
-    /// from the main actor. Access is serialized by `MLXGenerationGate`; the
-    /// unchecked conformance only documents that single-owner hand-off.
-    private final class MLXContainerReleaseBox: @unchecked Sendable {
-        private var container: ModelContainer?
-
-        init(_ container: ModelContainer?) {
-            self.container = container
-        }
-
-        func release() {
-            container = nil
-        }
-    }
-
-    /// Like the MLX hand-off above, this keeps llama.cpp's synchronous native
-    /// destructor and Metal synchronization away from the main actor while
-    /// preserving one final, explicitly-awaited owner.
-    private final class GGUFRuntimeReleaseBox: @unchecked Sendable {
-        private var runtime: LlamaCppVLM?
-
-        init(_ runtime: LlamaCppVLM?) {
-            self.runtime = runtime
-        }
-
-        func release() {
-            runtime = nil
-        }
-    }
-
-    /// Recurrent Gemma 4 remains on its proven compact path. Other imported
-    /// GGUFs — especially Qwen/Qwopus VLMs with a paired projector — use the
-    /// bounded llama.cpp family profile instead of inheriting Gemma's 512-token
-    /// emergency limit, which was too small for agent schemas and image turns.
-    private static func importedGGUFContextTokens(repoID: String) -> UInt32 {
-        let id = repoID.lowercased()
-        if id.contains("gemma-4") || id.contains("gemma4") { return 512 }
-        return LlamaCppVLMExecutionProfile.resolve(repoID: repoID).contextSize
-    }
-
-    private static func importedGGUFMaxOutputTokens(repoID: String) -> Int {
-        let id = repoID.lowercased()
-        if id.contains("gemma-4") || id.contains("gemma4") { return 128 }
-        return LlamaCppVLMExecutionProfile.resolve(repoID: repoID).maxOutputTokens
-    }
-
-    private static func importedGGUFInputBudget(repoID: String) -> Int {
-        let context = Int(importedGGUFContextTokens(repoID: repoID))
-        let output = importedGGUFMaxOutputTokens(repoID: repoID)
-        return max(320, context - output - 256)
+    /// Context / output budget policy for the currently selected imported
+    /// GGUF. See `GGUFGenerationProfile` for why only recurrent Gemma 3n /
+    /// Gemma 4 E-series quants get the compact profile.
+    private var ggufProfile: GGUFGenerationProfile {
+        GGUFGenerationProfile.resolve(
+            repoID: activeModel.repoID,
+            displayName: activeModel.displayName
+        )
     }
 
     @Published private(set) var state: ServiceState = .unloaded
@@ -273,6 +38,31 @@ final class CodingAssistantService: ObservableObject {
     /// Estimated token count of the trimmed input sent on the last generate().
     /// Used by the UI to render a context-window progress bar.
     @Published private(set) var estimatedInputTokens: Int = 0
+    /// True when the most recent reply ended by exhausting its token
+    /// budget rather than at an end-of-generation token — i.e. the answer is
+    /// truncated and the UI should say so. Reset at each generation start.
+    @Published private(set) var lastGenerationHitTokenLimit = false
+    /// True when the last standard-GGUF reply hit the token budget and the
+    /// native KV is still resident. Compact Gemma never sets this.
+    @Published private(set) var canResumeFromCache = false
+    /// Tokenizer-exact prompt / completion counts from the last finished
+    /// generate(). Local API usage fields and the usage tracker read these
+    /// instead of guessing from streamed pieces or tok/s × elapsed.
+    @Published private(set) var lastPromptTokens: Int = 0
+    @Published private(set) var lastOutputTokens: Int = 0
+    /// Output budget the chrome should advertise: user setting, thermal
+    /// advisor, and (for imported GGUF) the compact-profile 128-token cap.
+    var effectiveOutputTokenCap: Int {
+        if activeModel.runtime == .coreAI {
+            return coreAIOutputCap(requested: effectiveGenerationSettings.maxTokens)
+        }
+        return GGUFGenerationProfile.outputTokenCap(
+            isGGUF: activeModel.runtime == .llamaCpp,
+            profile: ggufProfile,
+            requested: effectiveGenerationSettings.maxTokens,
+            thermalCap: DeviceSafetyMonitor.shared.recommendedMaxTokens
+        )
+    }
     /// Cloud execution is deliberately tracked separately from local model
     /// residency. A PCC request can fail or be cancelled without making a
     /// downloaded MLX / llama.cpp model appear failed.
@@ -287,9 +77,32 @@ final class CodingAssistantService: ObservableObject {
     var effectiveGenerationSettings: AssistantModelGenerationSettings {
         AssistantModelSettingsStore.shared.effectiveSettings(
             for: activeModel.repoID,
-            supportsThinking: activeModel.supportsThinking,
+            supportsThinking: activeThinkingSwitch,
             appSettings: AppSettings.shared
         )
+    }
+
+    /// True when the selected local model's reasoning can be switched per turn.
+    var activeThinkingSwitch: Bool {
+        activeExecutionLocation == .localDownloaded && Self.thinkingSwitch(for: activeModel)
+    }
+
+    private nonisolated static let thinkingSwitchCache = OSAllocatedUnfairLock<[String: Bool]>(initialState: [:])
+
+    /// A model can switch reasoning when its on-disk chat template reads
+    /// `enable_thinking` (Qwen 3/3.5, SmolLM3, Gemma 4, …). Templates that
+    /// always or never think answer the same either way, so they get no
+    /// switch. Models without an on-disk template (GGUF, Core AI, not yet
+    /// downloaded) keep the catalog's `supportsThinking`.
+    static nonisolated func thinkingSwitch(for model: AssistantModel) -> Bool {
+        if let cached = thinkingSwitchCache.withLock({ $0[model.repoID] }) { return cached }
+        let fallback = model.supportsThinking
+            || (model.runtime == .llamaCpp && model.chatTemplate.supportsThinking)
+        guard let directory = preStagedDirectory(for: model),
+              let reads = ChatTemplate.readsThinkingSwitch(in: directory)
+        else { return fallback }
+        thinkingSwitchCache.withLock { $0[model.repoID] = reads }
+        return reads
     }
 
     var currentInputBudget: Int {
@@ -304,49 +117,25 @@ final class CodingAssistantService: ObservableObject {
                 maximumResponseTokens: AppSettings.shared.assistantMaxTokens
             )
         }
-        if activeModel.runtime == .llamaCpp {
-            return Self.importedGGUFInputBudget(repoID: activeModel.repoID)
+        if activeModel.runtime == .coreAI {
+            return max(128, coreAIContextTokens - effectiveOutputTokenCap - 64)
         }
-        let executionProfile = MLXAssistantExecutionProfile.resolve(
-            repoID: activeModel.repoID,
-            catalogContextLength: activeModel.contextWindowTokens,
-            supportsThinking: activeModel.supportsThinking
-        )
+        if activeModel.runtime == .llamaCpp {
+            return ggufProfile.inputBudget(
+                requestedOutputTokens: effectiveGenerationSettings.maxTokens,
+                contextTokens: ggufContextTokens
+            )
+        }
+        let executionProfile = sizedExecutionProfile()
+        let deviceContextCap = Self.deviceContextCap
         let requestedOutput = min(
             effectiveGenerationSettings.maxTokens,
             DeviceSafetyMonitor.shared.recommendedMaxTokens
         )
         return executionProfile.inputBudget(
-            modelContextWindowTokens: executionProfile.maxContextTokens,
-            deviceContextCap: executionProfile.maxContextTokens,
+            modelContextWindowTokens: activeModel.contextWindowTokens,
+            deviceContextCap: deviceContextCap,
             requestedOutputTokens: requestedOutput
-        )
-    }
-
-    /// Maximum visible completion budget the currently loaded local runtime
-    /// can honor right now. The API publishes and clamps against this value so
-    /// `/v1/models` never promises more than generation will actually accept.
-    var localAPIEffectiveMaximumOutputTokens: Int {
-        if activeModel.runtime == .llamaCpp {
-            return max(
-                1,
-                min(
-                    Self.importedGGUFMaxOutputTokens(repoID: activeModel.repoID),
-                    DeviceSafetyMonitor.shared.recommendedMaxTokens
-                )
-            )
-        }
-        let executionProfile = MLXAssistantExecutionProfile.resolve(
-            repoID: activeModel.repoID,
-            catalogContextLength: activeModel.contextWindowTokens,
-            supportsThinking: activeModel.supportsThinking
-        )
-        return max(
-            1,
-            min(
-                executionProfile.maxOutputTokens ?? Int.max,
-                DeviceSafetyMonitor.shared.recommendedMaxTokens
-            )
         )
     }
 
@@ -357,39 +146,6 @@ final class CodingAssistantService: ObservableObject {
         case generating
         case failed(String)
     }
-
-    /// A small, safe snapshot of the active model load. This is intentionally
-    /// separate from `ServiceState`: the latter is user-facing, while this
-    /// records the native operation and the last progress callback needed to
-    /// diagnose a load that appears to stop at "Preparing…".
-    struct LoadDebugSnapshot: Equatable, Sendable {
-        enum Phase: String, Equatable, Sendable {
-            case idle = "Idle"
-            case preparing = "Preparing"
-            case downloading = "Downloading"
-            case loading = "Loading"
-            case ready = "Ready"
-            case failed = "Failed"
-            case cancelled = "Cancelled"
-        }
-
-        var phase: Phase = .idle
-        var modelID = ""
-        var displayName = ""
-        var repoID = ""
-        var operation = "Idle"
-        var detail = ""
-        var lastEvent = ""
-        var progress: Double? = nil
-        var startedAt: Date? = nil
-        var lastProgressAt: Date? = nil
-        var lastEventAt = Date()
-        var isStalled = false
-    }
-
-    /// Live load telemetry shown by the on-device debugger. No prompts,
-    /// generated content, credentials, or user files are stored here.
-    @Published private(set) var loadDebug = LoadDebugSnapshot()
 
     /// True when the model weights are resident in memory and able to
     /// serve a generate() call — either idle (`.ready`) or busy
@@ -406,38 +162,72 @@ final class CodingAssistantService: ObservableObject {
     }
 
     private var container: ModelContainer?
+    /// True when `container` was loaded via `VLMModelFactory` (so it carries
+    /// a live vision processor), false for bounded text-only `LLMModelFactory`
+    /// loads.
+    private var containerSupportsVision: Bool = false
+    /// Resolved capabilities for an Assistant-owned MLX VLM container, used to
+    /// size attached images to the architecture's expected patch/tile grid.
+    private var containerVLMCapabilities: VLMCapabilities?
 
-    /// True when the resident MLX runtime is the **dual-role shared vision
-    /// container** — the only Assistant path that can route image inputs
-    /// through the MLXVLM processor. Bounded-text containers (text-only
-    /// MLXLLM load) and GGUF assistants loaded without an mmproj projector
-    /// cannot process images, so they stay `false` and any attached image
-    /// thumbnails are rendered in the chat bubble only, never sent to the
-    /// model. Mirrors how `resolvedMLXContainer`'s fallback only consults
-    /// the shared Lens runtime when our own `container` is nil. The chat
-    /// UI (photo-picker prefill, send-button gating) and `generate()`'s
-    /// chat-array construction both branch on this flag, so a vision-
-    /// capable catalogue model that happened to load as a bounded text
-    /// runtime doesn't claim image viewing it can't honour.
+    /// True when the currently resident Assistant runtime accepts native image
+    /// inputs (either an Assistant-owned `VLMModelFactory` container, a shared
+    /// Lens VLM container, or a GGUF runtime loaded with a vision `mmproj`).
+    /// Text-only MLXLLM containers and GGUF assistants without a vision
+    /// projector stay `false` so callers never send pixels to a text-only
+    /// backend.
     @Published private(set) var isVisionChatCapable: Bool = false
+
+    /// True when `activeModel` has vision capabilities (by catalog metadata,
+    /// on-disk `config.json`, or non-audio GGUF `mmproj` pair), regardless of
+    /// whether it is currently loaded in memory.
+    var activeModelSupportsVision: Bool {
+        Self.modelSupportsVision(
+            activeModel,
+            stagedDirectory: Self.preStagedDirectory(for: activeModel)
+        )
+    }
+
+    nonisolated static func modelSupportsVision(
+        _ model: AssistantModel,
+        stagedDirectory: URL?
+    ) -> Bool {
+        if model.runtime == .coreAI { return false }
+        if model.supportsVision { return true }
+        return LocalModelRegistry.supportsVision(
+            repoID: model.repoID,
+            directory: stagedDirectory,
+            allowedFiles: model.downloadFiles
+        )
+    }
 
     /// Re-evaluate `isVisionChatCapable` against the currently resident
     /// runtime. Called at every load / unload / model-switch state
     /// transition site so the flag tracks what is actually in memory.
-    /// Identity-style check: a supportsVision catalogue entry whose MLX
-    /// container was loaded locally (text-only) returns `false` because
-    /// that container has no vision processor, even though the package is
-    /// nominally a VLM.
     @MainActor
     private func refreshVisionChatCapability() {
-        if activeModel.runtime == .llamaCpp {
-            isVisionChatCapable = ggufModel != nil && ggufVisionProjectorPath != nil
-        } else {
-            isVisionChatCapable =
-                activeModel.supportsVision
-                && container == nil
-                && LensInferenceLoop.shared.sharedContainer(for: activeModel.repoID) != nil
+        switch state {
+        case .ready, .generating:
+            break
+        case .unloaded, .loading, .failed:
+            isVisionChatCapable = false
+            return
         }
+        if activeModel.runtime == .llamaCpp {
+            isVisionChatCapable = ggufModel?.supportsVision == true
+            return
+        }
+        guard activeModel.runtime == .mlx else {
+            isVisionChatCapable = false
+            return
+        }
+        if container != nil {
+            isVisionChatCapable = containerSupportsVision
+            return
+        }
+        isVisionChatCapable =
+            activeModelSupportsVision
+            && LensInferenceLoop.shared.sharedContainer(for: activeModel.repoID) != nil
     }
 
     /// Text-only runtimes are owned here. A unified text+vision runtime is
@@ -446,65 +236,119 @@ final class CodingAssistantService: ObservableObject {
     private var resolvedMLXContainer: ModelContainer? {
         container ?? LensInferenceLoop.shared.sharedContainer(for: activeModel.repoID)
     }
+    private var ggufModel: LlamaCppVLM?
 
-    private var hasResidentRuntime: Bool {
-#if CORE_AI_SERVER_APP
-        return CoreAIInferenceService.shared.isReady
-#else
-        activeModel.runtime == .llamaCpp
-            ? ggufModel != nil
-            : resolvedMLXContainer != nil
-#endif
+    /// The one model the Metal 4 engine (ThirdParty/lfm3-metal) runs. Every
+    /// other GGUF, and this one wherever that engine can't run, uses llama.cpp.
+    private static let metal4ModelID = "lfm3-1.7b-dflash2-gguf"
+    /// Set when the engine failed on this device, so later loads in this run
+    /// of the app go straight to llama.cpp.
+    private var metal4Failed = false
+
+    /// Set just before the Metal 4 engine is entered (a load or a chat turn)
+    /// and cleared when that call returns. If the app starts with it still set
+    /// the previous run died inside the engine — the one crash the in-process
+    /// self-check and error fallback cannot catch — so the engine is skipped
+    /// for this launch and llama.cpp loads instead.
+    private static let metal4AttemptKey = "assistant.metal4EngineAttemptInFlight"
+
+    /// Consumes a stale attempt flag from a launch that never cleared it.
+    private static func metal4EndedLastLaunch() -> Bool {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: metal4AttemptKey) else { return false }
+        defaults.set(false, forKey: metal4AttemptKey)
+        return true
     }
 
-    private var ggufModel: LlamaCppVLM?
-    /// Non-nil only when the resident GGUF was loaded with a validated mtmd
-    /// projector. The path is diagnostic state only; it is never logged.
-    private var ggufVisionProjectorPath: String?
+    /// The LFM3 Metal 4 engine is loaded and serving the active model.
+    var isMetal4EngineActive: Bool { usesMetal4 }
+
+    private var usesMetal4: Bool {
+        activeModel.id == Self.metal4ModelID
+            && Metal4LFM3Coordinator.shared.activeModelID == Self.metal4ModelID
+    }
+
+    private var hasGGUFRuntime: Bool { ggufModel != nil || usesMetal4 }
+
+    private var ggufContextTokens: Int {
+        ggufModel?.contextSize
+            ?? (usesMetal4 ? Metal4LFM3Coordinator.shared.residentContextSize : nil)
+            ?? ggufProfile.contextTokens
+    }
     private var generateTask: Task<Void, Never>?
+    /// Replies waiting for a busy or loading model, and who asked for each.
+    /// `stopGeneration(owner:)` removes them, and a removed reply never starts.
+    private var waitingReplies: [UUID: UUID] = [:]
+    private var coreAIGenerateTask: Task<Void, Never>?
     private var pccGenerateTask: Task<Void, Never>?
-    /// Bumped by `stopGeneration`. A request parked waiting for a busy or
-    /// loading runtime captures it and drops itself if Stop ran meanwhile,
-    /// so a queued send can't start decoding after the user stopped.
-    private var stopEpoch = 0
     private var activePCCRequestID: UUID?
     /// Identity of the MLX load currently allowed to publish a container.
     /// Model loading itself cannot be interrupted safely, so an unload/model
     /// switch invalidates this token and lets the stale load finish without
     /// committing its result over the newly-selected model.
     private var activeLoadID: UUID?
+    /// Kernel-peak probe for the resident model; see MemoryAdvisor.recordPeak.
+    private var peakProbe: MemoryAdvisor.PeakProbe?
+    private var kvShapeCache: (modelID: String, shape: KVCacheShape?)?
+
+    /// True when the active model was auto-loaded because the user opened an
+    /// archived conversation with a different stored model ID, rather than
+    /// chosen directly in the model picker or loaded as the default.
+    private(set) var isActiveModelConversationScoped: Bool = false
+
+    /// Context ceiling. Phones keep the per-tier caps: MLX re-reads the whole
+    /// history every turn (fresh KV cache per generation), so prefill time and
+    /// heat bind before memory does. Memory sizing can still lower it.
+    static var deviceContextCap: Int {
+        #if targetEnvironment(macCatalyst)
+        return 32_768
+        #else
+        return DeviceTierAdvisor.current == .max ? 16_384 : 8_192
+        #endif
+    }
+
+    /// Core AI context: the window the Core AI catalog declares for the pack;
+    /// packs it doesn't list keep the conservative 1K.
+    private var coreAIContextTokens: Int {
+        CoreAIZooCatalog.model(forSelectionID: activeModel.id)?.contextWindow
+            ?? min(1_024, activeModel.contextWindowTokens)
+    }
+
+    /// Core AI reply cap: user setting, heat, the pack manifest, and half the
+    /// window so the prompt keeps room.
+    private func coreAIOutputCap(requested: Int) -> Int {
+        min(max(1, requested),
+            DeviceSafetyMonitor.shared.recommendedMaxTokens,
+            CoreAIModelStore.shared.manifest?.maximumOutputTokens ?? 512,
+            max(1, coreAIContextTokens / 2))
+    }
+
+    /// Room kept for prefill activations on top of the load reserve.
+    private static let activationReserveBytes: Int64 = 300_000_000
+
+    /// The family profile with its context window sized to live memory.
+    private func sizedExecutionProfile() -> MLXAssistantExecutionProfile {
+        if kvShapeCache?.modelID != activeModel.id {
+            kvShapeCache = (activeModel.id, Self.preStagedDirectory(for: activeModel)
+                .flatMap(KVCacheShape.init(modelDirectory:)))
+        }
+        return MLXAssistantExecutionProfile.resolve(repoID: activeModel.repoID).sized(
+            shape: kvShapeCache?.shape,
+            headroomBytes: MemoryAdvisor.availableMemoryForModel
+                - MemoryAdvisor.loadHeadroomReserve - Self.activationReserveBytes,
+            contextCap: min(Self.deviceContextCap, activeModel.contextWindowTokens)
+        )
+    }
     /// Identifies the GGUF task currently allowed to mutate service state.
     /// A late completion from a cancelled/unloaded task must never mark a
     /// newer generation ready.
     private var activeGGUFGenerationID: UUID?
-    /// Identity of the MLX generation currently allowed to publish service
-    /// state. A cancelled generation may retire after a newer request starts;
-    /// its completion must not clear the newer task handle or mark it ready.
-    private var activeMLXGenerationID: UUID?
+    private var ggufLoadTask: Task<LlamaCppVLM, Error>?
+    private var ggufPrewarmTask: Task<Void, Never>?
+    private var metal4WarmedPrefix: String?
+    private var isStartingLoad = false
     private var memoryWarningObserver: NSObjectProtocol?
     private var isTransitioning = false
-    /// The server-only UI owns its load task through `startLoad()`, allowing
-    /// the Stop action to cancel HubApi/MLX cooperatively instead of merely
-    /// hiding the loading state while native work continues in the background.
-    private var loadTask: Task<Void, Never>?
-    private var loadTaskID: UUID?
-    private var transitionTask: Task<Void, Never>?
-    /// Single-flight native teardown. `unload()` is a synchronous UI action,
-    /// so a following Load tap must await this task rather than allocating a
-    /// second GGUF while the first model is still being destroyed.
-    private var unloadTask: Task<Void, Never>?
-    private var unloadTaskID: UUID?
-    private var loadWatchdogTask: Task<Void, Never>?
-    private var lastLoadWatchdogLogAt: Date?
-    private var lastLoadProgressLogAt: Date?
-    private var lastLoadProgressLogFraction: Double = -1
-    /// mlx-swift-lm reports download progress up to roughly 80–83%, then
-    /// parses safetensors and uploads the weights without invoking the
-    /// callback again. Keep that native finalization phase visible instead
-    /// of treating a normal callback gap as a deadlock.
-    nonisolated private static let nativeWeightFinalizationThreshold = 0.80
-    private static let nativeWeightCallbackWarningAfter: TimeInterval = 120
-    nonisolated private static let interruptedMLXLoadKey = "OnDeviceLAS.interruptedMLXLoad"
     /// Highest load-progress fraction seen during the active load().
     /// Progress callbacks hop to the MainActor via unordered `Task`s,
     /// so without this monotonic guard percentages can render out of order.
@@ -518,468 +362,25 @@ final class CodingAssistantService: ObservableObject {
             && AppSettings.shared.assistantModelID == ApplePrivateCloud.modelID
                 ? .applePrivateCloud
                 : .localDownloaded
-        if let interruptedLoad = Self.consumeInterruptedMLXLoadMarker() {
-            let message = "Previous MLX load ended before cleanup · \(interruptedLoad)"
-            RuntimeLogCenter.emit(message, level: .error, subsystem: "model")
-            Diagnostics.shared.fault(message, category: "model")
-        }
         // Listen for global memory warnings so we can shed the model
         // proactively before iOS Jetsam-kills us.
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil, queue: .main
-        ) { _ in
+        ) { [weak self] _ in
             // Queue a GPU cache clear only — do NOT unload the model. Proactive
             // unloading on every memory warning is too aggressive: iOS fires
             // these warnings regularly during inference even when the process
             // has plenty of room left. Let Jetsam handle a true OOM; our job
             // is to free the easiest-to-reclaim GPU buffers and keep running.
+            Task { @MainActor in
+                self?.ggufPrewarmTask?.cancel()
+                self?.ggufPrewarmTask = nil
+                self?.ggufModel?.cancelPrewarm()
+                self?.ggufModel?.clearCheckpoints()
+            }
             Task { await MLXGenerationGate.shared.clearCacheWhenIdle() }
         }
-    }
-
-    /// Persists the last safe checkpoint before entering native MLX code. A
-    /// Jetsam/watchdog kill cannot execute Swift cleanup, so this small marker
-    /// is the only reliable way to explain the exact phase on next launch.
-    /// It deliberately excludes prompts, generated text, paths, and secrets.
-    nonisolated private static func markMLXLoadInFlight(
-        _ model: AssistantModel,
-        sourceDirectory: URL? = nil,
-        weightBytes: UInt64 = 0,
-        estimatedPeakBytes: Int64? = nil,
-        allocatorLimitBytes: Int? = nil,
-        cacheLimitBytes: Int? = nil,
-        phase: String = "admitted"
-    ) {
-        let now = Date().timeIntervalSince1970
-        let metadata = mlxModelMetadata(in: sourceDirectory)
-        let mlx = MLX.Memory.snapshot()
-        var marker: [String: String] = [
-            "modelID": model.id,
-            "repoID": model.repoID,
-            "displayName": model.displayName,
-            "phase": phase,
-            "startedAt": String(now),
-            "checkpointAt": String(now),
-            "weightBytes": String(weightBytes),
-            "estimatedPeakBytes": String(estimatedPeakBytes ?? 0),
-            "kernelHeadroom": String(MemoryAdvisor.processAvailableMemory),
-            "availableForModel": String(MemoryAdvisor.availableMemoryForModel),
-            "processCeiling": String(MemoryAdvisor.processMemoryCeiling),
-            "processFootprint": String(MemoryAdvisor.physFootprint),
-            "entitled": String(MemoryAdvisor.hasIncreasedMemoryLimitEntitlement),
-            "mlxActive": String(mlx.activeMemory),
-            "mlxCache": String(mlx.cacheMemory),
-            "mlxPeak": String(mlx.peakMemory),
-        ]
-        if let allocatorLimitBytes {
-            marker["allocatorLimit"] = String(allocatorLimitBytes)
-        }
-        if let cacheLimitBytes {
-            marker["cacheLimit"] = String(cacheLimitBytes)
-        }
-        if !metadata.modelType.isEmpty { marker["modelType"] = metadata.modelType }
-        if !metadata.architecture.isEmpty { marker["architecture"] = metadata.architecture }
-        if !metadata.quantization.isEmpty { marker["quantization"] = metadata.quantization }
-        UserDefaults.standard.set(marker, forKey: interruptedMLXLoadKey)
-        UserDefaults.standard.synchronize()
-    }
-
-    nonisolated private static func updateMLXLoadCheckpoint(
-        phase: String,
-        progress: Double? = nil,
-        allocatorLimitBytes: Int? = nil,
-        cacheLimitBytes: Int? = nil
-    ) {
-        guard var marker = UserDefaults.standard.dictionary(
-            forKey: interruptedMLXLoadKey
-        ) as? [String: String] else { return }
-
-        // Native progress can be very chatty. Persist only meaningful 5%
-        // advances unless the phase itself changed.
-        let previousPhase = marker["phase"]
-        if previousPhase == phase,
-           !phase.hasSuffix("callback-silent"),
-           let progress {
-            let old = Double(marker["progress"] ?? "") ?? -1
-            if progress < old + 0.05 { return }
-        }
-
-        let mlx = MLX.Memory.snapshot()
-        marker["phase"] = phase
-        marker["checkpointAt"] = String(Date().timeIntervalSince1970)
-        marker["processFootprint"] = String(MemoryAdvisor.physFootprint)
-        marker["kernelHeadroom"] = String(MemoryAdvisor.processAvailableMemory)
-        marker["availableForModel"] = String(MemoryAdvisor.availableMemoryForModel)
-        marker["mlxActive"] = String(mlx.activeMemory)
-        marker["mlxCache"] = String(mlx.cacheMemory)
-        marker["mlxPeak"] = String(mlx.peakMemory)
-        if let progress { marker["progress"] = String(progress) }
-        if let allocatorLimitBytes {
-            marker["allocatorLimit"] = String(allocatorLimitBytes)
-        }
-        if let cacheLimitBytes { marker["cacheLimit"] = String(cacheLimitBytes) }
-        UserDefaults.standard.set(marker, forKey: interruptedMLXLoadKey)
-        UserDefaults.standard.synchronize()
-    }
-
-    nonisolated private static func mlxModelMetadata(
-        in directory: URL?
-    ) -> (modelType: String, architecture: String, quantization: String) {
-        guard let directory,
-              let data = try? Data(
-                contentsOf: directory.appendingPathComponent("config.json")
-              ),
-              let json = try? JSONSerialization.jsonObject(with: data)
-                as? [String: Any] else {
-            return ("", "", "")
-        }
-        let modelType = json["model_type"] as? String ?? ""
-        let architecture = (json["architectures"] as? [String])?.joined(
-            separator: ","
-        ) ?? ""
-        let quantizationObject = json["quantization"] as? [String: Any]
-            ?? json["quantization_config"] as? [String: Any]
-        let method = quantizationObject?["method"] as? String
-            ?? quantizationObject?["quant_method"] as? String
-            ?? ""
-        let bits = (quantizationObject?["bits"] as? NSNumber)?.intValue
-        let quantization = [
-            method,
-            bits.map { "\($0)-bit" } ?? ""
-        ].filter { !$0.isEmpty }.joined(separator: " ")
-        return (modelType, architecture, quantization)
-    }
-
-    private static func clearMLXLoadInFlightMarker() {
-        UserDefaults.standard.removeObject(forKey: interruptedMLXLoadKey)
-        UserDefaults.standard.synchronize()
-    }
-
-    private static func consumeInterruptedMLXLoadMarker() -> String? {
-        guard let marker = UserDefaults.standard.dictionary(
-            forKey: interruptedMLXLoadKey
-        ) as? [String: String] else {
-            return nil
-        }
-        clearMLXLoadInFlightMarker()
-        let modelID = marker["modelID"] ?? "unknown"
-        let repoID = marker["repoID"] ?? "unknown"
-        let phase = marker["phase"] ?? "unknown"
-        let startedAt = Double(marker["startedAt"] ?? "") ?? 0
-        let checkpointAt = Double(marker["checkpointAt"] ?? "") ?? startedAt
-        let elapsed = max(0, checkpointAt - startedAt)
-        let progress = Double(marker["progress"] ?? "").map {
-            "\(Int($0 * 100))%"
-        } ?? "none"
-        let weights = Int64(marker["weightBytes"] ?? "")?.formattedBytes ?? "unknown"
-        let estimatedPeak = Int64(marker["estimatedPeakBytes"] ?? "")?.formattedBytes ?? "unknown"
-        let headroom = Int64(marker["kernelHeadroom"] ?? "")?.formattedBytes ?? "unknown"
-        let available = Int64(marker["availableForModel"] ?? "")?.formattedBytes ?? "unknown"
-        let ceiling = Int64(marker["processCeiling"] ?? "")?.formattedBytes ?? "unknown"
-        let footprint = Int64(marker["processFootprint"] ?? "")?.formattedBytes ?? "unknown"
-        let allocator = Int64(marker["allocatorLimit"] ?? "")?.formattedBytes ?? "unknown"
-        let cacheLimit = Int64(marker["cacheLimit"] ?? "")?.formattedBytes ?? "unknown"
-        let mlxActive = Int64(marker["mlxActive"] ?? "")?.formattedBytes ?? "unknown"
-        let mlxCache = Int64(marker["mlxCache"] ?? "")?.formattedBytes ?? "unknown"
-        let mlxPeak = Int64(marker["mlxPeak"] ?? "")?.formattedBytes ?? "unknown"
-        let modelType = marker["modelType"] ?? "unknown"
-        let architecture = marker["architecture"] ?? "unknown"
-        let quantization = marker["quantization"] ?? "unknown"
-        let entitled = marker["entitled"] ?? "unknown"
-        return "model=\(modelID) · repo=\(repoID) · phase=\(phase) · elapsed=\(String(format: "%.1fs", elapsed)) · progress=\(progress) · weights=\(weights) · estimatedPeak=\(estimatedPeak) · modelType=\(modelType) · architecture=\(architecture) · quantization=\(quantization) · processFootprint=\(footprint) · available=\(available) · kernelHeadroom=\(headroom) · processCeiling=\(ceiling) · allocatorLimit=\(allocator) · cacheLimit=\(cacheLimit) · mlxActive=\(mlxActive) · mlxCache=\(mlxCache) · mlxPeak=\(mlxPeak) · highMemoryEntitlement=\(entitled)"
-    }
-
-    /// Starts a load owned by the service so the on-device Stop action can
-    /// cancel the actual async task, not just reset the published state.
-    func startLoad(
-        allowStorageFallback: Bool = true,
-        reselectFromSettings: Bool = true,
-        allowUnsafeMemoryLoad: Bool = false
-    ) {
-#if CORE_AI_SERVER_APP
-        guard loadTask == nil, !CoreAIInferenceService.shared.isReady else { return }
-        state = .loading("Preparing Core AI model…")
-        loadTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                try await CoreAIInferenceService.shared.load()
-                state = .ready
-                loadTask = nil
-            } catch {
-                state = .failed(error.localizedDescription)
-                loadTask = nil
-            }
-        }
-        return
-#endif
-        guard loadTask == nil, transitionTask == nil else { return }
-        if case .loading = state { return }
-
-        let taskID = UUID()
-        loadTaskID = taskID
-        loadTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.load(
-                allowStorageFallback: allowStorageFallback,
-                reselectFromSettings: reselectFromSettings,
-                allowUnsafeMemoryLoad: allowUnsafeMemoryLoad
-            )
-            if self.loadTaskID == taskID {
-                self.loadTaskID = nil
-            }
-            // Cancellation invalidates the publication ID but deliberately
-            // retains this handle while native work drains. Clear the handle
-            // when the owning task itself has actually returned.
-            self.loadTask = nil
-        }
-    }
-
-    /// Starts a model switch with the same cancellation ownership as a normal
-    /// load. The server target only needs one transition at a time, but keeping
-    /// the handle here makes a stuck native load stoppable from the debugger.
-    func startSwitchTo(
-        _ model: AssistantModel,
-        persistAsDefault: Bool = true
-    ) {
-        guard transitionTask == nil, loadTask == nil else {
-            ToastCenter.shared.info(
-                "Model still loading",
-                detail: "Wait for the current native load to finish before starting another one."
-            )
-            return
-        }
-        let taskID = UUID()
-        transitionTaskID = taskID
-        transitionTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.switchTo(model, persistAsDefault: persistAsDefault)
-            if self.transitionTaskID == taskID {
-                self.transitionTaskID = nil
-            }
-            self.transitionTask = nil
-        }
-    }
-
-    /// Cancels an in-flight load/switch. Native MLX work remains cooperative,
-    /// so `activeLoadID` is invalidated immediately and task cancellation
-    /// reaches HubApi/MLX at its next suspension point.
-    func cancelLoad() {
-        let loading = isLoadInFlight
-        loadTaskID = nil
-        loadTask?.cancel()
-        // Keep the handle until the native loader has actually unwound.
-        // Dropping it here let the following unload clear MLX/Metal state
-        // while `loadContainer` was still running on a large sharded model.
-        transitionTaskID = nil
-        transitionTask?.cancel()
-        // Keep the handle until unload cleanup has awaited the native loader.
-        // Dropping this task allowed a cancelled GGUF switch to finish in the
-        // background while a replacement load allocated a second runtime.
-
-        guard loading else { return }
-        activeLoadID = nil
-        finishLoadDebug(
-            phase: .cancelled,
-            operation: "Load cancelled",
-            detail: "Stopped by the user. Native cleanup is still draining."
-        )
-        state = .unloaded
-        RuntimeLogCenter.emit("Model load cancellation requested", subsystem: "model")
-    }
-
-    private var transitionTaskID: UUID?
-
-    private var isLoadInFlight: Bool {
-        if case .loading = state { return true }
-        return false
-    }
-
-    private func beginLoadDebug(for model: AssistantModel, operation: String) {
-        loadWatchdogTask?.cancel()
-        lastLoadWatchdogLogAt = nil
-        lastLoadProgressLogAt = nil
-        lastLoadProgressLogFraction = -1
-
-        let now = Date()
-        loadDebug = LoadDebugSnapshot(
-            phase: .preparing,
-            modelID: model.id,
-            displayName: model.displayName,
-            repoID: model.repoID,
-            operation: operation,
-            detail: "Waiting for the native model loader.",
-            lastEvent: "Load started",
-            progress: nil,
-            startedAt: now,
-            lastProgressAt: now,
-            lastEventAt: now,
-            isStalled: false
-        )
-        RuntimeLogCenter.emit(
-            "Load started · \(model.displayName) · repo=\(model.repoID)",
-            subsystem: "model"
-        )
-        Diagnostics.shared.notice(
-            "assistant load started · \(model.id) · repo=\(model.repoID)",
-            category: "assistant"
-        )
-
-        loadWatchdogTask = Task { @MainActor [weak self] in
-            while let self, !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard !Task.isCancelled else { return }
-
-                let now = Date()
-                let current = self.loadDebug
-                guard current.startedAt != nil,
-                      current.phase == .preparing
-                        || current.phase == .downloading
-                        || current.phase == .loading else {
-                    return
-                }
-
-                let elapsed = now.timeIntervalSince(current.startedAt ?? now)
-                let sinceProgress = now.timeIntervalSince(
-                    current.lastProgressAt ?? current.startedAt ?? now
-                )
-                var next = current
-                let isNativeWeightFinalization = current.operation == "Loading MLX weights"
-                    || (current.phase == .loading
-                        && (current.progress ?? 0) >= Self.nativeWeightFinalizationThreshold)
-                let warningAfter = isNativeWeightFinalization
-                    ? Self.nativeWeightCallbackWarningAfter
-                    : 12
-                next.isStalled = sinceProgress >= warningAfter
-                if isNativeWeightFinalization {
-                    next.operation = "Loading MLX weights"
-                    next.detail = next.isStalled
-                        ? "MLX has been callback-silent for \(Int(sinceProgress))s while parsing and uploading weights. Check memory and thermal readings before stopping."
-                        : "MLX is parsing safetensors and uploading weights. Native callbacks pause during this phase."
-                    if next.isStalled {
-                        let shouldLog = self.lastLoadWatchdogLogAt.map {
-                            now.timeIntervalSince($0) >= 5
-                        } ?? true
-                        if shouldLog {
-                            self.lastLoadWatchdogLogAt = now
-                            Self.updateMLXLoadCheckpoint(
-                                phase: "native-finalization-callback-silent",
-                                progress: current.progress
-                            )
-                            let message = "No native weight progress · \(current.displayName) · elapsed=\(Int(elapsed))s · callbackGap=\(Int(sinceProgress))s · footprint=\(MemoryAdvisor.physFootprint.formattedBytes) · available=\(MemoryAdvisor.availableMemoryForModel.formattedBytes)"
-                            RuntimeLogCenter.emit(message, level: .warning, subsystem: "model")
-                            Diagnostics.shared.warning(message, category: "assistant")
-                        }
-                    }
-                } else if next.isStalled {
-                    next.operation = "Waiting for native loader"
-                    next.detail = "No progress callback for \(Int(sinceProgress))s · MLX may be parsing or uploading weights."
-                    let shouldLog = self.lastLoadWatchdogLogAt.map {
-                        now.timeIntervalSince($0) >= 5
-                    } ?? true
-                    if shouldLog {
-                        self.lastLoadWatchdogLogAt = now
-                        Self.updateMLXLoadCheckpoint(
-                            phase: "loader-callback-silent",
-                            progress: current.progress
-                        )
-                        let message = "No loader progress · \(current.displayName) · elapsed=\(Int(elapsed))s · callbackGap=\(Int(sinceProgress))s · footprint=\(MemoryAdvisor.physFootprint.formattedBytes) · available=\(MemoryAdvisor.availableMemoryForModel.formattedBytes)"
-                        RuntimeLogCenter.emit(message, level: .warning, subsystem: "model")
-                        Diagnostics.shared.warning(message, category: "assistant")
-                    }
-                } else {
-                    next.detail = "Native loader active · last callback \(Int(sinceProgress))s ago."
-                }
-                self.loadDebug = next
-
-                let timeout = AppSettings.shared.modelLoadTimeoutSeconds
-                guard timeout > 0, elapsed >= Double(timeout) else { continue }
-
-                let message = "Model load timed out after \(timeout)s · \(current.displayName)."
-                RuntimeLogCenter.emit(message, level: .error, subsystem: "model")
-                Diagnostics.shared.error(message, category: "assistant")
-                self.finishLoadDebug(
-                    phase: .cancelled,
-                    operation: "Load timed out",
-                    detail: "The load was stopped after the configured timeout."
-                )
-                // Use the same drain path as the Stop button. The previous
-                // branch discarded the task handle before cleanup, allowing
-                // cache/runtime teardown to overlap native MLX work.
-                self.cancelLoad()
-                ToastCenter.shared.error(
-                    "Model load timed out",
-                    detail: "\(current.displayName) did not report progress within \(timeout)s. Open the debugger for the last loader phase."
-                )
-                Task { @MainActor [weak self] in
-                    await self?.unloadAndWaitForCleanup()
-                }
-                return
-            }
-        }
-    }
-
-    private func updateLoadDebug(
-        phase: LoadDebugSnapshot.Phase? = nil,
-        operation: String? = nil,
-        progress: Double? = nil,
-        detail: String? = nil,
-        event: String? = nil
-    ) {
-        let now = Date()
-        var next = loadDebug
-        if let phase { next.phase = phase }
-        if let operation { next.operation = operation }
-        if let progress {
-            let clamped = min(1, max(0, progress))
-            if next.progress == nil || clamped >= (next.progress ?? 0) {
-                next.progress = clamped
-            }
-            next.lastProgressAt = now
-            next.isStalled = false
-
-            let shouldLog = clamped >= lastLoadProgressLogFraction + 0.05
-                || lastLoadProgressLogAt.map { now.timeIntervalSince($0) >= 5 } ?? true
-            if shouldLog {
-                lastLoadProgressLogFraction = max(lastLoadProgressLogFraction, clamped)
-                lastLoadProgressLogAt = now
-                RuntimeLogCenter.emit(
-                    "\(loadDebug.displayName) · \(next.operation) · \(Int(clamped * 100))%",
-                    subsystem: "model"
-                )
-            }
-        }
-        if let detail { next.detail = detail }
-        if let event {
-            next.lastEvent = event
-            next.lastEventAt = now
-        }
-        loadDebug = next
-    }
-
-    private func finishLoadDebug(
-        phase: LoadDebugSnapshot.Phase,
-        operation: String,
-        detail: String,
-        error: String? = nil
-    ) {
-        loadWatchdogTask?.cancel()
-        loadWatchdogTask = nil
-
-        var next = loadDebug
-        next.phase = phase
-        next.operation = operation
-        next.detail = detail
-        next.lastEvent = error ?? operation
-        next.lastEventAt = Date()
-        next.lastProgressAt = Date()
-        next.isStalled = false
-        if phase == .ready { next.progress = 1 }
-        loadDebug = next
-
-        let level: RuntimeLogCenter.Level = phase == .failed ? .error : .info
-        let message = error ?? "\(next.displayName) · \(operation) · \(detail)"
-        RuntimeLogCenter.emit(message, level: level, subsystem: "model")
     }
 
     deinit {
@@ -987,10 +388,8 @@ final class CodingAssistantService: ObservableObject {
             NotificationCenter.default.removeObserver(o)
         }
         generateTask?.cancel()
+        ggufPrewarmTask?.cancel()
         pccGenerateTask?.cancel()
-        loadTask?.cancel()
-        transitionTask?.cancel()
-        loadWatchdogTask?.cancel()
         if let activePCCRequestID {
             ApplePrivateCloud.cancel(activePCCRequestID)
         }
@@ -1006,6 +405,12 @@ final class CodingAssistantService: ObservableObject {
     /// Currently active model — exposed so the picker UI can show it.
     @Published private(set) var activeModel: AssistantModel = AssistantModelCatalog.currentSelection()
 
+    /// The exact model ID that owns the currently resident runtime (`ggufModel`,
+    /// `container`, shared Lens container, or Core AI engine). Cleared on unload
+    /// or failure so switching defaults never mistakes a different resident model
+    /// for the newly selected one.
+    @Published private(set) var loadedModelID: String?
+
     var activeSelectionID: String {
         activeExecutionLocation == .applePrivateCloud
             ? ApplePrivateCloud.modelID
@@ -1016,6 +421,37 @@ final class CodingAssistantService: ObservableObject {
         activeExecutionLocation == .applePrivateCloud
             ? ApplePrivateCloud.displayName
             : activeModel.displayName
+    }
+
+    /// Uses the same validated storage probe as the loader. API controls must
+    /// never turn a Load action into an implicit network download.
+    var selectedModelIsInstalled: Bool {
+        if activeModel.runtime == .coreAI { return Self.isInstalled(activeModel) }
+        return activeExecutionLocation == .localDownloaded && Self.isInstalled(activeModel)
+    }
+
+    /// The same storage probe for any catalog model, so pickers can tell
+    /// "switch" from "download first" before the user taps.
+    static func isInstalled(_ model: AssistantModel) -> Bool {
+        if model.runtime == .coreAI { return CoreAIModelStore.shared.installedModel(id: model.id) != nil }
+        guard let directory = preStagedDirectory(for: model) else { return false }
+        guard model.runtime == .llamaCpp else { return true }
+        guard LocalModelFileValidator.ggufLLM(in: directory, allowedFiles: model.downloadFiles) != nil else {
+            return false
+        }
+        if let drafter = model.companionDrafter {
+            return LocalModelFileValidator.ggufDFlashDrafter(
+                in: directory,
+                allowedFiles: drafter.allowedGGUFRelativePaths
+            ) != nil
+        }
+        return true
+    }
+
+    var isSelectedLocalModelResident: Bool {
+        if activeModel.runtime == .coreAI { return CoreAIInferenceService.shared.isLoaded(as: activeModel.id) }
+        guard activeExecutionLocation == .localDownloaded, loadedModelID == activeModel.id else { return false }
+        return activeModel.runtime == .llamaCpp ? hasGGUFRuntime : resolvedMLXContainer != nil
     }
 
     var canGenerateSelectedTarget: Bool {
@@ -1071,14 +507,11 @@ final class CodingAssistantService: ObservableObject {
     /// idle on disk while MLX silently re-downloaded its own copy via
     /// HubApi — doubling disk use and confusing users who'd already
     /// "downloaded" the model.
-    private static func modelConfig(
-        for model: AssistantModel,
-        stagedDirectory: URL? = nil
-    ) -> ModelConfiguration {
+    private static func modelConfig(for model: AssistantModel) -> ModelConfiguration {
         // mlx-swift-lm 3.x dropped `overrideTokenizer:` (which forced the
         // tokenizer *class*). Class selection is now handled automatically by
         // AutoTokenizer in the TransformersLoader, so it's simply omitted.
-        if let staged = stagedDirectory ?? preStagedDirectory(for: model) {
+        if let staged = preStagedDirectory(for: model) {
             return ModelConfiguration(
                 directory: staged,
                 defaultPrompt: "Hello",
@@ -1107,6 +540,10 @@ final class CodingAssistantService: ObservableObject {
     /// weights both present) — a half-finished download would otherwise
     /// trick MLX into trying to load incomplete state.
     static nonisolated func preStagedDirectory(for model: AssistantModel) -> URL? {
+        if model.runtime == .llamaCpp,
+           LFM3DFlash2Catalog.visionSpec(for: model.repoID) != nil {
+            return LlamaCppVLMService.stagedDirectory(for: model.repoID)
+        }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dirName = model.repoID.split(separator: "/").last.map(String.init) ?? model.repoID
         // HF Search downloads land at `HFModels/<author>_<name>/` (slash
@@ -1130,10 +567,13 @@ final class CodingAssistantService: ObservableObject {
             docs.appendingPathComponent("huggingface")
                 .appendingPathComponent("models")
                 .appendingPathComponent(model.repoID),
+            docs.appendingPathComponent("LLMModels").appendingPathComponent(flattened),
             docs.appendingPathComponent("LLMModels").appendingPathComponent(dirName),
             docs.appendingPathComponent("HFModels").appendingPathComponent(model.repoID),
             docs.appendingPathComponent("HFModels").appendingPathComponent(flattened),
             docs.appendingPathComponent("HFModels").appendingPathComponent(dirName),
+            docs.appendingPathComponent("GGUFModels").appendingPathComponent(flattened),
+            docs.appendingPathComponent("GGUFModels").appendingPathComponent(dirName),
             // HF Hub-compatible layout — base dir AND each snapshot subdir.
             // ModelCacheProbe recurses, so the base entry catches it; the
             // explicit snapshot enumeration below is belt-and-suspenders
@@ -1153,98 +593,20 @@ final class CodingAssistantService: ObservableObject {
         // falls back to the repo-id config and HubApi re-fetches the snapshot,
         // skipping the weights already on disk. See
         // LocalModelFileValidator.isUsableMLXTextModelDirectory.
-        if let direct = candidates.first(where: LocalModelFileValidator.isUsableMLXTextModelDirectory) {
-            return direct
-        }
-
-        // A model imported from Files is deliberately stored under a local
-        // synthetic repo id (`local/local_<name>`). If the user selects the
-        // matching catalog preset afterward, that synthetic id is not an exact
-        // match for the Hugging Face repo id even though the files are the
-        // correct model. Resolve that alias by its small `.repoID` sidecar and
-        // folder name before falling back to HubApi. This prevents a second
-        // multi-GB fetch at load time and is what the debugger's `cached=false`
-        // trace was exposing for Ornith.
-        let roots = [
-            docs.appendingPathComponent("LLMModels", isDirectory: true),
-            docs.appendingPathComponent("HFModels", isDirectory: true)
-        ]
-        var aliasCandidates: [URL] = []
-        for root in roots {
-            guard let entries = try? FileManager.default.contentsOfDirectory(
-                at: root,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-
-            for entry in entries {
-                var isDirectory: ObjCBool = false
-                guard FileManager.default.fileExists(
-                    atPath: entry.path,
-                    isDirectory: &isDirectory
-                ), isDirectory.boolValue else { continue }
-                if Self.isLocalAliasDirectory(
-                    entry,
-                    for: model.repoID,
-                    dirName: dirName,
-                    flattenedRepo: flattened
-                ) {
-                    aliasCandidates.append(entry)
+        return candidates.first { directory in
+            if model.runtime == .llamaCpp {
+                guard LocalModelFileValidator.ggufLLM(in: directory, allowedFiles: model.downloadFiles) != nil else {
+                    return false
                 }
-
-                // Keep the scan bounded. Imports may contain one wrapper
-                // directory, but a recursive walk here would duplicate the
-                // multi-GB model validation work on every load attempt.
-                guard let children = try? FileManager.default.contentsOfDirectory(
-                    at: entry,
-                    includingPropertiesForKeys: [.isDirectoryKey],
-                    options: [.skipsHiddenFiles]
-                ) else { continue }
-                for child in children {
-                    var childIsDirectory: ObjCBool = false
-                    guard FileManager.default.fileExists(
-                        atPath: child.path,
-                        isDirectory: &childIsDirectory
-                    ), childIsDirectory.boolValue else { continue }
-                    if Self.isLocalAliasDirectory(
-                        child,
-                        for: model.repoID,
-                        dirName: dirName,
-                        flattenedRepo: flattened
-                    ) {
-                        aliasCandidates.append(child)
-                    }
+                if let drafter = model.companionDrafter {
+                    return LocalModelFileValidator.ggufDFlashDrafter(
+                        in: directory,
+                        allowedFiles: drafter.allowedGGUFRelativePaths
+                    ) != nil
                 }
+                return true
             }
-        }
-        return aliasCandidates.first(where: LocalModelFileValidator.isUsableMLXTextModelDirectory)
-    }
-
-    private static nonisolated func isLocalAliasDirectory(
-        _ directory: URL,
-        for repoID: String,
-        dirName: String,
-        flattenedRepo: String
-    ) -> Bool {
-        let sidecar = directory.appendingPathComponent(".repoID")
-        let storedID = (try? String(contentsOf: sidecar, encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        let requested = repoID.lowercased()
-        if storedID == requested { return true }
-
-        // LocalModelImportService names these folders `local_<source-name>`
-        // and records `local/<folder-name>`. Accept the optional collision
-        // suffix used by repeated imports, but never match an unrelated
-        // generic directory solely because it happens to contain weights.
-        guard storedID?.hasPrefix("local/") == true else { return false }
-        let folder = directory.lastPathComponent.lowercased()
-        let aliases = [
-            "local_\(flattenedRepo.lowercased())",
-            "local_\(dirName.lowercased())"
-        ]
-        return aliases.contains { alias in
-            folder == alias || folder.hasPrefix(alias + "-")
+            return LocalModelFileValidator.isUsableMLXTextModelDirectory(directory)
         }
     }
 
@@ -1331,7 +693,8 @@ final class CodingAssistantService: ObservableObject {
     • Documentation and inline comment writing
 
     Rules:
-    - Always output working, runnable code
+    - Prefer working, runnable code when the APIs are in context or widely known
+    - If a file, API, or fact is not in the conversation, say so — do not invent it
     - Prefer clarity over cleverness; name things explicitly
     - Cite the specific line/pattern when reviewing
     - Use markdown with fenced code blocks and language tags
@@ -1341,30 +704,189 @@ final class CodingAssistantService: ObservableObject {
     - Be concise — no filler phrases
     """
 
+    /// Shared anti-hallucination rules appended to every chat system prompt.
+    /// Local models otherwise invent citations, tool results, and live data
+    /// when a persona only describes tone.
+    nonisolated static let groundingPrompt = """
+    Grounding:
+    - Answer only from the conversation, attached files, and tool results.
+    - Do not invent citations, URLs, quotes, file contents, tool results, or live data (news, weather, prices, sports).
+    - If you do not know, say so. Do not guess to sound complete.
+    """
+
+    /// Short line folded into compact GGUF prompts (no system role).
+    nonisolated static let compactGroundingPrompt = """
+    Answer from this conversation only. Do not invent citations, tool results, URLs, or live data. If unsure, say so.
+    """
+
     nonisolated static let responseFormattingPrompt = """
     Format every answer for a narrow mobile screen. Put a blank line between
     paragraphs. When presenting multiple fields, choices, steps, or facts, use
     a Markdown bullet or numbered list with one item per line. Never concatenate
     a heading, label, sentence, or list item directly into the next one.
+    For an explanation longer than one short paragraph, open with a `##`
+    heading, answer directly in one or two sentences, then group the details
+    under `###` headings with bullet points.
     """
+
+    private func loadSelectedCoreAI() async {
+        switch state {
+        case .loading, .generating: return
+        default: break
+        }
+
+        if let reason = CoreAIInferenceService.availabilityReason {
+            state = .failed(reason)
+            return
+        }
+        guard ConsumerModelPolicy.allows(repoID: activeModel.repoID) else {
+            state = .failed("This research-only model is unavailable in the consumer app.")
+            return
+        }
+        let store = CoreAIModelStore.shared
+        store.refresh()
+        let installed: CoreAIInstalledModel
+        do {
+            installed = try store.selectModel(id: activeModel.id)
+        } catch {
+            let detail = "Download \(activeModel.displayName) from the Models tab first."
+            state = .failed(detail)
+            ToastCenter.shared.error("Core AI model not installed", detail: detail)
+            return
+        }
+        let selected: AssistantModel
+        guard let chatModel = installed.assistantModel else {
+            let detail = "\(activeModel.displayName) is not a chat model. Choose an official or chat Core AI pack."
+            state = .failed(detail)
+            ToastCenter.shared.error("Core AI pack is not a chat model", detail: detail)
+            return
+        }
+        selected = chatModel
+        if case .ready = state,
+           CoreAIInferenceService.shared.isLoaded(as: installed.assistantSelectionID) {
+            return
+        }
+
+        let loadID = UUID()
+        activeLoadID = loadID
+        state = .loading("Preparing \(selected.displayName) with Core AI…")
+        defer { if activeLoadID == loadID { activeLoadID = nil } }
+        if Metal4LFM3Coordinator.shared.hasActiveWork {
+            await Metal4LFM3Coordinator.shared.unloadAndWaitForCleanup()
+        }
+        if ggufModel != nil || container != nil || generateTask != nil {
+            let oldGeneration = generateTask
+            oldGeneration?.cancel()
+            ggufModel?.cancelCurrent()
+            if let oldGeneration { _ = await oldGeneration.value }
+            ggufModel = nil
+            container = nil
+            loadedModelID = nil
+            generateTask = nil
+        }
+        ModelResidency.shared.cancelPrefetch()
+
+        // One heavy runtime at a time. Lens/voice stay part of the workbench,
+        // but their resident model must leave before Core AI specializes a
+        // multi-gigabyte pack.
+        MLXVisionService.shared.unload()
+        FastVLMService.shared.unload()
+        await LlamaCppVLMService.shared.unloadAndWaitForCleanup()
+        await MLXGenerationGate.shared.clearCacheWhenIdle()
+        await CoreAIInferenceService.shared.unload()
+        guard activeLoadID == loadID else { return }
+        guard !Task.isCancelled else {
+            state = .unloaded
+            return
+        }
+
+        // Core AI is local and heavy — it must pass the same live
+        // RAM/thermal/low-power admission policy as MLX instead of bypassing
+        // residency protection merely because its executor is different.
+        if let block = MemoryAdvisor.safetyBlocker(
+            for: activeModel.id,
+            allowTightFit: AppSettings.shared.largeModelLowMemoryEnabled,
+            runtime: .coreAI
+        ) {
+            state = .failed(block)
+            ToastCenter.shared.error("Can’t load selected Core AI model", detail: block)
+            return
+        }
+
+        guard activeLoadID == loadID else { return }
+        guard !Task.isCancelled else {
+            state = .unloaded
+            return
+        }
+        tokenRate = 0
+        estimatedInputTokens = 0
+        do {
+            _ = try store.selectModel(id: selected.id)
+            try await CoreAIInferenceService.shared.load()
+            guard activeLoadID == loadID,
+                  CoreAIInferenceService.shared.isLoaded(as: selected.id),
+                  activeExecutionLocation == .localDownloaded && activeModel.runtime == .coreAI,
+                  activeModel.id == selected.id else {
+                await CoreAIInferenceService.shared.unload()
+                if activeLoadID == loadID {
+                    activeLoadID = nil
+                    if case .loading = state { state = .unloaded }
+                }
+                return
+            }
+            activeLoadID = nil
+            loadedModelID = selected.id
+            state = .ready
+            isVisionChatCapable = false
+            Diagnostics.shared.breadcrumb(
+                "assistant Core AI ready · \(installed.manifest.id) · \(installed.manifest.totalDownloadBytes) bytes",
+                category: "assistant"
+            )
+        } catch is CancellationError {
+            if activeLoadID == loadID {
+                await CoreAIInferenceService.shared.unload()
+                activeLoadID = nil
+                state = .unloaded
+            }
+        } catch {
+            guard activeLoadID == loadID else { return }
+            await CoreAIInferenceService.shared.unload()
+            activeLoadID = nil
+            let detail = String(describing: error)
+            state = .failed(detail)
+            ToastCenter.shared.error(
+                "Couldn’t load \(selected.displayName)",
+                detail: detail
+            )
+        }
+    }
+
 
     // MARK: - Load
 
     func load(
         allowStorageFallback: Bool = true,
         reselectFromSettings: Bool = true,
-        allowUnsafeMemoryLoad: Bool = false
+        allowTightMemoryFit: Bool = false,
+        allowDownload: Bool = true
     ) async {
-        if let unloadTask {
-            Diagnostics.shared.breadcrumb(
-                "assistant load waiting for pending unload",
-                category: "assistant"
-            )
-            await unloadTask.value
-        }
-        guard !Task.isCancelled else { return }
+        guard allowDownload || activeExecutionLocation == .localDownloaded else { return }
         if activeExecutionLocation == .applePrivateCloud {
             await refreshApplePrivateCloudStatus()
+            return
+        }
+
+        if case .loading = state { return }
+        if case .generating = state { return }
+        guard !isStartingLoad else { return }
+        isStartingLoad = true
+        defer { isStartingLoad = false }
+        if reselectFromSettings {
+            isActiveModelConversationScoped = false
+            activeModel = Self.loadTarget(activeModel: activeModel, savedDefault: AssistantModelCatalog.currentSelection(), reselectFromSettings: true)
+        }
+        if activeModel.runtime == .coreAI {
+            await loadSelectedCoreAI()
             return
         }
 
@@ -1390,20 +912,32 @@ final class CodingAssistantService: ObservableObject {
             reselectFromSettings: reselectFromSettings
         )
 
-        let runtimeIsResident = activeModel.runtime == .llamaCpp
-            ? ggufModel != nil
-            : resolvedMLXContainer != nil
+        let installedDirectory = allowDownload ? nil : Self.preStagedDirectory(for: activeModel)
+        if !allowDownload, installedDirectory == nil {
+            Diagnostics.shared.error(
+                "assistant load refused · not installed · id=\(activeModel.id) · repoID=\(activeModel.repoID)",
+                category: "assistant"
+            )
+            state = .failed("Download this model in Models before loading it for the local API.")
+            return
+        }
+
+        guard ConsumerModelPolicy.allows(repoID: activeModel.repoID) else {
+            state = .failed("This research-only model is unavailable in the consumer app.")
+            return
+        }
+        let runtimeIsResident: Bool = {
+            guard loadedModelID == activeModel.id else { return false }
+            return activeModel.runtime == .llamaCpp
+                ? hasGGUFRuntime
+                : resolvedMLXContainer != nil
+        }()
         if case .ready = state, runtimeIsResident { return }
         if case .ready = state { state = .unloaded }
 
         if let compatibility = activeModel.platformCompatibility,
            !compatibility.supportsCurrentPlatform {
             state = .failed(compatibility.detail)
-            RuntimeLogCenter.emit(
-                "Model rejected by platform compatibility · \(activeModel.displayName) · \(compatibility.detail)",
-                level: .error,
-                subsystem: "model"
-            )
             ToastCenter.shared.error("Can't load \(activeModel.displayName)",
                                      detail: compatibility.detail)
             return
@@ -1415,16 +949,12 @@ final class CodingAssistantService: ObservableObject {
         // GGUF followed by Qwen briefly exceeds the iOS process limit and is
         // terminated by Jetsam. `switchTo` already drains explicitly; this
         // closes the direct retry/load path as well.
-        if ggufModel != nil || container != nil || generateTask != nil {
+        if ggufModel != nil || container != nil || generateTask != nil || CoreAIInferenceService.shared.isReady || Metal4LFM3Coordinator.shared.hasActiveWork {
             Diagnostics.shared.breadcrumb(
                 "assistant reload draining resident runtime · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
                 category: "assistant"
             )
-            // This call is made from inside the service's own load task. It
-            // must release an old resident runtime without awaiting the
-            // current load task itself.
-            await unloadAndWaitForCleanup(policy: .loadOwned)
-            guard !Task.isCancelled else { return }
+            await unloadAndWaitForCleanup()
         }
 
         // The Lens runtime is the neutral owner for unified text+vision
@@ -1433,6 +963,7 @@ final class CodingAssistantService: ObservableObject {
         if let _ = LensInferenceLoop.shared.sharedContainer(for: activeModel.repoID) {
             FastVLMService.shared.unload()
             await LlamaCppVLMService.shared.unloadAndWaitForCleanup()
+            loadedModelID = activeModel.id
             state = .ready
             refreshVisionChatCapability()
             Diagnostics.shared.breadcrumb(
@@ -1442,34 +973,33 @@ final class CodingAssistantService: ObservableObject {
             return
         }
 
-        // Assistant is a single-runtime surface. Drain every visual backend,
-        // including llama.cpp/mtmd (which does not share the MLX gate), before
-        // measuring or loading the chat model. This makes rapid Lens →
-        // Assistant and Visual → Code-mode changes deterministic.
-        MLXVisionService.shared.unload()
-        FastVLMService.shared.unload()
-        await LlamaCppVLMService.shared.unloadAndWaitForCleanup()
-        await MLXGenerationGate.shared.clearCacheWhenIdle()
+        // LFM3 Omni equivalent for llama.cpp: borrow the Lens's instance.
+        if activeModel.runtime == .llamaCpp,
+           DualRoleModelPolicy.sharesGGUFRuntime(repoID: activeModel.repoID),
+           let shared = LlamaCppVLMService.shared.residentModel(for: activeModel.repoID) {
+            await LlamaCppVLMService.shared.drainInference()
+            MLXVisionService.shared.unload()
+            FastVLMService.shared.unload()
+            attachSharedGGUF(shared)
+            return
+        }
 
-        // Resolve and measure the exact directory the native loader will use
-        // before admission. Imported models live under a synthetic
-        // `local/<folder>` repo id; the older generic lookup missed that path
-        // and admitted every import as an unknown 3.5 GB model. A 16 GB MLX
-        // checkpoint could therefore pass the gate and be Jetsam-killed while
-        // materializing weights. Weight bytes × workingSetOverhead is the same
-        // single peak estimate used by MemoryAdvisor for known local models.
-        let stagedDirectory = Self.preStagedDirectory(for: activeModel)
-        let probedWarm = stagedDirectory != nil
-        let measuredWeightBytes = stagedDirectory.map {
-            Self.sumWeightFiles(in: $0)
-        } ?? 0
-        let capabilityProfile = ModelCapabilityProfile.resolve(for: activeModel)
-        let measuredFootprintBytes: Int64? = measuredWeightBytes > 0
-            ? MemoryAdvisor.estimatedPeakFootprint(
-                weightBytes: Int64(measuredWeightBytes),
-                profile: capabilityProfile
-            )
-            : nil
+        // Assistant is a single-runtime surface. Drain any resident visual
+        // backend before measuring or loading the chat model. Skip MLX GPU
+        // cache clearing when loading a GGUF with no MLX runtime resident so
+        // cold GGUF loads never bootstrap the MLX Metal runtime unnecessarily.
+        let hadMLXVisual = MLXVisionService.shared.state != .unloaded
+        if hadMLXVisual {
+            MLXVisionService.shared.unload(clearGPUCache: false)
+        }
+        FastVLMService.shared.unload()
+        if LlamaCppVLMService.shared.state != .unloaded {
+            await LlamaCppVLMService.shared.unloadAndWaitForCleanup()
+        }
+        let shouldClearMLXCache = activeModel.runtime == .mlx || hadMLXVisual || container != nil
+        if shouldClearMLXCache {
+            await MLXGenerationGate.shared.clearCacheWhenIdle()
+        }
 
         // Combined device-safety gate — covers RAM, live free memory, thermal
         // state, and low-power mode. Refuses outright when unsafe.
@@ -1480,29 +1010,23 @@ final class CodingAssistantService: ObservableObject {
         if activeModel.runtime != .llamaCpp,
            let block = MemoryAdvisor.safetyBlocker(
                 for: activeModel.id,
-                allowTightFit: AppSettings.shared.largeModelLowMemoryEnabled,
-                runtime: activeModel.runtime,
-                allowUnsafeMemoryLoad: allowUnsafeMemoryLoad,
-                measuredFootprintBytes: measuredFootprintBytes
+                allowTightFit: AppSettings.shared.largeModelLowMemoryEnabled || allowTightMemoryFit,
+                runtime: activeModel.runtime
             ) {
             state = .failed(block)
-            RuntimeLogCenter.emit(
-                "Memory/safety gate blocked \(activeModel.displayName) · weights=\(Int64(measuredWeightBytes).formattedBytes) · estimatedPeak=\(measuredFootprintBytes?.formattedBytes ?? "unknown") · kv=\(capabilityProfile.maximumKVCacheTokens) tokens · \(block)",
-                level: .error,
-                subsystem: "model"
-            )
             ToastCenter.shared.error("Can't load selected model",
                                       detail: block)
             return
         }
-        if allowUnsafeMemoryLoad {
+        let loadPeakProbe = MemoryAdvisor.beginPeakProbe(modelID: activeModel.id)
+        if allowTightMemoryFit {
             Diagnostics.shared.breadcrumb(
-                "user-confirmed unsafe memory load · \(activeModel.id)",
+                "user-confirmed tight memory fit · \(activeModel.id)",
                 category: "assistant"
             )
             ToastCenter.shared.info(
-                "Experimental load started",
-                detail: "iOS may close the app if this model exceeds its memory limit."
+                "Loading with a smaller memory margin",
+                detail: "Memory limits, recovery cooldowns and thermal protection remain active."
             )
         }
 
@@ -1516,6 +1040,9 @@ final class CodingAssistantService: ObservableObject {
         // brief "Preparing" before "Downloading" on a true cold fetch,
         // which reads correctly because preparation IS the first phase
         // of any network download.
+        let stagedDirectory = installedDirectory ?? Self.preStagedDirectory(for: activeModel)
+        let probedWarm = stagedDirectory != nil
+
         // Pre-flight DISK check for the download path. When nothing usable is
         // staged, the id-based load fetches the weights via HubApi. On a
         // near-full device that write fails late with a raw ENOSPC AFTER
@@ -1535,7 +1062,6 @@ final class CodingAssistantService: ObservableObject {
             if let free = HFModelDownloadManager.freeDiskBytes(), free < needBytes {
                 let msg = Self.outOfStorageMessage(for: activeModel, remainingBytes: needBytes)
                 state = .failed(msg)
-                RuntimeLogCenter.emit(msg, level: .error, subsystem: "model")
                 ToastCenter.shared.error("\(activeModel.displayName) needs more storage", detail: msg)
                 return
             }
@@ -1544,7 +1070,6 @@ final class CodingAssistantService: ObservableObject {
         state = .loading("Preparing \(activeModel.displayName)…")
         loadProgressFraction = 0
         let loadStart = Date()
-        beginLoadDebug(for: activeModel, operation: "Starting model load")
 
         // Record the selected MLX model before entering the package loader.
         // MLX promotes low-level validation failures to fatalError/SIGTRAP,
@@ -1559,120 +1084,375 @@ final class CodingAssistantService: ObservableObject {
         }
 
         if activeModel.runtime == .llamaCpp {
-            updateLoadDebug(
-                operation: "Validating imported GGUF",
-                detail: "Checking the model file and selected memory policy."
-            )
-            guard let directory = Self.preStagedDirectory(for: activeModel),
-                  let modelURL = LocalModelFileValidator.ggufLLM(in: directory) else {
-                let message = "The imported GGUF file could not be found on disk."
-                state = .failed(message)
-                finishLoadDebug(phase: .failed, operation: "GGUF validation failed", detail: message, error: message)
+            guard let directory = stagedDirectory else {
+                state = .failed("The imported GGUF file could not be found on disk.")
                 return
             }
             if let reason = DeviceSafetyMonitor.shared.stopReason {
                 state = .failed(reason.detail)
-                finishLoadDebug(phase: .failed, operation: "Safety gate blocked load", detail: reason.detail, error: reason.detail)
                 return
             }
-            do {
-                try Task.checkCancellation()
-                // Gemma 4 keeps its proven 512-token recurrent profile; Qwen /
-                // Qwopus and other imported GGUFs receive the bounded 4K VLM
-                // profile so image prompts and tool schemas are not truncated.
-                let context = Self.importedGGUFContextTokens(repoID: activeModel.repoID)
-                let projectorURL = LocalModelFileValidator.ggufProjector(in: directory)
-                let modelBytes = ((try? FileManager.default.attributesOfItem(atPath: modelURL.path))?[.size] as? NSNumber)?.int64Value ?? 0
-                let projectorBytes = projectorURL.flatMap {
-                    ((try? FileManager.default.attributesOfItem(atPath: $0.path))?[.size] as? NSNumber)?.int64Value
-                } ?? 0
-                // The projector is a real resident component, not optional
-                // metadata. Include it in admission or a 922 MB F32 mmproj can
-                // turn an apparently safe Q3 model into a jetsam load.
-                let fileBytes = modelBytes + projectorBytes
-                let available = MemoryAdvisor.availableMemoryForModel
-                let loadPolicy = GGUFLoadPolicy.resolve(
-                    fileBytes: fileBytes,
-                    pagingEnabled: AppSettings.shared.largeModelLowMemoryEnabled
-                )
-                let minimumNeeded = loadPolicy.minimumAvailableBytes
-                guard fileBytes == 0 || loadPolicy.canAdmit(
-                    availableBytes: available,
-                    hasIncreasedMemoryEntitlement: MemoryAdvisor.hasIncreasedMemoryLimitEntitlement
-                ) else {
-                    throw RuntimeError.modelLoadBlocked(reason: String(
-                        format: "This GGUF needs about %.1f GB available in the selected loading mode; the app currently has %.1f GB. Close other apps, enable storage-backed paging, or use a smaller quantization.",
-                        Double(minimumNeeded) / 1_000_000_000,
-                        Double(available) / 1_000_000_000
-                    ))
-                }
-                let gpuLayers = loadPolicy.gpuLayers
-                Diagnostics.shared.breadcrumb(
-                    "GGUF assistant load · bytes=\(fileBytes) · multimodal=\(projectorURL != nil) · context=\(context) · available=\(available) · gpuLayers=\(gpuLayers) · storageBacked=\(loadPolicy.storageBacked)",
+            if let remaining = MemoryAdvisor.pressureCooldownRemaining {
+                let secs = max(1, Int(remaining.rounded(.up)))
+                state = .failed("iOS just reported a memory-pressure spike. Wait ~\(secs)s for it to recover memory, then retry.")
+                return
+            }
+            let loadID = UUID()
+            activeLoadID = loadID
+            let loadingModel = activeModel
+            let profile = ggufProfile
+            let pagingEnabled = AppSettings.shared.largeModelLowMemoryEnabled
+            let cacheOverrideGiB = AppSettings.shared.moeCacheOverrideGiB
+            let moeRoutingBias = GGUFLoadPolicy.moeRoutingBias(forLevel: AppSettings.shared.moeRoutingBiasLevel)
+            let contextCap = UInt32(Self.deviceContextCap)
+            if loadingModel.id == Self.metal4ModelID, !metal4Failed, Self.metal4EndedLastLaunch() {
+                // The previous launch died while inside the engine (its attempt
+                // flag was never cleared). llama.cpp carries this launch.
+                metal4Failed = true
+                Diagnostics.shared.warning(
+                    "Metal4 engine off for this launch · the last launch ended inside the engine",
                     category: "assistant"
                 )
-                var loadedRuntime: LlamaCppVLM? = try await Task.detached(priority: .userInitiated) {
-                    try LlamaCppVLM(
-                        llmPath: modelURL.path,
-                        mmprojPath: projectorURL?.path,
-                        nThreads: 4,
-                        contextSize: context,
-                        gpuLayers: gpuLayers
+            }
+            if loadingModel.id == Self.metal4ModelID, !metal4Failed {
+                let loaded = await loadOnMetal4(loadingModel, from: directory, loadID: loadID)
+                guard activeLoadID == loadID else { return }
+                if loaded {
+                    loadedModelID = loadingModel.id
+                    peakProbe = loadPeakProbe
+                    state = .ready
+                    refreshVisionChatCapability()
+                    ModelUsageTracker.shared.recordLoadTime(
+                        modelID: loadingModel.id,
+                        ms: Date().timeIntervalSince(loadStart) * 1_000
                     )
-                }.value
-                if Task.isCancelled {
+                    metal4WarmedPrefix = nil
+                    scheduleGGUFSystemPromptPrewarm(for: nil, template: loadingModel.chatTemplate)
+                    return
+                }
+                loadProgressFraction = 0
+            }
+            do {
+                // Keep all shard/header I/O (`ggufLLM`, `inspectWeightLayout`)
+                // and native model loading off `@MainActor` so "Preparing…"
+                // renders immediately with live progress and cooperative cancel.
+                let audioModel = loadingModel.supportsNativeAudio
+                let vlmProfile = LlamaCppVLMExecutionProfile.resolve(repoID: loadingModel.repoID)
+                let loadTask = Task.detached(priority: .userInitiated) { [weak self] () throws -> LlamaCppVLM in
+                    try Task.checkCancellation()
+                    guard let modelURL = LocalModelFileValidator.ggufLLM(
+                        in: directory,
+                        allowedFiles: loadingModel.downloadFiles
+                    ) else {
+                        throw RuntimeError.modelLoadBlocked(reason: "The imported GGUF file could not be found on disk.")
+                    }
+                    // Load any paired projector (`mmproj`) for audio models AND
+                    // vision-capable GGUFs (curated VLMs like LFM3-VL / Gemma 3
+                    // as well as imported GGUF+mmproj pairs). Text-only presets
+                    // whose `downloadFiles` allowlist omits an mmproj stay nil.
+                    let candidateProjectorURL: URL? = {
+                        if audioModel {
+                            return LocalModelFileValidator.ggufProjector(in: directory, allowedFiles: loadingModel.downloadFiles)
+                        }
+                        if LocalModelRegistry.isAudioOnlyGGUF(repoID: loadingModel.repoID) {
+                            return nil
+                        }
+                        return LocalModelFileValidator.ggufProjector(in: directory, allowedFiles: loadingModel.downloadFiles)
+                    }()
+                    if audioModel && candidateProjectorURL == nil { throw LlamaCppError.mmprojLoadFailed(directory.path) }
+
+                    let available = MemoryAdvisor.availableMemoryForModel
+                    let highMemoryDevice = ProcessInfo.processInfo.physicalMemory >= 11_000_000_000
+                    let candidateDraftURL: URL? = {
+                        if audioModel { return nil }
+                        if let drafter = loadingModel.companionDrafter {
+                            return LocalModelFileValidator.ggufDFlashDrafter(
+                                in: directory,
+                                allowedFiles: drafter.allowedGGUFRelativePaths
+                            )
+                        }
+                        if let visionDrafter = LFM3DFlash2Catalog.visionSpec(for: loadingModel.repoID) {
+                            return LocalModelFileValidator.ggufDFlashDrafter(
+                                in: directory,
+                                allowedFiles: [visionDrafter.primaryGGUFRelativePath]
+                            )
+                        }
+                        if loadingModel.downloadFiles == nil {
+                            return LocalModelFileValidator.ggufDFlashDrafter(in: directory)
+                        }
+                        return nil
+                    }()
+                    if loadingModel.companionDrafter != nil, candidateDraftURL == nil {
+                        Diagnostics.shared.warning(
+                            "GGUF assistant missing expected DFlash2 drafter · id=\(loadingModel.id) · dir=\(directory.lastPathComponent)",
+                            category: "assistant"
+                        )
+                    }
+
+                    func resolvePlacement(projector: URL?, draft: URL?) -> (layout: GGUFWeightLayout, policy: GGUFLoadPolicy, minimumNeeded: Int64) {
+                        let layout = LlamaCppVLM.inspectWeightLayout(
+                            llmPath: modelURL.path,
+                            extraFiles: [projector, draft].compactMap { $0 }
+                        )
+                        let policy = GGUFLoadPolicy.resolve(
+                            layout: layout,
+                            pagingEnabled: pagingEnabled,
+                            allowsAutomaticMoEStreaming: highMemoryDevice && layout.hasMoEExperts
+                        )
+                        let minimumNeeded = max(
+                            policy.minimumAvailableBytes,
+                            audioModel ? loadingModel.approxRAMBytes : 0
+                        )
+                        return (layout, policy, minimumNeeded)
+                    }
+
+                    var activeProjectorURL = candidateProjectorURL
+                    var activeDraftURL = candidateDraftURL
+                    var placement = resolvePlacement(projector: activeProjectorURL, draft: activeDraftURL)
+                    try Task.checkCancellation()
+
+                    // Optional DFlash2 drafters degrade gracefully when live
+                    // headroom only fits the target model.
+                    if activeDraftURL != nil,
+                       (!placement.policy.admits(availableBytes: available) || available < placement.minimumNeeded) {
+                        let withoutDraft = resolvePlacement(projector: activeProjectorURL, draft: nil)
+                        if withoutDraft.policy.admits(availableBytes: available) && available >= withoutDraft.minimumNeeded {
+                            Diagnostics.shared.notice(
+                                "GGUF assistant skipping DFlash2 drafter due to tight headroom · \(loadingModel.id) · required=\(placement.minimumNeeded.formattedBytes) · available=\(available.formattedBytes)",
+                                category: "assistant"
+                            )
+                            activeDraftURL = nil
+                            placement = withoutDraft
+                        }
+                    }
+
+                    // Non-audio vision GGUFs degrade gracefully to text-only if
+                    // LLM + projector together exceed live headroom, matching
+                    // the bounded-text fallback used for MLX dual-role models.
+                    if !audioModel,
+                       activeProjectorURL != nil,
+                       (!placement.policy.admits(availableBytes: available) || available < placement.minimumNeeded) {
+                        let textOnly = resolvePlacement(projector: nil, draft: activeDraftURL)
+                        if textOnly.policy.admits(availableBytes: available) && available >= textOnly.minimumNeeded {
+                            Diagnostics.shared.notice(
+                                "GGUF assistant using text-only runtime · \(loadingModel.id) · vision projector required=\(placement.minimumNeeded.formattedBytes) · available=\(available.formattedBytes)",
+                                category: "assistant"
+                            )
+                            activeProjectorURL = nil
+                            placement = textOnly
+                        }
+                    }
+
+                    let weightLayout = placement.layout
+                    let loadPolicy = placement.policy
+                    let minimumNeeded = placement.minimumNeeded
+                    guard loadPolicy.admits(availableBytes: available), available >= minimumNeeded else {
+                        throw RuntimeError.modelLoadBlocked(reason: String(
+                            format: "This GGUF needs about %.1f GB available in the selected loading mode; the app currently has %.1f GB. Close other apps, enable storage-backed paging, or use a smaller quantization.",
+                            Double(minimumNeeded) / 1_000_000_000,
+                            Double(available) / 1_000_000_000
+                        ))
+                    }
+                    let gpuLayers = loadPolicy.gpuLayers
+                    let gpuWeightBytes = loadPolicy.gpuResidentWeightBytes(for: weightLayout)
+                    let draftFileBytes: Int64 = {
+                        guard let draftURL = activeDraftURL else { return 0 }
+                        return (((try? FileManager.default.attributesOfItem(atPath: draftURL.path))?[.size] as? NSNumber)?.int64Value) ?? 0
+                    }()
+                    let dflashReserve: Int64 = activeDraftURL != nil
+                        ? GGUFLoadPolicy.dflashMoECacheReserveBytes(draftFileBytes: draftFileBytes) : 0
+                    let dflashMetalReserve: Int64 = activeDraftURL != nil
+                        ? GGUFLoadPolicy.dflashMetalRuntimeReserveBytes(draftFileBytes: draftFileBytes) : 0
+                    let spareMetalBeforeCache = loadPolicy.storageBacked && gpuLayers > 0
+                        ? max(0, GGUFLoadPolicy.metalBudget - gpuWeightBytes) : 0
+                    let liveSpareDirty = max(0, available - minimumNeeded)
+                    let fullMoECacheBytes: Int64 = {
+                        guard loadPolicy.streamMoEExpertsFromStorage && gpuLayers > 0 else { return 0 }
+                        if let overridden = GGUFLoadPolicy.moeCacheOverride(
+                            overrideGiB: cacheOverrideGiB,
+                            available: available, minimumNeeded: minimumNeeded,
+                            gpuWeightBytes: gpuWeightBytes,
+                            metalBudget: GGUFLoadPolicy.metalBudget,
+                            dflashReserve: dflashReserve,
+                            dflashMetalReserve: dflashMetalReserve
+                        ) {
+                            return overridden
+                        }
+                        let metalBound = GGUFLoadPolicy.moeCacheBudget(
+                            spareMetal: max(0, spareMetalBeforeCache - dflashMetalReserve),
+                            hasDFlashDraft: activeDraftURL != nil
+                        )
+                        let dirtyBound = GGUFLoadPolicy.moeCacheBudget(
+                            spareMetal: max(0, liveSpareDirty - dflashReserve),
+                            hasDFlashDraft: activeDraftURL != nil
+                        )
+                        return min(metalBound, dirtyBound)
+                    }()
+                    let hasProjector = activeProjectorURL != nil
+                    // A cache size the user picked is left as it is.
+                    let moeCacheBytes = GGUFLoadPolicy.mtpDraftingEnabled
+                        && weightLayout.hasMTPDraft && cacheOverrideGiB == 0
+                        && !audioModel && !hasProjector && activeDraftURL == nil
+                        ? GGUFLoadPolicy.moeCacheLeavingRoomForMTP(fullMoECacheBytes, availableBytes: available)
+                        : fullMoECacheBytes
+                    let context: UInt32 = {
+                        if audioModel {
+                            return UInt32(max(profile.contextTokens, 8_192))
+                        }
+                        if hasProjector {
+                            // Keep vision-capable GGUF contexts bounded to the
+                            // stricter of the chat profile and VLM profile (e.g.
+                            // Gemma 3 4B's 1K SigLIP-safe window on iOS).
+                            return UInt32(min(profile.contextTokens, Int(vlmProfile.contextSize)))
+                        }
+                        return UInt32(profile.contextTokens)
+                    }()
+                    let maxContext: UInt32? = {
+                        if audioModel || hasProjector || profile == .compact { return nil }
+                        if loadPolicy.streamMoEExpertsFromStorage, activeDraftURL != nil,
+                           let dflashCap = GGUFLoadPolicy.moeStreamingDFlashContextCap() {
+                            return min(contextCap, dflashCap)
+                        }
+                        return contextCap
+                    }()
+                    let kvBudget = GGUFLoadPolicy.kvBudget(
+                        spareMemory: max(0, liveSpareDirty - fullMoECacheBytes - dflashReserve),
+                        spareMetal: loadPolicy.storageBacked && gpuLayers > 0
+                            ? max(0, spareMetalBeforeCache - fullMoECacheBytes - dflashMetalReserve) : nil)
+                    let threads = GGUFLoadPolicy.threadCounts()
+                    let routingBiasSuffix = moeRoutingBias > 0
+                        ? " · rbias=\(String(format: "%.3f", moeRoutingBias))"
+                        : ""
                     Diagnostics.shared.breadcrumb(
-                        "GGUF load completed after cancellation; releasing stale runtime",
-                        category: "assistant"
-                    )
-                    let staleRuntime = GGUFRuntimeReleaseBox(loadedRuntime)
-                    loadedRuntime = nil
-                    await Task.detached(priority: .utility) {
-                        staleRuntime.release()
-                        autoreleasepool { }
-                    }.value
-                    throw CancellationError()
+                        "GGUF assistant load · id=\(loadingModel.id) · \(modelURL.lastPathComponent) · mmproj=\(activeProjectorURL?.lastPathComponent ?? "none") · draft=\(activeDraftURL?.lastPathComponent ?? "none") · bytes=\(weightLayout.totalFileBytes) · lazy=\(weightLayout.lazyTensorBytes) · moe=\(weightLayout.moeExpertBytes) · dense=\(weightLayout.denseNonExpertBytes) · embdCPU=\(weightLayout.cpuInputEmbeddingBytes) · available=\(available) · gpuLayers=\(gpuLayers) · storageBacked=\(loadPolicy.storageBacked) · moeStream=\(loadPolicy.streamMoEExpertsFromStorage) · moeCache=\(moeCacheBytes) · cacheOverride=\(cacheOverrideGiB)GiB\(routingBiasSuffix) · kvBudget=\(kvBudget) · threads=\(threads.decode)/\(threads.batch)",
+                        category: "assistant")
+                    let weakSelf = self
+                    let progressCallback: @Sendable (Double) -> Void = { fraction in
+                        let pct = Int((fraction * 100).rounded())
+                        Task { @MainActor [weakSelf, loadID, fraction, pct] in
+                            guard let weakSelf,
+                                  weakSelf.activeLoadID == loadID,
+                                  fraction >= weakSelf.loadProgressFraction else { return }
+                            weakSelf.loadProgressFraction = fraction
+                            weakSelf.state = .loading("Preparing \(pct)%")
+                        }
+                    }
+                    do {
+                        return try LlamaCppVLM(
+                            llmPath: modelURL.path,
+                            mmprojPath: activeProjectorURL?.path,
+                            draftModelPath: activeDraftURL?.path,
+                            nThreads: threads.decode,
+                            nThreadsBatch: threads.batch,
+                            contextSize: context,
+                            gpuLayers: gpuLayers,
+                            enableAudio: audioModel,
+                            maxContextSize: maxContext,
+                            kvBudgetBytes: kvBudget,
+                            streamMoEExpertsFromStorage: loadPolicy.streamMoEExpertsFromStorage,
+                            lazyModeOn: loadPolicy.lazyModeOn,
+                            moeCacheBytes: moeCacheBytes,
+                            moeRoutingBias: moeRoutingBias,
+                            precomputedLayout: weightLayout,
+                            onLoadProgress: progressCallback,
+                            shouldCancel: { Task.isCancelled }
+                        )
+                    } catch let err as LlamaCppError where !audioModel && activeProjectorURL != nil && {
+                        switch err {
+                        case .mmprojLoadFailed, .visionUnsupported: return true
+                        default: return false
+                        }
+                    }() {
+                        // A mismatched or incompatible projector in an imported
+                        // folder shouldn't prevent text chat with the LLM.
+                        Diagnostics.shared.warning(
+                            "GGUF vision projector failed (\(err.localizedDescription)) — retrying text-only",
+                            category: "assistant"
+                        )
+                        let textLayout = LlamaCppVLM.inspectWeightLayout(
+                            llmPath: modelURL.path,
+                            extraFiles: [activeDraftURL].compactMap { $0 }
+                        )
+                        return try LlamaCppVLM(
+                            llmPath: modelURL.path,
+                            mmprojPath: nil,
+                            draftModelPath: activeDraftURL?.path,
+                            nThreads: threads.decode,
+                            nThreadsBatch: threads.batch,
+                            contextSize: UInt32(profile.contextTokens),
+                            gpuLayers: gpuLayers,
+                            enableAudio: false,
+                            maxContextSize: profile == .compact ? nil : contextCap,
+                            kvBudgetBytes: kvBudget,
+                            streamMoEExpertsFromStorage: loadPolicy.streamMoEExpertsFromStorage,
+                            lazyModeOn: loadPolicy.lazyModeOn,
+                            moeCacheBytes: moeCacheBytes,
+                            moeRoutingBias: moeRoutingBias,
+                            precomputedLayout: textLayout,
+                            onLoadProgress: progressCallback,
+                            shouldCancel: { Task.isCancelled }
+                        )
+                    }
                 }
-                guard let loaded = loadedRuntime else {
-                    throw LlamaCppError.contextInitFailed
+                ggufLoadTask = loadTask
+                let loadedGGUF = try await loadTask.value
+                // A newer load (or unload) may own the handle by now; only
+                // clear our own, or unloadAndWaitForCleanup() loses track of it.
+                if activeLoadID == loadID { ggufLoadTask = nil }
+                guard activeLoadID == loadID else {
+                    // Superseded by unload()/switchTo() while loading off-main.
+                    // Drop the newly loaded instance instead of stacking it.
+                    Diagnostics.shared.breadcrumb("discarded stale GGUF load", category: "assistant")
+                    return
                 }
-                ggufModel = loaded
-                loadedRuntime = nil
-                ggufVisionProjectorPath = projectorURL?.path
+                ggufModel = loadedGGUF
+                loadedModelID = loadingModel.id
                 Diagnostics.shared.breadcrumb(
-                    "GGUF assistant loaded · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel) · gpuLayers=\(gpuLayers)",
+                    "GGUF assistant loaded · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel) · usesGPU=\(ggufModel?.usesGPU ?? false) · context=\(ggufModel?.contextSize ?? 0) · mtp=\(ggufModel?.usesMTP ?? false) · dflash2=\(ggufModel?.usesDFlash2 ?? false) · q4kv=\(ggufModel?.usesQ4KV ?? false)",
                     category: "assistant"
                 )
                 state = .ready
+                // `stepDownPlacement` ends in a CPU retry when Metal refuses
+                // every GPU placement. That works, but is far slower; say so.
+                if loadedGGUF.requestedGPULayers > 0 && !loadedGGUF.usesGPU {
+                    ToastCenter.shared.info(
+                        "Running on CPU",
+                        detail: "The GPU didn't have enough memory for this model, so replies will be slower.",
+                        duration: 6.0
+                    )
+                }
+                peakProbe = loadPeakProbe
+                MemoryAdvisor.recordPeak(since: loadPeakProbe)
                 refreshVisionChatCapability()
                 let elapsedMs = Date().timeIntervalSince(loadStart) * 1_000
-                finishLoadDebug(
-                    phase: .ready,
-                    operation: "GGUF runtime resident",
-                    detail: "Loaded in \(String(format: "%.1fs", elapsedMs / 1_000))."
-                )
                 ModelUsageTracker.shared.recordLoadTime(modelID: activeModel.id, ms: elapsedMs)
+                if GGUFLoadPolicy.shouldPrewarmGGUFSystemPrompt(
+                    isAudioModel: audioModel,
+                    profile: ggufProfile
+                ) {
+                    scheduleGGUFSystemPromptPrewarm(
+                        for: loadedGGUF,
+                        template: activeModel.chatTemplate
+                    )
+                } else {
+                    Diagnostics.shared.breadcrumb(
+                        "GGUF prewarm skipped · audio=\(audioModel) · vision=\(loadedGGUF.supportsVision) · profile=\(ggufProfile)",
+                        category: "assistant"
+                    )
+                }
                 // Readiness is persistent state; the Assistant's inline
                 // status row reflects `.ready` without covering the chat.
             } catch {
+                if activeLoadID == loadID { ggufLoadTask = nil }
+                guard activeLoadID == loadID else { return }
                 ggufModel = nil
-                ggufVisionProjectorPath = nil
-                if Self.isCancellationError(error) || Task.isCancelled {
+                loadedModelID = nil
+                if error is CancellationError || (error as? LlamaCppError) == .cancelled {
                     state = .unloaded
-                    finishLoadDebug(
-                        phase: .cancelled,
-                        operation: "GGUF load cancelled",
-                        detail: "Native loading finished and its temporary runtime was released."
-                    )
+                    loadProgressFraction = 0
                     return
                 }
                 state = .failed(error.localizedDescription)
-                finishLoadDebug(
-                    phase: .failed,
-                    operation: "GGUF load failed",
-                    detail: error.localizedDescription,
-                    error: error.localizedDescription
-                )
                 Diagnostics.shared.error(
                     "GGUF assistant load failed · \(error.localizedDescription)",
                     category: "assistant"
@@ -1699,9 +1479,23 @@ final class CodingAssistantService: ObservableObject {
         let loadID = UUID()
         activeLoadID = loadID
 
+        let modelSupportsVision = Self.modelSupportsVision(
+            loadingModel,
+            stagedDirectory: stagedDirectory
+        )
+        let visionCapabilitiesProbe: VLMCapabilities? = modelSupportsVision
+            ? VLMCapabilities.load(
+                modelDirectory: stagedDirectory ?? URL(fileURLWithPath: "/"),
+                repoID: loadingModel.repoID
+            )
+            : nil
+        let isMLXVLMCompatible = visionCapabilitiesProbe?.isLensPipelineCompatible ?? true
         let isDualRole = DualRoleModelPolicy.isTextAndVision(repoID: loadingModel.repoID)
-        let requiredVisionBytes = isDualRole
-            ? LensInferenceLoop.requiredVisionLoadBytes(repoID: loadingModel.repoID)
+        let requiredVisionBytes = modelSupportsVision
+            ? LensInferenceLoop.requiredVisionLoadBytes(
+                repoID: loadingModel.repoID,
+                stagedDirectory: stagedDirectory
+            )
             : 0
         let availableBytes = UInt64(max(0, MemoryAdvisor.availableMemoryForModel))
         let shouldShareVisionRuntime = DualRoleModelPolicy.shouldShareRuntime(
@@ -1711,20 +1505,16 @@ final class CodingAssistantService: ObservableObject {
             requiredVisionBytes: requiredVisionBytes,
             availableBytes: availableBytes
         )
+        let shouldLoadNativeVision = DualRoleModelPolicy.shouldLoadNativeMLXVision(
+            supportsVision: modelSupportsVision,
+            isCompatibleWithMLXVLM: isMLXVLMCompatible,
+            requiredVisionBytes: requiredVisionBytes,
+            availableBytes: availableBytes
+        )
 
-        if shouldShareVisionRuntime {
-            Self.markMLXLoadInFlight(
-                loadingModel,
-                sourceDirectory: stagedDirectory,
-                weightBytes: measuredWeightBytes,
-                estimatedPeakBytes: measuredFootprintBytes,
-                phase: "shared-vision-runtime"
-            )
-            defer { Self.clearMLXLoadInFlightMarker() }
-            updateLoadDebug(
-                operation: "Preparing shared text + vision runtime",
-                detail: "The selected model is being loaded through the Lens runtime."
-            )
+        // The API may reuse an already resident shared container, but its
+        // local-only load must not ask Lens to fetch another runtime.
+        if shouldShareVisionRuntime && (allowDownload || LensInferenceLoop.shared.sharedContainer(for: loadingModel.repoID) != nil) {
             await LensInferenceLoop.shared.switchTo(
                 repoID: loadingModel.repoID,
                 preserveMatchingAssistant: true
@@ -1732,14 +1522,12 @@ final class CodingAssistantService: ObservableObject {
             guard activeLoadID == loadID, activeModel.id == loadingModel.id else { return }
             activeLoadID = nil
             if LensInferenceLoop.shared.sharedContainer(for: loadingModel.repoID) != nil {
+                containerSupportsVision = false
+                containerVLMCapabilities = nil
+                loadedModelID = loadingModel.id
                 state = .ready
                 refreshVisionChatCapability()
                 let elapsedMs = Date().timeIntervalSince(loadStart) * 1_000
-                finishLoadDebug(
-                    phase: .ready,
-                    operation: "Shared runtime resident",
-                    detail: "Loaded in \(String(format: "%.1fs", elapsedMs / 1_000))."
-                )
                 Diagnostics.shared.breadcrumb(
                     "assistant loaded shared dual-role runtime · \(loadingModel.id) · \(String(format: "%.1fs", elapsedMs / 1_000)) · visionChat=\(isVisionChatCapable)",
                     category: "assistant"
@@ -1748,63 +1536,57 @@ final class CodingAssistantService: ObservableObject {
                 // The Assistant status row owns model-ready feedback.
             } else if case .failed(let message) = LensInferenceLoop.shared.state {
                 state = .failed(message)
-                finishLoadDebug(phase: .failed, operation: "Shared runtime failed", detail: message, error: message)
             } else {
-                let message = "The shared text + vision runtime could not be prepared."
-                state = .failed(message)
-                finishLoadDebug(phase: .failed, operation: "Shared runtime failed", detail: message, error: message)
+                state = .failed("The shared text + vision runtime could not be prepared.")
             }
             return
-        } else if isDualRole {
+        } else if modelSupportsVision && !shouldLoadNativeVision {
             Diagnostics.shared.notice(
-                "assistant using bounded text runtime · \(loadingModel.id) · vision required=\(Int64(requiredVisionBytes).formattedBytes) · available=\(Int64(availableBytes).formattedBytes)",
+                "assistant using bounded text runtime · \(loadingModel.id) · visionCompatible=\(isMLXVLMCompatible) · vision required=\(Int64(requiredVisionBytes).formattedBytes) · available=\(Int64(availableBytes).formattedBytes)",
                 category: "assistant"
             )
         }
 
         do {
-            try Task.checkCancellation()
-            let capabilityProfile = ModelCapabilityProfile.resolve(for: loadingModel)
-            if let stagedDirectory {
-                try ModelRuntimeContextConfigurator.applyIfNeeded(
-                    directory: stagedDirectory,
-                    profile: capabilityProfile
-                )
-            }
             // Snapshot self-derived values up here so the gate's @Sendable
             // closure doesn't have to capture self for them.
-            let modelConfig = Self.modelConfig(
-                for: loadingModel,
-                stagedDirectory: stagedDirectory
-            )
+            let modelConfig = stagedDirectory.map {
+                ModelConfiguration(directory: $0, defaultPrompt: "Hello", extraEOSTokens: ["<|im_end|>"])
+            } ?? Self.modelConfig(for: loadingModel)
             let lowMemoryPolicy = MLXLowMemoryPolicy.resolve(
                 enabled: AppSettings.shared.largeModelLowMemoryEnabled,
                 physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
                 processCeilingBytes: MemoryAdvisor.processMemoryCeiling
             )
-            let sourceName = stagedDirectory?.lastPathComponent
-                ?? loadingModel.repoID
-            updateLoadDebug(
-                operation: "Waiting for MLX runtime gate",
-                detail: "source=\(sourceName) · memory cap=\(lowMemoryPolicy.memoryLimitBytes.map { Int64($0).formattedBytes } ?? "system")"
-            )
-            RuntimeLogCenter.emit(
-                "Waiting for MLX runtime gate · \(loadingModel.displayName) · kernelHeadroom=\(MemoryAdvisor.processAvailableMemory.formattedBytes) · processCeiling=\(MemoryAdvisor.processMemoryCeiling.formattedBytes) · highMemoryEntitlement=\(MemoryAdvisor.hasIncreasedMemoryLimitEntitlement)",
-                subsystem: "model"
-            )
-            Self.markMLXLoadInFlight(
-                loadingModel,
-                sourceDirectory: stagedDirectory,
-                weightBytes: measuredWeightBytes,
-                estimatedPeakBytes: measuredFootprintBytes,
-                allocatorLimitBytes: lowMemoryPolicy.memoryLimitBytes,
-                cacheLimitBytes: lowMemoryPolicy.cacheLimitBytes,
-                phase: "waiting-for-mlx-gate"
-            )
-            defer { Self.clearMLXLoadInFlightMarker() }
+            let vlmProfile = MLXVLMExecutionProfile.resolve(repoID: loadingModel.repoID)
+            let progressHandler: @Sendable (Progress) -> Void = { [weak self, latch, loadID] progress in
+                let fraction = progress.fractionCompleted
+                let pct = Int(fraction * 100)
+                let elapsed = Date().timeIntervalSince(loadStart)
+                // Network-slow detection: ≥3 seconds elapsed AND
+                // less than 20% complete means this is a real
+                // download (cached loads finish their progress
+                // sweep in well under 3 s on every device class).
+                if !latch.isNetwork,
+                   !probedWarm,
+                   elapsed > 3.0,
+                   progress.fractionCompleted < 0.20 {
+                    latch.markNetwork()
+                }
+                let isNetwork = latch.isNetwork
+                let weakSelf = self
+                Task { @MainActor [weakSelf, isNetwork, pct, fraction, loadID] in
+                    guard let weakSelf,
+                          weakSelf.activeLoadID == loadID,
+                          fraction >= weakSelf.loadProgressFraction else { return }
+                    weakSelf.loadProgressFraction = fraction
+                    let verb = isNetwork ? "Downloading" : "Preparing"
+                    weakSelf.state = .loading("\(verb) \(pct)%")
+                }
+            }
             // Gated so weight uploads can't race a concurrent MLXVision /
             // FastVLM load or another service's in-flight generate.
-            let loadedContainer = try await MLXGenerationGate.shared.run { [weak self, latch, loadID] in
+            let (loadedContainer, loadedWithVision): (ModelContainer, Bool) = try await MLXGenerationGate.shared.run {
                 let previousMemoryLimit = MLX.Memory.memoryLimit
                 let previousCacheLimit = MLX.Memory.cacheLimit
                 if let limit = lowMemoryPolicy.memoryLimitBytes {
@@ -1813,129 +1595,50 @@ final class CodingAssistantService: ObservableObject {
                 if let cache = lowMemoryPolicy.cacheLimitBytes {
                     MLX.Memory.cacheLimit = cache
                 }
-                Self.updateMLXLoadCheckpoint(
-                    phase: "native-loader-entered",
-                    allocatorLimitBytes: lowMemoryPolicy.memoryLimitBytes,
-                    cacheLimitBytes: lowMemoryPolicy.cacheLimitBytes
-                )
                 defer {
                     MLX.Memory.memoryLimit = previousMemoryLimit
                     MLX.Memory.cacheLimit = previousCacheLimit
                 }
-                mlxClearCache()
-                // Bind the weak self into a `let` here so the inner Task
-                // captures an immutable binding, not the outer closure's
-                // implicitly-mutable `[weak self]` slot. Without this
-                // shim Swift 6 flags "captured var 'self' in
-                // concurrently-executing code" at the Task closure.
-                let weakSelf = self
-                RuntimeLogCenter.emit(
-                    "MLX loader entered · \(loadingModel.displayName) · operation=loadContainer",
-                    subsystem: "model"
-                )
-                Task { @MainActor [weakSelf, loadID] in
-                    guard let weakSelf,
-                          weakSelf.activeLoadID == loadID else { return }
-                    weakSelf.updateLoadDebug(
-                        phase: .loading,
-                        operation: "MLXModelFactory.loadContainer",
-                        detail: "Native MLX loader is active; waiting for progress or completion."
+                if shouldLoadNativeVision {
+                    let visionCacheLimit = min(
+                        lowMemoryPolicy.cacheLimitBytes ?? .max,
+                        vlmProfile.cacheLimitBytes
                     )
-                }
-                if let stagedDirectory {
-                    // A completed download/import is already a local MLX
-                    // directory. Calling the URL-based Hub downloader here
-                    // adds an unnecessary cache/probe layer. The direct
-                    // overload keeps the final handoff in one operation.
-                    RuntimeLogCenter.emit(
-                        "Loading staged MLX directory · \(stagedDirectory.lastPathComponent)",
-                        subsystem: "model"
-                    )
-                    Self.updateMLXLoadCheckpoint(
-                        phase: "loading-local-weights",
-                        allocatorLimitBytes: lowMemoryPolicy.memoryLimitBytes,
-                        cacheLimitBytes: lowMemoryPolicy.cacheLimitBytes
-                    )
-                    Task { @MainActor [weakSelf, loadID] in
-                        guard let weakSelf,
-                              weakSelf.activeLoadID == loadID else { return }
-                        weakSelf.updateLoadDebug(
-                            phase: .loading,
-                            operation: "Loading local MLX weights",
-                            detail: "Reading the completed model directory directly."
+                    MLX.Memory.cacheLimit = max(0, visionCacheLimit)
+                    do {
+                        let vlmContainer = try await VLMModelFactory.shared.loadContainer(
+                            from: HubApiDownloader(),
+                            configuration: modelConfig,
+                            progressHandler: progressHandler
                         )
-                    }
-                    return try await LLMModelFactory.shared.loadContainer(
-                        from: stagedDirectory
-                    )
-                }
-                return try await LLMModelFactory.shared.loadContainer(
-                    from: HubApiDownloader(),
-                    configuration: modelConfig
-                ) { progress in
-                    let fraction = progress.fractionCompleted
-                    Self.updateMLXLoadCheckpoint(
-                        phase: fraction >= Self.nativeWeightFinalizationThreshold
-                            ? "native-weight-finalization"
-                            : "loader-progress",
-                        progress: fraction,
-                        allocatorLimitBytes: lowMemoryPolicy.memoryLimitBytes,
-                        cacheLimitBytes: lowMemoryPolicy.cacheLimitBytes
-                    )
-                    let pct = Int(fraction * 100)
-                    let elapsed = Date().timeIntervalSince(loadStart)
-                    // Network-slow detection: ≥3 seconds elapsed AND
-                    // less than 20% complete means this is a real
-                    // download (cached loads finish their progress
-                    // sweep in well under 3 s on every device class).
-                    // Probe hint plus this rule together cover both
-                    // the easy case (probe correctly says "not cached")
-                    // and the hard case (probe missed an MLX hub
-                    // cache variant — we still detect from speed).
-                    if !latch.isNetwork,
-                       !probedWarm,
-                       elapsed > 3.0,
-                       progress.fractionCompleted < 0.20 {
-                        latch.markNetwork()
-                    }
-                    let isNetwork = latch.isNetwork
-                    Task { @MainActor [weakSelf, isNetwork, pct, fraction, loadID] in
-                        // Hops are unordered — drop stale fractions so the
-                        // percentage can't render backwards. An unload/model
-                        // switch also invalidates this load ID, preventing an
-                        // old download from overwriting the new model's state.
-                        guard let weakSelf,
-                              weakSelf.activeLoadID == loadID,
-                              fraction >= weakSelf.loadProgressFraction else { return }
-                        weakSelf.loadProgressFraction = fraction
-                        // progress.localizedDescription is unreliable across MLX
-                        // versions — sometimes "Loading", sometimes empty,
-                        // sometimes already contains a %. Pick the verb here
-                        // based on the latch (snapshot above into a `let`).
-                        let isNativeFinalization = fraction >= CodingAssistantService.nativeWeightFinalizationThreshold
-                        if isNativeFinalization {
-                            let enteringFinalization = weakSelf.loadDebug.operation != "Loading MLX weights"
-                            weakSelf.updateLoadDebug(
-                                phase: .loading,
-                                operation: "Loading MLX weights",
-                                progress: fraction,
-                                detail: "MLX is parsing safetensors and uploading weights. Native callbacks pause during this phase.",
-                                event: enteringFinalization ? "Native weight finalization started" : nil
-                            )
-                            weakSelf.state = .loading("Loading MLX weights…")
+                        mlxClearCache()
+                        return (vlmContainer, true)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch is MLXGenerationGate.Cancelled {
+                        throw MLXGenerationGate.Cancelled()
+                    } catch {
+                        // A model whose config.json wasn't registered in
+                        // VLMModelFactory can still serve text through
+                        // LLMModelFactory rather than failing outright.
+                        Diagnostics.shared.warning(
+                            "assistant native VLM load fell back to text runtime · \(loadingModel.id) · \(error.localizedDescription)",
+                            category: "assistant"
+                        )
+                        mlxClearCache()
+                        if let cache = lowMemoryPolicy.cacheLimitBytes {
+                            MLX.Memory.cacheLimit = cache
                         } else {
-                            let verb = isNetwork ? "Downloading" : "Preparing"
-                            weakSelf.updateLoadDebug(
-                                phase: isNetwork ? .downloading : .preparing,
-                                operation: isNetwork ? "Downloading model files" : "Preparing MLX container",
-                                progress: fraction,
-                                detail: "Native loader callback at \(pct)%.",
-                                event: "Progress \(pct)%"
-                            )
-                            weakSelf.state = .loading("\(verb) \(pct)%")
+                            MLX.Memory.cacheLimit = previousCacheLimit
                         }
                     }
                 }
+                let textContainer = try await LLMModelFactory.shared.loadContainer(
+                    from: HubApiDownloader(),
+                    configuration: modelConfig,
+                    progressHandler: progressHandler
+                )
+                return (textContainer, false)
             }
             guard activeLoadID == loadID, activeModel.id == loadingModel.id else {
                 Diagnostics.shared.breadcrumb(
@@ -1947,14 +1650,24 @@ final class CodingAssistantService: ObservableObject {
             }
             activeLoadID = nil
             container = loadedContainer
+            containerSupportsVision = loadedWithVision
+            loadedModelID = loadingModel.id
+            if loadedWithVision {
+                let resolvedDir = stagedDirectory
+                    ?? Self.preStagedDirectory(for: loadingModel)
+                    ?? LensInferenceLoop.stagedDirectory(for: loadingModel.repoID)
+                containerVLMCapabilities = VLMCapabilities.load(
+                    modelDirectory: resolvedDir ?? URL(fileURLWithPath: "/"),
+                    repoID: loadingModel.repoID
+                )
+            } else {
+                containerVLMCapabilities = nil
+            }
             state = .ready
+            peakProbe = loadPeakProbe
+            MemoryAdvisor.recordPeak(since: loadPeakProbe)
             refreshVisionChatCapability()
             let elapsedMs = Date().timeIntervalSince(loadStart) * 1000
-            finishLoadDebug(
-                phase: .ready,
-                operation: "MLX runtime resident",
-                detail: "Loaded in \(String(format: "%.1fs", elapsedMs / 1000))."
-            )
             Diagnostics.shared.breadcrumb("assistant loaded · \(loadingModel.id) · \(String(format: "%.1fs", elapsedMs / 1000)) · visionChat=\(isVisionChatCapable)", category: "assistant")
             ModelUsageTracker.shared.recordLoadTime(modelID: loadingModel.id, ms: elapsedMs)
             // The Assistant status row owns model-ready feedback.
@@ -1970,11 +1683,6 @@ final class CodingAssistantService: ObservableObject {
             guard activeLoadID == loadID else { return }
             activeLoadID = nil
             // Gate drained mid-load — back to unloaded, not a failure.
-            finishLoadDebug(
-                phase: .cancelled,
-                operation: "MLX load cancelled",
-                detail: "The runtime gate cancelled this load before it could finish."
-            )
             state = .unloaded
         } catch {
             guard activeLoadID == loadID else { return }
@@ -1984,12 +1692,6 @@ final class CodingAssistantService: ObservableObject {
             // the raw "cancelled" error as "Qwen failed to load" after the user
             // briefly left the app, even though memory and the model were fine.
             if Self.isCancellationError(error) {
-                finishLoadDebug(
-                    phase: .cancelled,
-                    operation: "MLX load interrupted",
-                    detail: "The load task was cancelled while the native loader was active.",
-                    error: error.localizedDescription
-                )
                 state = .unloaded
                 Diagnostics.shared.breadcrumb(
                     "assistant load interrupted · \(activeModel.id) · willResume=\(resumeLoadAfterLifecycleInterruption)",
@@ -2015,12 +1717,6 @@ final class CodingAssistantService: ObservableObject {
             let message = outOfStorage
                 ? Self.outOfStorageMessage(for: activeModel)
                 : error.localizedDescription
-            finishLoadDebug(
-                phase: .failed,
-                operation: outOfStorage ? "MLX load ran out of storage" : "MLX load failed",
-                detail: message,
-                error: message
-            )
             Diagnostics.shared.error("assistant load failed · \(activeModel.id) · \(error.localizedDescription)", category: "assistant")
 
             // Storage-fallback safety net: when the selected model can't load
@@ -2176,161 +1872,103 @@ final class CodingAssistantService: ObservableObject {
 
     // MARK: - Generate (streaming, full conversation history)
 
-    nonisolated private static func nativeToolSpecs(
-        from definitions: [AssistantNativeToolDefinition]
-    ) -> [ToolSpec] {
-        definitions.compactMap { definition in
-            guard let data = definition.parametersJSON.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data),
-                  let parameters = object as? [String: Any] else {
-                return nil
-            }
-            var function: [String: any Sendable] = [
-                "name": definition.name,
-                "parameters": sendableDictionary(parameters)
-            ]
-            if let description = definition.description, !description.isEmpty {
-                function["description"] = description
-            }
-            return [
-                "type": "function",
-                "function": function
-            ]
-        }
-    }
-
-    nonisolated private static func nativeToolCalls(
-        from metadata: [ChatMessage.ToolCallMetadata]
-    ) -> [MLXLMCommon.ToolCall] {
-        metadata.compactMap { call in
-            guard let data = call.argumentsJSON.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data),
-                  let arguments = object as? [String: Any] else {
-                return nil
-            }
-            return MLXLMCommon.ToolCall(
-                function: .init(
-                    name: call.name,
-                    arguments: arguments.mapValues { MLXLMCommon.JSONValue.from($0) }
-                ),
-                id: call.id
-            )
-        }
-    }
-
-    nonisolated private static func sendableDictionary(
-        _ dictionary: [String: Any]
-    ) -> [String: any Sendable] {
-        dictionary.mapValues(sendableJSONValue)
-    }
-
-    nonisolated private static func sendableJSONValue(_ value: Any) -> any Sendable {
-        if value is NSNull { return NSNull() }
-        if let value = value as? Bool { return value }
-        if let value = value as? Int { return value }
-        if let value = value as? Double { return value }
-        if let value = value as? String { return value }
-        if let value = value as? [String: Any] {
-            return sendableDictionary(value)
-        }
-        if let value = value as? [Any] {
-            return value.map(sendableJSONValue)
-        }
-        if let value = value as? NSNumber {
-            let double = value.doubleValue
-            return double.rounded() == double ? value.intValue : double
-        }
-        return String(describing: value)
-    }
-
-    /// Convert MLX's parsed call back to a stable neutral wire format. The
-    /// local API parser then emits the exact dialect required by OpenAI,
-    /// Anthropic, Ollama, Hermes, or OpenCode without exposing model syntax.
-    nonisolated private static func encodedNativeToolCall(
-        _ call: MLXLMCommon.ToolCall
-    ) -> String {
-        var payload: [String: Any] = [
-            "name": call.function.name,
-            "arguments": call.function.arguments.mapValues { $0.anyValue }
-        ]
-        if let id = call.id, !id.isEmpty {
-            payload["id"] = id
-        }
-        guard JSONSerialization.isValidJSONObject(payload),
-              let data = try? JSONSerialization.data(
-                withJSONObject: payload,
-                options: [.sortedKeys]
-              ),
-              let json = String(data: data, encoding: .utf8) else {
-            return "<tool_call>{\"name\":\"\(call.function.name)\",\"arguments\":{}}</tool_call>"
-        }
-        return "<tool_call>\(json)</tool_call>"
-    }
-
-    /// The `enable_thinking` value `generate` will hand the chat template.
-    /// When this is false the template does not pre-fill `<think>`, so the
-    /// model emits a plain answer and a streaming reader must not start
-    /// inside a reasoning block.
-    func resolvedThinkingEnabled(forceNoThinking: Bool) -> Bool {
-        let wantsThinking = AssistantModelSettingsStore.shared
-            .settings(for: activeModel.repoID)?.thinkingEnabled
-            ?? AppSettings.shared.assistantThinking
-        return activeModel.supportsThinking && wantsThinking && !forceNoThinking
-    }
-
     /// `maxTokensOverride` bypasses `AppSettings.assistantMaxTokens` for
     /// lightweight background calls (e.g. conversation titling) so they don't
     /// clobber the user's preferred response length.
+    /// The active model's thinking mode for a local turn: model capability,
+    /// per-model or global setting, and the caller's override.
+    func thinkingEnabled(forceNoThinking: Bool = false) -> Bool {
+        let wants = AssistantModelSettingsStore.shared.settings(for: activeModel.repoID)?.thinkingEnabled
+            ?? AppSettings.shared.assistantThinking
+        return activeThinkingSwitch && wants && !forceNoThinking
+    }
+
+    /// True when the next prompt ends inside an opened `<think>` block (LFM3,
+    /// Qwen 3.5), so streamed output starts with reasoning and never contains
+    /// the opening tag. Tool parsers must treat that prefix as reasoning.
+    func promptOpensReasoning(forceNoThinking: Bool = false) -> Bool {
+        let template = activeModel.chatTemplate
+        return thinkingEnabled(forceNoThinking: forceNoThinking)
+            && template.supportsThinking
+            && template.thinkTag?.hasPrefix("<think>") == true
+    }
+
     func generate(
         messages: [ChatMessage],
+        // Who asked. Pass the same value to `stopGeneration(owner:)` so a stop
+        // also drops this reply if it is still waiting for the model.
+        owner: UUID? = nil,
         maxTokensOverride: Int? = nil,
         temperatureOverride: Double? = nil,
         topPOverride: Double? = nil,
         samplerConfig: SamplerConfig? = nil,
         jsonMode: Bool = false,
-        toolConstraint: MLXToolCallConstraintConfiguration? = nil,
-        nativeTools: [AssistantNativeToolDefinition] = [],
-        nativeToolFormat: AssistantNativeToolFormat? = nil,
         collectLogprobs: Bool = false,
         forceNoThinking: Bool = false,
+        resumeTruncatedReply: Bool = false,
+        allowAnswerCards: Bool = true,
+        audioInput: [Float]? = nil,
+        generateSpeech: Bool = false,
+        letModelChooseAudio: Bool = false,
+        onAudio: (@Sendable ([Float], Double) -> Void)? = nil,
+        // Native speech as the codec emits it, so playback can start before
+        // the reply finishes. Called off the main actor, in order.
+        onAudioChunk: (@Sendable ([Float], Double) -> Void)? = nil,
+        // The chat screen: LFM3's Metal 4 engine then sends text about 30
+        // times a second. Leave it off where one call is counted as one token.
+        batchesText: Bool = false,
         onToken: @escaping @Sendable (String) -> Void,
         // Optional logprob stream sits before onComplete so call sites that
         // pass it (the chat view) match declaration order; callers that omit
         // it (benchmark, compare, quality eval, titler) skip the default.
         onLogprobToken: (@Sendable (TokenLogprob) -> Void)? = nil,
-        onGenerationResult: (@Sendable (AssistantGenerationResult) -> Void)? = nil,
-        onComplete: @escaping @Sendable (Double) -> Void
+        onComplete: @escaping @Sendable (Double) -> Void,
+        // Optional failure channel for API/bridge callers that must
+        // distinguish an error from an empty-but-successful generation.
+        // Local failures invoke it before onComplete(0); user-initiated
+        // cancellation deliberately does not.
+        onError: (@Sendable (String) -> Void)? = nil
     ) {
-#if CORE_AI_SERVER_APP
-        guard CoreAIInferenceService.shared.isReady else {
+        var messages = ConsumerContentPolicy.messagesWithSafetyInstructions(messages)
+        // --- Answer cards (native tables / charts / diagrams in replies) ---
+        // Keyword-gated on the user's own request, so an 8K on-device context
+        // window never spends tokens on card grammar a turn doesn't use.
+        // Hosted (Apple Private Cloud) turns include it only when the user
+        // turned cards on for them in Settings. Core AI's compact 1K window
+        // never gets it. JSON Mode owns the reply — no mixing.
+        if allowAnswerCards,
+           AppSettings.shared.answerCardsEnabled,
+           !jsonMode,
+           activeModel.runtime != .coreAI,
+           // LFM3's prompt already offers the card functions (LFM3ToolCodec.cardTools).
+           !activeModel.chatTemplate.format.hasPrefix("lfm3"),
+           let userText = messages.last(where: { $0.role == .user })?.contentForModel,
+           AnswerComponents.wantsCards(userText) {
+            let hosted = activeExecutionLocation == .applePrivateCloud
+            if !hosted || AppSettings.shared.answerCardsHostedEnabled {
+                let hint = hosted
+                    ? AnswerComponents.hostedInstructions
+                    : AnswerComponents.deviceInstructions
+                if let sysIdx = messages.lastIndex(where: { $0.role == .system }) {
+                    messages[sysIdx].content += "\n\n" + hint
+                } else {
+                    messages.insert(ChatMessage(role: .system, content: hint), at: 0)
+                }
+            }
+        }
+        if (audioInput != nil || generateSpeech)
+            && (activeExecutionLocation != .localDownloaded || !activeModel.supportsNativeAudio) {
+            onError?("Select an installed LFM3 Audio or Omni model for native audio.")
             onComplete(0)
             return
         }
-        state = .generating
-        let started = Date()
-        generateTask?.cancel()
-        generateTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                try await CoreAIInferenceService.shared.generate(
-                    messages: messages,
-                    maxTokens: maxTokensOverride ?? AppSettings.shared.assistantMaxTokens,
-                    temperature: temperatureOverride ?? AppSettings.shared.assistantTemperature,
-                    onToken: onToken
-                )
-                state = .ready
-                onComplete(Date().timeIntervalSince(started))
-            } catch is CancellationError {
-                state = .ready
-                onComplete(0)
-            } catch {
-                state = .failed(error.localizedDescription)
-                onComplete(0)
-            }
-            generateTask = nil
+        if activeExecutionLocation == .localDownloaded, activeModel.runtime == .coreAI {
+            generateWithCoreAI(messages: messages, maxTokensOverride: maxTokensOverride,
+                temperatureOverride: temperatureOverride, jsonMode: jsonMode,
+                forceNoThinking: forceNoThinking, onToken: onToken,
+                onComplete: onComplete, onError: onError)
+            return
         }
-        return
-#endif
         if activeExecutionLocation == .applePrivateCloud {
             generateWithApplePrivateCloud(
                 messages: messages,
@@ -2339,7 +1977,8 @@ final class CodingAssistantService: ObservableObject {
                 jsonMode: jsonMode,
                 forceNoThinking: forceNoThinking,
                 onToken: onToken,
-                onComplete: onComplete
+                onComplete: onComplete,
+                onError: onError
             )
             return
         }
@@ -2350,34 +1989,46 @@ final class CodingAssistantService: ObservableObject {
         // briefly onto the main actor so a just-finished decode can flip
         // back to `.ready`, then retry once.
         if case .generating = state {
-            let epoch = stopEpoch
+            let waitID = beginWaiting(owner: owner)
             Task { @MainActor [weak self] in
-                guard let self else { onComplete(0); return }
+                guard let self else {
+                    onError?("Service unavailable")
+                    onComplete(0)
+                    return
+                }
                 var waited = 0
-                while case .generating = self.state, waited < 40, self.stopEpoch == epoch {
+                while case .generating = self.state, waited < 40, self.isWaiting(waitID) {
                     try? await Task.sleep(nanoseconds: 50_000_000)
                     waited += 1
                 }
-                guard self.stopEpoch == epoch, case .ready = self.state else {
+                guard self.endWaiting(waitID) else {
+                    onComplete(0)
+                    return
+                }
+                guard case .ready = self.state else {
+                    onError?("The model stayed busy; retry shortly")
                     onComplete(0)
                     return
                 }
                 self.generate(
                     messages: messages,
+                    owner: owner,
                     maxTokensOverride: maxTokensOverride,
                     temperatureOverride: temperatureOverride,
                     topPOverride: topPOverride,
-                samplerConfig: samplerConfig,
-                jsonMode: jsonMode,
-                toolConstraint: toolConstraint,
-                nativeTools: nativeTools,
-                nativeToolFormat: nativeToolFormat,
-                collectLogprobs: collectLogprobs,
-                forceNoThinking: forceNoThinking,
+                    samplerConfig: samplerConfig,
+                    jsonMode: jsonMode,
+                    collectLogprobs: collectLogprobs,
+                    forceNoThinking: forceNoThinking,
+                    resumeTruncatedReply: resumeTruncatedReply,
+                    allowAnswerCards: false, // `messages` already has them
+                    audioInput: audioInput, generateSpeech: generateSpeech,
+                    letModelChooseAudio: letModelChooseAudio, onAudio: onAudio, onAudioChunk: onAudioChunk,
+                    batchesText: batchesText,
                     onToken: onToken,
                     onLogprobToken: onLogprobToken,
-                    onGenerationResult: onGenerationResult,
-                    onComplete: onComplete
+                    onComplete: onComplete,
+                    onError: onError
                 )
             }
             return
@@ -2390,54 +2041,77 @@ final class CodingAssistantService: ObservableObject {
         // the container is ready. onComplete still fires on failure so
         // the UI placeholder unfreezes either way.
         let hasRuntimeModel = activeModel.runtime == .llamaCpp
-            ? ggufModel != nil
+            ? hasGGUFRuntime
             : resolvedMLXContainer != nil
         if state != .ready || !hasRuntimeModel {
-            let epoch = stopEpoch
+            let waitID = beginWaiting(owner: owner)
             Task { [weak self] in
-                guard let self else { onComplete(0); return }
+                guard let self else {
+                    onError?("Service unavailable")
+                    onComplete(0)
+                    return
+                }
                 if case .loading = state {
                     // Another caller is already loading — wait it out, with a
                     // deadline so a wedged load (network stall, HubApi hang)
                     // can't spin this poll forever and freeze the send.
                     let deadline = Date().addingTimeInterval(60)
-                    while case .loading = self.state, self.stopEpoch == epoch {
-                        if Date() >= deadline { onComplete(0); return }
+                    while case .loading = self.state, self.isWaiting(waitID) {
+                        if Date() >= deadline {
+                            _ = self.endWaiting(waitID)
+                            onError?("Timed out waiting for the model to load")
+                            onComplete(0)
+                            return
+                        }
                         try? await Task.sleep(nanoseconds: 100_000_000)
                     }
-                } else if state != .ready {
-                    await self.load()
+                } else if state != .ready, self.isWaiting(waitID) {
+                    // Keep the conversation's chosen model. Reloading through
+                    // the saved default would revert a per-chat LFM3 selection
+                    // after a vision tool or Lens handoff unloaded it.
+                    await self.load(reselectFromSettings: false)
                 }
-                // Stop while this send waited drops it, like a running decode.
-                guard self.stopEpoch == epoch else { onComplete(0); return }
+                // The model stays loaded for the next message.
+                guard self.endWaiting(waitID) else {
+                    onComplete(0)
+                    return
+                }
                 let isLoaded = self.activeModel.runtime == .llamaCpp
-                    ? self.ggufModel != nil
+                    ? self.hasGGUFRuntime
                     : self.resolvedMLXContainer != nil
                 if case .ready = self.state, isLoaded {
                     self.generate(
                         messages: messages,
+                        owner: owner,
                         maxTokensOverride: maxTokensOverride,
                         temperatureOverride: temperatureOverride,
                         topPOverride: topPOverride,
                         samplerConfig: samplerConfig,
                         jsonMode: jsonMode,
-                        toolConstraint: toolConstraint,
-                        nativeTools: nativeTools,
-                        nativeToolFormat: nativeToolFormat,
                         collectLogprobs: collectLogprobs,
                         forceNoThinking: forceNoThinking,
+                        resumeTruncatedReply: resumeTruncatedReply,
+                        allowAnswerCards: false, // `messages` already has them
+                        audioInput: audioInput, generateSpeech: generateSpeech,
+                        letModelChooseAudio: letModelChooseAudio, onAudio: onAudio, onAudioChunk: onAudioChunk,
+                        batchesText: batchesText,
                         onToken: onToken,
                         onLogprobToken: onLogprobToken,
-                        onGenerationResult: onGenerationResult,
-                        onComplete: onComplete
+                        onComplete: onComplete,
+                        onError: onError
                     )
                 } else {
+                    onError?("Failed to load the active model")
                     onComplete(0)
                 }
             }
             return
         }
-        guard case .ready = state else { onComplete(0); return }
+        guard case .ready = state else {
+            onError?("The active model is not ready")
+            onComplete(0)
+            return
+        }
 
         // Device-safety gate — refuse to start a fresh generation only when
         // the device is genuinely at .critical thermal state or under
@@ -2446,12 +2120,19 @@ final class CodingAssistantService: ObservableObject {
         let safety = DeviceSafetyMonitor.shared
         if let reason = safety.stopReason {
             ToastCenter.shared.error(reason.title, detail: reason.detail)
+            onError?("\(reason.title). \(reason.detail)")
             onComplete(0)
             return
         }
 
         generateTask?.cancel()
         state = .generating
+        lastGenerationHitTokenLimit = false
+        if !resumeTruncatedReply {
+            canResumeFromCache = false
+        }
+        lastPromptTokens = 0
+        lastOutputTokens = 0
         // User started inference — cancel any pending background
         // prefetch so it doesn't compete for disk bandwidth with
         // the active generate.
@@ -2459,11 +2140,7 @@ final class CodingAssistantService: ObservableObject {
 
         let s = AppSettings.shared
         // Clamp max output tokens by the user's setting and the thermal advisor.
-        let executionProfile = MLXAssistantExecutionProfile.resolve(
-            repoID: activeModel.repoID,
-            catalogContextLength: activeModel.contextWindowTokens,
-            supportsThinking: activeModel.supportsThinking
-        )
+        let executionProfile = sizedExecutionProfile()
         let lowMemoryPolicy = MLXLowMemoryPolicy.resolve(
             enabled: s.largeModelLowMemoryEnabled,
             physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
@@ -2478,9 +2155,14 @@ final class CodingAssistantService: ObservableObject {
                 ?? s.assistantMaxTokens,
             safety.recommendedMaxTokens
         )
-        let safeMaxTokens = executionProfile.maxOutputTokens.map {
-            min(requestedMaxTokens, $0)
-        } ?? requestedMaxTokens
+        let safeMaxTokens = AssistantGenerationBudget.maxTokens(
+            runtime: activeModel.runtime,
+            requested: requestedMaxTokens,
+            thermalCap: safety.recommendedMaxTokens,
+            backendCap: executionProfile.outputCap(contextLimit: executionProfile.contextLimit(
+                modelContextWindowTokens: activeModel.contextWindowTokens,
+                deviceContextCap: Self.deviceContextCap))
+        )
 
         // --- Full Sampler Control (Feature #1) ---
         // Resolution order: per-call samplerConfig > per-call overrides >
@@ -2553,15 +2235,11 @@ final class CodingAssistantService: ObservableObject {
             topK: topK,
             minP: Float(minP),
             repetitionPenalty: Float(repPenalty),
-            prefillStepSize: executionProfile.prefillStepSize
+            presencePenalty: Float(presPenalty),
+            frequencyPenalty: Float(freqPenalty),
+            prefillStepSize: executionProfile.prefillStepSize,
+            seed: seed
         )
-        // The vendored mlx-swift-lm `GenerateParameters` exposes topK /
-        // minP (wired above) and the KV-cache quantization knobs; it has
-        // no seed parameter, and the frequency / presence penalties are
-        // intentionally left at the package defaults for now. The resolved
-        // values are still computed above (settings UI, sampler presets),
-        // so discard them explicitly to keep them out of dead-code warnings.
-        _ = (freqPenalty, presPenalty, seed)
 
         // --- JSON Mode (Feature #2) ---
         // Inject JSON-output instructions into the last system message.
@@ -2589,32 +2267,17 @@ final class CodingAssistantService: ObservableObject {
         // gate never accounted for. 8-bit KV quantization (above) halves the
         // per-token cost; this cap bounds the count.
         let isImportedGGUF = activeModel.runtime == .llamaCpp
-        let messagesForRuntime: [ChatMessage]
-        if isImportedGGUF {
-            // Imported recurrent Gemma models do not accept system turns, but
-            // long-conversation memory must not disappear with the rest of the
-            // system prompt. Recast only our bounded memory record as ordinary
-            // chat context; persona/tool system instructions remain excluded.
-            messagesForRuntime = effectiveMessages.compactMap { message in
-                guard message.role == .system else { return message }
-                guard message.content.hasPrefix("[CONVERSATION MEMORY]") else {
-                    return nil
-                }
-                return ChatMessage(
-                    id: message.id,
-                    role: .user,
-                    content: message.content,
-                    timestamp: message.timestamp
-                )
-            }
-        } else {
-            messagesForRuntime = effectiveMessages
-        }
+        let messagesForRuntime = isImportedGGUF
+            ? ggufProfile.messagesForRuntime(effectiveMessages)
+            : effectiveMessages
+        let deviceContextCap = Self.deviceContextCap
         let inputBudget = isImportedGGUF
-            ? Self.importedGGUFInputBudget(repoID: activeModel.repoID)
+            ? ggufProfile.inputBudget(
+                requestedOutputTokens: safeMaxTokens,
+                contextTokens: ggufContextTokens)
             : executionProfile.inputBudget(
-                modelContextWindowTokens: executionProfile.maxContextTokens,
-                deviceContextCap: executionProfile.maxContextTokens,
+                modelContextWindowTokens: activeModel.contextWindowTokens,
+                deviceContextCap: deviceContextCap,
                 requestedOutputTokens: safeMaxTokens
             )
         let trimmedMessages = Self.trimToInputBudget(messagesForRuntime, maxTokens: inputBudget)
@@ -2628,10 +2291,19 @@ final class CodingAssistantService: ObservableObject {
         // Use the model's resolved chat template instead of hardcoded Qwen3 template.
         // Non-ChatML models (Llama, Gemma, Phi) now get proper formatting.
         let template = activeModel.chatTemplate
-        let enableThinking = resolvedThinkingEnabled(forceNoThinking: forceNoThinking)
+        let enableThinking = thinkingEnabled(forceNoThinking: forceNoThinking)
         let manualPrompt: String? = template.supportsThinking
-            ? trimmedMessages.formattedWithTemplate(template, enableThinking: enableThinking)
-            : trimmedMessages.formattedWithTemplate(template)
+            ? trimmedMessages.formattedWithTemplate(
+                template,
+                enableThinking: enableThinking,
+                leaveLastAssistantOpen: resumeTruncatedReply,
+                inputBudgetTokens: currentInputBudget
+            )
+            : trimmedMessages.formattedWithTemplate(
+                template,
+                leaveLastAssistantOpen: resumeTruncatedReply,
+                inputBudgetTokens: currentInputBudget
+            )
 
         // NOTE: the MLXLMCommon `[Chat.Message]` for the fallback path is built
         // INSIDE the generation closure (below), from `trimmedMessages`. That
@@ -2662,108 +2334,183 @@ final class CodingAssistantService: ObservableObject {
         // a vision runtime actually consumed them.
         let useVisionChat = isVisionChatCapable
             && trimmedMessages.contains {
-                $0.role == .user
-                    && (!$0.imageThumbnails.isEmpty || $0.imageThumbnailData != nil)
+                $0.role == .user && (!$0.imageThumbnails.isEmpty || $0.imageThumbnailData != nil)
             }
+
+        if usesMetal4 {
+            generateOnMetal4(
+                Metal4LFM3Coordinator.ChatTurnRequest(
+                    messages: trimmedMessages,
+                    template: template,
+                    enableThinking: enableThinking,
+                    leaveLastAssistantOpen: resumeTruncatedReply,
+                    inputBudgetTokens: currentInputBudget,
+                    sampler: Metal4SamplingConfig(
+                        temperature: Float(temp),
+                        topK: topK,
+                        topP: Float(topP),
+                        repetitionPenalty: Float(repPenalty),
+                        seed: seed.map { UInt32(truncatingIfNeeded: $0) },
+                        maxTokens: ggufProfile.clampedOutputTokens(safeMaxTokens)
+                    ),
+                    parseLFM3ToolCalls: true
+                ),
+                batchesText: batchesText,
+                onToken: onToken,
+                onComplete: onComplete,
+                onError: onError
+            )
+            return
+        }
 
         if let ggufModel, activeModel.runtime == .llamaCpp {
             let service = self
             let generationID = UUID()
             activeGGUFGenerationID = generationID
             let loggedFirstToken = OSAllocatedUnfairLock(initialState: false)
-            let ggufMaxTokens = min(
-                safeMaxTokens,
-                Self.importedGGUFMaxOutputTokens(repoID: activeModel.repoID)
+            // Only the recurrent Gemma quants keep the hard 128-token output
+            // cap; other imported GGUFs follow the user's setting (already
+            // clamped by the thermal advisor in safeMaxTokens, and by the
+            // remaining context inside the bridge).
+            let ggufMaxTokens = ggufProfile.clampedOutputTokens(safeMaxTokens)
+            let ggufPrompt = ggufProfile.prompt(
+                from: trimmedMessages,
+                template: template,
+                enableThinking: enableThinking,
+                leaveLastAssistantOpen: resumeTruncatedReply,
+                inputBudgetTokens: currentInputBudget
             )
-            let ggufPrompt: String = {
-                if let manualPrompt, !manualPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return manualPrompt
-                }
-                return trimmedMessages
-                    .filter { $0.role != .system }
-                    .map { message in
-                        "\(message.role.rawValue): \(message.contentForModel)"
-                    }
-                    .joined(separator: "\n\n")
-            }()
-            let ggufSampler = LlamaCppSamplerSpec(
+            let ggufSampler = LlamaCppVLM.GGUFSamplerSpec(
                 temperature: Float(temp),
                 topP: Float(topP),
                 topK: Int32(clamping: topK),
                 repetitionPenalty: Float(repPenalty),
                 seed: seed.map { UInt32(truncatingIfNeeded: $0) }
-                    ?? UInt32.random(in: 1...UInt32.max)
             )
-            // mtmd currently consumes one bitmap per Assistant turn. Prefer
-            // the newest user image (the one the question refers to) while
-            // retaining all attachments for MLX VLMs and transcript display.
-            let ggufImageData: Data? = trimmedMessages.reversed().lazy
-                .filter { $0.role == .user }
-                .compactMap { message in
-                    message.imageThumbnails.first?.data ?? message.imageThumbnailData
+            let nativeAudio = activeModel.supportsNativeAudio
+            // Audio-only checkpoints have an audio projector without vision.
+            // Never forward an attached thumbnail to a runtime that would
+            // reject it; Omni keeps image support through the same pipeline,
+            // and non-audio vision GGUFs route through `generateVisionChat`.
+            let nativeImage: UIImage? = {
+                guard nativeAudio && ggufModel.supportsVision,
+                      let lastUser = trimmedMessages.last(where: { $0.role == .user }) else {
+                    return nil
                 }
-                .first
-            let useGGUFVision = useVisionChat && ggufImageData != nil
+                if let firstData = lastUser.imageThumbnails.first?.data {
+                    return UIImage(data: firstData)
+                }
+                return lastUser.imageThumbnailData.flatMap(UIImage.init(data:))
+            }()
+            let visionChatPayload: (prompt: String, images: [UIImage])? = {
+                guard !nativeAudio, useVisionChat, ggufModel.supportsVision else { return nil }
+                let marker = ggufModel.mediaMarker ?? "<__media__>"
+                let (markedMessages, images) = LlamaCppVLM.messagesWithMediaMarkers(
+                    trimmedMessages,
+                    marker: marker
+                )
+                guard !images.isEmpty else { return nil }
+                let formatted = ggufProfile.prompt(
+                    from: markedMessages,
+                    template: template,
+                    enableThinking: enableThinking,
+                    leaveLastAssistantOpen: resumeTruncatedReply,
+                    inputBudgetTokens: currentInputBudget
+                )
+                return (formatted, images)
+            }()
+            let reuseGGUFContext = ggufProfile == .standard
             Diagnostics.shared.breadcrumb(
-                "GGUF generation start · vision=\(useGGUFVision) · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
+                "GGUF generation start · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
                 category: "assistant"
             )
+            // This branch returns before the MLX watcher is installed.
+            // Read ProcessInfo directly to avoid observer-order races with
+            // DeviceSafetyMonitor's asynchronously published thermal state.
+            let ggufThermalTask = Task { @MainActor [weak self] in
+                let events = NotificationCenter.default.notifications(
+                    named: ProcessInfo.thermalStateDidChangeNotification
+                ).map({ _ in () })
+                try? await InferenceThermalGuard.monitor(events) { [weak self] in
+                    guard let self, self.activeGGUFGenerationID == generationID else { return }
+                    self.stopGeneration()
+                    ToastCenter.shared.error(
+                        "Stopped — device too hot",
+                        detail: "Set the device down to cool, then continue."
+                    )
+                }
+            }
+            let inflightPrewarm = ggufPrewarmTask
+            ggufPrewarmTask = nil
+            inflightPrewarm?.cancel()
+            ggufModel.cancelPrewarm()
+            let currentMoERoutingBias = GGUFLoadPolicy.moeRoutingBias(forLevel: AppSettings.shared.moeRoutingBiasLevel)
             generateTask = Task.detached(priority: .userInitiated) {
+                defer { ggufThermalTask.cancel() }
+                if let inflightPrewarm {
+                    await inflightPrewarm.value
+                }
+                ggufModel.setMoERoutingBias(currentMoERoutingBias)
                 do {
-                    let tokenSink: @Sendable (String) -> Void = { token in
-                            let isFirst = loggedFirstToken.withLock { logged -> Bool in
-                                guard !logged else { return false }
-                                logged = true
-                                return true
-                            }
-                            if isFirst {
-                                Diagnostics.shared.breadcrumb(
-                                    "GGUF first token · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
-                                    category: "assistant"
-                                )
-                            }
-                            onToken(token)
-                    }
-                    let rate: Double
-                    let generationResult: AssistantGenerationResult?
-                    if useGGUFVision, let ggufImageData {
-                        guard let image = UIImage(data: ggufImageData) else {
-                            throw LlamaCppError.bitmapInitFailed
+                    let emitToken: (String) -> Void = { token in
+                        let isFirst = loggedFirstToken.withLock { logged -> Bool in
+                            guard !logged else { return false }
+                            logged = true
+                            return true
                         }
-                        let completedRate = OSAllocatedUnfairLock(initialState: 0.0)
-                        try ggufModel.describe(
-                            image: image,
-                            prompt: ggufPrompt,
-                            maxTokens: ggufMaxTokens,
-                            onToken: tokenSink,
-                            onComplete: { value in
-                                completedRate.withLock { $0 = value }
-                            }
-                        )
-                        rate = completedRate.withLock { $0 }
-                        generationResult = nil
-                    } else {
-                        let result = try ggufModel.generateText(
-                            // Imported GGUFs are standalone community models.
-                            // Use the app chat template (not a bare role: transcript)
-                            // and honor the request sampler knobs.
-                            prompt: ggufPrompt,
-                            maxTokens: ggufMaxTokens,
-                            samplerSpec: ggufSampler,
-                            onToken: tokenSink
-                        )
-                        rate = result.tokensPerSecond
-                        generationResult = AssistantGenerationResult(
-                            promptTokenCount: result.promptTokenCount,
-                            completionTokenCount: result.completionTokenCount,
-                            stopReason: result.stopReason == .length ? .length : .stop
-                        )
+                        if isFirst {
+                            Diagnostics.shared.breadcrumb(
+                                "GGUF first token · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
+                                category: "assistant"
+                            )
+                        }
+                        onToken(token)
                     }
+                    let resumeFromCache = resumeTruncatedReply
+                        && reuseGGUFContext
+                        && ggufModel.hasContinuableCache
+                    let result = try {
+                        if nativeAudio {
+                            return try ggufModel.generateLFM3(
+                                prompt: ggufPrompt, audio: audioInput, image: nativeImage,
+                                generateSpeech: generateSpeech,
+                                letModelChooseAudio: letModelChooseAudio,
+                                template: template,
+                                maxTokens: ggufMaxTokens,
+                                sampler: ggufSampler, onToken: emitToken,
+                                onAudioChunk: onAudioChunk)
+                        }
+                        if let visionChatPayload {
+                            return try ggufModel.generateVisionChat(
+                                prompt: visionChatPayload.prompt,
+                                images: visionChatPayload.images,
+                                addSpecial: !visionChatPayload.prompt.hasPrefix("<|startoftext|>"),
+                                maxTokens: ggufMaxTokens,
+                                sampler: ggufSampler,
+                                onToken: emitToken
+                            )
+                        }
+                        if resumeFromCache {
+                            return try ggufModel.continueText(
+                                maxTokens: ggufMaxTokens,
+                                sampler: ggufSampler,
+                                onToken: emitToken
+                            )
+                        }
+                        return try ggufModel.generateText(
+                            prompt: ggufPrompt,
+                            maxTokens: ggufMaxTokens,
+                            sampler: ggufSampler,
+                            reuseContext: reuseGGUFContext,
+                            onToken: emitToken
+                        )
+                    }()
                     // `generateText` has returned, so its prompt/decode batches
                     // and generation guard are fully released before the UI can
                     // initiate an automatic recovery/tool follow-up.
+                    let rate = result.tokensPerSecond
                     Diagnostics.shared.breadcrumb(
-                        "GGUF generation complete · rate=\(String(format: "%.2f", rate)) · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
+                        "GGUF generation complete · rate=\(String(format: "%.2f", rate)) · hitTokenLimit=\(result.hitTokenLimit) · footprint=\(MemoryAdvisor.physFootprint) · headroom=\(MemoryAdvisor.availableMemoryForModel)",
                         category: "assistant"
                     )
                     await MainActor.run {
@@ -2774,13 +2521,17 @@ final class CodingAssistantService: ObservableObject {
                             if case .generating = service.state { service.state = .ready }
                         }
                         if ownsState {
+                            service.recordResidentPeak()
                             service.tokenRate = rate
-                            if let generationResult {
-                                onGenerationResult?(generationResult)
-                            }
+                            service.lastGenerationHitTokenLimit = result.hitTokenLimit
+                            if !result.audioSamples.isEmpty { onAudio?(result.audioSamples, result.audioSampleRate) }
+                            service.canResumeFromCache = reuseGGUFContext && result.hitTokenLimit
+                            service.lastPromptTokens = result.promptTokens
+                            service.lastOutputTokens = result.outputTokens
+                            service.estimatedInputTokens = result.promptTokens
                             ModelUsageTracker.shared.recordGeneration(
                                 modelID: trackerModelID,
-                                tokens: generationResult?.completionTokenCount ?? Int(rate),
+                                tokens: result.outputTokens,
                                 tokensPerSecond: rate
                             )
                         }
@@ -2816,19 +2567,13 @@ final class CodingAssistantService: ObservableObject {
                         if service.activeGGUFGenerationID == generationID {
                             service.activeGGUFGenerationID = nil
                             service.generateTask = nil
-                            // A failed decode does not necessarily invalidate
-                            // the resident model. Keep it reusable when the
-                            // native runtime is still present; otherwise the
-                            // next API request is permanently rejected as
-                            // "not loaded or busy" until the user reloads it.
-                            service.state = service.hasResidentRuntime
-                                ? .ready
-                                : .failed(error.localizedDescription)
+                            service.state = .failed(error.localizedDescription)
                         }
                         Diagnostics.shared.error(
                             "GGUF assistant generation failed · \(error.localizedDescription)",
                             category: "assistant"
                         )
+                        onError?(error.localizedDescription)
                         onComplete(0)
                     }
                 }
@@ -2836,11 +2581,77 @@ final class CodingAssistantService: ObservableObject {
             return
         }
 
-        guard let container = resolvedMLXContainer else { onComplete(0); return }
+        guard let container = resolvedMLXContainer else {
+            loadedModelID = nil
+            state = .unloaded
+            onError?("The active model is not loaded")
+            onComplete(0)
+            return
+        }
 
-        let generationID = UUID()
-        activeMLXGenerationID = generationID
-        generateTask = Task {
+        let activeVisionCaps: VLMCapabilities? = useVisionChat
+            ? (self.container != nil ? containerVLMCapabilities : LensInferenceLoop.shared.capabilities)
+            : nil
+        let vlmExecutionProfile: MLXVLMExecutionProfile? = useVisionChat
+            ? MLXVLMExecutionProfile.resolve(
+                repoID: activeModel.repoID,
+                architecture: activeVisionCaps?.architecture
+            )
+            : nil
+        if useVisionChat {
+            let footprintBefore = MemoryAdvisor.physFootprint
+            let activationReserve = Int64(LensInferenceLoop.visionActivationReserveBytes(
+                repoID: activeModel.repoID
+            ))
+            let inferenceNeeded = footprintBefore + activationReserve + MemoryAdvisor.loadHeadroomReserve
+            let processCeiling = MemoryAdvisor.processMemoryCeiling
+            if footprintBefore > 0, processCeiling > 0, inferenceNeeded > processCeiling {
+                let message = String(
+                    format: "Image analysis with %@ would exceed this device's safe memory budget (~%.1f GB needed, ~%.1f GB budget).",
+                    activeModel.displayName,
+                    Double(inferenceNeeded) / 1_000_000_000,
+                    Double(processCeiling) / 1_000_000_000
+                )
+                Diagnostics.shared.warning(
+                    "assistant vision inference refused · \(activeModel.repoID) · footprint=\(footprintBefore.formattedBytes) · activation=\(activationReserve.formattedBytes) · ceiling=\(processCeiling.formattedBytes)",
+                    category: "assistant"
+                )
+                state = .ready
+                onError?(message)
+                onComplete(0)
+                return
+            }
+        }
+        let effectiveParams: GenerateParameters = {
+            guard let vlmProfile = vlmExecutionProfile else { return params }
+            let mergedKVSize: Int? = {
+                switch (executionProfile.maxKVSize, vlmProfile.maxKVSize) {
+                case (let a?, let b?): return min(a, b)
+                case (let a?, nil):    return a
+                case (nil, let b?):    return b
+                case (nil, nil):       return nil
+                }
+            }()
+            let mergedKVBits: Int = vlmProfile.kvBits.map { min(executionProfile.kvBits, $0) }
+                ?? executionProfile.kvBits
+            let mergedMaxTokens = min(safeMaxTokens, vlmProfile.maxOutputTokens ?? .max)
+            return GenerateParameters(
+                maxTokens: mergedMaxTokens,
+                maxKVSize: mergedKVSize,
+                kvBits: mergedKVBits,
+                temperature: Float(temp),
+                topP: Float(topP),
+                topK: topK,
+                minP: Float(minP),
+                repetitionPenalty: Float(repPenalty),
+                presencePenalty: Float(presPenalty),
+                frequencyPenalty: Float(freqPenalty),
+                prefillStepSize: min(executionProfile.prefillStepSize, vlmProfile.prefillStepSize),
+                seed: seed
+            )
+        }()
+
+        generateTask = Task { [self] in
             // Watch for iOS memory warnings — bail out gracefully instead of
             // getting Jetsam-killed silently.
             let memoryWarningTask = Task { @MainActor in
@@ -2848,7 +2659,10 @@ final class CodingAssistantService: ObservableObject {
                 for await _ in center.notifications(
                     named: UIApplication.didReceiveMemoryWarningNotification
                 ).map({ _ in () }) {
-                    print("[CodingAssistantService] Memory warning — queueing GPU cache clear")
+                    Diagnostics.shared.breadcrumb(
+                        "memory warning during generation — queueing GPU cache clear",
+                        category: "assistant"
+                    )
                     await MLXGenerationGate.shared.clearCacheWhenIdle()
                     // Keep generating; only stop on repeated rapid warnings.
                     break
@@ -2872,7 +2686,11 @@ final class CodingAssistantService: ObservableObject {
                     guard let self else { break }
                     let s = ProcessInfo.processInfo.thermalState
                     if s == .critical {
-                        print("[CodingAssistantService] Thermal \(s.rawValue) — stopping")
+                        Diagnostics.shared.breadcrumb(
+                            "thermal \(s.rawValue) mid-generation — stopping",
+                            category: "assistant"
+                        )
+                        await BackgroundGPULeaseCoordinator.shared.revokeAllForSafety(reason: "thermal_critical")
                         self.stopGeneration()
                         ToastCenter.shared.error(
                             "Stopped — device too hot",
@@ -2884,6 +2702,16 @@ final class CodingAssistantService: ObservableObject {
             }
             defer { thermalTask.cancel() }
 
+            let backgroundLease = await MainActor.run { [weak self] in
+                BackgroundGPULeaseCoordinator.shared.beginLease(
+                    kind: .assistantGeneration,
+                    subtitle: self?.activeModel.displayName ?? "On-device model"
+                ) { [weak self] in
+                    self?.stopGeneration()
+                }
+            }
+            var leaseSucceeded = false
+
             do {
                 let start = Date()
                 // Capture the final tokens/sec SYNCHRONOUSLY inside the loop.
@@ -2891,30 +2719,23 @@ final class CodingAssistantService: ObservableObject {
                 // `Task { @MainActor … }` hop, so reading it back after the
                 // loop raced those hops and recorded a stale (often 0) rate.
                 let finalRate = OSAllocatedUnfairLock<Double>(initialState: 0)
-                let finalGenerationResult = OSAllocatedUnfairLock<AssistantGenerationResult?>(
-                    initialState: nil
-                )
+                let finalUsage = OSAllocatedUnfairLock(initialState: (prompt: 0, output: 0, hitLimit: false))
+                let leaseProgressTotal = Int64(max(safeMaxTokens, 64))
 
                 // Funnel through MLXGenerationGate to serialize against
                 // FastVLM / MLXVision — concurrent submits to Metal's
                 // command queue cause the C++ check_error abort.
-                let generationModelKey = activeModel.repoID
-                let generationSupportsThinking = activeModel.supportsThinking
-                try await MLXGenerationGate.shared.run { [container] in
+                try await MLXGenerationGate.shared.run { [container, activeVisionCaps, vlmExecutionProfile, effectiveParams] in
                     let previousMemoryLimit = MLX.Memory.memoryLimit
                     let previousCacheLimit = MLX.Memory.cacheLimit
                     if let limit = lowMemoryPolicy.memoryLimitBytes {
                         MLX.Memory.memoryLimit = limit
                     }
-                    // The load policy's normal 256 MiB cache bound prevents
-                    // transient loader buffers from growing without limit.
-                    // During generation retain the stricter model-family
-                    // profile (usually zero, 64 MiB for generic models).
-                    MLX.Memory.cacheLimit = min(
-                        lowMemoryPolicy.cacheLimitBytes
-                            ?? executionProfile.cacheLimitBytes,
-                        executionProfile.cacheLimitBytes
-                    )
+                    let baseCacheLimit = lowMemoryPolicy.cacheLimitBytes
+                        ?? executionProfile.cacheLimitBytes
+                    MLX.Memory.cacheLimit = vlmExecutionProfile.map {
+                        min(baseCacheLimit, $0.cacheLimitBytes)
+                    } ?? baseCacheLimit
                     defer {
                         MLX.Memory.memoryLimit = previousMemoryLimit
                         MLX.Memory.cacheLimit = previousCacheLimit
@@ -2929,14 +2750,9 @@ final class CodingAssistantService: ObservableObject {
                         // is kept for models where the template is .generic (ChatML),
                         // and is also forced ON when image inputs are attached —
                         // manualPrompt is text-only, so it can't carry pixels.
-                        // Tool-aware requests must pass structured chat plus
-                        // `UserInput.tools` through the tokenizer's own chat
-                        // template. A manually formatted prompt cannot carry
-                        // tool schemas or correlate tool results.
-                        let useManualPrompt = nativeTools.isEmpty
-                            && !template.format.hasPrefix("generic")
-                            && !useVisionChat
-                        var userInput: UserInput
+                        let useManualPrompt = resumeTruncatedReply
+                            || (!template.format.hasPrefix("generic") && !useVisionChat)
+                        let userInput: UserInput
                         if useManualPrompt, let manualPrompt {
                             userInput = UserInput(prompt: manualPrompt)
                         } else {
@@ -2944,104 +2760,60 @@ final class CodingAssistantService: ObservableObject {
                             // the non-Sendable [Chat.Message] never crosses the
                             // @Sendable boundary. When `useVisionChat`, attach
                             // each user turn's `imageThumbnails` as MLXVLM
-                            // `.ciImage` inputs so the dual-role vision container
-                            // actually sees the pixels. Images ride ONLY user
-                            // turns — Qwen-VL's chat template emits the
-                            // `<|image_pad|>` placeholder for user content, and
-                            // an image embedded in an assistant turn leaves the
-                            // processor with a frame and no matching placeholder
-                            // ("Number of placeholder tokens does not match
-                            // number of frames").
+                            // `.ciImage` inputs so the vision container actually
+                            // sees the pixels. Images ride ONLY user turns —
+                            // Qwen-VL's chat template emits `<|image_pad|>` for
+                            // user content, and an image in an assistant turn
+                            // causes a placeholder-count mismatch.
                             let chatMessages: [Chat.Message] = trimmedMessages.compactMap { msg -> Chat.Message? in
                                 switch msg.role {
-                                case .system:
-                                    return .system(msg.contentForModel)
-                                case .assistant:
-                                    let calls = msg.toolCalls.flatMap { metadata in
-                                        let parsed = Self.nativeToolCalls(from: metadata)
-                                        return parsed.isEmpty ? nil : parsed
-                                    }
-                                    return .assistant(
-                                        msg.content,
-                                        toolCalls: calls
-                                    )
-                                case .tool:
-                                    return .tool(msg.content, id: msg.toolCallID)
+                                case .system:    return .system(msg.contentForModel)
+                                case .assistant: return .assistant(msg.contentForModel)
+                                case .tool:      return .user("Tool result:\n\(msg.contentForModel)")
                                 case .user:
                                     guard useVisionChat else { return .user(msg.contentForModel) }
-                                    let imgs: [UserInput.Image] = msg.imageThumbnails.compactMap { att -> UserInput.Image? in
-                                        guard let ui = UIImage(data: att.data),
-                                              let ci = Self.ciImage(from: ui) else { return nil }
+                                    let imageDatas = !msg.imageThumbnails.isEmpty
+                                        ? msg.imageThumbnails.map(\.data)
+                                        : (msg.imageThumbnailData.map { [$0] } ?? [])
+                                    let imgs: [UserInput.Image] = imageDatas.compactMap { data -> UserInput.Image? in
+                                        guard let ui = UIImage(data: data),
+                                              let ci = Self.ciImage(from: ui, capabilities: activeVisionCaps) else { return nil }
                                         return .ciImage(ci)
                                     }
                                     return .user(msg.contentForModel, images: imgs)
                                 }
                             }
-                            userInput = UserInput(chat: chatMessages)
-                        }
-                        if !nativeTools.isEmpty {
-                            userInput.tools = Self.nativeToolSpecs(from: nativeTools)
-                        }
-                        // Qwen3-family processors consume this chat-template
-                        // variable directly. Keep it model-aware so unrelated
-                        // runtimes never receive an option they do not define.
-                        // Manual-template models already receive the same
-                        // decision through `formattedWithTemplate` above.
-                        if generationSupportsThinking {
-                            userInput.additionalContext = [
-                                "enable_thinking": enableThinking
-                            ]
-                        }
-
-                        var generationContext = context
-                        if let nativeToolFormat {
-                            generationContext.configuration.toolCallFormat = switch nativeToolFormat {
-                            case .hermesJSON: .json
-                            case .qwenXML: .xmlFunction
+                            var built = UserInput(chat: chatMessages)
+                            if useVisionChat {
+                                let hintSide = activeVisionCaps.map(LensInferenceLoop.resizeHintSide(for:)) ?? 448
+                                built.processing.resize = .init(width: hintSide, height: hintSide)
                             }
+                            userInput = built
                         }
-                        let lmInput = try await generationContext.processor.prepare(input: userInput)
-                        let cache = generationContext.model.newCache(parameters: params)
-
-                        let generationStream: AsyncStream<Generation>
-                        if nativeTools.isEmpty,
-                           let toolConstraint,
-                           toolConstraint.isSuitableForNativeConstraint {
-                            let iterator = try MLXToolCallConstraintRuntime.makeIterator(
-                                input: lmInput,
-                                context: generationContext,
-                                cache: cache,
-                                parameters: params,
-                                configuration: toolConstraint,
-                                modelKey: generationModelKey
-                            )
-                            // The app owns the API-facing envelope and parser.
-                            // Select a non-JSON package tool format here so
-                            // MLXLMCommon does not consume our private envelope
-                            // before the local API can normalize it.
-                            var generationConfiguration = generationContext.configuration
-                            generationConfiguration.toolCallFormat = .xmlFunction
-                            let result = MLXLMCommon.generateTask(
-                                promptTokenCount: lmInput.text.tokens.size,
-                                modelConfiguration: generationConfiguration,
-                                tokenizer: generationContext.tokenizer,
-                                iterator: iterator
-                            )
-                            generationStream = result.0
-                        } else {
-                            generationStream = try MLXLMCommon.generate(
-                                input: lmInput,
-                                cache: cache,
-                                parameters: params,
-                                context: generationContext
-                            )
-                        }
+                        let lmInput = try await context.processor.prepare(input: userInput)
+                        let cache = try context.model.newCache(parameters: effectiveParams)
 
                         var tokenIndex = 0
-                        for await generation in generationStream {
+                        var emittedChunks: Int64 = 0
+                        for await generation in try MLXLMCommon.generate(
+                            input: lmInput,
+                            cache: cache,
+                            parameters: effectiveParams,
+                            context: context
+                        ) {
                             if Task.isCancelled { break }
                             if let chunk = generation.chunk {
                                 onToken(chunk)
+                                emittedChunks += 1
+                                if emittedChunks == 1 || emittedChunks % 16 == 0 {
+                                    let completed = emittedChunks
+                                    Task { @MainActor in
+                                        backgroundLease.updateProgress(
+                                            completed: min(completed, leaseProgressTotal - 1),
+                                            total: leaseProgressTotal
+                                        )
+                                    }
+                                }
 
                                 // Collect logprobs if enabled (Feature #3).
                                 // MLX may not return logprobs natively; this is a
@@ -3059,22 +2831,20 @@ final class CodingAssistantService: ObservableObject {
                                     tokenIndex += 1
                                 }
                             }
-                            if case .toolCall(let call) = generation {
-                                onToken(Self.encodedNativeToolCall(call))
-                            }
                             if let info = generation.info {
                                 let rate = info.tokensPerSecond
                                 finalRate.withLock { $0 = rate }
-                                let stopReason: AssistantGenerationResult.StopReason = switch info.stopReason {
-                                case .stop: .stop
-                                case .length: .length
-                                case .cancelled: .cancelled
-                                }
-                                finalGenerationResult.withLock {
-                                    $0 = AssistantGenerationResult(
-                                        promptTokenCount: info.promptTokenCount,
-                                        completionTokenCount: info.generationTokenCount,
-                                        stopReason: stopReason
+                                finalUsage.withLock {
+                                    let hitLimit: Bool
+                                    if case .length = info.stopReason {
+                                        hitLimit = true
+                                    } else {
+                                        hitLimit = false
+                                    }
+                                    $0 = (
+                                        prompt: info.promptTokenCount,
+                                        output: info.generationTokenCount,
+                                        hitLimit: hitLimit
                                     )
                                 }
                                 Task { @MainActor [weak self] in self?.tokenRate = rate }
@@ -3087,50 +2857,36 @@ final class CodingAssistantService: ObservableObject {
 
                 let elapsed = Date().timeIntervalSince(start)
                 let rate = elapsed > 0 ? finalRate.withLock({ $0 }) : 0
-                let generationResult = finalGenerationResult.withLock { $0 }
-                let generatedTokens = generationResult?.completionTokenCount
-                    ?? Int(rate * elapsed)
+                let usage = finalUsage.withLock { $0 }
+                let recordedTokens = usage.output > 0 ? usage.output : Int(rate * elapsed)
                 await MainActor.run { [weak self] in
-                    guard AssistantGenerationOwnership.isCurrent(
-                        activeID: self?.activeMLXGenerationID,
-                        completingID: generationID
-                    ) else {
-                        onComplete(rate)
-                        return
-                    }
-                    self?.activeMLXGenerationID = nil
-                    self?.generateTask = nil
                     // Restore .ready only if still generating — unload() may
                     // have torn the container down mid-flight, and flipping
                     // back to .ready would show "ready" with nothing loaded.
                     if case .generating = self?.state { self?.state = .ready }
-                    if let generationResult {
-                        onGenerationResult?(generationResult)
+                    self?.recordResidentPeak()
+                    self?.lastPromptTokens = usage.prompt
+                    self?.lastOutputTokens = usage.output
+                    self?.lastGenerationHitTokenLimit = usage.hitLimit
+                    if usage.prompt > 0 {
+                        self?.estimatedInputTokens = usage.prompt
                     }
                     ModelUsageTracker.shared.recordGeneration(
                         modelID: trackerModelID,
-                        tokens: generatedTokens,
+                        tokens: recordedTokens,
                         tokensPerSecond: rate
                     )
                     onComplete(rate)
-                    // Re-arm the background prefetch now that the LLM
-                    // is idle again. If the user is between messages
-                    // we'll prime the VLM's page cache for the next
-                    // tab switch.
-                    ModelResidency.shared.schedulePrefetch(currentTab: .assistant)
+                    // Do not start speculative disk I/O after every reply.
+                    // Prefetch is scheduled only after an explicit model load;
+                    // repeatedly warming the other model here made the phone
+                    // keep working between messages and increased heat.
                 }
+
+                leaseSucceeded = true
 
             } catch is CancellationError {
                 await MainActor.run { [weak self] in
-                    guard AssistantGenerationOwnership.isCurrent(
-                        activeID: self?.activeMLXGenerationID,
-                        completingID: generationID
-                    ) else {
-                        onComplete(0)
-                        return
-                    }
-                    self?.activeMLXGenerationID = nil
-                    self?.generateTask = nil
                     if case .generating = self?.state { self?.state = .ready }
                     onComplete(0)
                 }
@@ -3138,48 +2894,220 @@ final class CodingAssistantService: ObservableObject {
             } catch is MLXGenerationGate.Cancelled {
                 // Gate drained — same UX as a user-initiated cancel.
                 await MainActor.run { [weak self] in
-                    guard AssistantGenerationOwnership.isCurrent(
-                        activeID: self?.activeMLXGenerationID,
-                        completingID: generationID
-                    ) else {
-                        onComplete(0)
-                        return
-                    }
-                    self?.activeMLXGenerationID = nil
-                    self?.generateTask = nil
                     if case .generating = self?.state { self?.state = .ready }
                     onComplete(0)
                 }
 
             } catch {
                 await MainActor.run { [weak self] in
-                    guard let self else {
-                        onComplete(0)
-                        return
-                    }
-                    guard AssistantGenerationOwnership.isCurrent(
-                        activeID: self.activeMLXGenerationID,
-                        completingID: generationID
-                    ) else {
-                        onComplete(0)
-                        return
-                    }
-                    self.activeMLXGenerationID = nil
-                    self.generateTask = nil
-                    // Preserve a resident runtime after a transient
-                    // generation error. Marking the service failed here made
-                    // every following Hermes request return 503 even though
-                    // the model was still loaded and could recover.
-                    self.state = self.hasResidentRuntime
-                        ? .ready
-                        : .failed(error.localizedDescription)
+                    // Like the exits above: an unload or a new load may own the
+                    // state by now, and must not turn into this reply's error.
+                    if case .generating = self?.state { self?.state = .failed(error.localizedDescription) }
+                    onError?(error.localizedDescription)
                     onComplete(0)
                 }
             }
+
+            await backgroundLease.finish(success: leaseSucceeded)
         }
     }
 
     // MARK: - Apple Private Cloud generation
+
+    private func generateWithCoreAI(
+        messages: [ChatMessage],
+        maxTokensOverride: Int?,
+        temperatureOverride: Double?,
+        jsonMode: Bool,
+        forceNoThinking: Bool,
+        onToken: @escaping @Sendable (String) -> Void,
+        onComplete: @escaping @Sendable (Double) -> Void,
+        onError: (@Sendable (String) -> Void)?
+    ) {
+        guard coreAIGenerateTask == nil else {
+            onError?("Core AI is already generating")
+            onComplete(0)
+            return
+        }
+
+        coreAIGenerateTask = Task { [weak self] in
+            guard let self else {
+                onError?("Service unavailable")
+                onComplete(0)
+                return
+            }
+
+            // Core AI specialization and prompt prefill are heavy work too.
+            // Apply the same admission policy used by MLX/GGUF before either
+            // stage begins, rather than bypassing it through this early branch.
+            if let reason = DeviceSafetyMonitor.shared.stopReason {
+                ToastCenter.shared.error(reason.title, detail: reason.detail)
+                self.coreAIGenerateTask = nil
+                onError?("\(reason.title). \(reason.detail)")
+                onComplete(0)
+                return
+            }
+
+            // Same lazy-load contract as MLX/GGUF: selecting a pack is cheap;
+            // the first Send performs specialization and then generation.
+            if self.state != .ready
+                || !CoreAIInferenceService.shared.isLoaded(as: self.activeModel.id) {
+                await self.loadSelectedCoreAI()
+            }
+            guard !Task.isCancelled else {
+                self.coreAIGenerateTask = nil
+                onComplete(0)
+                return
+            }
+            guard self.activeExecutionLocation == .localDownloaded && self.activeModel.runtime == .coreAI,
+                  self.state == .ready,
+                  CoreAIInferenceService.shared.isLoaded(as: self.activeModel.id) else {
+                let message: String
+                if case .failed(let detail) = self.state {
+                    message = detail
+                } else {
+                    message = "The selected Core AI pack is not ready."
+                }
+                self.coreAIGenerateTask = nil
+                onError?(message)
+                onComplete(0)
+                return
+            }
+
+            if let reason = DeviceSafetyMonitor.shared.stopReason {
+                ToastCenter.shared.error(reason.title, detail: reason.detail)
+                self.coreAIGenerateTask = nil
+                onError?("\(reason.title). \(reason.detail)")
+                onComplete(0)
+                return
+            }
+
+            let appSettings = AppSettings.shared
+            let maxTokens = self.coreAIOutputCap(requested: maxTokensOverride ?? self.effectiveOutputTokenCap)
+            let temperature = min(
+                2,
+                max(0, temperatureOverride ?? self.effectiveGenerationSettings.temperature)
+            )
+            let catalogModel = CoreAIZooCatalog.model(forSelectionID: self.activeModel.id)
+            let requiresThinking = catalogModel?.requiresThinking == true
+            let wantsThinking = self.effectiveGenerationSettings.thinkingEnabled
+                && !forceNoThinking
+            let thinkingEnabled: Bool? = self.activeModel.supportsThinking
+                ? (requiresThinking || wantsThinking)
+                : nil
+            let toolsEnabled = appSettings.toolsEnabled && self.activeModel.supportsTools
+            var effectiveMessages = CoreAIConversationPlanner.applyingCompactPromptPolicy(
+                to: messages,
+                toolsEnabled: toolsEnabled
+            )
+            if forceNoThinking && !requiresThinking {
+                effectiveMessages.insert(
+                    ChatMessage(role: .system, content: "Answer directly. Do not include a hidden reasoning trace."),
+                    at: 0
+                )
+            }
+            if jsonMode || appSettings.jsonModeEnabled {
+                let hint = appSettings.jsonSchemaHint.isEmpty
+                    ? "Respond with valid JSON only. No markdown fences or commentary."
+                    : "Respond with valid JSON matching this schema. No markdown fences or commentary:\n\(appSettings.jsonSchemaHint)"
+                effectiveMessages.insert(
+                    ChatMessage(role: .system, content: "[JSON MODE] \(hint)"),
+                    at: 0
+                )
+            }
+            let unboundedInputEstimate = CoreAIConversationPlanner.estimatedTokens(
+                in: effectiveMessages
+            )
+            let trimmed = CoreAIConversationPlanner.boundedRuntimeMessages(
+                effectiveMessages,
+                maxTokens: max(128, self.coreAIContextTokens - maxTokens - 64)
+            )
+            self.estimatedInputTokens = trimmed.reduce(0) {
+                $0 + $1.contentForModel.count / 4 + 4
+            }
+            self.lastPromptTokens = self.estimatedInputTokens
+            self.lastOutputTokens = 0
+            self.lastGenerationHitTokenLimit = false
+            self.canResumeFromCache = false
+            self.state = .generating
+            self.tokenRate = 0
+            let systemTokens = trimmed
+                .filter { $0.role == .system }
+                .reduce(0) { $0 + $1.contentForModel.count / 4 + 4 }
+            Diagnostics.shared.breadcrumb(
+                "Core AI prompt ready · input≈\(self.estimatedInputTokens)/\(self.currentInputBudget) · source≈\(unboundedInputEstimate) · bounded=\(unboundedInputEstimate > self.estimatedInputTokens) · system≈\(systemTokens) · turns=\(trimmed.filter { $0.role != .system }.count) · output=\(maxTokens)",
+                category: "coreai"
+            )
+
+            struct CoreAIStreamMetrics {
+                var outputTokens = 0
+                var firstTokenAt: Date?
+            }
+            let streamMetrics = OSAllocatedUnfairLock(initialState: CoreAIStreamMetrics())
+            let started = Date()
+            // If thermal state escalates to critical while Core AI is inside
+            // an SDK await, cancel its tracked session. The package-level
+            // cancellation now reaches and drains the GPU producer.
+            let thermalTask = Task { @MainActor in
+                try? await InferenceThermalGuard.monitor(
+                    NotificationCenter.default.notifications(named: ProcessInfo.thermalStateDidChangeNotification).map { _ in () },
+                    onCritical: { CoreAIInferenceService.shared.cancel() }
+                )
+            }
+            defer { thermalTask.cancel() }
+            do {
+                try await CoreAIInferenceService.shared.generate(
+                    messages: trimmed,
+                    maxTokens: maxTokens,
+                    temperature: temperature,
+                    thinkingEnabled: thinkingEnabled,
+                    onToken: { delta in
+                        streamMetrics.withLock {
+                            if $0.firstTokenAt == nil { $0.firstTokenAt = Date() }
+                            $0.outputTokens += max(1, delta.count / 4)
+                        }
+                        onToken(delta)
+                    }
+                )
+                let finished = Date()
+                let metrics = streamMetrics.withLock { $0 }
+                let decodeStarted = metrics.firstTokenAt ?? started
+                let decodeElapsed = max(0.001, finished.timeIntervalSince(decodeStarted))
+                self.lastOutputTokens = metrics.outputTokens
+                self.tokenRate = Double(metrics.outputTokens) / decodeElapsed
+                Diagnostics.shared.breadcrumb(
+                    "Core AI generation complete · ttft=\(String(format: "%.2f", decodeStarted.timeIntervalSince(started)))s · decode=\(String(format: "%.1f", self.tokenRate)) tok/s · output≈\(metrics.outputTokens)",
+                    category: "coreai"
+                )
+                if case .generating = self.state {
+                    self.state = CoreAIInferenceService.shared.isReady ? .ready : .unloaded
+                }
+                self.coreAIGenerateTask = nil
+                onComplete(self.tokenRate)
+            } catch is CancellationError {
+                if case .generating = self.state {
+                    self.state = CoreAIInferenceService.shared.isReady ? .ready : .unloaded
+                }
+                self.coreAIGenerateTask = nil
+                onComplete(0)
+            } catch {
+                // The model remains resident after a generation rejection.
+                // Treating this as a load failure replaced the Ready status
+                // with a misleading Load button even though retry was safe.
+                if case .generating = self.state {
+                    self.state = CoreAIInferenceService.shared.isReady ? .ready : .unloaded
+                }
+                self.coreAIGenerateTask = nil
+                ToastCenter.shared.error(
+                    "Core AI generation failed",
+                    detail: error.localizedDescription
+                )
+                onError?(error.localizedDescription)
+                onComplete(0)
+            }
+        }
+    }
+
 
     func refreshApplePrivateCloudStatus() async {
         guard ApplePrivateCloud.isSupportedOnCurrentOS else {
@@ -3198,7 +3126,8 @@ final class CodingAssistantService: ObservableObject {
     /// sent here; the picker must collect versioned privacy consent first.
     @discardableResult
     func selectApplePrivateCloud(
-        persistAsDefault: Bool = true
+        persistAsDefault: Bool = true,
+        scopedToConversation: Bool = false
     ) async -> Bool {
         guard ApplePrivateCloud.isSupportedOnCurrentOS else {
             ToastCenter.shared.error(
@@ -3228,6 +3157,7 @@ final class CodingAssistantService: ObservableObject {
             AppSettings.shared.hasPickedAssistantModel = true
             AppSettings.shared.assistantModelID = ApplePrivateCloud.modelID
         }
+        isActiveModelConversationScoped = !persistAsDefault && scopedToConversation
         await refreshApplePrivateCloudStatus()
         return true
     }
@@ -3239,7 +3169,8 @@ final class CodingAssistantService: ObservableObject {
         jsonMode: Bool,
         forceNoThinking: Bool,
         onToken: @escaping @Sendable (String) -> Void,
-        onComplete: @escaping @Sendable (Double) -> Void
+        onComplete: @escaping @Sendable (Double) -> Void,
+        onError: (@Sendable (String) -> Void)? = nil
     ) {
         let settings = AppSettings.shared
         guard settings.hasCurrentApplePCCPrivacyConsent else {
@@ -3247,10 +3178,12 @@ final class CodingAssistantService: ObservableObject {
                 "Review privacy before using Apple Private Cloud",
                 detail: "Choose Apple Private Cloud again to review and accept the disclosure."
             )
+            onError?("Apple Private Cloud privacy consent has not been accepted")
             onComplete(0)
             return
         }
         guard applePrivateCloudGenerationState != .generating else {
+            onError?("Apple Private Cloud is already generating")
             onComplete(0)
             return
         }
@@ -3275,7 +3208,8 @@ final class CodingAssistantService: ObservableObject {
                 self.finishApplePrivateCloudRequest(
                     id: requestID,
                     result: .failure(error),
-                    onComplete: onComplete
+                    onComplete: onComplete,
+                    onError: onError
                 )
                 return
             }
@@ -3283,14 +3217,15 @@ final class CodingAssistantService: ObservableObject {
                 self.finishApplePrivateCloudRequest(
                     id: requestID,
                     result: .failure(.temporary("Apple Private Cloud context information is unavailable.")),
-                    onComplete: onComplete
+                    onComplete: onComplete,
+                    onError: onError
                 )
                 return
             }
 
             let maximumResponseTokens = max(
                 1,
-                min(maxTokensOverride ?? settings.assistantMaxTokens, contextSize - 1)
+                min(maxTokensOverride ?? settings.assistantMaxTokens, max(1, contextSize / 2))
             )
             let inputBudget = ApplePrivateCloud.inputBudget(
                 contextSize: contextSize,
@@ -3340,25 +3275,29 @@ final class CodingAssistantService: ObservableObject {
                 self.finishApplePrivateCloudRequest(
                     id: requestID,
                     result: .success(()),
-                    onComplete: onComplete
+                    onComplete: onComplete,
+                    onError: onError
                 )
             } catch is CancellationError {
                 self.finishApplePrivateCloudRequest(
                     id: requestID,
                     result: .failure(.cancelled),
-                    onComplete: onComplete
+                    onComplete: onComplete,
+                    onError: onError
                 )
             } catch let error as ApplePCCError {
                 self.finishApplePrivateCloudRequest(
                     id: requestID,
                     result: .failure(error),
-                    onComplete: onComplete
+                    onComplete: onComplete,
+                    onError: onError
                 )
             } catch {
                 self.finishApplePrivateCloudRequest(
                     id: requestID,
                     result: .failure(.unknown(error.localizedDescription)),
-                    onComplete: onComplete
+                    onComplete: onComplete,
+                    onError: onError
                 )
             }
         }
@@ -3367,7 +3306,8 @@ final class CodingAssistantService: ObservableObject {
     private func finishApplePrivateCloudRequest(
         id: UUID,
         result: Result<Void, ApplePCCError>,
-        onComplete: @escaping @Sendable (Double) -> Void
+        onComplete: @escaping @Sendable (Double) -> Void,
+        onError: (@Sendable (String) -> Void)? = nil
     ) {
         guard activePCCRequestID == id else { return }
         activePCCRequestID = nil
@@ -3383,6 +3323,7 @@ final class CodingAssistantService: ObservableObject {
                 "Apple Private Cloud unavailable",
                 detail: error.localizedDescription
             )
+            onError?(error.localizedDescription)
         }
         onComplete(0)
     }
@@ -3525,67 +3466,281 @@ final class CodingAssistantService: ObservableObject {
 
     // MARK: - Vision input helper
 
-    /// Safely convert a `UIImage` into a `CIImage` for MLX-VLM image input.
-    /// Returns `nil` (rather than force-unwrapping) for images backed by
-    /// neither a `CGImage` nor a `CIImage` — e.g. some symbol/vector or
-    /// filtered sources that would otherwise crash the vision processor.
-    /// Mirrors the helper in TokenAI's `MLXEngine` so a degenerate
-    /// thumbnail is skipped instead of poisoning the chat-array build.
-    nonisolated static func ciImage(from image: UIImage) -> CIImage? {
+    /// Safely convert a `UIImage` into a `CIImage` for MLX-VLM image input,
+    /// applying architecture-aware still sizing when `capabilities` is
+    /// available so large images don't overflow patch/tile budgets.
+    nonisolated static func ciImage(
+        from image: UIImage,
+        capabilities: VLMCapabilities? = nil
+    ) -> CIImage? {
+        if let cg = image.cgImage {
+            let sized = capabilities != nil
+                ? LensInferenceLoop.sizedForStill(cg, capabilities: capabilities)
+                : cg
+            return CIImage(cgImage: sized)
+        }
         if let ci = image.ciImage { return ci }
-        if let cg = image.cgImage { return CIImage(cgImage: cg) }
         return nil
+    }
+
+    /// Describes an image using the currently resident vision-capable
+    /// assistant runtime (MLX VLM or GGUF+mmproj) without unloading it or
+    /// touching SmolVLM2. Returns `nil` when the resident assistant is not
+    /// ready or does not support vision.
+    func describeImageWithResidentRuntime(
+        image: UIImage,
+        prompt: String,
+        maxTokens: Int = 256,
+        maxCharacters: Int = 800
+    ) async -> String? {
+        guard isVisionChatCapable, case .ready = state else { return nil }
+        guard let jpeg = image.jpegData(compressionQuality: 0.85) else { return nil }
+
+        let message = ChatMessage(
+            role: .user,
+            content: prompt,
+            imageThumbnailData: jpeg,
+            imageThumbnails: [ChatMessage.ImageAttachment(data: jpeg, caption: nil)]
+        )
+        let output = OSAllocatedUnfairLock(initialState: "")
+        let text: String = await withCheckedContinuation { continuation in
+            let finished = OSAllocatedUnfairLock(initialState: false)
+            let resumeOnce: @Sendable (String) -> Void = { value in
+                let shouldResume = finished.withLock { done -> Bool in
+                    guard !done else { return false }
+                    done = true
+                    return true
+                }
+                if shouldResume { continuation.resume(returning: value) }
+            }
+            generate(
+                messages: [message],
+                maxTokensOverride: maxTokens,
+                forceNoThinking: true,
+                onToken: { chunk in
+                    output.withLock { acc in
+                        let remaining = max(0, maxCharacters - acc.count)
+                        if remaining > 0 { acc += String(chunk.prefix(remaining)) }
+                    }
+                },
+                onComplete: { _ in
+                    resumeOnce(output.withLock { $0 })
+                },
+                onError: { _ in
+                    resumeOnce(output.withLock { $0 })
+                }
+            )
+        }
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    /// Pre-warms the static Turn-1 system prompt in the background once a
+    /// standard text GGUF reaches `.ready`. Any completed chunks stay resident
+    /// in KV/recurrent memory even if the user sends before pre-warm finishes.
+    /// The warmed prompt opens with the thinking setting ("Reasoning effort is
+    /// set to …" on Qwen 4), so a toggle after load wasted every warmed token
+    /// (build 214). Warm the new variant while the user is still typing.
+    func rewarmGGUFSystemPrompt() {
+        guard state == .ready else { return }
+        if usesMetal4 { return scheduleGGUFSystemPromptPrewarm(for: nil, template: activeModel.chatTemplate) }
+        guard let model = ggufModel, activeModel.runtime == .llamaCpp,
+              GGUFLoadPolicy.shouldPrewarmGGUFSystemPrompt(
+                  isAudioModel: activeModel.supportsNativeAudio,
+                  profile: ggufProfile
+              )
+        else { return }
+        scheduleGGUFSystemPromptPrewarm(for: model, template: activeModel.chatTemplate)
+    }
+
+    /// `model` nil: LFM3 on the Metal 4 engine.
+    private func scheduleGGUFSystemPromptPrewarm(for model: LlamaCppVLM?, template: ChatTemplate) {
+        let previous = ggufPrewarmTask
+        if model != nil {
+            previous?.cancel()
+            ggufPrewarmTask = nil
+        }
+        func skipped(_ reason: String) {
+            Diagnostics.shared.breadcrumb("GGUF prewarm skipped · \(reason)", category: "assistant")
+        }
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        guard UIApplication.shared.applicationState == .active else { return skipped("app not active") }
+        #endif
+        guard LensInferenceLoop.shared.activeRepoID == nil else { return skipped("Lens model resident") }
+        guard LlamaCppVLMService.shared.activeRepoID == nil else { return skipped("GGUF Lens model resident") }
+        guard DeviceSafetyMonitor.shared.stopReason == nil else { return skipped("device safety stop") }
+        let thermal = ProcessInfo.processInfo.thermalState
+        guard thermal == .nominal || thermal == .fair else { return skipped("thermal \(thermal.rawValue)") }
+        let persona = PersonaStore.shared.active
+        var prompt = persona.systemPrompt
+        prompt += "\n\n" + Self.groundingPrompt
+        prompt += "\n\n" + Self.responseFormattingPrompt
+        let memory = MemoryStore.shared.contextBlock(forPersonaID: persona.id)
+        if !memory.isEmpty { prompt += "\n\n" + memory }
+        if AppSettings.shared.toolsEnabled {
+            prompt += ToolPromptBuilder.systemPromptAddendum(
+                includeMCP: true,
+                inputBudgetTokens: currentInputBudget
+            )
+        }
+        let systemMessages = ConsumerContentPolicy.messagesWithSafetyInstructions([
+            ChatMessage(role: .system, content: prompt)
+        ])
+        let prefix = template.formatSystemPrefix(
+            messages: systemMessages,
+            enableThinking: thinkingEnabled(),
+            inputBudgetTokens: currentInputBudget
+        ) ?? ""
+        if prefix.isEmpty { return skipped("template has no system prefix") }
+        guard let model else {
+            // Reading the same prefix again would drop the chat that follows it.
+            guard prefix != metal4WarmedPrefix, generateTask == nil else { return }
+            metal4WarmedPrefix = prefix
+            let request = Metal4LFM3Coordinator.ChatTurnRequest(
+                messages: systemMessages,
+                template: template,
+                inputBudgetTokens: currentInputBudget,
+                sampler: Metal4SamplingConfig(temperature: 0, topK: 1, repetitionPenalty: 1, maxTokens: 1),
+                parseLFM3ToolCalls: false
+            )
+            if let previous {
+                previous.cancel()
+                Metal4LFM3Coordinator.shared.stopGeneration()
+            }
+            ggufPrewarmTask = Task {
+                await previous?.value
+                guard !Task.isCancelled else { return }
+                UserDefaults.standard.set(true, forKey: Self.metal4AttemptKey)
+                defer { UserDefaults.standard.set(false, forKey: Self.metal4AttemptKey) }
+                do {
+                    // The rows it reads stay in the engine, also when a message interrupts it.
+                    let result = try await Metal4LFM3Coordinator.shared.generateChatTurn(request: request) { _ in }
+                    Diagnostics.shared.breadcrumb(
+                        "Metal4 prewarm \(result.wasCancelled ? "interrupted" : "complete") · tokens=\(result.stats.promptTokens) · reused=\(result.stats.reusedPrefixTokens) · ms=\(Int(result.stats.prefillMilliseconds))",
+                        category: "assistant"
+                    )
+                } catch {
+                    // The next message meets the same error and handles it.
+                    Diagnostics.shared.warning("Metal4 prewarm failed · \(error.localizedDescription)", category: "assistant")
+                }
+            }
+            return
+        }
+        model.armPrewarm()
+        let scheduledAt = DispatchTime.now().uptimeNanoseconds
+        Diagnostics.shared.breadcrumb("GGUF prewarm scheduled · characters=\(prefix.count)", category: "assistant")
+        // userInitiated: at utility the task sat idle for seconds on iPhone
+        // (build 213) and only ran once the user had already sent.
+        ggufPrewarmTask = Task.detached(priority: .userInitiated) {
+            Diagnostics.shared.breadcrumb(
+                "GGUF prewarm task began · waitedMs=\((DispatchTime.now().uptimeNanoseconds - scheduledAt) / 1_000_000) · cancelled=\(Task.isCancelled)",
+                category: "assistant"
+            )
+            model.prewarmPrefix(prefix)
+        }
+    }
+
+    /// Raw kernel headroom below which opening a camera sheet (e.g. QR pairing)
+    /// should proactively unload an idle model rather than risking Jetsam.
+    static let cameraMinimumHeadroomBytes: Int64 = 600_000_000
+
+    nonisolated static func shouldUnloadModelForCamera(
+        processAvailableBytes: Int64,
+        isGenerating: Bool
+    ) -> Bool {
+        !isGenerating && processAvailableBytes > 0 && processAvailableBytes < cameraMinimumHeadroomBytes
+    }
+
+    /// Cooperatively pauses background GGUF prewarm and trims discardable
+    /// caches before opening a camera sheet (such as MCP or Mac Bridge QR
+    /// pairing). Proactively unloads an idle model only when raw kernel
+    /// headroom is critically tight on a physical iPhone.
+    func pauseBackgroundWorkForCamera(reason: String) async {
+        let inflightPrewarm = ggufPrewarmTask
+        ggufPrewarmTask = nil
+        inflightPrewarm?.cancel()
+        ggufModel?.cancelPrewarm()
+        ggufModel?.clearCheckpoints()
+        Task { await MLXGenerationGate.shared.clearCacheWhenIdle() }
+
+        if let inflightPrewarm {
+            Diagnostics.shared.breadcrumb(
+                "GGUF prewarm paused for camera · reason=\(reason)",
+                category: "assistant"
+            )
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    await inflightPrewarm.value
+                }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(4))
+                }
+                _ = await group.next()
+                group.cancelAll()
+            }
+        }
+
+        #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst)
+        let kernelHeadroom = MemoryAdvisor.processAvailableMemory
+        if (hasGGUFRuntime || container != nil),
+           Self.shouldUnloadModelForCamera(
+               processAvailableBytes: kernelHeadroom,
+               isGenerating: generateTask != nil
+           ) {
+            Diagnostics.shared.breadcrumb(
+                "assistant unload for camera · reason=\(reason) · headroom=\(kernelHeadroom)",
+                category: "assistant"
+            )
+            await unloadAndWaitForCleanup()
+        }
+        #endif
     }
 
     // MARK: - Stop
 
-    func stopGeneration() {
-        stopEpoch &+= 1
-        cancelBackendGeneration()
+    private func beginWaiting(owner: UUID?) -> UUID {
+        let id = UUID()
+        waitingReplies[id] = owner ?? id   // no owner: nobody else can drop it
+        return id
     }
 
-    /// Cancels the running decode on every backend without dropping parked
-    /// requests. Unload cleanup uses it because `load()` unloads a stale
-    /// runtime first, and that must not drop the request waiting on it.
-    private func cancelBackendGeneration() {
-#if CORE_AI_SERVER_APP
+    private func isWaiting(_ id: UUID) -> Bool { waitingReplies[id] != nil }
+
+    /// False when the reply was stopped while it waited, so it must not start.
+    private func endWaiting(_ id: UUID) -> Bool {
+        if waitingReplies.removeValue(forKey: id) != nil { return true }
+        // Still set by the reply before it, and read by the caller's onComplete.
+        lastGenerationHitTokenLimit = false
+        return false
+    }
+
+    /// Stops the reply being written. With `owner`, also drops that caller's
+    /// replies still waiting for the model. Leave `owner` out when the app stops
+    /// by itself (a complete tool call, heat) or from a delayed cancel handler:
+    /// a reply waiting then may be a newer one, or someone else's.
+    func stopGeneration(owner: UUID? = nil) {
+        if let owner { waitingReplies = waitingReplies.filter { $0.value != owner } }
         CoreAIInferenceService.shared.cancel()
-#endif
+        coreAIGenerateTask?.cancel()
+        if Metal4LFM3Coordinator.shared.hasActiveWork {
+            Metal4LFM3Coordinator.shared.stopGeneration(keepingLoad: true)
+        }
         if let activePCCRequestID {
             ApplePrivateCloud.cancel(activePCCRequestID)
         }
         pccGenerateTask?.cancel()
+        ggufPrewarmTask?.cancel()
+        ggufPrewarmTask = nil
         ggufModel?.cancelCurrent()
+        // Only Continue is off the table. The decoded tokens stay cached: the
+        // chat also stops here after every tool call, and dropping them made
+        // the follow-up read the whole prompt again.
+        ggufModel?.disallowContinue()
+        canResumeFromCache = false
         generateTask?.cancel()
         // Do not expose `.ready` until the native decode has observed the
         // cancellation and fully unwound. Starting another request while the
         // old context is still freeing is unsafe in llama.cpp.
-    }
-
-    /// Waits for the native generation task to finish its final cache/runtime
-    /// cleanup. API callers use this at the boundary between two sequential
-    /// requests; without it, the first response could be visible while the
-    /// service still reported `.generating` for the next request.
-    func waitForGenerationToFinish(timeout: Duration = .seconds(5)) async -> Bool {
-        guard case .generating = state else {
-            return state == .ready && hasResidentRuntime
-        }
-        guard let inflight = generateTask else {
-            return false
-        }
-
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask {
-                _ = await inflight.value
-            }
-            group.addTask {
-                try? await Task.sleep(for: timeout)
-            }
-            _ = await group.next()
-            group.cancelAll()
-        }
-
-        return state == .ready && hasResidentRuntime
     }
 
     /// Called during background transition. Cooperatively cancels the active
@@ -3594,7 +3749,9 @@ final class CodingAssistantService: ObservableObject {
     /// waiting Task.
     func cancelAndDrainInference() async {
         let inflight = generateTask
+        let prewarmInflight = ggufPrewarmTask
         let pccInflight = pccGenerateTask
+        let coreAIInflight = coreAIGenerateTask
         stopGeneration()
         Diagnostics.shared.breadcrumb(
             "assistant inference cancel requested · slot=assistant · model=\(activeModel.id)",
@@ -3607,157 +3764,264 @@ final class CodingAssistantService: ObservableObject {
         if let inflight {
             _ = await inflight.value
         }
+        if let prewarmInflight {
+            await prewarmInflight.value
+        }
         if let pccInflight {
             _ = await pccInflight.value
         }
+        if let coreAIInflight { _ = await coreAIInflight.value }
+        await Metal4LFM3Coordinator.shared.cancelAndDrainInference()
         Diagnostics.shared.breadcrumb(
             "assistant inference drained · slot=assistant · model=\(activeModel.id)",
             category: "lifecycle"
         )
     }
 
+    // MARK: - LFM3 on the Metal 4 engine
+
+    /// Loads LFM3-1.7B with its drafter on the Metal 4 engine. False means the
+    /// device, the files or the engine rule it out and llama.cpp should load.
+    private func loadOnMetal4(_ model: AssistantModel, from directory: URL, loadID: UUID) async -> Bool {
+        guard let drafter = model.companionDrafter,
+              let target = LocalModelFileValidator.ggufLLM(in: directory, allowedFiles: model.downloadFiles),
+              let draft = LocalModelFileValidator.ggufDFlashDrafter(
+                  in: directory,
+                  allowedFiles: drafter.allowedGGUFRelativePaths
+              ) else { return false }
+        let context = Self.deviceContextCap
+        // Cleared right after the engine returns; a process that dies in here
+        // leaves the flag set for metal4EndedLastLaunch() on the next launch.
+        UserDefaults.standard.set(true, forKey: Self.metal4AttemptKey)
+        let outcome = await Metal4LFM3Coordinator.shared.prepareOrFallback(
+            request: Metal4SessionOpenRequest(
+                modelID: model.id,
+                repoID: model.repoID,
+                modelDirectory: directory,
+                targetGGUF: target,
+                draftGGUF: draft,
+                visionGGUF: nil,
+                contextSize: context,
+                maxPromptTokens: context,
+                speculativeNodes: 15
+            ),
+            onProgress: { [weak self] fraction in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeLoadID == loadID, case .loading = self.state,
+                          fraction >= self.loadProgressFraction else { return }
+                    self.loadProgressFraction = fraction
+                    self.state = .loading("Preparing \(Int((fraction * 100).rounded()))%")
+                }
+            }
+        )
+        UserDefaults.standard.set(false, forKey: Self.metal4AttemptKey)
+        if case .fallbackToLlamaCpp(.backendLoadFailed(let detail)) = outcome, detail != "cancelled" {
+            metal4Failed = true
+            Diagnostics.shared.warning("Metal4 engine off for this launch · \(detail)", category: "assistant")
+        }
+        return outcome.usesMetal4
+    }
+
+    private func generateOnMetal4(
+        _ request: Metal4LFM3Coordinator.ChatTurnRequest,
+        batchesText: Bool,
+        onToken: @escaping @Sendable (String) -> Void,
+        onComplete: @escaping @Sendable (Double) -> Void,
+        onError: (@Sendable (String) -> Void)?
+    ) {
+        let generationID = UUID()
+        activeGGUFGenerationID = generationID
+        let modelID = activeModel.id
+        let inflightPrewarm = ggufPrewarmTask
+        ggufPrewarmTask = nil
+        if let inflightPrewarm {
+            inflightPrewarm.cancel()
+            Metal4LFM3Coordinator.shared.stopGeneration()
+        }
+        generateTask = Task { [self] in
+            await inflightPrewarm?.value
+            var result: Metal4LFM3Coordinator.ChatTurnResult?
+            var failure: String?
+            // A crash inside the engine leaves the flag set for
+            // metal4EndedLastLaunch() on the next launch; every path out of
+            // this task, including an error, clears it first.
+            UserDefaults.standard.set(true, forKey: Self.metal4AttemptKey)
+            defer { UserDefaults.standard.set(false, forKey: Self.metal4AttemptKey) }
+            let stream = Metal4StreamBatcher(interval: batchesText ? .milliseconds(33) : .zero, send: onToken)
+            do {
+                try Task.checkCancellation()
+                result = try await Metal4LFM3Coordinator.shared.generateChatTurn(request: request, onToken: stream.add)
+            } catch is CancellationError {
+            } catch let error as Metal4LFM3Coordinator.CoordinatorError {
+                if error.disablesEngineForLaunch {
+                    metal4Failed = true
+                    Diagnostics.shared.warning(
+                        "Metal4 engine off for this launch · \(error.diagnosticText())",
+                        category: "assistant"
+                    )
+                }
+                failure = error.diagnosticText()
+            } catch {
+                // The engine itself failed. The retry loads llama.cpp.
+                metal4Failed = true
+                failure = error.localizedDescription
+            }
+            stream.flush()
+            let finished = result.flatMap { $0.wasCancelled ? nil : $0 }
+            let rate = finished?.stats.tokensPerSecond ?? 0
+            if activeGGUFGenerationID == generationID {
+                activeGGUFGenerationID = nil
+                generateTask = nil
+                if let failure {
+                    state = .failed(failure)
+                } else if case .generating = state {
+                    state = .ready
+                }
+                if let stats = finished?.stats {
+                    recordResidentPeak()
+                    tokenRate = rate
+                    lastGenerationHitTokenLimit = stats.hitTokenLimit
+                    canResumeFromCache = false
+                    lastPromptTokens = stats.promptTokens
+                    lastOutputTokens = stats.outputTokens
+                    estimatedInputTokens = stats.promptTokens
+                    ModelUsageTracker.shared.recordGeneration(
+                        modelID: modelID,
+                        tokens: stats.outputTokens,
+                        tokensPerSecond: rate
+                    )
+                    Diagnostics.shared.breadcrumb(
+                        "Metal4 generation complete · rate=\(String(format: "%.2f", rate)) · tokens=\(stats.outputTokens) · prompt=\(stats.promptTokens) · reused=\(stats.reusedPrefixTokens) · prefillMs=\(Int(stats.prefillMilliseconds)) · cycles=\(stats.speculativeCycles) · decodeMs=\(Int(stats.decodeMilliseconds)) · gpuMs=\(Int(stats.gpuMilliseconds)) · footprint=\(MemoryAdvisor.physFootprint) · temp=\(String(format: "%.2f", request.sampler.temperature)) · topK=\(request.sampler.topK) · penalty=\(String(format: "%.2f", request.sampler.repetitionPenalty))",
+                        category: "assistant"
+                    )
+                }
+                if result?.stoppedForThermalCritical == true {
+                    ToastCenter.shared.error(
+                        "Stopped — device too hot",
+                        detail: "Set the device down to cool, then continue."
+                    )
+                }
+            }
+            if let failure {
+                Diagnostics.shared.error("Metal4 generation failed · \(failure)", category: "assistant")
+                onError?(failure)
+            }
+            onComplete(rate)
+        }
+    }
+
+    // MARK: - Shared LFM3 Omni runtime
+
+    /// The resident GGUF when it is `repoID` and idle, for the Lens to borrow.
+    func residentGGUF(for repoID: String) -> LlamaCppVLM? {
+        guard state == .ready,
+              generateTask == nil,
+              activeModel.repoID.caseInsensitiveCompare(repoID) == .orderedSame else { return nil }
+        return ggufModel
+    }
+
+    /// Synchronous so leaving the Lens can take its Omni before the Lens
+    /// releases it. No-op unless both roles select it and nothing is running.
+    func adoptLensRuntime() {
+        let target = AssistantModelCatalog.currentSelection()
+        guard activeExecutionLocation == .localDownloaded,
+              target.runtime == .llamaCpp,
+              !hasGGUFRuntime, container == nil, generateTask == nil,
+              !CoreAIInferenceService.shared.isReady,
+              DualRoleModelPolicy.sharesGGUFRuntime(repoID: target.repoID),
+              let shared = LlamaCppVLMService.shared.residentModel(for: target.repoID) else { return }
+        switch state {
+        case .loading, .generating: return
+        case .unloaded, .ready, .failed: break
+        }
+        activeModel = target
+        attachSharedGGUF(shared)
+    }
+
+    private func attachSharedGGUF(_ model: LlamaCppVLM) {
+        ggufModel = model
+        loadedModelID = activeModel.id
+        state = .ready
+        refreshVisionChatCapability()
+        Diagnostics.shared.breadcrumb(
+            "assistant attached to shared GGUF runtime · \(activeModel.id)",
+            category: "assistant"
+        )
+    }
+
     // MARK: - Unload
 
+    /// Folds the resident model's latest kernel peak into its measurement.
+    func recordResidentPeak() {
+        guard let peakProbe, peakProbe.modelID == activeModel.id else { return }
+        MemoryAdvisor.recordPeak(since: peakProbe)
+    }
+
     func unload() {
+        peakProbe = nil
         // Same drain-before-clear pattern as MLXVisionService.unload():
         // calling mlxClearCache() while a generate task is mid-Metal
         // command-buffer raced the completion handler into
         // `mlx::core::gpu::check_error` and SIGABRTed. Wait for the
         // in-flight task to actually end, THEN flush the buffer pool.
-        cancelLoad()
         activeLoadID = nil
+        loadedModelID = nil
         state = .unloaded
         refreshVisionChatCapability()
-        _ = beginUnload(policy: .external)
+        Task { @MainActor in
+            await unloadAndWaitForCleanup()
+        }
     }
 
     /// Async variant for callers that need deterministic memory
     /// reclamation before proceeding with another large model load.
-    func unloadAndWaitForCleanup(
-        policy: AssistantUnloadDrainPolicy = .external
-    ) async {
-        let task = beginUnload(policy: policy)
-        await task.value
-    }
-
-    private func beginUnload(
-        policy: AssistantUnloadDrainPolicy
-    ) -> Task<Void, Never> {
-        if let unloadTask { return unloadTask }
-
-        let taskID = UUID()
-        unloadTaskID = taskID
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.performUnloadCleanup(policy: policy)
-            guard self.unloadTaskID == taskID else { return }
-            self.unloadTask = nil
-            self.unloadTaskID = nil
+    func unloadAndWaitForCleanup() async {
+        let coreAIInflight = coreAIGenerateTask
+        CoreAIInferenceService.shared.cancel()
+        coreAIInflight?.cancel()
+        if let coreAIInflight { _ = await coreAIInflight.value }
+        await CoreAIInferenceService.shared.unload()
+        if Metal4LFM3Coordinator.shared.hasActiveWork {
+            await Metal4LFM3Coordinator.shared.unloadAndWaitForCleanup()
         }
-        unloadTask = task
-        return task
-    }
-
-    private func performUnloadCleanup(
-        policy: AssistantUnloadDrainPolicy
-    ) async {
-#if CORE_AI_SERVER_APP
-        cancelBackendGeneration()
-        loadTask?.cancel()
-        loadTask = nil
-        await CoreAIInferenceService.shared.suspend()
-        state = .unloaded
-        return
-#endif
         let footprintBefore = MemoryAdvisor.physFootprint
         let headroomBefore = MemoryAdvisor.availableMemoryForModel
-        let hadGGUFAtStart = ggufModel != nil
+        // A runtime the Lens still holds frees nothing; skip the settle wait.
+        let releasedGGUF = ggufModel != nil
+            && ggufModel !== LlamaCppVLMService.shared.residentModel(for: activeModel.repoID)
         Diagnostics.shared.breadcrumb(
-            "assistant unload begin · gguf=\(hadGGUFAtStart) · footprint=\(footprintBefore) · headroom=\(headroomBefore)",
+            "assistant unload begin · gguf=\(releasedGGUF) · footprint=\(footprintBefore) · headroom=\(headroomBefore)",
             category: "assistant"
         )
-        var inflight = generateTask
-        var inflightLoad = policy.loadTask ? loadTask : nil
-        var inflightTransition = policy.transitionTask ? transitionTask : nil
+        let inflight = generateTask
+        let inflightGGUFLoad = ggufLoadTask
+        let inflightGGUFPrewarm = ggufPrewarmTask
         activeLoadID = nil
-        if policy.loadTask {
-            // Invalidate publication before cancelling so a late MLX result
-            // cannot install a container after the unload has begun.
-            loadTaskID = nil
-            loadTask?.cancel()
-        }
         generateTask = nil
-        activeMLXGenerationID = nil
+        ggufLoadTask = nil
+        ggufPrewarmTask = nil
         inflight?.cancel()
+        inflightGGUFLoad?.cancel()
+        inflightGGUFPrewarm?.cancel()
         ggufModel?.cancelCurrent()
-        if let inflightLoad {
-            Diagnostics.shared.breadcrumb(
-                "assistant unload draining load task",
-                category: "assistant"
-            )
-            _ = await inflightLoad.value
-        }
-        if let inflightTransition {
-            Diagnostics.shared.breadcrumb(
-                "assistant unload draining transition task",
-                category: "assistant"
-            )
-            _ = await inflightTransition.value
-        }
         if let inflight {
-            Diagnostics.shared.breadcrumb(
-                "assistant unload draining generation task",
-                category: "assistant"
-            )
             _ = await inflight.value
         }
-        // A completed Task may keep its closure context alive until its last
-        // Task handle is released. Drop these local handles before handing
-        // off the container so a captured ModelContainer cannot become the
-        // hidden final owner during teardown.
-        inflightLoad = nil
-        inflightTransition = nil
-        inflight = nil
-        if policy.loadTask {
-            loadTask = nil
+        if let inflightGGUFPrewarm {
+            await inflightGGUFPrewarm.value
         }
-        if policy.transitionTask {
-            transitionTask = nil
+        if let inflightGGUFLoad {
+            _ = try? await inflightGGUFLoad.value
         }
         // Release runtime ownership only after the cancelled generation has
         // completely unwound. This ordering is required for both MLX Metal
         // command buffers and llama.cpp's native decode context.
-        let releasedGGUF = ggufModel != nil
-        let ggufRelease = GGUFRuntimeReleaseBox(ggufModel)
         ggufModel = nil
-        ggufVisionProjectorPath = nil
-        let mlxRelease = MLXContainerReleaseBox(container)
         container = nil
-        Diagnostics.shared.breadcrumb(
-            "assistant unload releasing MLX runtime off main actor",
-            category: "assistant"
-        )
-        await MLXGenerationGate.shared.cleanupRuntimeWhenIdle {
-            mlxRelease.release()
-        }
-        Diagnostics.shared.breadcrumb(
-            "assistant unload MLX runtime released",
-            category: "assistant"
-        )
-        if releasedGGUF {
-            Diagnostics.shared.breadcrumb(
-                "assistant unload releasing GGUF runtime off main actor",
-                category: "assistant"
-            )
-            await Task.detached(priority: .utility) {
-                ggufRelease.release()
-                autoreleasepool { }
-            }.value
-            Diagnostics.shared.breadcrumb(
-                "assistant unload GGUF runtime released",
-                category: "assistant"
-            )
-        }
+        loadedModelID = nil
+        containerSupportsVision = false
+        containerVLMCapabilities = nil
+        await MLXGenerationGate.shared.clearCacheWhenIdle()
         autoreleasepool { }
 
         // llama.cpp/Metal can retire residency-set allocations shortly after
@@ -3787,6 +4051,31 @@ final class CodingAssistantService: ObservableObject {
         refreshVisionChatCapability()
     }
 
+    /// Syncs `activeModel` with `AppSettings.shared.assistantModelID` when no
+    /// model is actively loading, resident, or generating — so changing the
+    /// default in Models takes effect immediately on the next Chat load.
+    func syncDefaultSelectionFromSettings() {
+        if ApplePrivateCloud.isSupportedOnCurrentOS,
+           AppSettings.shared.assistantModelID == ApplePrivateCloud.modelID {
+            return
+        }
+        let defaultModel = AssistantModelCatalog.currentSelection()
+        isActiveModelConversationScoped = false
+        if activeExecutionLocation == .applePrivateCloud {
+            activeExecutionLocation = .localDownloaded
+        }
+        guard activeModel.id != defaultModel.id else { return }
+        switch state {
+        case .unloaded:
+            activeModel = defaultModel
+        case .failed:
+            activeModel = defaultModel
+            state = .unloaded
+        case .loading, .ready, .generating:
+            break
+        }
+    }
+
     // MARK: - Switch model
 
     /// Hot-swap the active model. Conversation-level switches leave the
@@ -3794,14 +4083,10 @@ final class CodingAssistantService: ObservableObject {
     /// opt into making the choice the default. No-op when already active.
     func switchTo(
         _ model: AssistantModel,
-        persistAsDefault: Bool = true
+        persistAsDefault: Bool = true,
+        allowDownload: Bool = true,
+        scopedToConversation: Bool = false
     ) async {
-#if CORE_AI_SERVER_APP
-        // The Core AI product has one manifest-selected runtime. The picker is
-        // retained for visual parity, but it cannot switch this target back to
-        // an MLX or llama.cpp model.
-        return
-#endif
         // MLX package loading is intentionally non-interruptible: invalidating
         // activeLoadID only prevents a late result from publishing; it does
         // not stop the loader from allocating the model. Starting a switch
@@ -3820,6 +4105,11 @@ final class CodingAssistantService: ObservableObject {
                                      detail: "Please wait for the current load to finish.")
             return
         }
+        // Claim the latch synchronously, before the first suspension point,
+        // so two concurrent switches can't both pass the guard and then
+        // interleave unload/load across the awaits below.
+        isTransitioning = true
+        defer { isTransitioning = false }
         if activeExecutionLocation == .applePrivateCloud {
             let pccInflight = pccGenerateTask
             stopGeneration()
@@ -3829,13 +4119,18 @@ final class CodingAssistantService: ObservableObject {
             activeExecutionLocation = .localDownloaded
             applePrivateCloudGenerationState = .idle
         }
-        let hasLoadedModel = model.runtime == .llamaCpp
-            ? ggufModel != nil
-            : resolvedMLXContainer != nil
+        let hasLoadedModel = model.runtime == .coreAI
+            ? CoreAIInferenceService.shared.isLoaded(as: model.id)
+            : (loadedModelID == model.id && (model.runtime == .llamaCpp
+                ? hasGGUFRuntime
+                : resolvedMLXContainer != nil))
         if model.id == activeModel.id, hasLoadedModel {
             if persistAsDefault {
                 AppSettings.shared.hasPickedAssistantModel = true
                 AppSettings.shared.assistantModelID = model.id
+            }
+            if !scopedToConversation || persistAsDefault {
+                isActiveModelConversationScoped = false
             }
             return
         }
@@ -3846,15 +4141,13 @@ final class CodingAssistantService: ObservableObject {
             return
         }
 
-        isTransitioning = true
-        defer { isTransitioning = false }
-
         if persistAsDefault {
             // Persist only explicit default choices. A conversation switch
             // must not silently replace what future chats use.
             AppSettings.shared.hasPickedAssistantModel = true
             AppSettings.shared.assistantModelID = model.id
         }
+        isActiveModelConversationScoped = !persistAsDefault && scopedToConversation
         activeModel = model
 
         // Unload any active LoRA adapter when switching models.
@@ -3870,24 +4163,13 @@ final class CodingAssistantService: ObservableObject {
         // failure: the gate counts the model we're about to free. Awaiting the
         // synchronous-cleanup variant drains the in-flight task, frees the
         // GPU cache, and lets the per-process headroom recover first.
-        // This method is running inside `transitionTask`. Awaiting the
-        // transition handle from the shared cleanup path deadlocks the task
-        // against itself and leaves the final breadcrumb at "draining
-        // transition task" until iOS watchdog-terminates the app.
-        await unloadAndWaitForCleanup(policy: .transitionOwned)
-        guard !Task.isCancelled else {
-            Diagnostics.shared.breadcrumb(
-                "assistant transition cancelled after cleanup · \(model.id)",
-                category: "assistant"
-            )
-            return
-        }
+        await unloadAndWaitForCleanup()
         ToastCenter.shared.info("Loading \(model.displayName)…")
         // The caller supplied an explicit model. Conversation-level switches
         // intentionally do not persist that choice as the default, so a
         // settings reselect here would immediately replace `model` with the
         // saved default before loading it.
-        await load(reselectFromSettings: false)
+        await load(allowStorageFallback: allowDownload, reselectFromSettings: false, allowDownload: allowDownload)
     }
 
     /// Loads a small model for a one-shot background analysis without changing
@@ -3992,5 +4274,142 @@ final class CodingAssistantService: ObservableObject {
         LoRAAdapterStore.shared.activeAdapterID = nil
         LoRAAdapterStore.shared.activeAdapterIDs = []
         ToastCenter.shared.info("LoRA removed")
+    }
+}
+
+// MARK: - VisionRoutingPolicy live inventory
+
+extension VisionRoutingPolicy {
+    /// Builds the live list of runnable on-device vision candidates from the
+    /// user's Lens selection, installed catalog VLMs, discovered GGUF+mmproj
+    /// folders, and (as last-resort fallback) bundled SmolVLM2.
+    @MainActor
+    static func installedCandidates(
+        includeFastVLMDefault: Bool
+    ) -> [VisionCandidate] {
+        let catalog = ModelDownloadCenter.shared.models
+        let storedSelection = AppSettings.shared.cameraVisualModelID
+        let selectionID = LocalModelRegistry.storedVisionSelectionID(storedSelection)
+        let bundledID = BundledVLMInstaller.bundledRepoID
+        var candidates: [VisionCandidate] = []
+
+        func makeCandidate(
+            repoID: String,
+            runtime: ModelRuntime
+        ) -> VisionCandidate? {
+            guard !repoID.isEmpty, ConsumerModelPolicy.allows(repoID: repoID) else {
+                return nil
+            }
+            let isBundled = repoID.caseInsensitiveCompare(bundledID) == .orderedSame
+            let isSelected = !LocalModelRegistry.isDefaultVisionSelection(selectionID)
+                && repoID.caseInsensitiveCompare(selectionID) == .orderedSame
+
+            let requiredBytes: UInt64
+            let isCompatible: Bool
+            switch runtime {
+            case .llamaCpp:
+                let estimated = LlamaCppVLMService.estimatedWeightBytes(repoID: repoID)
+                let peak = UInt64(Double(estimated) * MemoryAdvisor.loadSpikeMultiplier)
+                requiredBytes = peak + UInt64(MemoryAdvisor.loadHeadroomReserve)
+                isCompatible = true
+            case .mlx:
+                let staged = LensInferenceLoop.stagedDirectory(for: repoID)
+                requiredBytes = LensInferenceLoop.requiredVisionLoadBytes(
+                    repoID: repoID,
+                    stagedDirectory: staged
+                )
+                let caps = VLMCapabilities.load(
+                    modelDirectory: staged ?? URL(fileURLWithPath: "/"),
+                    repoID: repoID
+                )
+                isCompatible = caps.isLensPipelineCompatible
+            case .coreAI:
+                return nil
+            }
+            return VisionCandidate(
+                repoID: repoID,
+                runtime: runtime,
+                requiredBytes: requiredBytes,
+                isBundledFallback: isBundled,
+                isSelectedLensModel: isSelected,
+                isFastVLMDefault: false,
+                isMLXVLMCompatible: isCompatible
+            )
+        }
+
+        // 1. User's stored Lens selection (if installed and runnable).
+        if !LocalModelRegistry.isDefaultVisionSelection(selectionID) {
+            let descriptor = LocalModelRegistry.visualDescriptor(
+                forStoredSelectionID: storedSelection,
+                catalog: catalog
+            )
+            let runtime = LocalModelRegistry.visionRuntime(
+                forStoredSelectionID: storedSelection,
+                catalog: catalog
+            )
+            let isInstalled: Bool = {
+                switch runtime {
+                case .llamaCpp:
+                    return LlamaCppVLMService.stagedDirectory(for: descriptor.repoID) != nil
+                case .mlx:
+                    if let model = catalog.first(where: {
+                        $0.id.caseInsensitiveCompare(descriptor.repoID) == .orderedSame
+                            || $0.sourceRepoID.caseInsensitiveCompare(descriptor.repoID) == .orderedSame
+                    }) {
+                        return VisualModelInstallStatus.runStatus(for: model).isReady
+                    }
+                    return LensInferenceLoop.stagedDirectory(for: descriptor.repoID) != nil
+                case .coreAI:
+                    return false
+                }
+            }()
+            if isInstalled, let candidate = makeCandidate(repoID: descriptor.repoID, runtime: runtime) {
+                candidates.append(candidate)
+            }
+        }
+
+        // 2. Installed catalog VLMs (Qwen3-VL, LFM3-VL, LFM3-Omni, Gemma 3, etc.).
+        for model in catalog where model.supportsCategory(.vlm) && !model.isRequired {
+            guard VisualModelInstallStatus.runStatus(for: model).isReady else { continue }
+            let runtime: ModelRuntime
+            switch VisualModelInstallStatus.backend(for: model) {
+            case .gguf:    runtime = .llamaCpp
+            case .mlx:     runtime = .mlx
+            case .fastVLM: continue
+            }
+            if let candidate = makeCandidate(repoID: model.sourceRepoID, runtime: runtime) {
+                candidates.append(candidate)
+            }
+        }
+
+        // 3. Imported/copied GGUF+mmproj pairs discovered directly on disk.
+        for discovered in LlamaCppVLMService.discoveredGGUFVLMDirectories() {
+            guard !LocalModelRegistry.isAudioOnlyGGUF(repoID: discovered.repoID) else { continue }
+            if let candidate = makeCandidate(repoID: discovered.repoID, runtime: .llamaCpp) {
+                candidates.append(candidate)
+            }
+        }
+
+        // 4. Bundled SmolVLM2 (last-resort VLM fallback).
+        if BundledVLMInstaller.isInstalled
+            || LlamaCppVLMService.stagedDirectory(for: bundledID) != nil,
+           let candidate = makeCandidate(repoID: bundledID, runtime: .llamaCpp) {
+            candidates.append(candidate)
+        }
+
+        // 5. Built-in FastVLM default (when opted in and requested).
+        if includeFastVLMDefault && AppSettings.shared.fastVLMEnabled {
+            candidates.append(VisionCandidate(
+                repoID: LocalModelRegistry.defaultVisionSelectionID,
+                runtime: .mlx,
+                requiredBytes: 0,
+                isBundledFallback: false,
+                isSelectedLensModel: LocalModelRegistry.isDefaultVisionSelection(selectionID),
+                isFastVLMDefault: true,
+                isMLXVLMCompatible: true
+            ))
+        }
+
+        return candidates
     }
 }

@@ -51,7 +51,7 @@ struct AnalysisPanelView: View {
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
-                .padding(.vertical, 8)
+                .padding(.vertical, Space.s)
 
                 Divider().background(Color.white.opacity(0.1))
 
@@ -63,7 +63,7 @@ struct AnalysisPanelView: View {
             }
         }
         .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
                 .fill(T.bg)
                 .ignoresSafeArea()
         )
@@ -97,7 +97,7 @@ struct AnalysisPanelView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button("Close") { showModelPickerSheet = false }
+                        Button("Close", systemImage: "xmark") { showModelPickerSheet = false }
                             .font(T.sans(15))
                             .foregroundColor(T.ink2)
                     }
@@ -111,10 +111,10 @@ struct AnalysisPanelView: View {
     // MARK: - Header
 
     private var headerView: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: Space.s) {
             HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    HStack(spacing: Space.xs) {
                         Text("analysis")
                             .font(T.display(17, .semibold))
                             .tracking(-0.4)
@@ -129,7 +129,7 @@ struct AnalysisPanelView: View {
                             sourcePill(label: "fastvlm", color: T.good)
                         }
                     }
-                    HStack(spacing: 6) {
+                    HStack(spacing: Space.xs) {
                         KMono(text: result.detection.label, size: 11, color: T.ink3)
                             .lineLimit(1)
                         KMono(text: "·", size: 11, color: T.ink4)
@@ -139,21 +139,25 @@ struct AnalysisPanelView: View {
                     }
                 }
                 Spacer(minLength: 8)
-                KIconButton {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(T.ink)
-                } action: {
-                    withAnimation(.spring(duration: 0.3)) { isPresented = false }
-                }
+                KIconButton(
+                    icon: {
+                        Image(systemName: "xmark")
+                            .font(.system(.caption2, weight: .medium))
+                            .foregroundColor(T.ink)
+                    },
+                    action: {
+                        withAnimation(.spring(duration: 0.3)) { isPresented = false }
+                    },
+                    accessibilityLabel: "Close analysis panel"
+                )
             }
 
             // Fallback reason banner — flat warn box. Includes the
             // inline action button beneath it when the result carries
             // a SuggestedAction (passive error → one-tap recovery).
             if let reason = result.fallbackReason {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: Space.s) {
+                    HStack(alignment: .top, spacing: Space.s) {
                         Text("◉")
                             .font(T.mono(11))
                             .foregroundColor(T.warn)
@@ -166,10 +170,10 @@ struct AnalysisPanelView: View {
                         suggestedActionButton(action)
                     }
                 }
-                .padding(10)
+                .padding(Space.s)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 6).fill(T.warn.opacity(0.08)))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(T.warn.opacity(0.3), lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.warn.opacity(0.08)))
+                .overlay(RoundedRectangle(cornerRadius: Radius.inner).stroke(T.warn.opacity(0.3), lineWidth: 1))
             }
 
             // Action row — adapts to mode. Horizontal scroll keeps all buttons
@@ -177,7 +181,7 @@ struct AnalysisPanelView: View {
             let hasContent = !result.extractedCode.isEmpty
             if hasContent {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: Space.s) {
                     // Primary: Ask Assistant — Studio ink-on-bg fill
                     Button {
                         HapticManager.impact(.medium)
@@ -186,33 +190,29 @@ struct AnalysisPanelView: View {
                         bridge.sendToAssistant(code: result.extractedCode, source: source)
                         withAnimation { isPresented = false }
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: Space.xs) {
                             Image(systemName: "brain")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.system(.caption, weight: .medium))
                             Text("ask assistant")
                                 .font(T.mono(12, .semibold))
-                                .tracking(0.2)
                         }
-                        .foregroundColor(T.bg)
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(T.ink))
                     }
-                    .buttonStyle(.plain)
+                    .glassButton(prominent: true)
 
                     // Share — secondary
                     Button {
                         shareItems = [result.fullMarkdown]
                         showShareSheet = true
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: Space.xs) {
                             Image(systemName: "square.and.arrow.up")
-                                .font(.system(size: 12))
+                                .font(.system(.caption))
                             Text("share")
                                 .font(T.mono(12))
                         }
                         .foregroundColor(T.ink2)
-                        .padding(.horizontal, 10).padding(.vertical, 8)
-                        .kGlass(cornerRadius: 6, fallbackFill: T.surface)
+                        .padding(.horizontal, Space.s).padding(.vertical, Space.s)
+                        .kGlass(cornerRadius: Radius.inner, fallbackFill: T.surface)
                     }
                     .buttonStyle(.plain)
 
@@ -224,38 +224,41 @@ struct AnalysisPanelView: View {
                     VoiceControlsView(text: voiceText)
 
                     // Copy
-                    KIconButton {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 12))
-                            .foregroundColor(T.ink2)
-                    } action: {
-                        UIPasteboard.general.string = result.extractedCode
-                        HapticManager.impact(.light)
-                    }
+                    KIconButton(
+                        icon: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(.caption))
+                                .foregroundColor(T.ink2)
+                        },
+                        action: {
+                            UIPasteboard.general.string = result.extractedCode
+                            HapticManager.impact(.light)
+                        },
+                        accessibilityLabel: "Copy extracted code"
+                    )
                     }   // HStack
-                    .padding(.trailing, 4)
+                    .padding(.trailing, Space.xxs)
                 }       // ScrollView
             }
         }
         .padding(.horizontal)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
+        .padding(.top, Space.s)
+        .padding(.bottom, Space.s)
     }
 
     /// Mode-source pill (FastVLM / OCR / Vision / streaming) — flat.
     @ViewBuilder
     private func sourcePill(label: String, color: Color) -> some View {
-        HStack(spacing: 3) {
+        HStack(spacing: Space.xxs) {
             if label == "streaming" {
                 Circle().fill(color).frame(width: 5, height: 5)
                     .modifier(BlinkModifier())
             }
             Text(label)
                 .font(T.mono(9, .semibold))
-                .tracking(0.5)
         }
         .foregroundColor(color)
-        .padding(.horizontal, 5)
+        .padding(.horizontal, Space.xs)
         .padding(.vertical, 1)
         .background(RoundedRectangle(cornerRadius: 3).fill(color.opacity(0.12)))
     }
@@ -263,73 +266,67 @@ struct AnalysisPanelView: View {
     // MARK: - Visual description tab
 
     private var visualDescriptionTab: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        // Tappable area to dismiss keyboard
-                        Color.clear.frame(height: 0)
-                        if result.extractedCode.isEmpty && result.isStreaming {
-                            HStack(spacing: 6) {
-                                StreamingCaret()
-                                KMono(text: "describing scene…", size: 11, color: T.ink3)
+        let isStreamingAny = result.isStreaming || (result.questionAnswers.last?.isStreaming == true)
+        let followTrigger = "\(result.isStreaming)-\(result.questionAnswers.count)"
+        return VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: Space.m) {
+                    // Tappable area to dismiss keyboard
+                    Color.clear.frame(height: 0)
+                    if result.extractedCode.isEmpty && result.isStreaming {
+                        HStack(spacing: Space.xs) {
+                            StreamingCaret()
+                            KMono(text: "describing scene…", size: 11, color: T.ink3)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                    } else if result.extractedCode.isEmpty {
+                        VStack(spacing: Space.s) {
+                            Image(systemName: "eye.slash")
+                                .font(.system(.title))
+                                .foregroundColor(T.ink3)
+                            Text(result.fallbackReason ?? "FastVLM pipeline required for Visual mode.")
+                                .font(T.sans(12))
+                                .foregroundColor(T.ink3)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, Space.xl)
+                    } else {
+                        // Scene description (with caret while streaming)
+                        VStack(alignment: .leading, spacing: 0) {
+                            // Selection toggled by streaming state to keep
+                            // CoreText's Futhark line-break allocator from
+                            // overflowing on long, rapidly-updating output.
+                            // See StreamSafeTextSelection in ContentView.swift.
+                            Text(result.extractedCode)
+                                .font(T.sans(15))
+                                .foregroundColor(T.ink)
+                                .lineSpacing(4)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .modifier(StreamSafeTextSelection(streaming: result.isStreaming))
+                            if result.isStreaming {
+                                StreamingCaret().padding(.top, Space.xxs)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
-                        } else if result.extractedCode.isEmpty {
-                            VStack(spacing: 12) {
-                                Image(systemName: "eye.slash")
-                                    .font(.system(size: 28))
-                                    .foregroundColor(T.ink3)
-                                Text(result.fallbackReason ?? "FastVLM pipeline required for Visual mode.")
-                                    .font(T.sans(12))
-                                    .foregroundColor(T.ink3)
-                                    .multilineTextAlignment(.center)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 40)
-                        } else {
-                            // Scene description (with caret while streaming)
-                            VStack(alignment: .leading, spacing: 0) {
-                                // Selection toggled by streaming state to keep
-                                // CoreText's Futhark line-break allocator from
-                                // overflowing on long, rapidly-updating output.
-                                // See StreamSafeTextSelection in ContentView.swift.
-                                Text(result.extractedCode)
-                                    .font(T.sans(15))
-                                    .foregroundColor(T.ink)
-                                    .lineSpacing(4)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .modifier(StreamSafeTextSelection(streaming: result.isStreaming))
-                                if result.isStreaming {
-                                    StreamingCaret().padding(.top, 4)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
-                            .kGlass(cornerRadius: 8, fallbackFill: T.surface)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                        .kGlass(cornerRadius: Radius.inner, fallbackFill: T.surface)
 
-                            // Q&A exchanges
-                            ForEach(result.questionAnswers) { qa in
-                                qaBubble(qa).id(qa.id)
-                            }
-                        }
-                    }
-                    .padding()
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .simultaneousGesture(
-                    TapGesture().onEnded { questionFocused = false }
-                )
-                .onChange(of: result.questionAnswers.last?.answer) { _, _ in
-                    if let last = result.questionAnswers.last {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo(last.id, anchor: .bottom)
+                        // Q&A exchanges
+                        ForEach(result.questionAnswers) { qa in
+                            qaBubble(qa).id(qa.id)
                         }
                     }
                 }
+                .padding()
             }
+            .streamingAutoFollow(isActive: isStreamingAny, followTrigger: followTrigger)
+            .scrollDismissesKeyboard(.interactively)
+            .simultaneousGesture(
+                TapGesture().onEnded { questionFocused = false }
+            )
 
             askQuestionBar
         }
@@ -339,12 +336,12 @@ struct AnalysisPanelView: View {
 
     @ViewBuilder
     private func qaBubble(_ qa: AnalysisResult.QAExchange) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Space.s) {
             // USER ───────
-            HStack(spacing: 6) {
+            HStack(spacing: Space.xs) {
                 Text("USER")
                     .font(T.mono(9))
-                    .tracking(0.5)
+                    .tracking(TextScale.capsTracking)
                     .foregroundColor(T.ink3)
                 Rectangle().fill(T.rule).frame(height: 1)
             }
@@ -355,10 +352,9 @@ struct AnalysisPanelView: View {
                 .textSelection(.enabled)
 
             // QWEN ← ─────
-            HStack(spacing: 6) {
+            HStack(spacing: Space.xs) {
                 Text("QWEN ←")
                     .font(T.mono(9, .semibold))
-                    .tracking(0.5)
                     .foregroundColor(T.accent)
                 Rectangle().fill(T.rule).frame(height: 1)
                 if qa.isStreaming {
@@ -367,7 +363,7 @@ struct AnalysisPanelView: View {
                         .foregroundColor(T.warn)
                 }
             }
-            HStack(alignment: .bottom, spacing: 4) {
+            HStack(alignment: .bottom, spacing: Space.xxs) {
                 Text(qa.answer.isEmpty && qa.isStreaming ? "thinking…" : qa.answer)
                     .font(T.sans(13))
                     .foregroundColor(T.ink)
@@ -376,9 +372,9 @@ struct AnalysisPanelView: View {
                 if qa.isStreaming { StreamingCaret() }
             }
         }
-        .padding(12)
+        .padding(Space.s)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .kGlass(cornerRadius: 8, fallbackFill: T.surface)
+        .kGlass(cornerRadius: Radius.inner, fallbackFill: T.surface)
     }
 
     // MARK: - Ask Question bar
@@ -390,9 +386,9 @@ struct AnalysisPanelView: View {
                 Rectangle().fill(T.rule).frame(height: 1)
 
                 // Question text field — matches the assistant chat composer
-                HStack(spacing: 8) {
+                HStack(spacing: Space.s) {
                     Image(systemName: "questionmark.bubble")
-                        .font(.system(size: 13))
+                        .font(.system(.footnote))
                         .foregroundColor(T.ink3)
                     TextField("ask about this image…",
                               text: $pendingQuestion,
@@ -405,16 +401,16 @@ struct AnalysisPanelView: View {
                         .submitLabel(.send)
                         .onSubmit { submitQuestion() }
                 }
-                .padding(12)
+                .padding(Space.s)
                 .background(
-                    RoundedRectangle(cornerRadius: 12).fill(T.surface)
+                    RoundedRectangle(cornerRadius: Radius.control).fill(T.surface)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12)
+                    RoundedRectangle(cornerRadius: Radius.control)
                         .stroke(questionFocused ? T.accent.opacity(0.55) : T.rule, lineWidth: 1)
                 )
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, Space.s)
+                .padding(.vertical, Space.s)
                 .animation(.easeOut(duration: 0.15), value: questionFocused)
 
                 // Studio-themed toolbar above the keyboard (only while focused)
@@ -457,10 +453,10 @@ struct AnalysisPanelView: View {
 
     private var codeTab: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: Space.s) {
                 if result.extractedCode.isEmpty && result.isStreaming {
                     // Streaming placeholder
-                    HStack(spacing: 6) {
+                    HStack(spacing: Space.xs) {
                         StreamingCaret()
                         KMono(text: "waiting for first token…", size: 11, color: T.ink3)
                     }
@@ -476,34 +472,35 @@ struct AnalysisPanelView: View {
                             )
                             if result.isStreaming {
                                 StreamingCaret()
-                                    .padding(.top, 2)
+                                    .padding(.top, Space.hair)
                             }
                         }
                         .padding()
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(
-                            RoundedRectangle(cornerRadius: 8).fill(T.surface)
+                            RoundedRectangle(cornerRadius: Radius.inner).fill(T.surface)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8).stroke(T.rule, lineWidth: 1)
+                            RoundedRectangle(cornerRadius: Radius.inner).stroke(T.rule, lineWidth: 1)
                         )
 
                         if !result.isStreaming {
                             Button { showCodeEditor = true } label: {
                                 Image(systemName: "pencil")
-                                    .font(.system(size: 11))
-                                    .padding(6)
+                                    .font(.system(.caption2))
+                                    .padding(Space.xs)
                                     .background(RoundedRectangle(cornerRadius: 4).fill(T.surface2))
                                     .overlay(RoundedRectangle(cornerRadius: 4).stroke(T.rule, lineWidth: 1))
                                     .foregroundColor(T.ink2)
                             }
-                            .padding(8)
+                            .padding(Space.s)
                         }
                     }
                 }
             }
             .padding()
         }
+        .streamingAutoFollow(isActive: result.isStreaming, followTrigger: result.isStreaming)
     }
 
     private var reviewTab: some View {
@@ -520,7 +517,7 @@ struct AnalysisPanelView: View {
     private var reviewWithQATab: some View {
         VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: Space.s) {
                     if !result.reviewMarkdown.isEmpty {
                         MarkdownTextView(markdown: result.reviewMarkdown)
                     } else if result.questionAnswers.isEmpty {
@@ -571,16 +568,15 @@ struct AnalysisPanelView: View {
             HapticManager.impact(.light)
             handleSuggestedAction(action)
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: Space.xs) {
                 Image(systemName: icon)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(.caption2, weight: .semibold))
                 Text(label)
                     .font(T.mono(11, .semibold))
-                    .tracking(0.3)
             }
             .foregroundColor(tint)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, Space.s)
+            .padding(.vertical, Space.xs)
             .background(Capsule().fill(tint.opacity(0.12)))
             .overlay(Capsule().stroke(tint.opacity(0.40), lineWidth: 0.5))
         }
@@ -666,17 +662,76 @@ struct ShareSheet: UIViewControllerRepresentable {
 
 struct MarkdownTextView: View {
     let markdown: String
+    /// Long-form documents (legal text) are hard-wrapped in source, so their
+    /// wrapped lines are joined into paragraphs and bare web links are tappable.
+    /// Chat and analysis output keeps one block per source line.
+    var isDocument = false
     @Environment(\.koduTheme) private var T
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Space.s) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in block }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// Source lines after optionally joining hard-wrapped continuation lines
+    /// into the paragraph or bullet they belong to.
+    static func logicalLines(_ markdown: String, joiningWrappedLines: Bool) -> [String] {
+        let raw = markdown.components(separatedBy: "\n")
+        guard joiningWrappedLines else { return raw }
+        var out: [String] = []
+        var inCode = false
+        var canContinue = false   // previous logical line is body text or a bullet
+        for line in raw {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("```") {
+                inCode.toggle(); out.append(line); canContinue = false
+            } else if inCode {
+                out.append(line)
+            } else if trimmed.isEmpty {
+                out.append(line); canContinue = false
+            } else if canContinue, !startsNewBlock(line, trimmed: trimmed) {
+                out[out.count - 1] += " " + trimmed
+            } else {
+                out.append(line)
+                canContinue = !line.hasPrefix("#") && !line.hasPrefix("> ")
+                    && !(line.hasPrefix("**") && line.hasSuffix("**"))
+            }
+        }
+        return out
+    }
+
+    private static func startsNewBlock(_ line: String, trimmed: String) -> Bool {
+        line.hasPrefix("#") || line.hasPrefix("> ") || trimmed.hasPrefix("- ")
+            || (line.hasPrefix("**") && line.hasSuffix("**"))
+            || line.range(of: #"^\s*\d+[.)]\s"#, options: .regularExpression) != nil
+    }
+
+    /// Inline emphasis (`**bold**`, `_italic_`, `code`) rendered instead of
+    /// showing the markers; falls back to the literal text if parsing fails.
+    private func inline(_ text: String) -> Text {
+        var options = AttributedString.MarkdownParsingOptions()
+        options.interpretedSyntax = .inlineOnlyPreservingWhitespace
+        guard var attributed = try? AttributedString(markdown: text, options: options) else {
+            return Text(verbatim: text)
+        }
+        if isDocument, let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+            let plain = String(attributed.characters)
+            for match in detector.matches(in: plain, range: NSRange(plain.startIndex..., in: plain)) {
+                guard let url = match.url, url.scheme == "https" || url.scheme == "http",
+                      let range = Range(match.range, in: plain),
+                      let lower = AttributedString.Index(range.lowerBound, within: attributed),
+                      let upper = AttributedString.Index(range.upperBound, within: attributed)
+                else { continue }
+                attributed[lower..<upper].link = url
+            }
+        }
+        return Text(attributed)
+    }
+
     private var blocks: [AnyView] {
-        let lines = markdown.components(separatedBy: "\n")
+        let lines = Self.logicalLines(markdown, joiningWrappedLines: isDocument)
         var views: [AnyView] = []
         var codeLines: [String] = []
         var inCodeBlock = false
@@ -689,9 +744,9 @@ struct MarkdownTextView: View {
                         Text(code)
                             .font(T.mono(11))
                             .foregroundColor(T.ink)
-                            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(T.surface))
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(T.rule, lineWidth: 1))
+                            .padding(Space.s).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.surface))
+                            .overlay(RoundedRectangle(cornerRadius: Radius.inner).stroke(T.rule, lineWidth: 1))
                     ))
                     codeLines = []; inCodeBlock = false
                 } else { inCodeBlock = true }
@@ -711,24 +766,25 @@ struct MarkdownTextView: View {
                 .font(T.display(20, .semibold))
                 .tracking(-0.5)
                 .foregroundColor(T.ink)
-                .padding(.top, 8)
+                .padding(.top, Space.s)
         } else if line.hasPrefix("## ") {
             Text(String(line.dropFirst(3)))
                 .font(T.display(16, .semibold))
                 .foregroundColor(T.ink)
-                .padding(.top, 6)
+                .padding(.top, Space.xs)
         } else if line.hasPrefix("### ") {
             Text(String(line.dropFirst(4)))
                 .font(T.sans(13, .semibold))
                 .foregroundColor(T.ink)
-        } else if line.hasPrefix("**") && line.hasSuffix("**") && line.count > 4 {
-            Text(String(line.dropFirst(2).dropLast(2)))
+        } else if line.hasPrefix("**") && line.hasSuffix("**") && line.count > 4
+                    && !line.dropFirst(2).dropLast(2).contains("**") {
+            inline(String(line.dropFirst(2).dropLast(2)))
                 .font(T.sans(13, .semibold))
                 .foregroundColor(T.ink)
         } else if line.hasPrefix("- ") {
-            HStack(alignment: .top, spacing: 6) {
+            HStack(alignment: .top, spacing: Space.xs) {
                 Text("·").foregroundColor(T.ink3)
-                Text(String(line.dropFirst(2)))
+                inline(String(line.dropFirst(2)))
                     .font(T.sans(13))
                     .foregroundColor(T.ink2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -737,12 +793,12 @@ struct MarkdownTextView: View {
             Text(String(line.dropFirst(2)))
                 .font(T.mono(11))
                 .foregroundColor(T.ink2)
-                .padding(.leading, 10)
+                .padding(.leading, Space.s)
                 .overlay(Rectangle().fill(T.warn.opacity(0.6)).frame(width: 2), alignment: .leading)
         } else if line.isEmpty {
             Spacer().frame(height: 4)
         } else {
-            Text(line)
+            inline(line)
                 .font(T.sans(13))
                 .foregroundColor(T.ink2)
                 .lineSpacing(3)

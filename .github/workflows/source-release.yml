@@ -76,5 +76,5 @@ jobs:
             --fail-on-no-commits \
             --generate-notes \
             --notes "Source-only release. No signed app binary or model weights are included. Verify the attached archive with Docs/RELEASE_VERIFICATION.md." \
-            --title "iOS Local LLM $RELEASE_TAG" \
+            --title "OnDevice LLM $RELEASE_TAG" \
             --verify-tag

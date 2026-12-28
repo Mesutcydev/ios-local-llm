@@ -44,4 +44,26 @@
 // decode in one call.
 #import "mtmd-helper.h"
 
+// whisper.cpp — on-device speech-to-text. Built via
+// ThirdParty/whisper.cpp/build-xcframework.sh (iOS slices only). The
+// header is the same one shipped in the framework's Headers/ folder;
+// we point at the source-tree copy via HEADER_SEARCH_PATHS so the
+// bridging compile doesn't need to know the framework's umbrella
+// layout. Key symbols: whisper_init_from_file_with_params,
+// whisper_full, whisper_full_n_segments, whisper_full_get_segment_text,
+// whisper_free.
+#import "whisper.h"
+
+// Liquid AI's lfm3-metal engine (ThirdParty/lfm3-metal, LFM Open License v1.0): the Metal 4 runtime
+// for LFM3-1.7B with its DFlash2 drafter. Used from ThirdParty/lfm3-metal/App/LFM3MetalBackend.swift.
+#import "lfm.h"
+#import "lfm_convert.h"
+
+// ONNX Runtime Objective-C API used by the official KittenTTS 0.8 models.
+// It has no Mac Catalyst build; OnnxTTSEngines.swift stands in on Mac.
+#include <TargetConditionals.h>
+#if !TARGET_OS_MACCATALYST && !defined(IOS_LOCAL_LLM_NO_ONNX) && __has_include(<onnxruntime.h>)
+#import <onnxruntime.h>
+#endif
+
 #endif  // IOS_LOCAL_LLM_BRIDGING_HEADER_H

@@ -1,10 +1,8 @@
 # Fork and signing configuration
 
-A fork must use identifiers owned by its Apple development team. The current
-`OnDeviceLAS` target is server-only and contains one app target plus its unit
-tests; the legacy assistant, share-extension, App Group, and CloudKit
-surfaces remain in the source tree for reference but are not linked by this
-build.
+A fork must use identifiers owned by its Apple development team. Changing only
+the app bundle identifier is insufficient because the share extension, App
+Group, CloudKit container, and two runtime constants must agree.
 
 ## Required replacements
 
@@ -12,8 +10,15 @@ Choose a reverse-DNS prefix such as `com.example.localllm`, then replace:
 
 | Existing value | Where it must remain consistent |
 | --- | --- |
-| `com.mesutcydev.ondevicelas` | app target bundle ID in `project.yml` |
-| `com.mesutcydev.ondevicelas.tests` | unit-test bundle ID in `project.yml` |
+| `com.codelens.CodeLens` | app target bundle ID |
+| `com.codelens.CodeLens.share` | share extension bundle ID |
+| `com.codelens.CodeLensTests` | unit-test bundle ID |
+| `com.codelens.CodeLensUITests` | UI-test bundle ID |
+| `group.com.codelens.shared` | all app/share/PCC/Catalyst entitlements, `AppBridge.swift`, and `ShareViewController.swift` |
+| `iCloud.com.codelens` | app/PCC/Catalyst entitlements and `CloudSyncService.swift` |
+| `com.mesutcydev.ioslocalllm.scheme` | URL type name in `project.yml` |
+| `ios-local-llm://mcp-oauth/callback` | MCP OAuth redirect URI in `MCPOAuthWebSession.swift` and `AppBridge.swift` |
+| `com.mesutcydev.ioslocalllm.mcp.credentials` | MCP Keychain service in `MCPCredentialStore.swift` |
 
 Make target-level changes in `project.yml`, then update the tracked entitlement
 and Swift files. Regenerate with:
@@ -30,9 +35,10 @@ collisions with another installed distribution.
 
 ## Capabilities
 
-The current target does not require an App Group or CloudKit container. If your
-signing profile does not grant increased memory limit or extended virtual
-addressing, remove only the unavailable entitlement and test the resulting
+Create the App Group and CloudKit container in your own Apple developer account
+before device signing. If your signing profile does not grant increased memory
+limit, extended virtual addressing, iCloud, or a newer Foundation Models
+capability, remove only the unavailable entitlement and test the resulting
 limits. Do not publish a profile, certificate, `.p8`, `.p12`,
 `.mobileprovision`, team ID, or private CloudKit credential.
 

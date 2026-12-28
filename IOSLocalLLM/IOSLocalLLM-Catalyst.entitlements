@@ -25,21 +25,36 @@
   <!-- User-chosen file import (local model import, document/code files). -->
   <key>com.apple.security.files.user-selected.read-write</key>
   <true/>
+  <!-- Persistent app-scoped security-scoped bookmarks so user-chosen external
+       model directories and RAG document folders stay accessible across launches. -->
+  <key>com.apple.security.files.bookmarks.app-scope</key>
+  <true/>
+  <!-- EventKit access for user-approved Calendar and Reminders assistant tools
+       (ToolRunner: calendar_events, add_event, add_reminder). Required under
+       macOS App Sandbox in addition to Info.plist usage descriptions. -->
+  <key>com.apple.security.personal-information.calendars</key>
+  <true/>
+  <key>com.apple.security.personal-information.reminders</key>
+  <true/>
   <!-- Shared container used by the app (also the iOS share extension on
        the iOS build). Kept so shared UserDefaults/containers resolve. -->
   <key>com.apple.security.application-groups</key>
   <array>
-    <string>group.com.mesutcydev.ioslocalllm.shared</string>
+    <string>group.com.codelens.shared</string>
   </array>
   <!-- Match the iOS target so conversation sync uses the same private
        CloudKit container when the app runs through Mac Catalyst. -->
   <key>com.apple.developer.icloud-container-identifiers</key>
   <array>
-    <string>iCloud.com.mesutcydev.ioslocalllm</string>
+    <string>iCloud.com.codelens</string>
   </array>
   <key>com.apple.developer.icloud-services</key>
   <array>
     <string>CloudKit</string>
   </array>
+  <!-- Apple's Declared Age Range framework (California AB 1043 / regional
+       age assurance). Requests only age-range brackets, never exact birthdates. -->
+  <key>com.apple.developer.declared-age-range</key>
+  <true/>
 </dict>
 </plist>

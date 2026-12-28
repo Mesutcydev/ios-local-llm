@@ -2,10 +2,8 @@ import SwiftUI
 import UIKit   // UIFont probe in the font-name fallback path
 
 // MARK: - KoduTheme
-// Studio design language for IOSLocalLLM — Apple clear glass, neutral content,
-// and color reserved for state or a primary action. Surface colors are
-// intentionally translucent: native iOS 26 chrome gets real `.clear` glass,
-// while legacy/custom fills still reveal the shared ambient backdrop.
+// Studio design language: neutral content and color reserved for state.
+// Dark appearances use opaque neutral surfaces for predictable contrast.
 //
 // Source: Direction B from the Kodu design handoff.
 //   Geist + Geist Mono · #fafaf9 background · #1d4ed8 accent · table density.
@@ -54,6 +52,8 @@ struct KoduTheme {
     /// LiquidPinkBackdrop blooms/orbs) suppress themselves when this is set so
     /// the page stays true #000000.
     var isOLED: Bool = false
+    /// True when iOS Increase Contrast (`colorSchemeContrast == .increased`) is active.
+    var isHighContrast: Bool = false
 
     // Brand-accent anchors. Stored (not computed) so `KoduTheme.make(appearance:accent:)`
     // can swap the whole brand-accent family per selected palette while leaving
@@ -70,16 +70,19 @@ struct KoduTheme {
         surface2:  Color.white.opacity(0.18),
         surface3:  Color.white.opacity(0.10),
         ink:       Color(red: 0.110, green: 0.110, blue: 0.118),  // #1C1C1E label
-        ink2:      Color(red: 0.427, green: 0.427, blue: 0.447),  // #6D6D72 secondary
-        ink3:      Color(red: 0.557, green: 0.557, blue: 0.576),  // #8E8E93 tertiary
+        ink2:      Color(red: 0.310, green: 0.310, blue: 0.337),  // secondary reading text
+        ink3:      Color(red: 0.361, green: 0.361, blue: 0.388),  // readable metadata on glass
         ink4:      Color(red: 0.780, green: 0.780, blue: 0.800),  // #C7C7CC quaternary
         rule:      Color.black.opacity(0.10),
         rule2:     Color.black.opacity(0.18),
-        accent:    Color(red: 0.000, green: 0.478, blue: 1.000),  // system blue fallback
+        accent:    Color(red: 0.000, green: 0.420, blue: 0.920),  // blue, 4.6:1 on bg (system blue was 3.8:1)
         accentSoft:   Color(red: 0.000, green: 0.478, blue: 1.000).opacity(0.10),
         accentSofter: Color(red: 0.000, green: 0.478, blue: 1.000).opacity(0.06),
-        good:      Color(red: 0.133, green: 0.545, blue: 0.302),
-        warn:      Color(red: 0.690, green: 0.424, blue: 0.047),
+        good:      Color(red: 0.110, green: 0.500, blue: 0.270),  // 4.7:1 on bg
+        // Burnt orange (#C2410C), 4.9:1 on bg. The previous value
+        // (0.62,0.38,0.04) was olive-brown — every amber surface (tight-fit
+        // badge, GGUF chip, in-flight download tint) read as muddy brown.
+        warn:      Color(red: 0.761, green: 0.255, blue: 0.047),
         bad:       Color(red: 0.784, green: 0.118, blue: 0.196),
         pad: 16, gap: 10,
         isDark: false,
@@ -90,15 +93,14 @@ struct KoduTheme {
 
     // MARK: - Dark — neutral utility
     static let dark = KoduTheme(
-        // Lift the canvas above black so clear glass reads as smoked crystal,
-        // while keeping enough depth for bright, fully opaque foreground ink.
-        bg:        Color(red: 0.140, green: 0.155, blue: 0.190),
-        surface:   Color.white.opacity(0.13),
-        surface2:  Color.white.opacity(0.18),
-        surface3:  Color.white.opacity(0.08),
+        // Neutral, opaque layers keep contrast stable across screens.
+        bg:        Color(white: 0.075),
+        surface:   Color(white: 0.12),
+        surface2:  Color(white: 0.16),
+        surface3:  Color(white: 0.20),
         ink:       Color(red: 0.929, green: 0.929, blue: 0.937),
         ink2:      Color(red: 0.706, green: 0.706, blue: 0.729),
-        ink3:      Color(red: 0.510, green: 0.510, blue: 0.533),
+        ink3:      Color(white: 0.66),
         ink4:      Color(red: 0.337, green: 0.337, blue: 0.357),
         rule:      Color.white.opacity(0.15),
         rule2:     Color.white.opacity(0.25),
@@ -115,26 +117,24 @@ struct KoduTheme {
         accentStrong: Color(red: 0.220, green: 0.600, blue: 1.000)
     )
 
-    // MARK: - OLED Dark — Plum Dusk
-    //
-    // Pure #000000 page so OLED pixels switch off (deeper blacks, less battery),
-    // with NEUTRAL grays for ink/surfaces instead of the warm mulberry of the
-    // standard dark theme — the readable, high-contrast look of a modern code
-    // editor. Surfaces are translucent whites over the black page, so cards/
-    // pills read as subtly elevated panels (≈#121212 / #212121) rather than
-    // pure black, keeping depth without lifting the page off true black.
+    // MARK: - OLED Dark
+    // Token AI parity (ODPageBackground): the PAGE goes true black; raised
+    // surfaces keep the dark-mode elevations so cards still read as cards.
+    // The earlier all-near-black OLED values (#101012 cards on #000 page,
+    // 9% hairlines) flattened the card/page distinction until surfaces were
+    // almost invisible on OLED panels.
     static let oled = KoduTheme(
-        bg:        Color(red: 0.004, green: 0.004, blue: 0.008),  // #010102 OLED black
-        surface:   Color.white.opacity(0.10),                     // clear elevated card
-        surface2:  Color.white.opacity(0.15),                     // clear glass highlight
-        surface3:  Color.white.opacity(0.06),                     // quiet glass layer
+        bg:        Color.black,                                      // true OLED black
+        surface:   Color(white: 0.12),                            // elevated card — same as dark
+        surface2:  Color(white: 0.16),                            // controls and toolbars
+        surface3:  Color(white: 0.20),                            // nested surface
         ink:       Color(red: 0.929, green: 0.929, blue: 0.937),  // #EDEDEF off-white (not harsh pure white)
         ink2:      Color(red: 0.706, green: 0.706, blue: 0.729),  // #B4B4BA secondary
-        ink3:      Color(red: 0.510, green: 0.510, blue: 0.533),  // #828288 tertiary
+        ink3:      Color(white: 0.66),  // #828288 tertiary
         ink4:      Color(red: 0.337, green: 0.337, blue: 0.357),  // #56565B quaternary
-        rule:      Color.white.opacity(0.09),
-        rule2:     Color.white.opacity(0.16),
-        accent:    Color(red: 0.769, green: 0.169, blue: 0.522),  // #C42B85
+        rule:      Color.white.opacity(0.15),
+        rule2:     Color.white.opacity(0.25),
+        accent:    Color(red: 0.820, green: 0.190, blue: 0.540),  // magenta, 4.5:1 on black, 4.7:1 under white
         accentSoft:   Color(red: 0.643, green: 0.067, blue: 0.384).opacity(0.30),
         accentSofter: Color(red: 0.643, green: 0.067, blue: 0.384).opacity(0.16),
         good:      Color(red: 0.525, green: 1.000, blue: 0.753),  // #86FFC0
@@ -200,7 +200,7 @@ struct KoduTheme {
                 // still passes everywhere (no light-on-light), while the accent
                 // stays legible as ink on dark/OLED backgrounds.
                 return dark
-                    ? (c(0.46,0.46,0.51), c(0.55,0.55,0.60), c(0.36,0.36,0.41), c(0.42,0.42,0.47))
+                    ? (c(0.76,0.76,0.80), c(0.55,0.55,0.60), c(0.36,0.36,0.41), c(0.42,0.42,0.47))
                     : (c(0.169,0.169,0.188), c(0.227,0.227,0.251), c(0.102,0.102,0.118), c(0.137,0.137,0.153))
             case .system:
                 // iOS-native systemBlue — #007AFF (light) / a brighter blue for
@@ -277,11 +277,7 @@ struct KoduTheme {
         default:     base = .light
         }
         let dark = base.isDark
-        // NOTE: every palette (including `.rose`) resolves through its own
-        // anchors. The base light/dark/oled themes in this product are neutral
-        // (blue/graphite), so the old `if accent == .rose { return base }`
-        // shortcut made the Rose swatch paint blue. Rose now uses its pink
-        // anchors to match the swatch shown in the picker.
+        if accent == .rose { return base }
         let a = accent.anchors(dark: dark)
         return KoduTheme(
             bg: base.bg, surface: base.surface, surface2: base.surface2, surface3: base.surface3,
@@ -296,6 +292,74 @@ struct KoduTheme {
             isOLED: base.isOLED,
             roseHi: a.hi, roseDeep: a.deep, accentStrong: a.strong
         )
+    }
+
+    /// Theme for the STORED appearance string, with "system" resolved
+    /// against the live color scheme (Token AI `ODAppearancePreference`
+    /// parity). Use this from the root scene modifier, never `make` with
+    /// the raw string — "system" would fall through to light there.
+    static func make(resolved appearance: String, accent: KoduAccent,
+                     colorScheme: ColorScheme,
+                     increasedContrast: Bool = false) -> KoduTheme {
+        let base: KoduTheme
+        switch appearance {
+        case "oled":  base = make(appearance: "oled", accent: accent)
+        case "dark":  base = make(appearance: "dark", accent: accent)
+        case "light": base = make(appearance: "light", accent: accent)
+        default:      base = make(appearance: colorScheme == .dark ? "dark" : "light",
+                                  accent: accent)
+        }
+        return increasedContrast ? base.withIncreasedContrast() : base
+    }
+
+    /// Returns a high-contrast variant that deepens ink hierarchy and borders
+    /// when iOS "Increase Contrast" is enabled.
+    func withIncreasedContrast() -> KoduTheme {
+        if isDark {
+            return KoduTheme(
+                bg: isOLED ? Color.black : Color(white: 0.04),
+                surface: Color(white: 0.14),
+                surface2: Color(white: 0.19),
+                surface3: Color(white: 0.24),
+                ink: Color.white,
+                ink2: Color(red: 0.86, green: 0.86, blue: 0.89),
+                ink3: Color(white: 0.78),
+                ink4: Color(white: 0.62),
+                rule: Color.white.opacity(0.32),
+                rule2: Color.white.opacity(0.50),
+                accent: accent,
+                accentSoft: accent.opacity(0.26),
+                accentSofter: accent.opacity(0.15),
+                good: good, warn: warn, bad: bad,
+                pad: pad, gap: gap,
+                isDark: isDark,
+                isOLED: isOLED,
+                isHighContrast: true,
+                roseHi: roseHi, roseDeep: roseDeep, accentStrong: accentStrong
+            )
+        } else {
+            return KoduTheme(
+                bg: Color(red: 0.975, green: 0.980, blue: 0.992),
+                surface: Color.white.opacity(0.92),
+                surface2: Color.white.opacity(0.84),
+                surface3: Color.white.opacity(0.76),
+                ink: Color.black,
+                ink2: Color(red: 0.18, green: 0.18, blue: 0.20),
+                ink3: Color(red: 0.24, green: 0.24, blue: 0.27),
+                ink4: Color(red: 0.36, green: 0.36, blue: 0.40),
+                rule: Color.black.opacity(0.28),
+                rule2: Color.black.opacity(0.45),
+                accent: accent,
+                accentSoft: accent.opacity(0.18),
+                accentSofter: accent.opacity(0.10),
+                good: good, warn: warn, bad: bad,
+                pad: pad, gap: gap,
+                isDark: isDark,
+                isOLED: isOLED,
+                isHighContrast: true,
+                roseHi: roseHi, roseDeep: roseDeep, accentStrong: accentStrong
+            )
+        }
     }
 
     // MARK: - Liquid Pink extras
@@ -343,7 +407,10 @@ struct KoduTheme {
     var imageTintSoft: Color { imageTint.opacity(isDark ? 0.20 : 0.14) }
     /// Subtle border used by legacy glass call sites.
     var glassBorder: Color {
-        isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
+        if isHighContrast {
+            return isDark ? Color.white.opacity(0.32) : Color.black.opacity(0.28)
+        }
+        return isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
     }
     /// Legacy inset color retained for compatibility with existing modifiers.
     var glassShadowInset: Color {
@@ -351,80 +418,92 @@ struct KoduTheme {
     }
 
     // MARK: - Typography helpers
-    // Falls back to system fonts when Geist isn't installed.
-    //
-    // Each helper returns a Font that respects iOS Dynamic Type by mapping
-    // the design's nominal size to the closest semantic TextStyle relative-
-    // weight. The result still LOOKS like our design at default settings, but
-    // scales when the user has Larger Text enabled in iOS Accessibility.
+    // Every size snaps to Apple's text-style ramp (see `TextScale`), so text
+    // follows Dynamic Type per style and no half-point sizes remain. The
+    // `size` argument is the legacy design size; it only picks the style.
 
-    /// Display / sans body. Uses Geist when the font is bundled, otherwise
-    /// falls back to the system default. The Kodu prototype targets Geist
-    /// specifically; this respects that intent without crashing on devices
-    /// that don't have the file.
     func display(_ size: CGFloat, _ weight: Font.Weight = .semibold) -> Font {
-        Self.named("Geist", size: size, weight: weight)
-            ?? .system(size: size, weight: weight, design: .default)
+        .system(TextScale.style(for: size), weight: weight)
     }
+
+    /// Shared reading size for prompts, live responses, and completed transcripts.
+    var conversationBody: Font { .body }
 
     func sans(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
-        Self.named("Geist", size: size, weight: weight)
-            ?? .system(size: size, weight: weight, design: .default)
+        .system(TextScale.style(for: size), weight: weight)
     }
 
-    /// Monospaced — pervasive in this design language. Prefers Geist Mono,
-    /// falls back to the system monospaced face.
     func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
-        Self.named("Geist Mono", size: size, weight: weight)
-            ?? .system(size: size, weight: weight, design: .monospaced)
+        Self.openMono(size, weight) ?? .system(TextScale.style(for: size), design: .monospaced, weight: weight)
     }
 
-    /// Returns nil when the family isn't registered with UIFont — the caller
-    /// then falls back to a system font. Cached per (family,weight) since
-    /// CTFontManager lookups aren't free.
-    private static func named(_ family: String, size: CGFloat, weight: Font.Weight) -> Font? {
-        let key = "\(family)|\(weight.weightString)"
-        if let cached = fontCache[key] {
-            return cached.map { Font.custom($0, size: size).weight(weight) }
+    /// Cached set of bundled OpenMono faces confirmed available at launch so
+    /// we never probe `UIFont(name:size:)` on every SwiftUI render pass.
+    private static let availableOpenMonoFaces: Set<String> = {
+        let faces = ["OpenMono-Regular", "OpenMono-Medium", "OpenMono-SemiBold", "OpenMono-Bold"]
+        return Set(faces.filter { UIFont(name: $0, size: 12) != nil })
+    }()
+
+    private static func defaultPointSize(for style: Font.TextStyle) -> CGFloat {
+        switch style {
+        case .caption2:    return 11
+        case .caption:     return 12
+        case .footnote:    return 13
+        case .subheadline: return 15
+        case .callout:     return 16
+        case .body:        return 17
+        case .title3:      return 20
+        case .title2:      return 22
+        case .title:       return 28
+        case .largeTitle:  return 34
+        default:           return 17
         }
-        // Probe UIFont — cheap miss is fine, we'll cache the negative result.
-        let candidate = uiFontName(family: family, weight: weight)
-        if UIFont(name: candidate, size: size) != nil {
-            fontCache[key] = candidate
-            return Font.custom(candidate, size: size).weight(weight)
-        }
-        fontCache[key] = .some(nil)   // negative cache
-        return nil
     }
 
-    /// Font lookups happen on the main thread only (SwiftUI body evaluation).
-    /// Marking nonisolated(unsafe) is honest about the contract and silences
-    /// the Swift 6 strict-concurrency warning without forcing an actor hop.
-    nonisolated(unsafe) private static var fontCache: [String: String?] = [:]
-
-    /// Maps "Geist" + .semibold etc → "Geist-SemiBold" / "GeistMono-Regular".
-    /// Foundries register weighted variants this way; an exact name avoids
-    /// CoreText synthetic-bolding the regular face.
-    private static func uiFontName(family: String, weight: Font.Weight) -> String {
-        let base = family.replacingOccurrences(of: " ", with: "")
-        return "\(base)-\(weight.weightString)"
+    /// OpenMono (SIL OFL 1.1, anomalyco/openmono) — the app's bundled
+    /// monospace family for data/technical surfaces. Registered via
+    /// UIAppFonts; returns nil when registration failed so callers fall
+    /// back to the system monospaced design. Sizes snap through `TextScale`
+    /// and scale with Dynamic Type via `relativeTo:`.
+    private static func openMono(_ size: CGFloat, _ weight: Font.Weight) -> Font? {
+        let face: String
+        switch weight {
+        case .medium:                 face = "OpenMono-Medium"
+        case .semibold:               face = "OpenMono-SemiBold"
+        case .bold, .heavy, .black:   face = "OpenMono-Bold"
+        default:                      face = "OpenMono-Regular"
+        }
+        guard availableOpenMonoFaces.contains(face) else { return nil }
+        let style = TextScale.style(for: size)
+        return .custom(face, size: defaultPointSize(for: style), relativeTo: style)
     }
 }
 
-private extension Font.Weight {
-    var weightString: String {
-        switch self {
-        case .ultraLight: return "UltraLight"
-        case .thin:       return "Thin"
-        case .light:      return "Light"
-        case .regular:    return "Regular"
-        case .medium:     return "Medium"
-        case .semibold:   return "SemiBold"
-        case .bold:       return "Bold"
-        case .heavy:      return "Heavy"
-        case .black:      return "Black"
-        default:          return "Regular"
-        }
+// MARK: - Appearance-driven theme environment
+
+/// Applies the theme + color scheme from Settings → Appearance at the root
+/// scene. "system" resolves against the LIVE color scheme and leaves
+/// `preferredColorScheme` nil so the OS stays in charge; explicit choices
+/// pin light/dark (OLED pins dark with the true-black palette).
+struct AppearanceThemeModifier: ViewModifier {
+    @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.koduTheme, KoduTheme.make(
+                resolved: settings.appearance,
+                accent: KoduTheme.appAccent,
+                colorScheme: colorScheme,
+                increasedContrast: colorSchemeContrast == .increased))
+            .preferredColorScheme(settings.resolvedColorScheme)
+    }
+}
+
+extension View {
+    func appearanceTheme() -> some View {
+        modifier(AppearanceThemeModifier())
     }
 }
 
@@ -454,6 +533,14 @@ extension EnvironmentValues {
 extension View {
     /// Inject a KoduTheme into the environment.
     func koduTheme(_ theme: KoduTheme) -> some View {
-        self.environment(\.koduTheme, theme)
+        modifier(KoduThemeModifier(theme: theme))
+    }
+}
+
+private struct KoduThemeModifier: ViewModifier {
+    let theme: KoduTheme
+
+    func body(content: Content) -> some View {
+        content.environment(\.koduTheme, theme)
     }
 }

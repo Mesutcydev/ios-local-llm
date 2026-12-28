@@ -55,24 +55,28 @@ public actor WebContentExtractor {
         for tag in strip {
             body = body.replacingOccurrences(
                 of: "<\(tag)[^>]*>[\\s\\S]*?</\(tag)>",
-                with: " ", options: .regularExpression
+                with: " ", options: [.regularExpression, .caseInsensitive]
             )
         }
         // Self-closing or unclosed leftovers.
         body = body.replacingOccurrences(of: "<!--[\\s\\S]*?-->", with: " ", options: .regularExpression)
 
-        // 2. Pull preformatted blocks separately so code is preserved verbatim.
+        // 2. Pull preformatted blocks from `body` (NOT raw `html`) after stripping
+        //    scripts/styles/comments so hidden `<pre>` tags cannot inject or desync.
+        //    Use an angle-bracket-free sentinel so `stripTags` does not eat it.
+        let preMarker = "\u{E000}PRE_BLOCK\u{E001}"
         var codeBlocks: [String] = []
-        body = body.replacingOccurrences(of: "<pre[^>]*>([\\s\\S]*?)</pre>",
-                                         with: "<<<<PRE_BLOCK>>>>",
-                                         options: .regularExpression)
-        if let pat = try? NSRegularExpression(pattern: "<pre[^>]*>([\\s\\S]*?)</pre>") {
-            let ns = html as NSString
-            let matches = pat.matches(in: html, range: NSRange(location: 0, length: ns.length))
-            for m in matches where m.numberOfRanges >= 2 {
+        if let pat = try? NSRegularExpression(pattern: "<pre[^>]*>([\\s\\S]*?)</pre>", options: [.caseInsensitive]) {
+            let ns = body as NSString
+            let matches = pat.matches(in: body, range: NSRange(location: 0, length: ns.length))
+            var updated = body
+            for m in matches.reversed() where m.numberOfRanges >= 2 {
                 let raw = ns.substring(with: m.range(at: 1))
-                codeBlocks.append(Self.stripTags(raw))
+                codeBlocks.append(Self.decodeEntities(Self.stripTags(raw)))
+                updated = (updated as NSString).replacingCharacters(in: m.range, with: preMarker)
             }
+            codeBlocks.reverse()
+            body = updated
         }
 
         // 3. Strip remaining tags.
@@ -84,12 +88,12 @@ public actor WebContentExtractor {
 
         // 4. Re-interleave code blocks as fenced markdown.
         var i = 0
-        while text.contains("<<<<PRE_BLOCK>>>>"), i < codeBlocks.count {
+        while let markerRange = text.range(of: preMarker), i < codeBlocks.count {
             text = text.replacingOccurrences(
-                of: "<<<<PRE_BLOCK>>>>",
+                of: preMarker,
                 with: "\n\n```\n\(codeBlocks[i])\n```\n\n",
                 options: .literal,
-                range: text.range(of: "<<<<PRE_BLOCK>>>>")
+                range: markerRange
             )
             i += 1
         }
@@ -99,12 +103,13 @@ public actor WebContentExtractor {
 
         return WebFetchedPage(
             url: requestURL, finalURL: finalURL,
-            title: Self.decodeEntities(title).trimmingCharacters(in: .whitespacesAndNewlines),
-            siteName: Self.decodeEntities(siteName),
+            title: Self.cleanSingleLine(Self.decodeEntities(title)),
+            siteName: Self.cleanSingleLine(Self.decodeEntities(siteName)),
             fetchedAt: Date(), statusCode: statusCode,
             extractedText: text, excerpt: excerpt,
             wordCount: wordCount, contentType: contentType,
-            language: lang, error: nil
+            language: lang.map { Self.cleanSingleLine($0) }.flatMap { $0.isEmpty ? nil : $0 },
+            error: nil
         )
     }
 
@@ -183,6 +188,18 @@ public actor WebContentExtractor {
         guard let m = re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
               m.numberOfRanges >= 2 else { return nil }
         return ns.substring(with: m.range(at: 1))
+    }
+
+    private static func cleanSingleLine(_ s: String) -> String {
+        let cleaned = String(s.unicodeScalars.map { scalar -> Character in
+            if CharacterSet.newlines.contains(scalar) || CharacterSet.controlCharacters.contains(scalar) {
+                return " "
+            }
+            return Character(scalar)
+        })
+        return cleaned
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func stripTags(_ s: String) -> String {

@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import SwiftUI
 @testable import VoiceAgentOrb
 
 // MARK: - Audio normalization & smoothing
@@ -251,8 +252,8 @@ struct VoiceOrbQualityControllerTests {
     @Test("Tier selection maps environment to quality")
     func tierSelection() {
         let controller = VoiceOrbQualityController()
-        // Nominal/fair stay at balanced — never auto-select uncapped ProMotion work.
-        #expect(controller.desiredQuality(for: .init()) == .balanced)
+        // Nominal reaches full (already capped at 60 Hz); fair uses balanced.
+        #expect(controller.desiredQuality(for: .init()) == .full)
         #expect(controller.desiredQuality(for: .init(thermalState: .fair)) == .balanced)
         #expect(controller.desiredQuality(for: .init(thermalState: .serious)) == .reduced)
         #expect(controller.desiredQuality(for: .init(thermalState: .critical)) == .reduced)
@@ -267,7 +268,7 @@ struct VoiceOrbQualityControllerTests {
         let nominal = VoiceOrbQualityController.Inputs(thermalState: .nominal)
         let serious = VoiceOrbQualityController.Inputs(thermalState: .serious)
 
-        #expect(controller.quality == .balanced)
+        #expect(controller.quality == .full)
 
         // Serious heat: downgrades to reduced immediately.
         controller.evaluate(serious, now: 100)
@@ -280,11 +281,11 @@ struct VoiceOrbQualityControllerTests {
             #expect(controller.quality == .reduced)
         }
 
-        // Sustained nominal conditions eventually upgrade back to balanced.
+        // Sustained nominal conditions eventually upgrade back to full.
         controller.evaluate(nominal, now: 200)
         #expect(controller.quality == .reduced)
         controller.evaluate(nominal, now: 200 + controller.upgradeHoldDuration + 1)
-        #expect(controller.quality == .balanced)
+        #expect(controller.quality == .full)
     }
 
     @Test("Critical conditions downgrade immediately")
@@ -448,6 +449,26 @@ struct VoiceOrbEnergyFieldTests {
         }
     }
 
+    @Test("Reduced motion freezes energy field harmonic wobble across time")
+    func reducedMotionFreezesField() {
+        for field in VoiceOrbEnergyField.all {
+            let a = field.radiusOffset(
+                theta: 1.1, t: 0.0, level: 0.7, deformation: 0.5,
+                inwardPull: 0.2, wave: 0.1, reducedMotion: true
+            )
+            let b = field.radiusOffset(
+                theta: 1.1, t: 17.5, level: 0.7, deformation: 0.5,
+                inwardPull: 0.2, wave: 0.1, reducedMotion: true
+            )
+            let c = field.radiusOffset(
+                theta: 2.7, t: 17.5, level: 0.7, deformation: 0.5,
+                inwardPull: 0.2, wave: 0.1, reducedMotion: true
+            )
+            #expect(a == b)
+            #expect(b == c)
+        }
+    }
+
     @Test("Particle positions are deterministic and contained")
     func particles() {
         for i in 0..<36 {
@@ -459,5 +480,99 @@ struct VoiceOrbEnergyFieldTests {
             let dy = p1.y - 0.5
             #expect(sqrt(dx * dx + dy * dy) < 0.5)
         }
+    }
+}
+
+// MARK: - Off-main policy notifications, theme hashing, render clock
+
+@MainActor
+@Suite("Policy notifications, theme hashing, and render clock")
+final class VoiceOrbSafetyAndThemeTests {
+
+    @Test("Performance policy handles off-main thermal and power notifications safely")
+    func offMainNotificationsDoNotTrap() async throws {
+        final class RefreshCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+
+            func increment() {
+                lock.lock()
+                defer { lock.unlock() }
+                value += 1
+            }
+
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let policy = VoiceOrbPerformancePolicy()
+        let counter = RefreshCounter()
+        policy.now = {
+            counter.increment()
+            return 42
+        }
+
+        // Post both notifications from a background thread (mirrors iOS delivery).
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .utility).async {
+                NotificationCenter.default.post(
+                    name: ProcessInfo.thermalStateDidChangeNotification,
+                    object: nil
+                )
+                NotificationCenter.default.post(
+                    name: .NSProcessInfoPowerStateDidChange,
+                    object: nil
+                )
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
+        }
+        // Allow Receive(on: DispatchQueue.main) delivery to drain.
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(counter.count >= 2)
+    }
+
+    @Test("VoiceAgentOrbTheme hashes all palettes, schemes, and global colors")
+    func themeHashingCompleteness() {
+        let base = VoiceAgentOrbTheme.default
+
+        var darkChanged = base
+        darkChanged.idle.core.dark = Color(red: 0.1, green: 0.2, blue: 0.3)
+        #expect(darkChanged != base)
+        #expect(darkChanged.hashValue != base.hashValue)
+
+        var preparingChanged = base
+        preparingChanged.preparing.rim.light = Color(red: 0.9, green: 0.1, blue: 0.2)
+        #expect(preparingChanged != base)
+        #expect(preparingChanged.hashValue != base.hashValue)
+
+        var labelChanged = base
+        labelChanged.labelColor = .init(Color(red: 0.4, green: 0.5, blue: 0.6))
+        #expect(labelChanged != base)
+        #expect(labelChanged.hashValue != base.hashValue)
+
+        // Palette cache invalidates when dark-mode color changes.
+        var cache = VoiceOrbPaletteCache()
+        let original = cache.blend(from: .idle, to: .idle, t: 1, theme: base, colorScheme: .dark)
+        let updated = cache.blend(from: .idle, to: .idle, t: 1, theme: darkChanged, colorScheme: .dark)
+        #expect(original.core != updated.core)
+    }
+
+    @Test("Render clock tracks isActive and deallocates without retain cycle")
+    func renderClockLifecycle() {
+        weak var weakClock: VoiceAgentOrbRenderClock?
+        do {
+            let clock = VoiceAgentOrbRenderClock()
+            weakClock = clock
+            #expect(!clock.isActive)
+            clock.configure(interval: 1.0 / 30.0, active: true)
+            #expect(clock.isActive)
+            // Intentionally drop without calling stop() to prove no strong cycle.
+        }
+        #expect(weakClock == nil)
     }
 }

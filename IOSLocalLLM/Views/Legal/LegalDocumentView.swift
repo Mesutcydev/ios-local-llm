@@ -13,113 +13,77 @@ struct LegalDocumentView: View {
     let primaryAction: (label: String, run: () -> Void)?
     /// When non-nil, shown as a secondary destructive action.
     let secondaryAction: (label: String, run: () -> Void)?
-    /// Consent mode: when non-nil, an "I have read this" confirm button is
-    /// shown that ENABLES only after the user scrolls to the end, and tapping
-    /// it runs this closure + dismisses. Used by the first-launch legal gate so
-    /// "opened the sheet" no longer counts as "read" (the recorded acceptance
-    /// reflects genuine review).
-    let onReadConfirmed: (() -> Void)?
 
     init(
         title: String,
         markdown: String,
         externalURL: String? = nil,
         primaryAction: (label: String, run: () -> Void)? = nil,
-        secondaryAction: (label: String, run: () -> Void)? = nil,
-        onReadConfirmed: (() -> Void)? = nil
+        secondaryAction: (label: String, run: () -> Void)? = nil
     ) {
         self.title = title
         self.markdown = markdown
         self.externalURL = externalURL
         self.primaryAction = primaryAction
         self.secondaryAction = secondaryAction
-        self.onReadConfirmed = onReadConfirmed
     }
 
+    @ObservedObject private var loc = LocalizationService.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
-    /// Flips true once the bottom sentinel scrolls into view (or immediately
-    /// for documents short enough to fit without scrolling).
-    @State private var scrolledToEnd = false
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 ScrollView {
-                    // LazyVStack so the bottom sentinel's onAppear fires only
-                    // when it actually scrolls into view (a plain VStack would
-                    // fire every child's onAppear up front, defeating the gate).
-                    LazyVStack(spacing: 0) {
-                        MarkdownTextView(markdown: markdown)
-                            .padding(.horizontal, 18)
-                            .padding(.top, 12)
-                            .padding(.bottom, 32)
-                        Color.clear
-                            .frame(height: 1)
-                            .onAppear { scrolledToEnd = true }
-                    }
+                    MarkdownTextView(markdown: markdown, isDocument: true)
+                        .padding(.horizontal, Space.m)
+                        .padding(.top, Space.s)
+                        .padding(.bottom, Space.l)
                 }
 
-                if primaryAction != nil || secondaryAction != nil || onReadConfirmed != nil {
+                if primaryAction != nil || secondaryAction != nil {
                     Rectangle().fill(T.rule).frame(height: 1)
                     actionBar
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 12)
+                        .padding(.horizontal, Space.m)
+                        .padding(.vertical, Space.s)
                         .kClearGlass(in: Rectangle(), fallbackFill: T.surface)
                 }
             }
             .background(LiquidPinkBackdrop())
-            .navigationTitle(title.lowercased())
+            .navigationTitle(title.tr)
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    if let urlStr = externalURL, let url = URL(string: urlStr) {
+                if let urlStr = externalURL, let url = URL(string: urlStr) {
+                    ToolbarItem(placement: .topBarTrailing) {
                         Link(destination: url) {
                             Image(systemName: "safari").foregroundColor(T.accent)
                         }
-                    } else {
-                        Button("Done") { dismiss() }
+                        .accessibilityLabel("Open in Safari".tr)
+                    }
+                } else {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Done".tr, systemImage: "checkmark") { dismiss() }
                             .foregroundColor(T.ink)
                     }
                 }
-                #if targetEnvironment(macCatalyst)
-                // Mac Catalyst sheets can't be swipe-dismissed. The URL-bearing
-                // sheets (Privacy, EULA) otherwise show only the Safari link and
-                // would be impossible to close — which blocks the first-launch
-                // legal gate. Add an explicit Done on Mac for those. (No-URL
-                // sheets already have Done in the trailing slot.) iOS unchanged.
                 if externalURL != nil {
+                    // URL-bearing sheets keep Safari on the trailing side, so
+                    // they need their own way out (Catalyst can't swipe down).
                     ToolbarItem(placement: .topBarLeading) {
-                        Button("Done") { dismiss() }
+                        Button("Close".tr, systemImage: "xmark") { dismiss() }
                             .foregroundColor(T.ink)
+                            .accessibilityIdentifier("legal.document.close")
                     }
                 }
-                #endif
             }
         }
     }
 
     @ViewBuilder
     private var actionBar: some View {
-        HStack(spacing: 8) {
-            if let confirm = onReadConfirmed {
-                Button {
-                    HapticManager.impact(.medium)
-                    confirm()
-                    dismiss()
-                } label: {
-                    Text(scrolledToEnd ? "i have read this" : "scroll to the end to continue")
-                        .font(T.mono(13, .semibold))
-                        .foregroundColor(scrolledToEnd ? T.bg : T.ink3)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(RoundedRectangle(cornerRadius: 8)
-                            .fill(scrolledToEnd ? T.ink : T.surface2))
-                }
-                .buttonStyle(.plain)
-                .disabled(!scrolledToEnd)
-            }
+        HStack(spacing: Space.s) {
             if let secondary = secondaryAction {
                 Button(role: .destructive) {
                     secondary.run()
@@ -128,8 +92,8 @@ struct LegalDocumentView: View {
                         .font(T.mono(13, .semibold))
                         .foregroundColor(T.bad)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(T.bad.opacity(0.10)))
+                        .padding(.vertical, Space.s)
+                        .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.bad.opacity(0.10)))
                 }
                 .buttonStyle(.plain)
             }
@@ -140,12 +104,10 @@ struct LegalDocumentView: View {
                 } label: {
                     Text(primary.label.lowercased())
                         .font(T.mono(13, .semibold))
-                        .foregroundColor(T.bg)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(T.ink))
                 }
-                .buttonStyle(.plain)
+                .glassButton(prominent: true)
+                .controlSize(.large)
             }
         }
     }

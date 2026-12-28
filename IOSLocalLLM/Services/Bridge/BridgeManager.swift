@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import UIKit
 import Darwin
 
@@ -37,12 +38,26 @@ final class BridgeManager: ObservableObject {
 
     /// Pairing QR nonces expire after this many seconds.
     private static let nonceTTL: TimeInterval = 120
+    private static let bridgeDeviceIDKey = "codelens.bridge.deviceId.v1"
 
     private init() {}
 
+    /// Locally generated random bridge identifier persisted in UserDefaults so
+    /// it rotates on Wipe All Data and never broadcasts `identifierForVendor`
+    /// unauthenticated over mDNS on the LAN.
+    var bridgeDeviceID: String {
+        if let existing = UserDefaults.standard.string(forKey: Self.bridgeDeviceIDKey),
+           !existing.isEmpty {
+            return existing
+        }
+        let generated = UUID().uuidString
+        UserDefaults.standard.set(generated, forKey: Self.bridgeDeviceIDKey)
+        return generated
+    }
+
     // MARK: - Lifecycle
 
-    func start() async {
+    func start(armPairingNonce: Bool = false) async {
         guard serverState == .stopped else { return }
         serverState = .starting
 
@@ -60,10 +75,14 @@ final class BridgeManager: ObservableObject {
 
             let port = BridgeServer.port.rawValue
             serverState = .running(host: host, port: port)
-            refreshNonce()
+            if armPairingNonce {
+                refreshNonce()
+            } else {
+                clearNonce()
+            }
 
             let modelName = CodingAssistantService.shared.activeModel.displayName
-            let deviceId  = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+            let deviceId  = bridgeDeviceID
             bonjour.publish(
                 port:            port,
                 deviceId:        deviceId,
@@ -77,6 +96,7 @@ final class BridgeManager: ObservableObject {
     }
 
     func stop() async {
+        clearNonce()
         await server.stop()
         bonjour.stop()
         serverState = .stopped
@@ -90,9 +110,14 @@ final class BridgeManager: ObservableObject {
         rebuildQRJSON()
     }
 
+    func clearNonce() {
+        currentNonce = ""
+        nonceIssuedAt = nil
+    }
+
     /// Called by BridgeServer on the main actor during /v1/pair.
     func verifyAndConsumeNonce(_ nonce: String) -> Bool {
-        guard !currentNonce.isEmpty, nonce == currentNonce else { return false }
+        guard !currentNonce.isEmpty, Self.constantTimeEquals(nonce, currentNonce) else { return false }
         if let issued = nonceIssuedAt,
            Date().timeIntervalSince(issued) > Self.nonceTTL {
             currentNonce = ""
@@ -104,10 +129,18 @@ final class BridgeManager: ObservableObject {
         return true
     }
 
+    private static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(SHA256.hash(data: Data(lhs.utf8)))
+        let b = Array(SHA256.hash(data: Data(rhs.utf8)))
+        var diff: UInt8 = 0
+        for (x, y) in zip(a, b) { diff |= x ^ y }
+        return diff == 0
+    }
+
     // MARK: - Pairing Callback
 
     func onPaired(clientName: String) {
-        refreshNonce()           // new nonce for next pairing
+        clearNonce()
         refreshPairedClients()
         ToastCenter.shared.success("\(clientName) paired", detail: "Mac can now send inference requests.")
     }
@@ -117,7 +150,7 @@ final class BridgeManager: ObservableObject {
     func deviceInfoResponse() -> DeviceInfoResponseDTO {
         let model = CodingAssistantService.shared.activeModel
         return DeviceInfoResponseDTO(
-            deviceId:         UIDevice.current.identifierForVendor?.uuidString ?? "",
+            deviceId:         bridgeDeviceID,
             deviceName:       UIDevice.current.name,
             modelId:          model.id,
             modelDisplayName: model.displayName,
@@ -147,13 +180,20 @@ final class BridgeManager: ObservableObject {
         ToastCenter.shared.info("All Macs forgotten")
     }
 
+    /// Revoke a single paired Mac without touching the others.
+    func forgetClient(token: String) {
+        BridgePairingStore.shared.remove(token: token)
+        refreshPairedClients()
+        ToastCenter.shared.info("Mac forgotten")
+    }
+
     // MARK: - QR JSON
 
     private func rebuildQRJSON() {
         guard case .running(let host, let port) = serverState else { return }
         let payload: [String: Any] = [
             "v":               1,
-            "deviceId":        UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString,
+            "deviceId":        bridgeDeviceID,
             "deviceName":      UIDevice.current.name,
             "host":            host,
             "port":            port,
@@ -171,17 +211,16 @@ final class BridgeManager: ObservableObject {
     func pairWithMac(qrJSON: String) async {
         guard let data = qrJSON.data(using: .utf8),
               let payload = try? JSONDecoder().decode(MacQRPayload.self, from: data),
-              payload.v == 1 else {
+              payload.v == 1,
+              Self.isValidMacHost(payload.macHost),
+              payload.pairingPort >= 1024 else {
             pairingPhase = .failed("Unrecognised QR — scan an iOS Local LLM Mac QR.")
             return
         }
 
-        // Refuse to send the nonce + bearer in cleartext to a Mac that didn't
-        // advertise a TLS cert fingerprint, unless the user explicitly opted
-        // into insecure pairing. Without TLS + cert pinning a LAN attacker
-        // could sniff the bearer mid-handshake and impersonate the Mac.
-        if payload.macCertFingerprint == nil && !AppSettings.shared.allowInsecureBridgePairing {
-            pairingPhase = .failed("This Mac doesn't support encrypted pairing. Update the iOS Local LLM Mac app, or enable “Allow insecure pairing” in Settings → Mac to continue over your local network.")
+        guard let fingerprint = payload.macCertFingerprint,
+              BridgePinningDelegate.isValidFingerprint(fingerprint) else {
+            pairingPhase = .failed("Encrypted pairing requires a valid Mac certificate. Update the Mac app and scan its new QR code.")
             return
         }
 
@@ -206,12 +245,8 @@ final class BridgeManager: ObservableObject {
             "iphoneCertFingerprint": BridgeIdentity.shared.fingerprint,
             "bearerToken":          token
         ]
-        // TLS when the Mac advertised a cert fingerprint in its QR;
-        // pin that leaf so a LAN MITM can't intercept the nonce/bearer.
-        // Legacy plaintext Macs (no fingerprint) still pair over http.
-        let scheme = payload.macCertFingerprint != nil ? "https" : "http"
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body),
-              let url = URL(string: "\(scheme)://\(payload.macHost):\(payload.pairingPort)/v1/pair") else {
+              let url = URL(string: "https://\(payload.macHost):\(payload.pairingPort)/v1/pair") else {
             pairingPhase = .failed("Invalid Mac address in QR.")
             return
         }
@@ -221,31 +256,44 @@ final class BridgeManager: ObservableObject {
         req.httpBody   = bodyData
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        // Pinned session for TLS Macs; the shared session for legacy http.
-        let pinDelegate = payload.macCertFingerprint.map { BridgePinningDelegate(expectedFingerprint: $0) }
-        let session: URLSession = pinDelegate.map {
-            URLSession(configuration: .ephemeral, delegate: $0, delegateQueue: nil)
-        } ?? .shared
+        let pinDelegate = BridgePinningDelegate(expectedFingerprint: fingerprint)
+        let session = URLSession(configuration: .ephemeral, delegate: pinDelegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
 
         do {
             let (data, resp) = try await session.data(for: req)
             let ok = (resp as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } ?? false
             if ok {
                 // Parse the Mac's response to pick up the agent bearer
-                // it minted for us. Falls back to nil for legacy Macs
-                // that still return bare `{"ok":true}` — pairing still
-                // succeeds, the iPhone just can't initiate /v1/agent
-                // calls until that Mac updates.
+                // it minted for us. Legacy Macs that return bare `{"ok":true}`
+                // still decode cleanly; any explicit `ok == false` or malformed
+                // non-empty body is rejected.
                 let resp = (try? JSONDecoder().decode(MacPairResponse.self, from: data))
-                try? BridgePairingStore.shared.save(
-                    token:          token,
-                    clientName:     payload.macName,
-                    macBearerToken: resp?.macBearerToken,
-                    macHost:        payload.macHost,
-                    macAgentPort:   resp?.agentPort.map(UInt16.init)
-                        ?? payload.pairingPort,
-                    macCertFingerprint: payload.macCertFingerprint
-                )
+                guard data.isEmpty || resp?.ok == true else {
+                    pairingPhase = .failed("Mac rejected the pairing request.")
+                    return
+                }
+                let validatedAgentPort: UInt16
+                if let rawPort = resp?.agentPort,
+                   let exactPort = UInt16(exactly: rawPort),
+                   exactPort >= 1024 {
+                    validatedAgentPort = exactPort
+                } else {
+                    validatedAgentPort = payload.pairingPort
+                }
+                do {
+                    try BridgePairingStore.shared.save(
+                        token:          token,
+                        clientName:     payload.macName,
+                        macBearerToken: resp?.macBearerToken,
+                        macHost:        payload.macHost,
+                        macAgentPort:   validatedAgentPort,
+                        macCertFingerprint: payload.macCertFingerprint
+                    )
+                } catch {
+                    pairingPhase = .failed("Could not store pairing credentials in Keychain.")
+                    return
+                }
                 refreshPairedClients()
                 onPaired(clientName: payload.macName)
                 pairingPhase = .paired(macName: payload.macName)
@@ -290,8 +338,65 @@ private struct MacQRPayload: Decodable {
     let macName: String
     /// SHA-256 of the Mac's self-signed TLS leaf cert. Present on Macs
     /// that serve the pairing/agent channel over TLS; absent on legacy
-    /// plaintext Macs (we fall back to http for those).
+    /// plaintext Macs (which must update and re-pair).
     let macCertFingerprint: String?
+}
+
+extension BridgeManager {
+    /// A scanned-but-unconfirmed QR. The UI shows the Mac's name and cert
+    /// fingerprint before any nonce/bearer is sent to it.
+    struct PendingPairing: Identifiable {
+        let id = UUID()
+        let qrJSON: String
+        let macName: String
+        let fingerprint: String?
+    }
+
+    /// Decodes and validates a scanned QR without contacting the Mac.
+    func pendingPairing(from qrJSON: String) -> PendingPairing? {
+        guard let data = qrJSON.data(using: .utf8),
+              let payload = try? JSONDecoder().decode(MacQRPayload.self, from: data),
+              payload.v == 1,
+              Self.isValidMacHost(payload.macHost),
+              payload.pairingPort >= 1024,
+              let fingerprint = payload.macCertFingerprint,
+              BridgePinningDelegate.isValidFingerprint(fingerprint) else { return nil }
+        return PendingPairing(
+            qrJSON: qrJSON,
+            macName: payload.macName,
+            fingerprint: payload.macCertFingerprint
+        )
+    }
+
+    /// Restrict pairing targets to local-network addresses (`.local` mDNS,
+    /// RFC1918 private IPv4, link-local IPv4, CGNAT/Tailscale `100.64.0.0/10`,
+    /// or localhost) so a crafted QR cannot post device details and a newly
+    /// minted bearer token to an arbitrary public internet host.
+    static func isValidMacHost(_ host: String) -> Bool {
+        guard !host.isEmpty, host.count <= 253 else { return false }
+        let allowed = CharacterSet(charactersIn:
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
+        guard host.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return false }
+        let lower = host.lowercased()
+        if lower == "localhost" { return true }
+        if lower.hasSuffix(".local"), lower.count > 6, !lower.hasPrefix(".") {
+            return true
+        }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, lower, &addr4) == 1 {
+            let ip = UInt32(bigEndian: addr4.s_addr)
+            let a = (ip >> 24) & 0xFF
+            let b = (ip >> 16) & 0xFF
+            if a == 10 { return true }                            // 10.0.0.0/8
+            if a == 172 && (16...31).contains(b) { return true }  // 172.16.0.0/12
+            if a == 192 && b == 168 { return true }               // 192.168.0.0/16
+            if a == 169 && b == 254 { return true }               // 169.254.0.0/16
+            if a == 100 && (64...127).contains(b) { return true } // 100.64.0.0/10 (Tailscale/CGNAT)
+            if a == 127 { return true }                           // loopback
+            return false
+        }
+        return false
+    }
 }
 
 /// Mac's pair-response body. All non-`ok` fields are optional so the

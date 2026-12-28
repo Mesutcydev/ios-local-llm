@@ -64,14 +64,33 @@ public struct WebContentSanitizer: Sendable {
             }
         }
 
-        // 3. Relabel instruction-fence blocks (```instructions / ```system).
-        let fences = ["instructions", "system", "prompt", "ai", "assistant"]
+        // 3. Relabel instruction-fence blocks (```instructions / ```system / ```tool)
+        //    and neutralize prompt/tool boundary markers so untrusted web content
+        //    cannot break out of the WEB CONTEXT delimiter or forge tool calls.
+        let fences = ["instructions", "system", "prompt", "ai", "assistant", "tool", "tool_result", "tool_call"]
         for fence in fences {
             let pat = "```\\s*\(fence)\\b"
-            if s.range(of: pat, options: .regularExpression) != nil {
+            if s.range(of: pat, options: [.regularExpression, .caseInsensitive]) != nil {
                 didRedact = true
                 s = s.replacingOccurrences(
                     of: pat, with: "```text",
+                    options: [.regularExpression, .caseInsensitive]
+                )
+            }
+        }
+        let boundaryPatterns: [String] = [
+            "(?i)WEB\\s+CONTEXT\\s+(?:START|END)",
+            "(?i)TOOL\\s+RESULT\\s*:",
+            "(?i)</?tool_call\\b[^>]*>",
+            "(?i)</?function\\s*=[^>]*>",
+            "(?i)<\\|?(?:tool_call|tool_response|im_start|im_end)\\|?>"
+        ]
+        for pat in boundaryPatterns {
+            if s.range(of: pat, options: .regularExpression) != nil {
+                didRedact = true
+                s = s.replacingOccurrences(
+                    of: pat,
+                    with: "[redacted: boundary marker]",
                     options: .regularExpression
                 )
             }

@@ -8,6 +8,19 @@ import Combine
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
+    private var voiceSettingsCancellable: AnyCancellable?
+
+    init() {
+        // Forward VoiceSettingsStore changes so views observing AppSettings.shared
+        // react when voiceEngine / voiceID compatibility proxies change.
+        Task { @MainActor [weak self] in
+            self?.voiceSettingsCancellable = VoiceSettingsStore.shared.objectWillChange
+                .sink { [weak self] _ in
+                    self?.objectWillChange.send()
+                }
+        }
+    }
+
     // Camera / YOLO
     @AppStorage("yoloConfidenceThreshold") var yoloConfidenceThreshold: Double = 0.75
     @AppStorage("autoCaptureEnabled")      var autoCaptureEnabled: Bool = true
@@ -27,8 +40,8 @@ final class AppSettings: ObservableObject {
     /// a normal user only ever sees models that comfortably fit this device
     /// (full load-spike reserve kept), so they can't hit an OOM crash or an
     /// incompatible pick. When ON, "tight" models that sit right at the memory
-    /// ceiling are also surfaced. GGUF can use its paging-aware edge path;
-    /// MLX keeps the fixed load reserve because its weights materialize eagerly.
+    /// ceiling are also surfaced and allowed to load — experimental, may be
+    /// unstable — for power users who knowingly want to run on the edge.
     @AppStorage("showEdgeModels")          var showEdgeModels: Bool = false
     /// Experimental low-memory path for large local models. Imported GGUF
     /// weights stay mmap-backed with CPU execution; MLX uses a hard allocator
@@ -41,6 +54,14 @@ final class AppSettings: ObservableObject {
     /// watchdog. Default 10 minutes — long enough for a multi-GB cold download
     /// on a slow connection, short enough to recover from a truly stuck load.
     @AppStorage("modelLoadTimeoutSeconds") var modelLoadTimeoutSeconds: Int = 600
+    /// Manual MoE expert-cache size for streamed-MoE GGUFs, in GiB. 0 = Auto
+    /// (policy takes 3/4 of remaining headroom, capped at 4 GiB). Chosen sizes
+    /// are still clamped by the hard Metal/dirty ceilings at load time — see
+    /// `GGUFLoadPolicy.moeCacheOverride`.
+    @AppStorage("moeCacheOverrideGiB") var moeCacheOverrideGiB: Int = 0
+    /// Optional cache-biased MoE routing level for SSD-streamed models:
+    /// 0 = Off (default, exact routing), 1 = Gentle (0.015), 2 = Balanced (0.030), 3 = Fast (0.060).
+    @AppStorage("moeRoutingBiasLevel") var moeRoutingBiasLevel: Int = 0
 
     // Assistant
     @AppStorage("assistantThinking")       var assistantThinking: Bool = false  // Qwen3 /think mode
@@ -73,6 +94,14 @@ final class AppSettings: ObservableObject {
     /// Optional JSON schema to constrain output (informal — MLX doesn't
     /// support grammar-constrained generation yet, so this is prompt-based).
     @AppStorage("jsonSchemaHint")          var jsonSchemaHint: String = ""
+
+    // MARK: - Answer cards (native tables / charts / diagrams)
+    /// On-device turns get the short card grammar only when the request names
+    /// a card (table, chart, diagram, checklist, timeline, compare…).
+    @AppStorage("answerCardsEnabled")          var answerCardsEnabled: Bool = true
+    /// Hosted (Apple Private Cloud) turns get the full card grammar only when
+    /// this is on — it costs roughly 450 tokens on every such turn.
+    @AppStorage("answerCardsHostedEnabled")    var answerCardsHostedEnabled: Bool = false
 
     // MARK: - Logprobs (Feature #3)
     /// When ON, the generate() pipeline collects per-token log probabilities
@@ -117,6 +146,12 @@ final class AppSettings: ObservableObject {
     /// "use whatever the chat tab is using". Set to a model id (preset or
     /// `downloaded:…` / `imported:…` / `custom:…`) to pick a different one.
     @AppStorage("voiceConversationModelID") var voiceConversationModelID: String = ""
+    /// Voice mode's reasoning toggle. Off (default) forces no-thinking on
+    /// every voice turn — a spoken back-and-forth can't afford the silent
+    /// decode, and chain-of-thought is never read aloud (the TTS pipeline
+    /// strips it regardless). On lets thinking-capable models reason first;
+    /// the scratch work then also shows in the transcript.
+    @AppStorage("voiceReasoningEnabled") var voiceReasoningEnabled: Bool = false
     /// Enable tool / function calling (calculator, datetime, unit convert).
     @AppStorage("toolsEnabled")            var toolsEnabled: Bool = true
     /// Sync conversation history to user's private CloudKit database.
@@ -136,34 +171,22 @@ final class AppSettings: ObservableObject {
     /// once created).
     @AppStorage("wifiOnlyDownloads")       var wifiOnlyDownloads: Bool = false
 
-    /// Allow pairing with a Mac that did NOT advertise a TLS cert fingerprint,
-    /// which means the pairing handshake (nonce + bearer token) travels over
-    /// plaintext http on the local network. Default OFF — a LAN attacker could
-    /// otherwise sniff the bearer. Only legacy Mac builds need this; the
-    /// pairing flow refuses an insecure Mac unless the user opts in here.
-    @AppStorage("allowInsecureBridgePairing") var allowInsecureBridgePairing: Bool = false
-
     // Local OpenAI / Ollama compatibility server. The access key is stored
     // separately in Keychain; only these non-secret preferences use defaults.
-    @AppStorage("localAPIEnabled") var localAPIEnabled: Bool = true
+    @AppStorage("localAPIEnabled") var localAPIEnabled: Bool = false
     @AppStorage("localAPIPort") var localAPIPort: Int = 11434
     @AppStorage("localAPIKeepScreenAwake") var localAPIKeepScreenAwake: Bool = true
-    @AppStorage("localAPIAutoLoadModel") var localAPIAutoLoadModel: Bool = false
-    /// Expose OpenAI/Anthropic/Ollama tool-call envelopes. When disabled,
-    /// incoming tool definitions are ignored and the model behaves as a text
-    /// completion endpoint.
-    @AppStorage("localAPIToolCallingEnabled") var localAPIToolCallingEnabled: Bool = true
-    /// Allow Qwen-style hidden reasoning during API generation. Reasoning
-    /// blocks are still removed from the protocol response for compatibility.
-    @AppStorage("localAPIReasoningEnabled") var localAPIReasoningEnabled: Bool = false
-    /// Permit one response to contain multiple independent tool calls.
-    @AppStorage("localAPIParallelToolCallsEnabled") var localAPIParallelToolCallsEnabled: Bool = true
-    /// User-selected ceiling for parallel tool calls. The active model
-    /// capability profile may apply a lower safety limit.
-    @AppStorage("localAPIParallelToolCallsLimit") var localAPIParallelToolCallsLimit: Int = 2
-    /// Validate model-produced arguments against the request's JSON schemas
-    /// before returning a call to Hermes or another client.
-    @AppStorage("localAPIStrictToolSchemasEnabled") var localAPIStrictToolSchemasEnabled: Bool = true
+    /// AWDL / peer-to-peer advertisement. Main previously hardcoded this
+    /// on; keep that default so existing LAN clients still find the API.
+    @AppStorage("localAPIIncludePeerToPeer") var localAPIIncludePeerToPeer: Bool = false
+    /// Comma-separated browser origins allowed to read API responses.
+    /// Empty keeps CORS off (terminal / native clients only).
+    @AppStorage("localAPICORSOrigins") var localAPICORSOrigins: String = ""
+    /// Opt-in plaintext HTTP transport for the LAN listener. Off by default so
+    /// the listener keeps serving the pinned-TLS identity; clients that cannot
+    /// verify a certificate pin can switch to HTTP, where the bearer key is
+    /// still required but sent unencrypted on the trusted LAN.
+    @AppStorage("localAPIAllowPlaintext") var localAPIAllowPlaintext: Bool = false
 
     // FastVLM pipeline
     // OCR fallback defaults OFF: the lens starts in visual (describe) mode, so
@@ -173,9 +196,6 @@ final class AppSettings: ObservableObject {
     @AppStorage("fastvlmMaxTokens")        var fastvlmMaxTokens: Int = 512
     @AppStorage("fastvlmTemperature")      var fastvlmTemperature: Double = 0.2
     @AppStorage("showDebugModelShapes")    var showDebugModelShapes: Bool = false
-    /// HuggingFace repo ID for FastVLM MLX weights. User-editable so they
-    /// can switch to a working mirror if the default 404s/401s.
-    @AppStorage("fastVLMRepoID")           var fastVLMRepoID: String = "apple/FastVLM-0.5B-MLX"
 
     /// Active visual model the camera tab uses. Empty string = the built-in
     /// FastVLM path (Core ML encoder + MLX decoder). Any other value is a
@@ -218,22 +238,21 @@ final class AppSettings: ObservableObject {
     // UI
     @AppStorage("showFPSCounter")          var showFPSCounter: Bool = true
     @AppStorage("hapticsEnabled")          var hapticsEnabled: Bool = true
-    /// "system", "light", "dark", or "oled" — the palette switches accordingly.
-    /// "oled" is the Plum Dusk glass direction (see KoduTheme.oled).
+    /// "system", "light", "dark", or "oled" — the palette switches
+    /// accordingly. "oled" is the true-black direction (see `KoduTheme.oled`);
+    /// "system" follows the OS appearance (Token AI / OnDeviceMax parity).
+    /// New installations follow the system; saved choices are kept.
     @AppStorage("appearance")              var appearance: String = "system"
-    /// Selected brand-accent palette; the rawValue of `KoduTheme.KoduAccent`.
-    @AppStorage("themeAccent")             var themeAccent: String = KoduTheme.appAccent.rawValue
 
-    /// SwiftUI color scheme for the chosen appearance. Both "dark" and "oled"
-    /// resolve to `.dark`; only "light" is light. "system" resolves to nil so
-    /// the window follows the device setting. Use this instead of an inline
-    /// `appearance == "dark" ? .dark : .light` so OLED doesn't fall through to
-    /// light.
+    /// SwiftUI color scheme for the chosen appearance. "dark" and "oled"
+    /// resolve to `.dark`, "light" to `.light`, and "system" to nil so the
+    /// OS decides. Optional so `preferredColorScheme(resolvedColorScheme)`
+    /// call sites follow the system instead of pinning one side.
     var resolvedColorScheme: ColorScheme? {
         switch appearance {
-        case "system": return nil
-        case "light":  return .light
-        default:       return .dark
+        case "light":      return .light
+        case "dark", "oled": return .dark
+        default:           return nil
         }
     }
     /// UI language override: "system" (follow device), "en", or "tr".
@@ -246,7 +265,16 @@ final class AppSettings: ObservableObject {
     /// are off. Off by default; toggle in Settings → INTERFACE.
     @AppStorage("showModelInputDebug")     var showModelInputDebug: Bool = false
 
-    // Voice / TTS preferences are intentionally not part of this target.
+    // Voice / TTS
+    /// Compatibility proxies. VoiceSettingsStore owns persistence and migration.
+    @MainActor var voiceEngine: String {
+        get { VoiceSettingsStore.shared.selectedEngine.rawValue }
+        set { VoiceSettingsStore.shared.selectEngine(VoiceEngineKind(rawValue: newValue) ?? .appleSystem) }
+    }
+    @MainActor var voiceID: String {
+        get { VoiceSettingsStore.shared.selectedVoiceID }
+        set { VoiceSettingsStore.shared.selectVoice(newValue) }
+    }
     /// Playback speed multiplier (0.5–2.0).
     @AppStorage("voiceSpeed")              var voiceSpeed: Double = 1.0
     /// Pitch multiplier (0.5–2.0).
@@ -266,7 +294,7 @@ final class AppSettings: ObservableObject {
     @AppStorage("voiceAnswerEnabled")      var voiceAnswerEnabled: Bool = true
     /// Speech-to-text provider for the chat composer's single-shot
     /// dictation. "system" routes through Apple's SFSpeechRecognizer
-    /// (cloud-fallback on some locales). "whisper" routes through the
+    /// (unsupported on-device locales refuse recognition). "whisper" routes through the
     /// on-device whisper.cpp model — fully offline, multilingual, but
     /// requires the user to download a model first. The continuous
     /// voice-conversation mode is unaffected and always uses the

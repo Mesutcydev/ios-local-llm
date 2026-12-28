@@ -10,9 +10,12 @@ struct VoiceSettingsView: View {
     @ObservedObject private var voiceService = VoiceService.shared
     @ObservedObject private var assistant = CodingAssistantService.shared
     @State private var showEnginePicker = false
+    @State private var showChatModelPicker = false
     @State private var showPerModelOverrides = false
+    @State private var overridesRevision: Int = 0
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koduTheme) private var T
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Echo-cancellation / voice-processing toggle for the
     /// voice-conversation mic. ON: barge-in works (mic ignores the
@@ -35,38 +38,39 @@ struct VoiceSettingsView: View {
     @AppStorage("voiceAnswerEnabled") private var voiceAnswerEnabled: Bool = true
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 0) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        KCaption(text: "SYSTEM")
-                        KPageTitle(title: "voice", size: 28)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
+        ScrollView {
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    KCaption(text: "SYSTEM")
+                    KPageTitle(title: "voice", size: 28)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Space.m)
+                .padding(.top, Space.xxs)
 
-                    engineSection
-                    voiceSection
-                    appearanceSection
-                    audioSection
-                    behaviorSection
-                    perModelSection
-                    modelsSection
-                }
-                .padding(.bottom, 32)
+                engineSection
+                voiceSection
+                appearanceSection
+                audioSection
+                behaviorSection
+                perModelSection
+                modelsSection
             }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }.foregroundColor(T.ink)
-                }
+            .padding(.bottom, Space.l)
+        }
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Done", systemImage: "checkmark") { dismiss() }.foregroundColor(T.ink)
             }
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .background(LiquidPinkBackdrop())
-            .sheet(isPresented: $showEnginePicker) {
-                VoiceModelPickerView()
-            }
+        }
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .background(LiquidPinkBackdrop())
+        .sheet(isPresented: $showEnginePicker) {
+            VoiceModelPickerView()
+        }
+        .sheet(isPresented: $showChatModelPicker) {
+            AssistantModelPickerView()
         }
     }
 
@@ -80,8 +84,8 @@ struct VoiceSettingsView: View {
             Button {
                 showEnginePicker = true
             } label: {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: Space.s) {
+                    VStack(alignment: .leading, spacing: Space.xxs) {
                         KMono(text: "tts engine", size: 11.5, color: T.ink)
                         KMono(text: vm.selectedEngineKind.shortName.lowercased(),
                                size: 10, color: T.ink3)
@@ -94,15 +98,41 @@ struct VoiceSettingsView: View {
                     } else {
                         engineStateBadge(vm.selectedEngineState)
                     }
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
+                    Image(systemName: "chevron.forward")
+                        .font(.system(.caption2, weight: .semibold))
                         .foregroundColor(T.ink3)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            Rectangle().fill(T.rule).frame(height: 1)
+
+            // LFM3 Audio / Omni are chat models that hear and speak natively,
+            // so they live in the chat model picker, not the TTS engine list.
+            Button {
+                showChatModelPicker = true
+            } label: {
+                HStack(spacing: Space.s) {
+                    VStack(alignment: .leading, spacing: Space.xxs) {
+                        KMono(text: "speech-native chat model", size: 11.5, color: T.ink)
+                        KMono(text: assistant.activeModel.supportsNativeAudio
+                                ? assistant.activeModel.displayName.lowercased()
+                                : "lfm3 audio / omni · pick in chat models",
+                              size: 10, color: T.ink3)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.forward")
+                        .font(.system(.caption2, weight: .semibold))
+                        .foregroundColor(T.ink3)
+                }
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("voiceSettings.speechNativeChatModel")
         }
     }
 
@@ -114,7 +144,7 @@ struct VoiceSettingsView: View {
                 Text("No voices available for this engine.")
                     .font(T.sans(11))
                     .foregroundColor(T.ink3)
-                    .padding(14)
+                    .padding(Space.m)
             } else {
                 KRow(label: "voice", trailing: {
                     Picker("", selection: Binding(
@@ -136,14 +166,14 @@ struct VoiceSettingsView: View {
             } label: {
                 HStack {
                     Image(systemName: voiceService.isPlaying ? "stop.circle" : "speaker.wave.2")
-                        .font(.system(size: 12))
+                        .font(.system(.caption))
                         .foregroundColor(voiceService.isPlaying ? T.warn : T.accent)
                     KMono(text: voiceService.isPlaying ? "stop preview" : "preview voice",
                            size: 11.5, color: voiceService.isPlaying ? T.warn : T.accent)
                     Spacer()
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
             }
             .buttonStyle(.plain)
         }
@@ -153,19 +183,16 @@ struct VoiceSettingsView: View {
 
     private var appearanceSection: some View {
         KSection(title: "appearance") {
-            HStack(spacing: 14) {
+            HStack(spacing: Space.m) {
                 VoiceActivityOrb(
                     phase: .listening,
                     micLevel: 0.35,
-                    reduceMotion: false
+                    reduceMotion: reduceMotion
                 )
                 .frame(width: 72, height: 72)
                 .allowsHitTesting(false)
-                .onAppear {
-                    VoiceVisualLevelStore.shared.micLevel = 0.35
-                }
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: Space.xxs) {
                     KMono(text: "thinking orbs",
                           size: 11.5, color: T.ink)
                     KMono(text: "state-driven dotted activity",
@@ -178,8 +205,8 @@ struct VoiceSettingsView: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.s)
         }
     }
 
@@ -230,7 +257,7 @@ struct VoiceSettingsView: View {
                     : "speaks the full caption once per frame instead of streaming. enable this for low-vision or hands-free use.",
                 size: 10, color: T.ink3
             )
-            .padding(14)
+            .padding(Space.m)
             Rectangle().fill(T.rule).frame(height: 1)
             KRow(label: "auto-read analysis results", trailing: {
                 KToggle(isOn: Binding(
@@ -248,20 +275,23 @@ struct VoiceSettingsView: View {
                 Rectangle().fill(T.rule).frame(height: 1)
                 KMono(text: "code blocks are skipped; only prose and review text are read.",
                        size: 10, color: T.ink3)
-                    .padding(14)
+                    .padding(Space.m)
             }
             Rectangle().fill(T.rule).frame(height: 1)
-            KRow(label: "echo cancellation (barge-in)", trailing: {
+            KRow(label: "echo cancellation", trailing: {
                 KToggle(isOn: $voiceProcessingEnabled)
             }, last: true)
             Rectangle().fill(T.rule).frame(height: 1)
             KMono(
                 text: voiceProcessingEnabled
-                    ? "mic ignores the assistant's own voice — you can interrupt by speaking."
-                    : "off for clean tts on routes that distort voice processing. barge-in is disabled.",
+                    // Speaking turns the mic off (see VoiceConversationService
+                    // .applyConversationSession), so voice barge-in isn't a
+                    // thing — don't promise it. Interrupt is the dock button.
+                    ? "cleans up echo and background noise while you talk. tap interrupt to cut a reply short."
+                    : "turn this off if replies sound distorted on your headset or car audio.",
                 size: 10, color: T.ink3
             )
-            .padding(14)
+            .padding(Space.m)
         }
     }
 
@@ -271,7 +301,7 @@ struct VoiceSettingsView: View {
     // For users who DO want per-model tuning, this is where they set
     // a slower rate for a deliberate coder model or a pinned engine
     // for a model whose locale they know better than the router
-    // does. Overrides persist under `com.mesutcydev.ioslocalllm.voice.profile.
+    // does. Overrides persist under `com.codelens.voice.profile.
     // <modelId>.<field>` and are applied on top of the built-in
     // profile by `VoiceProfileRegistry`.
     //
@@ -294,18 +324,18 @@ struct VoiceSettingsView: View {
                     showPerModelOverrides.toggle()
                 }
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: showPerModelOverrides ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
+                HStack(spacing: Space.s) {
+                    Image(systemName: showPerModelOverrides ? "chevron.down" : "chevron.forward")
+                        .font(.system(.caption2, weight: .semibold))
                         .foregroundColor(T.ink3)
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: Space.hair) {
                         KMono(text: "customize for this model", size: 11.5, color: T.ink)
                         KMono(text: displayName.lowercased(), size: 9.5, color: T.ink3)
                             .lineLimit(1)
                     }
                     Spacer()
                 }
-                .padding(.horizontal, 14).padding(.vertical, 10)
+                .padding(.horizontal, Space.m).padding(.vertical, Space.s)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -369,21 +399,16 @@ struct VoiceSettingsView: View {
 
             Button(role: .destructive) {
                 VoiceProfileRegistry.clearOverrides(for: modelId)
-                // Force re-read of bindings by ticking the disclosure
-                // state — SwiftUI's @AppStorage doesn't observe raw
-                // UserDefaults keys, so a tap-elsewhere would refresh
-                // anyway, but this gives immediate feedback.
-                showPerModelOverrides.toggle()
-                showPerModelOverrides.toggle()
+                overridesRevision &+= 1
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: Space.xs) {
                     Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 11))
+                        .font(.system(.caption2))
                     KMono(text: "reset to profile defaults", size: 11, color: T.bad)
                     Spacer()
                 }
                 .foregroundColor(T.bad)
-                .padding(.horizontal, 14).padding(.vertical, 10)
+                .padding(.horizontal, Space.m).padding(.vertical, Space.s)
             }
             .buttonStyle(.plain)
 
@@ -394,7 +419,7 @@ struct VoiceSettingsView: View {
                 size: 9.5, color: T.ink3
             )
             .fixedSize(horizontal: false, vertical: true)
-            .padding(14)
+            .padding(Space.m)
         }
     }
 
@@ -406,44 +431,54 @@ struct VoiceSettingsView: View {
 
     private func engineBinding(for modelId: String,
                                 profile: VoiceProfile) -> Binding<VoiceEngineKind?> {
-        Binding(
-            get: { profile.preferredEngine },
+        let _ = overridesRevision
+        return Binding(
+            get: { VoiceProfileRegistry.profile(for: modelId).preferredEngine },
             set: { newValue in
                 VoiceProfileRegistry.setEngineOverride(newValue, for: modelId)
+                overridesRevision &+= 1
             }
         )
     }
 
     private func strategyBinding(for modelId: String,
                                   profile: VoiceProfile) -> Binding<SemanticChunker.Strategy> {
-        Binding(
+        let _ = overridesRevision
+        return Binding(
             get: {
-                // Collapse `.minWords` to `.sentence` for picker
-                // display — the override UI doesn't expose minWords.
-                switch profile.chunkingStrategy {
+                switch VoiceProfileRegistry.profile(for: modelId).chunkingStrategy {
                 case .minWords: return .sentence
-                default:        return profile.chunkingStrategy
+                default:        return VoiceProfileRegistry.profile(for: modelId).chunkingStrategy
                 }
             },
             set: { newValue in
                 VoiceProfileRegistry.setChunkingStrategyOverride(newValue, for: modelId)
+                overridesRevision &+= 1
             }
         )
     }
 
     private func rateBinding(for modelId: String,
                               profile: VoiceProfile) -> Binding<Double> {
-        Binding(
-            get: { profile.defaultTTSRate },
-            set: { VoiceProfileRegistry.setRateOverride($0, for: modelId) }
+        let _ = overridesRevision
+        return Binding(
+            get: { VoiceProfileRegistry.profile(for: modelId).defaultTTSRate },
+            set: {
+                VoiceProfileRegistry.setRateOverride($0, for: modelId)
+                overridesRevision &+= 1
+            }
         )
     }
 
     private func pitchBinding(for modelId: String,
                                profile: VoiceProfile) -> Binding<Double> {
-        Binding(
-            get: { profile.defaultTTSPitch },
-            set: { VoiceProfileRegistry.setPitchOverride($0, for: modelId) }
+        let _ = overridesRevision
+        return Binding(
+            get: { VoiceProfileRegistry.profile(for: modelId).defaultTTSPitch },
+            set: {
+                VoiceProfileRegistry.setPitchOverride($0, for: modelId)
+                overridesRevision &+= 1
+            }
         )
     }
 
@@ -452,7 +487,7 @@ struct VoiceSettingsView: View {
                             value: Binding<Double>,
                             range: ClosedRange<Double>,
                             format: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: Space.xs) {
             HStack {
                 KMono(text: label, size: 11.5, color: T.ink)
                 Spacer()
@@ -461,15 +496,17 @@ struct VoiceSettingsView: View {
             }
             Slider(value: value, in: range, step: 0.05)
                 .tint(T.accent)
+                .accessibilityLabel(LocalizationService.shared.t(label))
+                .accessibilityValue(String(format: format, value.wrappedValue))
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
+        .padding(.horizontal, Space.m).padding(.vertical, Space.s)
     }
 
     // MARK: - Model status
 
     private var modelsSection: some View {
-        KSection(title: "engine_status") {
-            VoiceStatusView().padding(.horizontal, 14)
+        KSection(title: "engine status") {
+            VoiceStatusView().padding(.horizontal, Space.m)
         }
     }
 
@@ -484,7 +521,7 @@ struct VoiceSettingsView: View {
         scale: Double = 1.0,
         last: Bool = false
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Space.s) {
             HStack {
                 KMono(text: label, size: 11.5, color: T.ink)
                 Spacer()
@@ -493,9 +530,11 @@ struct VoiceSettingsView: View {
             }
             Slider(value: value, in: range, step: 0.05)
                 .tint(T.accent)
+                .accessibilityLabel(LocalizationService.shared.t(label))
+                .accessibilityValue(String(format: format, value.wrappedValue * scale))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.s)
     }
 
     @ViewBuilder

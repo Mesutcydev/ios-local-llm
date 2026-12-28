@@ -115,6 +115,7 @@ final class BenchmarkService: ObservableObject {
     /// Set by `cancel()`. Checked between prompt runs so an in-flight
     /// benchmark stops without recording a partial, misleading result.
     private var cancelRequested = false
+    private let replyOwner = UUID()
 
     /// Request cancellation of the running benchmark. Stops the current
     /// prompt's generation (resuming its continuation) and bails before the
@@ -123,7 +124,7 @@ final class BenchmarkService: ObservableObject {
         switch phase {
         case .preparing, .running:
             cancelRequested = true
-            CodingAssistantService.shared.stopGeneration()
+            CodingAssistantService.shared.stopGeneration(owner: replyOwner)
         default:
             break
         }
@@ -198,6 +199,7 @@ final class BenchmarkService: ObservableObject {
             ]
             assistant.generate(
                 messages: messages,
+                owner: replyOwner,
                 onToken: { token in
                     let now = Date()
                     Task {
@@ -241,11 +243,10 @@ final class BenchmarkService: ObservableObject {
 
     // MARK: - Persistence
 
-    /// UserDefaults key for benchmark history, shared with `WipeAllDataService`.
-    static let storageKey = "ioslocalllm.benchmark.history.v1"
+    private let storageKey = "codelens.benchmark.history.v1"
 
     private func load() {
-        guard let data = UserDefaults.standard.data(forKey: Self.storageKey),
+        guard let data = UserDefaults.standard.data(forKey: storageKey),
               let decoded = try? JSONDecoder().decode([BenchmarkResult].self, from: data)
         else { return }
         history = decoded
@@ -253,12 +254,12 @@ final class BenchmarkService: ObservableObject {
 
     private func save() {
         guard let data = try? JSONEncoder().encode(history) else { return }
-        UserDefaults.standard.set(data, forKey: Self.storageKey)
+        UserDefaults.standard.set(data, forKey: storageKey)
     }
 
     func clearHistory() {
         history = []
-        UserDefaults.standard.removeObject(forKey: Self.storageKey)
+        UserDefaults.standard.removeObject(forKey: storageKey)
     }
 
     func delete(_ result: BenchmarkResult) {

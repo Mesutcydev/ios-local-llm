@@ -37,17 +37,19 @@ struct VoiceStatusPill: View {
     @State private var showVoiceSettings = false
 
     var body: some View {
-        // Visibility is controlled by `isSpeaking` — the pill is a
-        // signal that the pipeline is live RIGHT NOW. Hide entirely
-        // when idle so it doesn't add visual noise to surfaces that
-        // share its slot with other content.
-        if audioQueue.isSpeaking {
-            content
-                .transition(.scale.combined(with: .opacity))
-                .animation(.easeInOut(duration: 0.18), value: audioQueue.isSpeaking)
-                .sheet(isPresented: $showVoiceSettings) {
-                    VoiceSettingsView()
-                }
+        // Keep the sheet attached to a persistent container so finishing an
+        // utterance (`isSpeaking == false`) never dismisses Voice Settings.
+        ZStack {
+            if audioQueue.isSpeaking {
+                content
+                    .transition(.scale.combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.18), value: audioQueue.isSpeaking)
+        .sheet(isPresented: $showVoiceSettings) {
+            NavigationStack {
+                VoiceSettingsView()
+            }
         }
     }
 
@@ -56,14 +58,13 @@ struct VoiceStatusPill: View {
             HapticManager.impact(.light)
             showVoiceSettings = true
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: Space.xs) {
                 Image(systemName: "speaker.wave.2.fill")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(.caption2, weight: .semibold))
                     .foregroundColor(T.accent)
 
                 Text(modelName)
                     .font(T.mono(10, .semibold))
-                    .tracking(0.3)
                     .foregroundColor(T.ink)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -71,11 +72,11 @@ struct VoiceStatusPill: View {
 
                 if let flag = Self.flagEmoji(forBCP47: audioQueue.currentLanguage), !flag.isEmpty {
                     Text(flag)
-                        .font(.system(size: 11))
+                        .scaledFont(size: 11)
                         .accessibilityLabel(audioQueue.currentLanguage ?? "")
                 }
             }
-            .padding(.horizontal, 9).padding(.vertical, 4)
+            .padding(.horizontal, Space.s).padding(.vertical, Space.xxs)
             .kGlassCapsule(fallbackFill: T.surface)
             .contentShape(Capsule())
         }

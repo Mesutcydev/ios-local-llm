@@ -18,19 +18,28 @@ fi
 git -C "$repository_root" submodule update --init --recursive
 
 llama_root="${repository_root}/ThirdParty/llama.cpp"
-llama_patch="${repository_root}/Patches/llama.cpp-ios-only-xcframework.patch"
-
-if grep -q 'IOS_ONLY:-0' "${llama_root}/build-xcframework.sh"; then
-  echo "==> llama.cpp iOS-only build support is already present"
-elif git -C "$llama_root" apply --check "$llama_patch" >/dev/null 2>&1; then
-  echo "==> Applying the tracked llama.cpp iOS-only build patch"
-  git -C "$llama_root" apply "$llama_patch"
-else
-  echo "error: the llama.cpp build patch does not match the pinned submodule" >&2
-  echo "       restore or inspect ThirdParty/llama.cpp/build-xcframework.sh" >&2
-  exit 1
-fi
-
+# Apply required llama.cpp patches, failing loudly if any patch file is missing:
+# - llama.cpp-ptq1_0.patch: PTQ1_0 Metal kernels (Ternary Bonsai 2.5, Pack of
+#   Pups n-gram table); drop once upstream ships PTQ1_0 Metal kernels.
+# - llama.cpp-qwen4-apple-perf.patch: Qwen4 + Apple Metal/MoE performance
+#   cherry-picks not yet upstream (PRs #34110, #34015, #34216, #34165).
+# - llama.cpp-dflash2-perf.patch: Clean-room MIT DFlash2 optimizations
+#   (preserve recurrent rollback idx across seq_cp/seq_keep for 2-branch tree
+#   verification, and skip dead anchor row 0 in single-sequence DFlash2 LM head).
+expected_patches=(
+  "${repository_root}/Patches/llama.cpp-ptq1_0.patch"
+  "${repository_root}/Patches/llama.cpp-qwen4-apple-perf.patch"
+  "${repository_root}/Patches/llama.cpp-dflash2-perf.patch"
+)
+for patch_file in "${expected_patches[@]}"; do
+  if [[ ! -f "$patch_file" ]]; then
+    echo "error: required llama.cpp patch is missing: $patch_file" >&2
+    exit 1
+  fi
+  if ! git -C "$llama_root" apply --reverse --check "$patch_file" 2>/dev/null; then
+    git -C "$llama_root" apply "$patch_file"
+  fi
+done
 if [[ -e "${llama_root}/build-apple/llama.xcframework" ]]; then
   echo "error: generated llama.xcframework already exists; remove it before rebuilding" >&2
   exit 1
@@ -41,7 +50,7 @@ if [[ -e "${repository_root}/ThirdParty/whisper.cpp/build-apple/whisper.xcframew
 fi
 
 echo "==> Building llama.cpp iOS XCFramework"
-(cd "$llama_root" && IOS_ONLY=1 ./build-xcframework.sh)
+(cd "$llama_root" && ./build-xcframework.sh ios-sim ios-device)
 
 echo "==> Building whisper.cpp iOS XCFramework"
 "${repository_root}/scripts/native/build_whisper_ios.sh"

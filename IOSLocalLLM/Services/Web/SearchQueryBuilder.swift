@@ -23,14 +23,14 @@ public struct SearchQueryBuilder: Sendable {
                                        with: " ",
                                        options: .regularExpression)
 
-        // 3. Redact PII patterns (defang before sending to a third party).
-        let piiRules: [(String, String)] = [
-            ("[\\w._%+-]+@[\\w.-]+\\.[A-Za-z]{2,}", "[redacted-email]"),
-            ("\\b(?:\\+?\\d{1,3}[ -]?)?\\(?\\d{3}\\)?[ -]?\\d{3}[ -]?\\d{4}\\b", "[redacted-phone]"),
-            ("\\b(?:\\d[ -]*?){13,16}\\b", "[redacted-card]"),
+        // 3. Strip PII patterns completely before sending anything to a third party.
+        let piiRules: [String] = [
+            "[\\w._%+-]+@[\\w.-]+\\.[A-Za-z]{2,}",
+            "\\b(?:\\+?\\d{1,3}[ -]?)?\\(?\\d{3}\\)?[ -]?\\d{3}[ -]?\\d{4}\\b",
+            "\\b(?:\\d[ -]*?){13,16}\\b",
         ]
-        for (pat, repl) in piiRules {
-            msg = msg.replacingOccurrences(of: pat, with: repl, options: .regularExpression)
+        for pat in piiRules {
+            msg = msg.replacingOccurrences(of: pat, with: " ", options: .regularExpression)
         }
 
         // 4. Strip conversational openers and trigger-verb phrases so the
@@ -57,15 +57,9 @@ public struct SearchQueryBuilder: Sendable {
         msg = msg.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 6. Word cap.
+        // 6. Word cap. If nothing safe remains after stripping code/URLs/PII,
+        //    return "" rather than falling back to the unredacted user message.
         let words = msg.split(separator: " ").map(String.init)
-        let capped = words.prefix(12).joined(separator: " ")
-
-        // 7. Last fallback: if everything got stripped, use first 60 chars.
-        if capped.isEmpty {
-            let trimmed = userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-            return String(trimmed.prefix(60))
-        }
-        return capped
+        return words.prefix(12).joined(separator: " ")
     }
 }

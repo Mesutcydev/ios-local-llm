@@ -1,10 +1,11 @@
 import Foundation
 import SwiftUI
 import Combine
+import os
 
 // MARK: - LocalizationService
 //
-// Live-switchable bilingual layer. iOS's built-in Bundle localization
+// Live-switchable interface localization layer. iOS's built-in Bundle localization
 // only updates at app launch (when AppleLanguages is read), so for a
 // truly live "tap to switch" UX we keep translations in-process and
 // expose a published `language` that views can observe.
@@ -14,12 +15,11 @@ import Combine
 //     Text(loc.t("Settings"))
 //     Text("Settings".tr)        // sugar
 //
-// and translations come from a single dictionary below. Missing keys
-// fall back to the English key string (so a partial translation never
-// renders empty UI).
+// Translations ship in localized resource catalogs, shared with native SwiftUI
+// controls. Missing keys fall back to the English interface string.
 //
-// Adding a new language: extend `AppLanguage`, add another column in
-// `translations`, and the settings picker picks it up automatically.
+// When adding interface text, run scripts/audit_localizations.py and update
+// every supported catalog. The legacy tables below remain a fallback.
 
 enum AppLanguage: String, CaseIterable, Identifiable {
     /// Follow the device's preferred language. If the system language
@@ -104,6 +104,8 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
 
     static let shared = LocalizationService()
 
+    private let languageLock: OSAllocatedUnfairLock<AppLanguage>
+
     /// Drives all reactive view re-renders when the user picks a new
     /// language. Backed by AppSettings.uiLanguage so the choice persists
     /// across launches.
@@ -111,7 +113,14 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
 
     private init() {
         let raw = UserDefaults.standard.string(forKey: "uiLanguage") ?? AppLanguage.system.rawValue
-        self.language = AppLanguage(rawValue: raw) ?? .system
+        let initial = AppLanguage(rawValue: raw) ?? .system
+        self.languageLock = OSAllocatedUnfairLock(initialState: initial)
+        self.language = initial
+        UserDefaults(suiteName: "group.com.codelens.shared")?.set(initial.rawValue, forKey: "uiLanguage")
+    }
+
+    private var currentLanguage: AppLanguage {
+        languageLock.withLock { $0 }
     }
 
     /// Programmatically change the active language. Persists to
@@ -120,57 +129,231 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
     /// hopped onto the main actor so SwiftUI's observation pipeline
     /// receives the change on the thread it expects.
     func setLanguage(_ new: AppLanguage) {
-        guard new != language else { return }
+        let changed = languageLock.withLock { current -> Bool in
+            guard current != new else { return false }
+            current = new
+            return true
+        }
+        guard changed else { return }
         UserDefaults.standard.set(new.rawValue, forKey: "uiLanguage")
+        UserDefaults(suiteName: "group.com.codelens.shared")?.set(new.rawValue, forKey: "uiLanguage")
         if Thread.isMainThread {
             language = new
         } else {
             DispatchQueue.main.async { [weak self] in
-                self?.language = new
+                guard let self else { return }
+                let latest = self.languageLock.withLock { $0 }
+                if self.language != latest {
+                    self.language = latest
+                }
             }
         }
     }
 
-    /// Resolves an English source string to the user's chosen language.
-    /// Falls back to the English source if no translation is registered,
-    /// so the UI never goes blank for a missing key. Safe to call from
-    /// any thread — reads an immutable lookup table.
-    func t(_ key: String) -> String {
-        let effective: AppLanguage = {
-            if language != .system { return language }
-            let preferred = Locale.preferredLanguages.first ?? "en"
-            if preferred.hasPrefix("de") { return .german }
-            if preferred.hasPrefix("fr") { return .french }
-            if preferred.hasPrefix("es") { return .spanish }
-            if preferred.hasPrefix("pt") { return .portuguese }
-            if preferred.hasPrefix("it") { return .italian }
-            if preferred.hasPrefix("el") { return .greek }
-            if preferred.hasPrefix("ro") { return .romanian }
-            if preferred.hasPrefix("ru") { return .russian }
-            if preferred.hasPrefix("tr") { return .turkish }
-            if preferred.hasPrefix("ar") { return .arabic }
-            if preferred.hasPrefix("hi") { return .hindi }
-            if preferred.hasPrefix("zh") { return .chinese }
-            if preferred.hasPrefix("ja") { return .japanese }
-            if preferred.hasPrefix("ko") { return .korean }
-            return .english
-        }()
-        switch effective {
-        case .english, .system: return key
-        case .german:           return Self.de[key] ?? key
-        case .french:           return Self.fr[key] ?? key
-        case .spanish:          return Self.es[key] ?? key
-        case .portuguese:       return Self.pt[key] ?? key
-        case .italian:          return Self.it[key] ?? key
-        case .greek:            return Self.el[key] ?? key
-        case .romanian:         return Self.ro[key] ?? key
-        case .russian:          return Self.ru[key] ?? key
-        case .turkish:          return Self.tr[key] ?? key
-        case .arabic:           return Self.ar[key] ?? key
-        case .hindi:            return Self.hi[key] ?? key
-        case .chinese:          return Self.zh[key] ?? key
-        case .japanese:         return Self.ja[key] ?? key
-        case .korean:           return Self.ko[key] ?? key
+    /// A shared locale drives native SwiftUI text, dates, and system controls.
+    /// Changing it does not replace the view tree or discard drafts.
+    var effectiveLanguage: AppLanguage {
+        let current = currentLanguage
+        return current == .system ? Self.resolve(preferredLanguages: Locale.preferredLanguages) : current
+    }
+
+    static func resolvedLocale(
+        for language: AppLanguage,
+        preferredLanguages: [String] = Locale.preferredLanguages,
+        currentLocale: Locale = .current
+    ) -> Locale {
+        let effective = language == .system
+            ? resolve(preferredLanguages: preferredLanguages)
+            : language
+        if language == .system, let region = currentLocale.region {
+            var components = Locale.Components(identifier: effective.rawValue)
+            components.region = region
+            return Locale(components: components)
+        }
+        return Locale(identifier: effective.rawValue)
+    }
+
+    var resolvedLocale: Locale {
+        Self.resolvedLocale(for: currentLanguage)
+    }
+    var resolvedLayoutDirection: LayoutDirection { effectiveLanguage == .arabic ? .rightToLeft : .leftToRight }
+
+    static func resolve(preferredLanguages: [String]) -> AppLanguage {
+        for identifier in preferredLanguages {
+            let code = identifier.replacingOccurrences(of: "_", with: "-").lowercased()
+            if code.hasPrefix("zh") { return .chinese }
+            if let match = AppLanguage.allCases.first(where: {
+                $0 != .system && (code == $0.rawValue.lowercased() || code.hasPrefix($0.rawValue.lowercased() + "-"))
+            }) { return match }
+        }
+        return .english
+    }
+
+    /// Only interface strings enter this lookup. User drafts, documents, and
+    /// model output remain untouched. All translations ship with the app.
+    func t(_ key: String) -> String { t(key, language: effectiveLanguage) }
+
+    func t(_ key: String, language: AppLanguage) -> String {
+        let selected = language == .system ? effectiveLanguage : language
+        guard selected != .english else { return key }
+        let catalog = Self.interfaceCatalog(for: selected)
+        let table = catalog.table
+        if let value = table[key] { return value }
+        if let value = catalog.aliases[Self.normalized(key)] { return value }
+        // Interpolated interface messages keep their values verbatim and allow
+        // each translation to place them in its own grammatical order.
+        for template in Self.interfaceTemplates {
+            guard key.hasPrefix(template.prefix),
+                  let match = template.expression.firstMatch(in: key, range: NSRange(key.startIndex..., in: key)),
+                  let translated = table[template.key] else { continue }
+            var captures: [String] = []
+            captures.reserveCapacity(max(0, match.numberOfRanges - 1))
+            for index in 1..<match.numberOfRanges {
+                if let range = Range(match.range(at: index), in: key) {
+                    captures.append(String(key[range]))
+                } else {
+                    captures.append("")
+                }
+            }
+            return Self.substitutePlaceholders(in: translated, values: captures)
+        }
+        return Self.legacyTable(for: selected)[key] ?? key
+    }
+
+    /// Single-pass `{{n}}` substitution so an interpolated value that itself
+    /// contains `{{0}}` is never re-expanded by a later pass.
+    static func substitutePlaceholders(in template: String, values: [String]) -> String {
+        let matches = placeholderToken.matches(in: template, range: NSRange(template.startIndex..., in: template))
+        guard !matches.isEmpty else { return template }
+        var result = ""
+        result.reserveCapacity(template.count + values.reduce(0) { $0 + $1.count })
+        var cursor = template.startIndex
+        for match in matches {
+            guard let fullRange = Range(match.range, in: template) else { continue }
+            result.append(contentsOf: template[cursor..<fullRange.lowerBound])
+            let digitsStart = template.index(fullRange.lowerBound, offsetBy: 2)
+            let digitsEnd = template.index(fullRange.upperBound, offsetBy: -2)
+            if let idx = Int(template[digitsStart..<digitsEnd]), idx >= 0, idx < values.count {
+                result.append(values[idx])
+            } else {
+                result.append(contentsOf: template[fullRange])
+            }
+            cursor = fullRange.upperBound
+        }
+        result.append(contentsOf: template[cursor...])
+        return result
+    }
+
+    private static func normalized(_ value: String) -> String {
+        value.replacingOccurrences(of: "_", with: " ")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            .lowercased(with: Locale(identifier: "en_US_POSIX"))
+    }
+
+    static let interfaceKeys: [String] = {
+        guard let url = Bundle.main.url(forResource: "InterfaceStringManifest", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return [] }
+        return manifest["keys"] as? [String] ?? []
+    }()
+
+    private final class InterfaceCatalog {
+        let table: [String: String]
+        let aliases: [String: String]
+        init(table: [String: String]) {
+            self.table = table
+            self.aliases = Dictionary(table.sorted(by: { $0.key < $1.key }).map {
+                (LocalizationService.normalized($0.key), $0.value)
+            }, uniquingKeysWith: { first, _ in first })
+        }
+    }
+
+    // Keep only recently used locales resident. Loading every language's table
+    // would waste memory reserved for local model inference.
+    private static let catalogs: NSCache<NSString, InterfaceCatalog> = {
+        let cache = NSCache<NSString, InterfaceCatalog>()
+        cache.countLimit = 2
+        return cache
+    }()
+
+    private static func interfaceCatalog(for language: AppLanguage) -> InterfaceCatalog {
+        let key = language.rawValue as NSString
+        if let catalog = catalogs.object(forKey: key) { return catalog }
+        let table: [String: String]
+        if let url = Bundle.main.url(forResource: "Localizable", withExtension: "strings", subdirectory: nil, localization: language.rawValue),
+           let data = try? Data(contentsOf: url),
+           let loaded = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String] {
+            table = loaded
+        } else { table = [:] }
+        let catalog = InterfaceCatalog(table: table)
+        catalogs.setObject(catalog, forKey: key)
+        return catalog
+    }
+
+    private struct InterfaceTemplate {
+        let key: String
+        let prefix: String
+        let expression: NSRegularExpression
+    }
+
+    private static let placeholderToken = try! NSRegularExpression(pattern: #"\{\{\d+\}\}"#)
+
+    /// Single-placeholder templates consisting solely of `{{0}}` followed by a
+    /// compact unit suffix (`ms`, `B`, `K`, `M`, `%`, etc.) must only match
+    /// numeric prefixes so arbitrary English words like `"items"` or `"systems"`
+    /// are never corrupted by a Russian `"{{0}}ms" = "{{0}}мс"` template.
+    private static func isShortNumericUnitSuffix(_ suffix: String) -> Bool {
+        guard !suffix.isEmpty, suffix.count <= 4 else { return false }
+        return suffix == "%" || suffix.allSatisfy(\.isLetter)
+    }
+
+    private static let interfaceTemplates: [InterfaceTemplate] = {
+        let token = placeholderToken
+        return interfaceKeys.sorted { $0.count > $1.count }.compactMap { key in
+            let matches = token.matches(in: key, range: NSRange(key.startIndex..., in: key))
+            guard !matches.isEmpty else { return nil }
+            let isNumericUnitTemplate: Bool = {
+                guard matches.count == 1,
+                      let firstRange = Range(matches[0].range, in: key),
+                      firstRange.lowerBound == key.startIndex else { return false }
+                let trailing = String(key[firstRange.upperBound...])
+                return isShortNumericUnitSuffix(trailing)
+            }()
+            var pattern = "^"
+            var cursor = key.startIndex
+            var prefix = ""
+            for (index, match) in matches.enumerated() {
+                guard let range = Range(match.range, in: key) else { return nil }
+                let literal = String(key[cursor..<range.lowerBound])
+                if index == 0 { prefix = literal }
+                let capture = (index == 0 && isNumericUnitTemplate) ? "([0-9][0-9.,]*)" : "(.*?)"
+                pattern += NSRegularExpression.escapedPattern(for: literal) + capture
+                cursor = range.upperBound
+            }
+            pattern += NSRegularExpression.escapedPattern(for: String(key[cursor...])) + "$"
+            guard let expression = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else { return nil }
+            return InterfaceTemplate(key: key, prefix: prefix, expression: expression)
+        }
+    }()
+
+    private static func legacyTable(for language: AppLanguage) -> [String: String] {
+        switch language {
+        case .english, .system: return [:]
+        case .german: return de
+        case .french: return fr
+        case .spanish: return es
+        case .portuguese: return pt
+        case .italian: return it
+        case .greek: return el
+        case .romanian: return ro
+        case .russian: return ru
+        case .turkish: return tr
+        case .arabic: return ar
+        case .hindi: return hi
+        case .chinese: return zh
+        case .japanese: return ja
+        case .korean: return ko
         }
     }
 
@@ -191,6 +374,71 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
     private static let tr: [String: String] = Dictionary(trEntries, uniquingKeysWith: { first, _ in first })
 
     private static let trEntries: [(String, String)] = [
+        ("runs on this iPhone", "bu iPhone’da çalışır"),
+        ("tight fit", "bellek sınırına yakın"),
+        ("may not load", "yüklenemeyebilir"),
+        ("won't run on this iPhone", "bu iPhone’da çalışmaz"),
+        ("incompatible", "uyumsuz"),
+        // — Release safety and model-download screens
+        ("Image generation parental controls", "Görsel üretimi için ebeveyn denetimleri"),
+        ("A parent or guardian can restrict image generation with a separate PIN. Keep this PIN private. Access locks again when the app backgrounds.", "Ebeveyn veya vasi, görsel üretimini ayrı bir PIN ile kısıtlayabilir. Bu PIN’i gizli tutun. Uygulama arka plana geçtiğinde erişim yeniden kilitlenir."),
+        ("Lock image generation now", "Görsel üretimini şimdi kilitle"),
+        ("Remove parental restriction", "Ebeveyn kısıtlamasını kaldır"),
+        ("Parental PIN", "Ebeveyn PIN’i"),
+        ("Unlock image generation", "Görsel üretiminin kilidini aç"),
+        ("New parental PIN (6–12 digits)", "Yeni ebeveyn PIN’i (6–12 rakam)"),
+        ("Confirm parental PIN", "Ebeveyn PIN’ini doğrulayın"),
+        ("Restrict image generation", "Görsel üretimini kısıtla"),
+        ("This feature lock does not verify age or replace content safeguards. Use Screen Time to restrict access to the entire app.", "Bu özellik kilidi, yaş doğrulaması yapmaz ve içerik güvenlik önlemlerinin yerini almaz. Uygulamanın tamamına erişimi kısıtlamak için Ekran Süresi’ni kullanın."),
+        ("The parental PIN could not be read. Access remains locked.", "Ebeveyn PIN’i okunamadı. Erişim kilitli kalacak."),
+        ("Enter the current parental PIN before changing it.", "PIN’i değiştirmeden önce mevcut ebeveyn PIN’ini girin."),
+        ("Use matching PINs with 6–12 digits.", "Birbiriyle eşleşen, 6–12 rakamdan oluşan PIN’ler kullanın."),
+        ("Could not securely create the PIN.", "PIN güvenli bir şekilde oluşturulamadı."),
+        ("No readable parental PIN is available.", "Okunabilir bir ebeveyn PIN’i bulunamadı."),
+        ("Too many attempts. Try again after five minutes.", "Çok fazla deneme yapıldı. Beş dakika sonra tekrar deneyin."),
+        ("Incorrect parental PIN.", "Ebeveyn PIN’i yanlış."),
+        ("Enter the parental PIN before removing the restriction.", "Kısıtlamayı kaldırmadan önce ebeveyn PIN’ini girin."),
+        ("Could not remove the parental PIN. Access remains restricted.", "Ebeveyn PIN’i kaldırılamadı. Erişim kısıtlı kalacak."),
+        ("Could not save the parental PIN.", "Ebeveyn PIN’i kaydedilemedi."),
+        ("privacy policy", "gizlilik politikası"),
+        ("how your data is (not) handled", "verilerinizin nasıl işlendiği"),
+        ("open-source license & safety", "açık kaynak lisansı ve güvenlik"),
+        ("MIT license and important notices", "MIT lisansı ve önemli bildirimler"),
+        ("ai output disclaimer", "yapay zekâ çıktıları hakkında uyarı"),
+        ("ai can be wrong — always verify", "yapay zekâ yanılabilir — her zaman doğrulayın"),
+        ("device safety notice", "cihaz güvenliği bildirimi"),
+        ("on-device ai heats the device — what to know", "cihazda çalışan yapay zekâ cihazı ısıtır — bilmeniz gerekenler"),
+        ("agree and continue", "kabul et ve devam et"),
+        ("By tapping Agree, you confirm that you have read and accepted all four documents above. You can review them any time in Settings → Legal.", "Kabul et’e dokunarak yukarıdaki dört belgeyi okuduğunuzu ve kabul ettiğinizi onaylarsınız. Belgeleri Ayarlar → Yasal bölümünden istediğiniz zaman inceleyebilirsiniz."),
+        ("first launch", "ilk açılış"),
+        ("Before\nyou start.", "Başlamadan\nönce."),
+        ("Review the four documents below. Tap each to read.", "Aşağıdaki dört belgeyi inceleyin. Okumak için her birine dokunun."),
+        ("Read", "Okundu"),
+        ("Not read", "Okunmadı"),
+        ("Open in Safari", "Safari’de aç"),
+        ("i have read this", "okudum"),
+        ("scroll to the end to continue", "devam etmek için sonuna kadar kaydırın"),
+        ("Privacy Policy", "Gizlilik Politikası"),
+        ("License & Safety", "Lisans ve Güvenlik"),
+        ("AI Disclaimer", "Yapay Zekâ Uyarısı"),
+        ("Device Safety", "Cihaz Güvenliği"),
+        ("Find Models", "Model Bul"),
+        ("Fits this device", "Bu cihaza uygun"),
+        ("Hide models that cannot run on this device", "Bu cihazda çalışamayan modelleri gizle"),
+        ("Format", "Biçim"),
+        ("Estimated download", "Tahmini indirme boyutu"),
+        ("Available storage", "Kullanılabilir depolama"),
+        ("Estimated memory", "Tahmini bellek"),
+        ("Device compatibility", "Cihaz uyumluluğu"),
+        ("License", "Lisans"),
+        ("Review model and license", "Modeli ve lisansı incele"),
+        ("Download model", "Modeli indir"),
+        ("Before downloading", "İndirmeden önce"),
+        ("Size is a repository estimate and may include multiple variants. Runtime memory also depends on context length and other active features.", "Boyut, model deposuna ait bir tahmindir ve birden fazla varyant içerebilir. Çalışma sırasında bellek kullanımı, bağlam uzunluğuna ve diğer etkin özelliklere de bağlıdır."),
+        ("Downloads use your network. Installation does not change the active model; choose it in Models once it is ready.", "İndirmeler ağ bağlantınızı kullanır. Kurulum etkin modeli değiştirmez; model hazır olduğunda Modeller bölümünden seçin."),
+        ("No license tag supplied. Review the repository's license before downloading.", "Lisans etiketi belirtilmemiş. İndirmeden önce model deposunun lisansını inceleyin."),
+        ("Check repository", "Model deposunu kontrol edin"),
+        ("Unknown", "Bilinmiyor"),
         // — Tab bar / navigation
         ("assistant", "asistan"),
         ("lens", "lens"),
@@ -504,6 +752,8 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Shared text received", "Paylaşılan metin alındı"),
         ("Shared link received", "Paylaşılan bağlantı alındı"),
 
+        ("Not now", "Şimdi değil"),
+
         // — Voice tab redesign extras
         ("voice settings", "ses ayarları"),
         ("audio out", "ses çıkıyor"),
@@ -810,6 +1060,7 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Shared image received", "Geteiltes Bild empfangen"),
         ("Shared text received", "Geteilten Text empfangen"),
         ("Shared link received", "Geteilten Link empfangen"),
+        ("Not now", "Jetzt nicht"),
         ("audio out", "Audioausgabe"),
         ("test audio", "Audio testen"),
         ("Audio test. If you hear this, voice replies will play.", "Audiotest. Wenn Sie dies hören, werden Sprachantworten abgespielt."),
@@ -1101,6 +1352,7 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Shared image received", "Image partagée reçue"),
         ("Shared text received", "Texte partagé reçu"),
         ("Shared link received", "Lien partagé reçu"),
+        ("Not now", "Pas maintenant"),
         ("audio out", "sortie audio"),
         ("test audio", "tester l'audio"),
         ("Audio test. If you hear this, voice replies will play.", "Test audio. Si vous entendez ceci, les réponses vocales seront diffusées."),
@@ -1392,6 +1644,7 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Shared image received", "Imagen compartida recibida"),
         ("Shared text received", "Texto compartido recibido"),
         ("Shared link received", "Enlace compartido recibido"),
+        ("Not now", "Ahora no"),
         ("audio out", "salida de audio"),
         ("test audio", "probar audio"),
         ("Audio test. If you hear this, voice replies will play.", "Prueba de audio. Si escucha esto, las respuestas de voz se reproducirán."),
@@ -1683,6 +1936,7 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Shared image received", "Immagine condivisa ricevuta"),
         ("Shared text received", "Testo condiviso ricevuto"),
         ("Shared link received", "Link condiviso ricevuto"),
+        ("Not now", "Non ora"),
         ("audio out", "uscita audio"),
         ("test audio", "test audio"),
         ("Audio test. If you hear this, voice replies will play.", "Test audio. Se senti questo, le risposte vocali verranno riprodotte."),
@@ -1974,6 +2228,7 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Shared image received", "Imagem compartilhada recebida"),
         ("Shared text received", "Texto compartilhado recebido"),
         ("Shared link received", "Link compartilhado recebido"),
+        ("Not now", "Agora não"),
         ("audio out", "saída de áudio"),
         ("test audio", "testar áudio"),
         ("Audio test. If you hear this, voice replies will play.", "Teste de áudio. Se você ouvir isto, as respostas de voz serão reproduzidas."),
@@ -2265,6 +2520,7 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Shared image received", "Получено общее изображение"),
         ("Shared text received", "Получен общий текст"),
         ("Shared link received", "Получена общая ссылка"),
+        ("Not now", "Не сейчас"),
         ("audio out", "вывод звука"),
         ("test audio", "тест звука"),
         ("Audio test. If you hear this, voice replies will play.", "Тест звука. Если вы это слышите, голосовые ответы будут воспроизводиться."),
@@ -2556,6 +2812,7 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Shared image received", "साझा इमेज प्राप्त"),
         ("Shared text received", "साझा टेक्स्ट प्राप्त"),
         ("Shared link received", "साझा लिंक प्राप्त"),
+        ("Not now", "अभी नहीं"),
         ("audio out", "ऑडियो आउट"),
         ("test audio", "ऑडियो परीक्षण"),
         ("Audio test. If you hear this, voice replies will play.", "ऑडियो परीक्षण। यदि आप यह सुनते हैं, तो आवाज़ उत्तर चलेंगे।"),
@@ -2847,6 +3104,7 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Shared image received", "共有画像を受信"),
         ("Shared text received", "共有テキストを受信"),
         ("Shared link received", "共有リンクを受信"),
+        ("Not now", "後で"),
         ("audio out", "音声出力"),
         ("test audio", "音声テスト"),
         ("Audio test. If you hear this, voice replies will play.", "音声テスト。これが聞こえたら、音声応答が再生されます。"),
@@ -2902,7 +3160,7 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Storage used", "Χρησιμοποιείται αποθήκευση"),
         ("Total installed", "Συνολικά εγκατεστημένα"),
         ("Cancel download", "Ακύρωση λήψης"),
-        ("Resume", "Περίληψη"),
+        ("Resume", "Συνέχεια"),
         ("Pause", "Παύση"),
         ("Delete model", "Διαγραφή μοντέλου"),
         ("Are you sure?", "Είσαι σίγουρος;"),
@@ -3138,6 +3396,7 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Shared image received", "Λήφθηκε κοινόχρηστη εικόνα"),
         ("Shared text received", "Λήφθηκε κοινόχρηστο κείμενο"),
         ("Shared link received", "Λήφθηκε κοινόχρηστος σύνδεσμος"),
+        ("Not now", "Όχι τώρα"),
         ("audio out", "έξοδος ήχου"),
         ("test audio", "δοκιμή ήχου"),
         ("Audio test. If you hear this, voice replies will play.", "Δοκιμή ήχου. Αν το ακούσετε αυτό, θα παίζουν φωνητικές απαντήσεις."),
@@ -3429,6 +3688,7 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Shared image received", "Imagine partajată primită"),
         ("Shared text received", "Primit text partajat"),
         ("Shared link received", "Link partajat primit"),
+        ("Not now", "Nu acum"),
         ("audio out", "ieșire audio"),
         ("test audio", "test audio"),
         ("Audio test. If you hear this, voice replies will play.", "Test audio. Dacă auziți asta, vor fi redate răspunsurile vocale."),
@@ -3720,6 +3980,7 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Shared image received", "تم استلام صورة مشتركة"),
         ("Shared text received", "تم استلام نص مشترك"),
         ("Shared link received", "تم استلام رابط مشترك"),
+        ("Not now", "ليس الآن"),
         ("audio out", "إخراج الصوت"),
         ("test audio", "اختبار الصوت"),
         ("Audio test. If you hear this, voice replies will play.", "اختبار الصوت. إذا سمعت هذا، فسيتم تشغيل الردود الصوتية."),
@@ -4011,6 +4272,7 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Shared image received", "공유 이미지 수신됨"),
         ("Shared text received", "공유 텍스트 수신됨"),
         ("Shared link received", "공유 링크 수신됨"),
+        ("Not now", "나중에"),
         ("audio out", "오디오 출력"),
         ("test audio", "오디오 테스트"),
         ("Audio test. If you hear this, voice replies will play.", "오디오 테스트. 이것이 들리면 음성 응답이 재생됩니다."),
@@ -4357,6 +4619,8 @@ final class LocalizationService: ObservableObject, @unchecked Sendable {
         ("Shared image received", "已接收共享图片"),
         ("Shared text received", "已接收共享文本"),
         ("Shared link received", "已接收共享链接"),
+
+        ("Not now", "稍后再说"),
 
         // — Voice tab redesign extras
         ("voice settings", "语音设置"),

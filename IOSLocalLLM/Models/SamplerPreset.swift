@@ -226,6 +226,12 @@ final class AssistantModelSettingsStore: ObservableObject {
         persist()
     }
 
+    /// Clears all in-memory per-model overrides and removes persistence during wipe.
+    func clearForWipe() {
+        overrides = [:]
+        defaults.removeObject(forKey: storageKey)
+    }
+
     func effectiveSettings(
         for repositoryID: String,
         supportsThinking: Bool,

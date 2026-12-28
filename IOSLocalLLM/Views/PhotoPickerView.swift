@@ -47,15 +47,42 @@ struct PhotoPickerView: UIViewControllerRepresentable {
             picker.dismiss(animated: true)
             guard let result = results.first else { return }
 
-            result.itemProvider.loadDataRepresentation(forTypeIdentifier: "public.image") { [weak self] data, _ in
-                guard let data, let image = UIImage(data: data),
-                      let cgImage = image.cgImage else { return }
-                self?.runOCR(on: cgImage, with: image)
+            // Capture the callback directly rather than `[weak self]` so
+            // dismissing the picker never drops async photo load or OCR.
+            let deliverResult = onResult
+            result.itemProvider.loadDataRepresentation(forTypeIdentifier: "public.image") { data, error in
+                guard let data else {
+                    let detail = error?.localizedDescription
+                    Task { @MainActor in
+                        ToastCenter.shared.error("Couldn't import photo", detail: detail)
+                    }
+                    return
+                }
+                // Downsample off-main with EXIF orientation applied to avoid
+                // 48 MP memory spikes and sideways OCR.
+                guard let image = AnalysisService.downsampledImage(from: data),
+                      let cgImage = image.cgImage else {
+                    Task { @MainActor in
+                        ToastCenter.shared.error("Couldn't decode photo")
+                    }
+                    return
+                }
+                Self.runOCR(on: cgImage, with: image, onResult: deliverResult)
             }
         }
 
-        private func runOCR(on cgImage: CGImage, with image: UIImage) {
-            let request = VNRecognizeTextRequest { [weak self] req, _ in
+        private static func runOCR(
+            on cgImage: CGImage,
+            with image: UIImage,
+            onResult: @escaping (PickedPhoto) -> Void
+        ) {
+            var ocrText = ""
+            var ocrError: Error?
+            let request = VNRecognizeTextRequest { req, error in
+                if let error {
+                    ocrError = error
+                    return
+                }
                 let observations = req.results as? [VNRecognizedTextObservation] ?? []
                 let sorted = observations.sorted {
                     if abs($0.boundingBox.minY - $1.boundingBox.minY) > 0.01 {
@@ -63,16 +90,31 @@ struct PhotoPickerView: UIViewControllerRepresentable {
                     }
                     return $0.boundingBox.minX < $1.boundingBox.minX
                 }
-                let text = sorted.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
-                DispatchQueue.main.async {
-                    self?.onResult(PickedPhoto(image: image, ocrText: text))
-                }
+                ocrText = sorted.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
             }
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = false
 
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-            try? handler.perform([request])
+            do {
+                try handler.perform([request])
+                if let ocrError {
+                    Task { @MainActor in
+                        ToastCenter.shared.error("Text recognition failed", detail: ocrError.localizedDescription)
+                        onResult(PickedPhoto(image: image, ocrText: ""))
+                    }
+                    return
+                }
+                let finalText = ocrText
+                Task { @MainActor in
+                    onResult(PickedPhoto(image: image, ocrText: finalText))
+                }
+            } catch {
+                Task { @MainActor in
+                    ToastCenter.shared.error("Text recognition failed", detail: error.localizedDescription)
+                    onResult(PickedPhoto(image: image, ocrText: ""))
+                }
+            }
         }
     }
 }

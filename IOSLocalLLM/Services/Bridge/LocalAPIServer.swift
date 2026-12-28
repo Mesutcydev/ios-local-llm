@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Network
@@ -12,65 +13,50 @@ enum LocalAPIValidation {
     }
 
     static func modelMatches(_ requested: String, id: String, repoID: String) -> Bool {
-        requested == id || requested == repoID
+        if requested == id || requested == repoID { return true }
+        // Ollama clients commonly address models as `name:tag`.
+        if let colon = requested.lastIndex(of: ":"), colon > requested.startIndex {
+            let base = String(requested[..<colon])
+            return base == id || base == repoID
+        }
+        return false
     }
 
     static func isReachableLANInterface(_ name: String) -> Bool {
-        // Keep loopback, cellular, AirDrop, and IPsec off the advertised URL
-        // list. `utun` is included so Tailscale and WireGuard addresses show
-        // up — the local API is bearer-authenticated and intended for a
-        // trusted overlay as well as Wi-Fi.
-        let excludedPrefixes = ["lo", "ipsec", "awdl", "llw", "pdp_ip"]
+        let excludedPrefixes = ["lo", "utun", "ipsec", "awdl", "llw", "pdp_ip"]
         return !excludedPrefixes.contains(where: name.hasPrefix)
     }
 
-    /// HTTP authentication schemes are case-insensitive, while the bearer
-    /// token itself is not. Compare the token without an early exit so a
-    /// client on the trusted LAN cannot learn key bytes from timing jitter.
-    static func isAuthorized(headers: [String: String], key: String) -> Bool {
-        let authorization = headers.first {
-            $0.key.caseInsensitiveCompare("authorization") == .orderedSame
-        }?.value
-        if let authorization {
-            let parts = authorization.split {
-                $0 == " " || $0 == "\t"
-            }
-            if parts.count == 2,
-               parts[0].caseInsensitiveCompare("Bearer") == .orderedSame,
-               constantTimeEqual(String(parts[1]), key) {
-                return true
-            }
-        }
-        return headers.first {
-            $0.key.caseInsensitiveCompare("x-api-key") == .orderedSame
-        }.map { constantTimeEqual($0.value, key) } ?? false
+    /// Approved browser origins parsed from the comma-separated settings
+    /// value. Empty list means CORS stays off — the API serves terminal
+    /// clients, and a wildcard would let any web page on the LAN read
+    /// responses.
+    static func corsAllowedOrigins(settingValue: String) -> [String] {
+        settingValue
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 
-    private static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
-        let left = Array(lhs.utf8)
-        let right = Array(rhs.utf8)
-        let count = max(left.count, right.count)
-        var difference = left.count ^ right.count
-        for index in 0..<count {
-            let leftByte = index < left.count ? left[index] : 0
-            let rightByte = index < right.count ? right[index] : 0
-            difference |= Int(leftByte ^ rightByte)
+    /// Reflects the request origin only when it appears in the approved
+    /// list. Returns nil for absent (terminal clients), empty, or
+    /// unapproved origins — the response then carries no CORS headers and
+    /// browsers block cross-origin reads.
+    static func allowedCORSOrigin(origin: String?, settingValue: String) -> String? {
+        guard let origin,
+              !origin.isEmpty,
+              corsAllowedOrigins(settingValue: settingValue).contains(origin) else {
+            return nil
         }
-        return difference == 0
+        return origin
     }
 }
 
 enum LocalAPIKeyStore {
     static let account = "localAPI.bearerKey"
-    // Use a second namespace inside the cloned app so its bearer token is
-    // independent from both the reference app and any web-tool credentials.
-    static let keychainService = "com.mesutcydev.ondevicelas.localapi"
 
     static func key() -> String {
-        if let existing = KeychainStore.get(
-            account: account,
-            serviceName: keychainService
-        ), !existing.isEmpty {
+        if let existing = KeychainStore.get(account: account), !existing.isEmpty {
             return existing
         }
         return rotate()
@@ -80,11 +66,7 @@ enum LocalAPIKeyStore {
     static func rotate() -> String {
         let value = "odl_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
             + UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        KeychainStore.set(
-            value,
-            account: account,
-            serviceName: keychainService
-        )
+        KeychainStore.set(value, account: account)
         return value
     }
 }
@@ -114,99 +96,60 @@ struct LocalAPIToolCall: Equatable, Sendable {
     let argumentsJSON: String
 }
 
-enum LocalAPIToolCallFailure: Equatable, Sendable {
-    case unavailableTool(String)
-    case malformed(dialect: String, rawPreview: String)
-    case requiredToolMissing
-
-    func message(declaredTools: [String]) -> String {
-        switch self {
-        case .unavailableTool(let name):
-            let available = declaredTools.isEmpty
-                ? "none"
-                : declaredTools.joined(separator: ", ")
-            return "The model requested unavailable tool '\(name)'. Declared tools: \(available)."
-        case .malformed(let dialect, let rawPreview):
-            return "The server could not parse the model's \(dialect) tool-call output. "
-                + "This is a server-side parser error. Raw output preview: \(rawPreview)"
-        case .requiredToolMissing:
-            return "The request required a tool call, but the model did not produce one."
-        }
-    }
-}
-
-struct LocalAPIToolCallParseResult: Equatable, Sendable {
-    let calls: [LocalAPIToolCall]
-    let failure: LocalAPIToolCallFailure?
-    let dialect: String
-}
-
-enum LocalAPIReasoningPreference: Equatable, Sendable {
-    case automatic
-    case enabled
-    case disabled
-
-    func forceNoThinking(globalEnabled: Bool) -> Bool {
-        switch self {
-        case .disabled: true
-        case .enabled: false
-        case .automatic: !globalEnabled
-        }
-    }
-}
-
 struct LocalAPIChatRequest {
     let model: String
     let messages: [ChatMessage]
     let stream: Bool
-    let streamIncludeUsage: Bool
     let maxTokens: Int?
-    let maxTokensSource: LocalAPIMaxTokensSource
-    let reasoningPreference: LocalAPIReasoningPreference
     let temperature: Double?
     let topP: Double?
     let tools: [LocalAPIToolDefinition]
     let toolChoice: LocalAPIToolChoice
     let parallelToolCalls: Bool
+    let stopSequences: [String]
+    let includeUsage: Bool
 
     static func decodeOpenAI(_ data: Data) throws -> Self {
         let raw = try object(data)
         let tools = try decodeOpenAITools(raw["tools"])
         let toolChoice = try decodeOpenAIToolChoice(raw["tool_choice"], tools: tools)
+        try reject(
+            raw,
+            keys: ["functions"],
+            message: "This request uses an option that the text-chat API does not support."
+        )
         guard let model = raw["model"] as? String, !model.isEmpty,
               let rows = raw["messages"] as? [[String: Any]], !rows.isEmpty else {
             throw LocalAPIProtocolError.malformed("model and messages are required")
         }
+        let streamOptions = raw["stream_options"] as? [String: Any]
         return Self(
             model: model,
             messages: try decodeMessages(rows),
             stream: raw["stream"] as? Bool ?? false,
-            streamIncludeUsage: ((raw["stream_options"] as? [String: Any])?["include_usage"] as? Bool) ?? false,
             maxTokens: integer(raw["max_completion_tokens"] ?? raw["max_tokens"]),
-            maxTokensSource: raw["max_completion_tokens"] != nil
-                ? .maxCompletionTokens
-                : raw["max_tokens"] != nil ? .maxTokens : .defaultValue,
-            reasoningPreference: decodeReasoningPreference(raw),
             temperature: number(raw["temperature"]),
             topP: number(raw["top_p"]),
             tools: tools,
             toolChoice: toolChoice,
-            parallelToolCalls: raw["parallel_tool_calls"] as? Bool ?? true
+            parallelToolCalls: raw["parallel_tool_calls"] as? Bool ?? true,
+            stopSequences: decodeStop(raw["stop"]),
+            includeUsage: streamOptions?["include_usage"] as? Bool ?? false
         )
     }
 
     static func decodeOpenAIResponses(_ data: Data) throws -> Self {
         let raw = try object(data)
+        try rejectNonEmptyTools(raw)
+        try reject(
+            raw,
+            keys: ["tool_choice", "parallel_tool_calls", "previous_response_id"],
+            message: "This request uses an option that the Responses API compatibility layer does not support."
+        )
         guard let model = raw["model"] as? String, !model.isEmpty,
               raw["input"] != nil else {
             throw LocalAPIProtocolError.malformed("model and input are required")
         }
-
-        let tools = try decodeResponseTools(raw["tools"])
-        let toolChoice = try decodeOpenAIResponsesToolChoice(
-            raw["tool_choice"],
-            tools: tools
-        )
 
         var messages: [ChatMessage] = []
         if let instructions = raw["instructions"] as? String, !instructions.isEmpty {
@@ -225,20 +168,24 @@ struct LocalAPIChatRequest {
             model: model,
             messages: messages,
             stream: raw["stream"] as? Bool ?? false,
-            streamIncludeUsage: ((raw["stream_options"] as? [String: Any])?["include_usage"] as? Bool) ?? false,
             maxTokens: integer(raw["max_output_tokens"]),
-            maxTokensSource: .maxOutputTokens,
-            reasoningPreference: decodeReasoningPreference(raw),
             temperature: number(raw["temperature"]),
             topP: number(raw["top_p"]),
-            tools: tools,
-            toolChoice: toolChoice,
-            parallelToolCalls: raw["parallel_tool_calls"] as? Bool ?? true
+            tools: [],
+            toolChoice: .none,
+            parallelToolCalls: false,
+            stopSequences: [],
+            includeUsage: false
         )
     }
 
     static func decodeOllamaChat(_ data: Data) throws -> Self {
         let raw = try object(data)
+        try reject(
+            raw,
+            keys: ["format", "think", "keep_alive", "logprobs", "top_logprobs"],
+            message: "This request uses an Ollama option that is not supported."
+        )
         guard let rows = raw["messages"] as? [[String: Any]], !rows.isEmpty else {
             throw LocalAPIProtocolError.malformed("messages are required")
         }
@@ -247,22 +194,26 @@ struct LocalAPIChatRequest {
         let tools = try decodeOpenAITools(raw["tools"])
         return Self(
             model: model,
-            messages: try decodeOllamaMessages(rows),
+            messages: try decodeMessages(rows),
             stream: raw["stream"] as? Bool ?? true,
-            streamIncludeUsage: false,
             maxTokens: integer(options["num_predict"]),
-            maxTokensSource: .numPredict,
-            reasoningPreference: decodeReasoningPreference(raw),
             temperature: number(options["temperature"]),
             topP: number(options["top_p"]),
             tools: tools,
             toolChoice: tools.isEmpty ? .none : .auto,
-            parallelToolCalls: raw["parallel_tool_calls"] as? Bool ?? true
+            parallelToolCalls: false,
+            stopSequences: decodeStop(options["stop"]),
+            includeUsage: false
         )
     }
 
     static func decodeOllamaGenerate(_ data: Data) throws -> Self {
         let raw = try object(data)
+        try reject(
+            raw,
+            keys: ["images", "format", "suffix", "think", "raw", "keep_alive", "logprobs", "top_logprobs"],
+            message: "This request uses an Ollama option that is not supported."
+        )
         guard let model = raw["model"] as? String, !model.isEmpty,
               let prompt = raw["prompt"] as? String else {
             throw LocalAPIProtocolError.malformed("model and prompt are required")
@@ -272,33 +223,31 @@ struct LocalAPIChatRequest {
         if let system = raw["system"] as? String, !system.isEmpty {
             messages.append(ChatMessage(role: .system, content: system))
         }
-        let images = try decodeOllamaImages(raw["images"])
-        messages.append(ChatMessage(
-            role: .user,
-            content: prompt.isEmpty && !images.isEmpty
-                ? "Describe the attached image."
-                : prompt,
-            imageThumbnailData: images.first?.data,
-            imageThumbnails: images
-        ))
+        messages.append(ChatMessage(role: .user, content: prompt))
         return Self(
             model: model,
             messages: messages,
             stream: raw["stream"] as? Bool ?? true,
-            streamIncludeUsage: false,
             maxTokens: integer(options["num_predict"]),
-            maxTokensSource: .numPredict,
-            reasoningPreference: decodeReasoningPreference(raw),
             temperature: number(options["temperature"]),
             topP: number(options["top_p"]),
             tools: [],
             toolChoice: .none,
-            parallelToolCalls: false
+            parallelToolCalls: false,
+            stopSequences: decodeStop(options["stop"]),
+            includeUsage: false
         )
     }
 
     static func decodeAnthropic(_ data: Data) throws -> Self {
         let raw = try object(data)
+        try reject(
+            raw,
+            keys: [
+                "metadata", "thinking", "mcp_servers", "service_tier"
+            ],
+            message: "This request uses an Anthropic option that the text-only API does not support."
+        )
         guard let model = raw["model"] as? String, !model.isEmpty,
               let rows = raw["messages"] as? [[String: Any]], !rows.isEmpty,
               let maxTokens = integer(raw["max_tokens"]) else {
@@ -310,21 +259,42 @@ struct LocalAPIChatRequest {
         if let system = try decodeAnthropicContent(raw["system"]), !system.isEmpty {
             messages.append(ChatMessage(role: .system, content: system))
         }
-        messages.append(contentsOf: try decodeAnthropicMessages(rows))
+        messages.append(contentsOf: try rows.map { row in
+            guard let roleString = row["role"] as? String,
+                  let content = try decodeAnthropicMessageContent(row["content"]),
+                  !content.isEmpty else {
+                throw LocalAPIProtocolError.unsupported(
+                    "Anthropic messages must contain text, tool_use, or tool_result blocks."
+                )
+            }
+            switch roleString {
+            case "user": return ChatMessage(role: .user, content: content)
+            case "assistant": return ChatMessage(role: .assistant, content: content)
+            default:
+                throw LocalAPIProtocolError.unsupported("Message role '\(roleString)' is not supported.")
+            }
+        })
         return Self(
             model: model,
             messages: messages,
             stream: raw["stream"] as? Bool ?? false,
-            streamIncludeUsage: false,
             maxTokens: maxTokens,
-            maxTokensSource: .maxTokens,
-            reasoningPreference: decodeReasoningPreference(raw),
             temperature: number(raw["temperature"]),
             topP: number(raw["top_p"]),
             tools: tools,
             toolChoice: toolChoice,
-            parallelToolCalls: !((raw["tool_choice"] as? [String: Any])?["disable_parallel_tool_use"] as? Bool ?? false)
+            parallelToolCalls: false,
+            stopSequences: decodeStop(raw["stop_sequences"]),
+            includeUsage: false
         )
+    }
+
+    /// OpenAI `stop`, Anthropic `stop_sequences`, and Ollama `options.stop`
+    /// all accept either a single string or an array of strings.
+    private static func decodeStop(_ value: Any?) -> [String] {
+        if let single = value as? String { return single.isEmpty ? [] : [single] }
+        if let list = value as? [String] { return list.filter { !$0.isEmpty } }
+        return []
     }
 
     private static func object(_ data: Data) throws -> [String: Any] {
@@ -335,33 +305,22 @@ struct LocalAPIChatRequest {
         return object
     }
 
-    private static func decodeReasoningPreference(
-        _ raw: [String: Any]
-    ) -> LocalAPIReasoningPreference {
-        if let effort = (raw["reasoning_effort"] as? String)?.lowercased() {
-            if effort == "none" { return .disabled }
-            if ["minimal", "low", "medium", "high"].contains(effort) {
-                return .enabled
-            }
+    private static func reject(_ raw: [String: Any], keys: [String], message: String) throws {
+        if keys.contains(where: { raw[$0] != nil }) {
+            throw LocalAPIProtocolError.unsupported(message)
         }
-        if let thinking = raw["thinking"] as? [String: Any],
-           let type = (thinking["type"] as? String)?.lowercased() {
-            if type == "disabled" || type == "none" { return .disabled }
-            if type == "enabled" { return .enabled }
-        }
+    }
 
-        let template = raw["chat_template_kwargs"] as? [String: Any]
-        let options = raw["options"] as? [String: Any]
-        let explicitValues: [Bool?] = [
-            raw["enable_thinking"] as? Bool,
-            raw["think"] as? Bool,
-            template?["enable_thinking"] as? Bool,
-            options?["enable_thinking"] as? Bool,
-            options?["think"] as? Bool
-        ]
-        if explicitValues.contains(where: { $0 == false }) { return .disabled }
-        if explicitValues.contains(where: { $0 == true }) { return .enabled }
-        return .automatic
+    private static func rejectNonEmptyTools(_ raw: [String: Any]) throws {
+        guard let value = raw["tools"] else { return }
+        guard let tools = value as? [Any] else {
+            throw LocalAPIProtocolError.malformed("tools must be an array")
+        }
+        if !tools.isEmpty {
+            throw LocalAPIProtocolError.unsupported(
+                "Tool calling is not supported by this compatibility endpoint."
+            )
+        }
     }
 
     private static func decodeOpenAITools(_ value: Any?) throws -> [LocalAPIToolDefinition] {
@@ -398,79 +357,6 @@ struct LocalAPIChatRequest {
                 parametersJSON: parametersJSON
             )
         }
-    }
-
-    private static func decodeResponseTools(_ value: Any?) throws -> [LocalAPIToolDefinition] {
-        guard let value else { return [] }
-        guard let rows = value as? [[String: Any]] else {
-            throw LocalAPIProtocolError.malformed("tools must be an array")
-        }
-        return try rows.map { row in
-            guard row["type"] as? String == "function",
-                  let name = row["name"] as? String,
-                  !name.isEmpty else {
-                throw LocalAPIProtocolError.malformed(
-                    "Each Responses API tool must be a named function."
-                )
-            }
-            let parameters = row["parameters"] ?? [
-                "type": "object",
-                "properties": [:]
-            ]
-            guard JSONSerialization.isValidJSONObject(parameters),
-                  let data = try? JSONSerialization.data(
-                    withJSONObject: parameters,
-                    options: [.sortedKeys]
-                  ),
-                  let parametersJSON = String(data: data, encoding: .utf8) else {
-                throw LocalAPIProtocolError.malformed(
-                    "Tool '\(name)' has an invalid parameters schema."
-                )
-            }
-            return LocalAPIToolDefinition(
-                name: name,
-                description: row["description"] as? String,
-                parametersJSON: parametersJSON
-            )
-        }
-    }
-
-    private static func decodeOpenAIResponsesToolChoice(
-        _ value: Any?,
-        tools: [LocalAPIToolDefinition]
-    ) throws -> LocalAPIToolChoice {
-        guard let value else { return tools.isEmpty ? .none : .auto }
-        if let string = value as? String {
-            switch string {
-            case "auto": return tools.isEmpty ? .none : .auto
-            case "none": return .none
-            case "required":
-                guard !tools.isEmpty else {
-                    throw LocalAPIProtocolError.malformed(
-                        "tool_choice requires at least one tool."
-                    )
-                }
-                return .required
-            default:
-                throw LocalAPIProtocolError.malformed(
-                    "Unsupported Responses API tool_choice '\(string)'."
-                )
-            }
-        }
-        guard let object = value as? [String: Any],
-              object["type"] as? String == "function",
-              let name = object["name"] as? String,
-              !name.isEmpty else {
-            throw LocalAPIProtocolError.malformed(
-                "Responses API tool_choice must be auto, none, required, or a named function."
-            )
-        }
-        guard tools.contains(where: { $0.name == name }) else {
-            throw LocalAPIProtocolError.malformed(
-                "tool_choice references unknown function '\(name)'."
-            )
-        }
-        return .function(name)
     }
 
     private static func decodeAnthropicTools(_ value: Any?) throws -> [LocalAPIToolDefinition] {
@@ -604,17 +490,12 @@ struct LocalAPIChatRequest {
                 }
                 return ChatMessage(role: .system, content: content)
             case "user":
-                guard let decoded = try decodeOpenAIUserContent(row["content"]) else {
+                guard let content = try decodeOpenAIContent(row["content"]) else {
                     throw LocalAPIProtocolError.unsupported(
-                        "User message content must contain text or an embedded image."
+                        "User message content must be text or an array of text parts."
                     )
                 }
-                return ChatMessage(
-                    role: .user,
-                    content: decoded.text,
-                    imageThumbnailData: decoded.images.first?.data,
-                    imageThumbnails: decoded.images
-                )
+                return ChatMessage(role: .user, content: content)
             case "assistant":
                 let content = try decodeOpenAIContent(row["content"])
                 let calls = row["tool_calls"] as? [[String: Any]] ?? []
@@ -623,7 +504,7 @@ struct LocalAPIChatRequest {
                         "Assistant messages must contain text or tool_calls."
                     )
                 }
-                let metadata = try calls.map { call -> ChatMessage.ToolCallMetadata in
+                let summaries = try calls.map { call -> String in
                     guard let function = call["function"] as? [String: Any],
                           let name = function["name"] as? String,
                           let arguments = encodedJSONObject(
@@ -633,22 +514,19 @@ struct LocalAPIChatRequest {
                             "Assistant tool_calls must contain a function name and arguments."
                         )
                     }
-                    let id = call["id"] as? String
-                        ?? "call_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-                    return .init(id: id, name: name, argumentsJSON: arguments)
+                    let id = call["id"] as? String ?? "unknown"
+                    return "call_id=\(id) name=\(name) arguments=\(arguments)"
                 }
-                let summaries = metadata.map {
-                    "call_id=\($0.id) name=\($0.name) arguments=\($0.argumentsJSON)"
+                var parts: [String] = []
+                if let content, !content.isEmpty {
+                    parts.append(content)
+                }
+                if !summaries.isEmpty {
+                    parts.append("[Previous tool calls]\n" + summaries.joined(separator: "\n"))
                 }
                 return ChatMessage(
                     role: .assistant,
-                    content: content ?? "",
-                    modelContent: summaries.isEmpty
-                        ? nil
-                        : ([content].compactMap { $0 }.filter { !$0.isEmpty }
-                            + ["[Previous tool calls]\n" + summaries.joined(separator: "\n")])
-                            .joined(separator: "\n\n"),
-                    toolCalls: metadata.isEmpty ? nil : metadata
+                    content: parts.joined(separator: "\n\n")
                 )
             case "tool":
                 guard let content = try decodeOpenAIContent(row["content"]) else {
@@ -658,10 +536,8 @@ struct LocalAPIChatRequest {
                 }
                 let id = row["tool_call_id"] as? String ?? "unknown"
                 return ChatMessage(
-                    role: .tool,
-                    content: content,
-                    modelContent: "[Tool result for call_id=\(id)]\n\(content)",
-                    toolCallID: id
+                    role: .user,
+                    content: "[Tool result for call_id=\(id)]\n\(content)"
                 )
             default:
                 throw LocalAPIProtocolError.unsupported("Message role '\(roleString)' is not supported.")
@@ -689,215 +565,26 @@ struct LocalAPIChatRequest {
         }.joined(separator: "\n")
     }
 
-    private struct DecodedUserContent {
-        var text: String
-        var images: [ChatMessage.ImageAttachment]
-    }
-
-    /// Decode the multimodal subset shared by OpenAI Chat Completions and
-    /// Responses. Network access remains explicit: the local server accepts
-    /// embedded data URLs/base64, but never fetches an arbitrary remote URL
-    /// merely because a LAN client placed it in a request.
-    private static func decodeOpenAIUserContent(_ value: Any?) throws -> DecodedUserContent? {
-        guard let value, !(value is NSNull) else { return nil }
-        if let text = value as? String {
-            return .init(text: text, images: [])
-        }
-        guard let blocks = value as? [[String: Any]] else {
-            throw LocalAPIProtocolError.unsupported(
-                "User content must be text or an array of text/image parts."
-            )
-        }
-
-        var text: [String] = []
-        var images: [ChatMessage.ImageAttachment] = []
-        for block in blocks {
-            switch block["type"] as? String {
-            case "text", "input_text", "output_text":
-                if let value = block["text"] as? String, !value.isEmpty {
-                    text.append(value)
-                }
-            case "image_url", "input_image", "image":
-                let source: Any? = {
-                    if let row = block["image_url"] as? [String: Any] {
-                        return row["url"]
-                    }
-                    return block["image_url"] ?? block["image"] ?? block["data"]
-                }()
-                images.append(.init(data: try decodeEmbeddedImage(source)))
-            default:
-                throw LocalAPIProtocolError.unsupported(
-                    "Only text and embedded image content parts are supported."
-                )
-            }
-        }
-        try validateImageCount(images.count)
-        guard !text.isEmpty || !images.isEmpty else { return nil }
-        return .init(
-            text: text.isEmpty ? "Describe the attached image." : text.joined(separator: "\n"),
-            images: images
-        )
-    }
-
-    private static func decodeOllamaMessages(_ rows: [[String: Any]]) throws -> [ChatMessage] {
-        var messages = try decodeMessages(rows)
-        for index in rows.indices where index < messages.count {
-            guard messages[index].role == .user else { continue }
-            let images = try decodeOllamaImages(rows[index]["images"])
-            guard !images.isEmpty else { continue }
-            messages[index].imageThumbnailData = images.first?.data
-            messages[index].imageThumbnails = images
-            if messages[index].content.isEmpty {
-                messages[index].content = "Describe the attached image."
-            }
-        }
-        return messages
-    }
-
-    private static func decodeOllamaImages(_ value: Any?) throws -> [ChatMessage.ImageAttachment] {
-        guard let value else { return [] }
-        guard let encoded = value as? [String] else {
-            throw LocalAPIProtocolError.malformed("Ollama images must be an array of base64 strings.")
-        }
-        try validateImageCount(encoded.count)
-        return try encoded.map { .init(data: try decodeEmbeddedImage($0)) }
-    }
-
-    private static let maximumImagesPerMessage = 4
-    private static let maximumEmbeddedImageBytes = 12 * 1_024 * 1_024
-
-    private static func validateImageCount(_ count: Int) throws {
-        guard count <= maximumImagesPerMessage else {
-            throw LocalAPIProtocolError.unsupported(
-                "At most \(maximumImagesPerMessage) images are supported per message."
-            )
-        }
-    }
-
-    private static func decodeEmbeddedImage(_ value: Any?) throws -> Data {
-        guard let source = value as? String, !source.isEmpty else {
-            throw LocalAPIProtocolError.malformed("Image content is missing its base64 data.")
-        }
-
-        let base64: Substring
-        if source.lowercased().hasPrefix("data:") {
-            guard let comma = source.firstIndex(of: ",") else {
-                throw LocalAPIProtocolError.malformed("Image data URL is malformed.")
-            }
-            let metadata = source[..<comma].lowercased()
-            guard metadata.hasPrefix("data:image/"), metadata.contains(";base64") else {
-                throw LocalAPIProtocolError.unsupported(
-                    "Only base64-encoded image data URLs are supported."
-                )
-            }
-            base64 = source[source.index(after: comma)...]
-        } else if source.lowercased().hasPrefix("http://")
-                    || source.lowercased().hasPrefix("https://") {
-            throw LocalAPIProtocolError.unsupported(
-                "Remote image URLs are not fetched by this local server. Send a data URL or base64 image instead."
-            )
-        } else {
-            base64 = Substring(source)
-        }
-
-        // Base64 expands bytes by roughly 4/3. Reject before allocating a
-        // potentially hostile LAN payload, then verify the decoded image.
-        guard base64.utf8.count <= (maximumEmbeddedImageBytes * 4 / 3) + 8,
-              let data = Data(base64Encoded: String(base64), options: [.ignoreUnknownCharacters]),
-              !data.isEmpty,
-              data.count <= maximumEmbeddedImageBytes,
-              let image = UIImage(data: data),
-              image.size.width > 0,
-              image.size.height > 0 else {
-            throw LocalAPIProtocolError.malformed(
-                "Embedded image is invalid or exceeds the 12 MB limit."
-            )
-        }
-        return data
-    }
-
     private static func decodeResponseInput(_ rows: [[String: Any]]) throws -> [ChatMessage] {
         try rows.map { row in
-            switch row["type"] as? String {
-            case nil, "message":
-                guard let roleString = row["role"] as? String else {
-                    throw LocalAPIProtocolError.unsupported(
-                        "Responses API message items must include a role."
-                    )
-                }
-                let role: ChatMessage.Role
-                switch roleString {
-                case "developer", "system": role = .system
-                case "user": role = .user
-                case "assistant": role = .assistant
-                default:
-                    throw LocalAPIProtocolError.unsupported("Message role '\(roleString)' is not supported.")
-                }
-                if role == .user {
-                    guard let decoded = try decodeOpenAIUserContent(row["content"]) else {
-                        throw LocalAPIProtocolError.unsupported(
-                            "Responses API user messages must contain text or an embedded image."
-                        )
-                    }
-                    return ChatMessage(
-                        role: .user,
-                        content: decoded.text,
-                        imageThumbnailData: decoded.images.first?.data,
-                        imageThumbnails: decoded.images
-                    )
-                }
-                guard let content = try decodeResponseContent(row["content"]),
-                      !content.isEmpty else {
-                    throw LocalAPIProtocolError.unsupported(
-                        "Responses API system and assistant messages must contain text."
-                    )
-                }
-                return ChatMessage(role: role, content: content)
-            case "function_call":
-                guard let callID = row["call_id"] as? String,
-                      let name = row["name"] as? String,
-                      !callID.isEmpty, !name.isEmpty,
-                      let arguments = encodedJSONObject(row["arguments"]) else {
-                    throw LocalAPIProtocolError.malformed(
-                        "Responses API function_call items require call_id, name, and JSON arguments."
-                    )
-                }
-                return ChatMessage(
-                    role: .assistant,
-                    content: "",
-                    modelContent: "[Previous tool call]\ncall_id=\(callID) name=\(name) arguments=\(arguments)",
-                    toolCalls: [.init(id: callID, name: name, argumentsJSON: arguments)]
-                )
-            case "function_call_output":
-                guard let callID = row["call_id"] as? String,
-                      !callID.isEmpty,
-                      let output = encodedResponseToolOutput(row["output"]) else {
-                    throw LocalAPIProtocolError.malformed(
-                        "Responses API function_call_output items require call_id and output."
-                    )
-                }
-                return ChatMessage(
-                    role: .tool,
-                    content: output,
-                    modelContent: "[Tool result for call_id=\(callID)]\n\(output)",
-                    toolCallID: callID
-                )
-            default:
+            guard row["type"] as? String == nil || row["type"] as? String == "message",
+                  let roleString = row["role"] as? String,
+                  let content = try decodeResponseContent(row["content"]),
+                  !content.isEmpty else {
                 throw LocalAPIProtocolError.unsupported(
-                    "Unsupported Responses API input item."
+                    "Only text message items are supported in Responses API input."
                 )
             }
+            let role: ChatMessage.Role
+            switch roleString {
+            case "developer", "system": role = .system
+            case "user": role = .user
+            case "assistant": role = .assistant
+            default:
+                throw LocalAPIProtocolError.unsupported("Message role '\(roleString)' is not supported.")
+            }
+            return ChatMessage(role: role, content: content)
         }
-    }
-
-    private static func encodedResponseToolOutput(_ value: Any?) -> String? {
-        if let text = value as? String { return text }
-        guard let value,
-              JSONSerialization.isValidJSONObject(value),
-              let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) else {
-            return nil
-        }
-        return String(data: data, encoding: .utf8)
     }
 
     private static func decodeResponseContent(_ value: Any?) throws -> String? {
@@ -928,159 +615,6 @@ struct LocalAPIChatRequest {
             }
             return text
         }.joined(separator: "\n")
-    }
-
-    private static func decodeAnthropicMessages(
-        _ rows: [[String: Any]]
-    ) throws -> [ChatMessage] {
-        var messages: [ChatMessage] = []
-        for row in rows {
-            guard let role = row["role"] as? String else {
-                throw LocalAPIProtocolError.malformed(
-                    "Every Anthropic message must include a role."
-                )
-            }
-            if let text = row["content"] as? String {
-                guard !text.isEmpty else {
-                    throw LocalAPIProtocolError.unsupported(
-                        "Anthropic messages must not be empty."
-                    )
-                }
-                switch role {
-                case "user": messages.append(ChatMessage(role: .user, content: text))
-                case "assistant": messages.append(ChatMessage(role: .assistant, content: text))
-                default:
-                    throw LocalAPIProtocolError.unsupported(
-                        "Message role '\(role)' is not supported."
-                    )
-                }
-                continue
-            }
-
-            guard let blocks = row["content"] as? [[String: Any]], !blocks.isEmpty else {
-                throw LocalAPIProtocolError.unsupported(
-                    "Anthropic messages must contain text, tool_use, or tool_result blocks."
-                )
-            }
-            switch role {
-            case "assistant":
-                var text: [String] = []
-                var calls: [ChatMessage.ToolCallMetadata] = []
-                for block in blocks {
-                    switch block["type"] as? String {
-                    case "text":
-                        if let value = block["text"] as? String, !value.isEmpty {
-                            text.append(value)
-                        }
-                    case "tool_use":
-                        guard let id = block["id"] as? String,
-                              let name = block["name"] as? String,
-                              !id.isEmpty, !name.isEmpty,
-                              let input = encodedJSONObject(block["input"]) else {
-                            throw LocalAPIProtocolError.malformed(
-                                "Anthropic tool_use requires id, name, and input."
-                            )
-                        }
-                        calls.append(.init(id: id, name: name, argumentsJSON: input))
-                    default:
-                        throw LocalAPIProtocolError.unsupported(
-                            "Unsupported Anthropic assistant content block."
-                        )
-                    }
-                }
-                guard !text.isEmpty || !calls.isEmpty else {
-                    throw LocalAPIProtocolError.unsupported(
-                        "Anthropic assistant messages must contain text or tool_use."
-                    )
-                }
-                let visible = text.joined(separator: "\n")
-                let summaries = calls.map {
-                    "call_id=\($0.id) name=\($0.name) arguments=\($0.argumentsJSON)"
-                }
-                messages.append(ChatMessage(
-                    role: .assistant,
-                    content: visible,
-                    modelContent: summaries.isEmpty
-                        ? nil
-                        : ([visible].filter { !$0.isEmpty }
-                            + ["[Previous tool calls]\n" + summaries.joined(separator: "\n")])
-                            .joined(separator: "\n\n"),
-                    toolCalls: calls.isEmpty ? nil : calls
-                ))
-            case "user":
-                var pendingText: [String] = []
-                var pendingImages: [ChatMessage.ImageAttachment] = []
-                func appendPendingUser() throws {
-                    guard !pendingText.isEmpty || !pendingImages.isEmpty else { return }
-                    try validateImageCount(pendingImages.count)
-                    messages.append(ChatMessage(
-                        role: .user,
-                        content: pendingText.isEmpty
-                            ? "Describe the attached image."
-                            : pendingText.joined(separator: "\n"),
-                        imageThumbnailData: pendingImages.first?.data,
-                        imageThumbnails: pendingImages
-                    ))
-                    pendingText.removeAll(keepingCapacity: true)
-                    pendingImages.removeAll(keepingCapacity: true)
-                }
-                for block in blocks {
-                    switch block["type"] as? String {
-                    case "text":
-                        if let value = block["text"] as? String, !value.isEmpty {
-                            pendingText.append(value)
-                        }
-                    case "image":
-                        guard let source = block["source"] as? [String: Any] else {
-                            throw LocalAPIProtocolError.malformed(
-                                "Anthropic image blocks require a source."
-                            )
-                        }
-                        switch source["type"] as? String {
-                        case "base64":
-                            pendingImages.append(.init(
-                                data: try decodeEmbeddedImage(source["data"])
-                            ))
-                        case "url":
-                            // Reuse the shared decoder so HTTP(S) receives the
-                            // same explicit local-only refusal as OpenAI.
-                            pendingImages.append(.init(
-                                data: try decodeEmbeddedImage(source["url"])
-                            ))
-                        default:
-                            throw LocalAPIProtocolError.unsupported(
-                                "Anthropic images must use a base64 source."
-                            )
-                        }
-                    case "tool_result":
-                        try appendPendingUser()
-                        guard let id = block["tool_use_id"] as? String,
-                              !id.isEmpty,
-                              let output = try decodeAnthropicContent(block["content"]) else {
-                            throw LocalAPIProtocolError.malformed(
-                                "Anthropic tool_result requires tool_use_id and content."
-                            )
-                        }
-                        messages.append(ChatMessage(
-                            role: .tool,
-                            content: output,
-                            modelContent: "[Tool result for call_id=\(id)]\n\(output)",
-                            toolCallID: id
-                        ))
-                    default:
-                        throw LocalAPIProtocolError.unsupported(
-                            "Unsupported Anthropic user content block."
-                        )
-                    }
-                }
-                try appendPendingUser()
-            default:
-                throw LocalAPIProtocolError.unsupported(
-                    "Message role '\(role)' is not supported."
-                )
-            }
-        }
-        return messages
     }
 
     private static func decodeAnthropicMessageContent(_ value: Any?) throws -> String? {
@@ -1141,359 +675,6 @@ struct LocalAPIChatRequest {
     }
 }
 
-struct LocalAPIReasoningResult: Equatable, Sendable {
-    let reasoning: String
-    let content: String
-}
-
-struct LocalAPIReasoningDelta: Equatable, Sendable {
-    let reasoning: String
-    let content: String
-
-    var isEmpty: Bool { reasoning.isEmpty && content.isEmpty }
-}
-
-struct LocalAPIReasoningFilter {
-    private static let openingTags = [
-        "<think>", "<thinking>", "<reasoning>", "<|think|>", "<|thinking|>"
-    ]
-    private static let closingTags = [
-        "</think>", "</thinking>", "</reasoning>", "<|end_think|>", "<|end_thinking|>"
-    ]
-    private static let implicitOpening = "Thinking Process:"
-
-    /// Text held back while a later tag could still reclassify it as CoT.
-    /// Bounded on the streaming path — see `speculationLimit`.
-    private static let speculationLimit = 64
-
-    private var pending = ""
-    /// Hold outside-reasoning text until a tag boundary confirms whether it
-    /// was CoT (orphaned `</think>`) or visible answer.
-    private var speculativeContent = ""
-    private var insideReasoning = false
-    private var decidingImplicitOpening = true
-    private var reasoning = ""
-    private var emittedReasoningCount = 0
-    private var assumedPrefilledOpening = false
-    private var sawClosingTag = false
-    private var speculationClosed = false
-    /// `parse` holds the whole completion already, so it can wait for a tag
-    /// that proves how to classify the text and still promote a no-tag
-    /// completion to `content`. A live stream cannot: text withheld for that
-    /// proof is text the client does not see until generation ends, which is
-    /// the whole answer arriving in one delta. Streaming commits as it goes.
-    private let defersClassification: Bool
-
-    /// Qwen3 / similar chat templates pre-fill the opening `<think>` token
-    /// when thinking is enabled, so the model emits reasoning text plus a
-    /// closing tag and no opening one. Pass `prefilledOpening` only when the
-    /// template really did that — assuming it for a no-thinking completion
-    /// makes a plain answer look like unterminated CoT.
-    init(prefilledOpening: Bool = false) {
-        self.init(prefilledOpening: prefilledOpening, defersClassification: false)
-    }
-
-    private init(prefilledOpening: Bool, defersClassification: Bool) {
-        self.defersClassification = defersClassification
-        if prefilledOpening {
-            insideReasoning = true
-            decidingImplicitOpening = false
-            assumedPrefilledOpening = true
-        }
-    }
-
-    /// Reasoning is withheld only until a closing tag confirms it, and only
-    /// when the caller can afford to wait for that confirmation.
-    private var holdsReasoning: Bool {
-        defersClassification && assumedPrefilledOpening && !sawClosingTag
-    }
-
-    mutating func consume(_ chunk: String) -> LocalAPIReasoningDelta {
-        pending += chunk
-        var visible = ""
-
-        while true {
-            if insideReasoning {
-                // Whichever marker appears first decides: a redundant opening
-                // tag echoed mid-block is dropped, while the closing tag ends
-                // the reasoning section. Checking one tag class before the
-                // other can swallow the close into `reasoning_content`.
-                let openingRange = firstTag(in: pending, tags: Self.openingTags)
-                let closingRange = firstTag(in: pending, tags: Self.closingTags)
-                if let openingRange,
-                   closingRange == nil || openingRange.lowerBound <= closingRange!.lowerBound {
-                    appendReasoning(String(pending[..<openingRange.lowerBound]))
-                    pending = String(pending[openingRange.upperBound...])
-                    continue
-                }
-                if let closingRange {
-                    appendReasoning(String(pending[..<closingRange.lowerBound]))
-                    pending = String(pending[closingRange.upperBound...])
-                    insideReasoning = false
-                    sawClosingTag = true
-                    continue
-                }
-                let keepCount = longestSuffixPrefixLength(
-                    in: pending,
-                    tags: Self.closingTags + Self.openingTags
-                )
-                if keepCount == 0 {
-                    appendReasoning(pending)
-                    pending = ""
-                } else {
-                    appendReasoning(String(pending.dropLast(keepCount)))
-                    pending = String(pending.suffix(keepCount))
-                }
-                break
-            }
-
-            if decidingImplicitOpening {
-                switch implicitOpeningDecision(for: pending) {
-                case .waiting:
-                    break
-                case .matched(let remainder):
-                    pending = remainder
-                    decidingImplicitOpening = false
-                    insideReasoning = true
-                    // Explicit "Thinking Process:" means reasoning has started.
-                    continue
-                case .notMatched:
-                    decidingImplicitOpening = false
-                }
-                if decidingImplicitOpening { break }
-            }
-
-            let openingRange = firstTag(in: pending, tags: Self.openingTags)
-            let closingRange = firstTag(in: pending, tags: Self.closingTags)
-            if let openingRange,
-               closingRange == nil || openingRange.lowerBound <= closingRange!.lowerBound {
-                visible += speculativeContent
-                speculativeContent = ""
-                visible += String(pending[..<openingRange.lowerBound])
-                pending = String(pending[openingRange.upperBound...])
-                insideReasoning = true
-                continue
-            }
-
-            // Orphaned closing tag (template pre-filled the open, or the
-            // model skipped it). Treat everything before the close as
-            // reasoning — same contract as `parse`'s post-pass. Speculative
-            // buffering is what makes this work on a live token stream.
-            if let closingRange {
-                appendReasoning(speculativeContent + String(pending[..<closingRange.lowerBound]))
-                speculativeContent = ""
-                pending = String(pending[closingRange.upperBound...])
-                insideReasoning = false
-                sawClosingTag = true
-                continue
-            }
-
-            let keepCount = longestSuffixPrefixLength(
-                in: pending,
-                tags: Self.openingTags + Self.closingTags
-            )
-            if keepCount == 0 {
-                speculativeContent += pending
-                pending = ""
-            } else {
-                speculativeContent += String(pending.dropLast(keepCount))
-                pending = String(pending.suffix(keepCount))
-            }
-            // An orphaned close only reclassifies text that is still held, and
-            // on a live stream holding is what stalls the client. Give the tag
-            // a short window to appear, then commit the text as answer and
-            // stop speculating — re-arming the window would throttle every
-            // later token into the same 64-character batches.
-            // Past a closing tag there is no orphaned-close case left to catch,
-            // so the answer phase streams from its first token.
-            if !defersClassification,
-               speculationClosed || sawClosingTag
-                || speculativeContent.count > Self.speculationLimit {
-                visible += speculativeContent
-                speculativeContent = ""
-                speculationClosed = true
-            }
-            break
-        }
-        return LocalAPIReasoningDelta(
-            reasoning: takeReasoningDelta(),
-            content: visible
-        )
-    }
-
-    mutating func finish() -> LocalAPIReasoningDelta {
-        if insideReasoning {
-            appendReasoning(pending)
-            pending = ""
-            // Prefilled open but the model never closed: treat the held text
-            // as the final answer (thinking disabled / no-CoT completion).
-            // Only reachable while the reasoning was still held — a stream has
-            // already emitted it and cannot recall it.
-            if holdsReasoning {
-                let promoted = (speculativeContent + reasoning)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                speculativeContent = ""
-                reasoning = ""
-                emittedReasoningCount = 0
-                insideReasoning = false
-                return LocalAPIReasoningDelta(reasoning: "", content: promoted)
-            }
-            return LocalAPIReasoningDelta(
-                reasoning: takeReasoningDelta(),
-                content: ""
-            )
-        }
-        let result = speculativeContent + pending
-        speculativeContent = ""
-        pending = ""
-        return LocalAPIReasoningDelta(
-            reasoning: takeReasoningDelta(),
-            content: result
-        )
-    }
-
-    var reasoningText: String {
-        reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    static func parse(
-        _ text: String,
-        prefilledOpening: Bool = false
-    ) -> LocalAPIReasoningResult {
-        var filter = Self(
-            prefilledOpening: prefilledOpening,
-            defersClassification: true
-        )
-        let streamed = filter.consume(text)
-        let trailing = filter.finish()
-        var result = LocalAPIReasoningResult(
-            reasoning: filter.reasoningText,
-            content: (streamed.content + trailing.content)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        )
-
-        // Some Ornith/MLX templates omit the opening marker but retain the
-        // closing marker. The marker is authoritative: keep everything
-        // before the final close in the separate reasoning field, matching
-        // the reasoning_content contract used by OpenAI-compatible servers.
-        // Prefer the live filter result when prefilledOpening already routed
-        // the stream correctly; only apply this salvage when reasoning is
-        // still empty (e.g. close-only text without prefilled mode).
-        if result.reasoning.isEmpty,
-           let close = lastTag(in: text, tags: Self.closingTags) {
-            let prefix = String(text[..<close.lowerBound])
-            let suffix = String(text[close.upperBound...])
-            result = LocalAPIReasoningResult(
-                reasoning: normalizedReasoning(prefix),
-                content: suffix.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
-        }
-        return result
-    }
-
-    static func removingReasoning(from text: String) -> String {
-        parse(text).content
-    }
-
-    private mutating func takeReasoningDelta() -> String {
-        // Hold CoT until the closing tag confirms this really is reasoning
-        // (prefilled templates) so `finish()` can still promote a no-tag
-        // completion into `content`.
-        if holdsReasoning { return "" }
-        guard reasoning.count > emittedReasoningCount else { return "" }
-        let start = reasoning.index(
-            reasoning.startIndex,
-            offsetBy: emittedReasoningCount
-        )
-        emittedReasoningCount = reasoning.count
-        return String(reasoning[start...])
-    }
-
-    private func firstTag(in text: String, tags: [String]) -> Range<String.Index>? {
-        Self.firstTag(in: text, tags: tags, options: [.caseInsensitive])
-    }
-
-    private static func lastTag(in text: String, tags: [String]) -> Range<String.Index>? {
-        tags.compactMap { tag in
-            text.range(of: tag, options: [.caseInsensitive, .backwards])
-        }.max { lhs, rhs in
-            lhs.lowerBound < rhs.lowerBound
-        }
-    }
-
-    private static func firstTag(
-        in text: String,
-        tags: [String],
-        options: String.CompareOptions
-    ) -> Range<String.Index>? {
-        tags.compactMap { tag in
-            text.range(of: tag, options: options)
-        }.min { lhs, rhs in
-            lhs.lowerBound < rhs.lowerBound
-        }
-    }
-
-    private enum ImplicitOpeningDecision {
-        case waiting
-        case matched(String)
-        case notMatched
-    }
-
-    private func implicitOpeningDecision(for text: String) -> ImplicitOpeningDecision {
-        let whitespaceEnd = text.firstIndex {
-            !$0.isWhitespace
-        } ?? text.endIndex
-        let prefix = String(text[whitespaceEnd...])
-        guard !prefix.isEmpty else { return .waiting }
-
-        let marker = Self.implicitOpening
-        let lowerPrefix = prefix.lowercased()
-        let lowerMarker = marker.lowercased()
-        if lowerPrefix.count < lowerMarker.count,
-           lowerMarker.hasPrefix(lowerPrefix) {
-            return .waiting
-        }
-        guard lowerPrefix.hasPrefix(lowerMarker) else { return .notMatched }
-
-        let markerEnd = prefix.index(prefix.startIndex, offsetBy: marker.count)
-        let remainder = String(prefix[markerEnd...])
-        return .matched(remainder)
-    }
-
-    private static func normalizedReasoning(_ text: String) -> String {
-        var result = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        for marker in [
-            "Thinking Process:",
-            "<think>", "<thinking>", "<reasoning>", "<|think|>", "<|thinking|>"
-        ] {
-            guard let range = result.range(
-                of: marker,
-                options: [.caseInsensitive, .anchored]
-            ) else { continue }
-            result = String(result[range.upperBound...])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            break
-        }
-        return result
-    }
-
-    private mutating func appendReasoning(_ text: String) {
-        guard !text.isEmpty else { return }
-        reasoning += text
-    }
-
-    private func longestSuffixPrefixLength(in text: String, tags: [String]) -> Int {
-        let maximum = min(text.count, (tags.map(\.count).max() ?? 1) - 1)
-        guard maximum > 0 else { return 0 }
-        for length in stride(from: maximum, through: 1, by: -1) {
-            let suffix = String(text.suffix(length)).lowercased()
-            if tags.contains(where: { $0.lowercased().hasPrefix(suffix) }) {
-                return length
-            }
-        }
-        return 0
-    }
-}
 enum LocalAPIToolCalling {
     /// Tool JSON must be buffered until it is complete so it can be emitted
     /// using the provider's native tool-call shape. Ordinary prose should not
@@ -1502,11 +683,23 @@ enum LocalAPIToolCalling {
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
 
-        // `[` covers models that emit the tool calls as a JSON array of
-        // objects; the balanced-brace scanner resolves the inner calls.
-        let toolPrefixes = ["{", "[", "<tool_call", "```json", "```"]
+        // Thinking models (LFM3, Qwen 3.5, Qwen 4) may emit a tool call after
+        // the reasoning block closes. Keep buffering until `</think>` arrives,
+        // then inspect the post-reasoning text against all tool-call prefixes.
+        let candidate: String
+        if trimmed.hasPrefix("<think>") || "<think>".hasPrefix(trimmed) {
+            guard let end = trimmed.range(of: "</think>") else { return true }
+            let after = trimmed[end.upperBound...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if after.isEmpty { return true }
+            candidate = after
+        } else {
+            candidate = trimmed
+        }
+
+        let toolPrefixes = ["{", "<tool_call", "```json", "```"]
         let couldBeToolCall = toolPrefixes.contains {
-            trimmed.hasPrefix($0) || $0.hasPrefix(trimmed)
+            candidate.hasPrefix($0) || $0.hasPrefix(candidate)
         }
         guard couldBeToolCall else { return false }
 
@@ -1514,7 +707,7 @@ enum LocalAPIToolCalling {
         // Once enough of the prefix is present to show that it is not using
         // our tool-call envelope, stream it as prose instead of buffering the
         // entire generation and making agent UIs appear frozen.
-        let decisionPrefix = String(trimmed.prefix(160))
+        let decisionPrefix = String(candidate.prefix(160))
         if decisionPrefix.count >= 64,
            !decisionPrefix.contains("\"tool_calls\""),
            !decisionPrefix.contains("\"name\""),
@@ -1529,8 +722,7 @@ enum LocalAPIToolCalling {
         tools: [LocalAPIToolDefinition],
         choice: LocalAPIToolChoice,
         parallelToolCalls: Bool,
-        parser: ModelToolParser = .hermes,
-        nativeTemplate: Bool = false
+        nativeLFM3: Bool = false
     ) -> [ChatMessage] {
         guard !tools.isEmpty, choice != .none else { return messages }
 
@@ -1544,8 +736,7 @@ enum LocalAPIToolCalling {
 
         let choiceInstruction: String
         let hasToolResult = messages.contains {
-            $0.role == .tool
-                || $0.content.contains("[Tool result")
+            $0.content.contains("[Tool result")
                 || $0.content.contains("TOOL RESULT:")
         }
         switch choice {
@@ -1563,47 +754,34 @@ enum LocalAPIToolCalling {
         let countInstruction = parallelToolCalls
             ? "You may include multiple calls when they can run in parallel."
             : "Return exactly one tool call at a time."
-
-        // MLX can render the model package's tokenizer chat template with a
-        // native `tools` payload. In that mode do not duplicate schemas or
-        // prescribe a competing wire syntax in plain text; only retain the
-        // behavioral choice/parallel guidance that templates do not encode.
-        if nativeTemplate {
-            let instruction = """
-            External functions are available through the native tool interface. \(choiceInstruction)
-            \(countInstruction)
-            Never invent a function name. Preserve tool call IDs when using returned results.
-            """
+        if nativeLFM3 {
+            let instructions = LFM3ToolCodec.instructions(tools: tools)
+                + "\n" + choiceInstruction + "\n" + countInstruction
+            // LFM3's template appends the <tools> block to the first system
+            // message. Keep the caller's system prompt and tool schema in the
+            // same turn instead of creating a second system turn.
             var result = messages
-            if let systemIndex = result.firstIndex(where: { $0.role == .system }) {
-                var system = result[systemIndex]
-                system.content += "\n\n" + instruction
-                result[systemIndex] = system
+            if let index = result.firstIndex(where: { $0.role == .system }) {
+                let existing = result[index].content
+                result[index].content = existing.isEmpty
+                    ? instructions
+                    : existing + "\n\n" + instructions
+                if let modelContent = result[index].modelContent {
+                    result[index].modelContent = modelContent.isEmpty
+                        ? instructions
+                        : modelContent + "\n\n" + instructions
+                }
             } else {
-                result.insert(ChatMessage(role: .system, content: instruction), at: 0)
+                result.insert(ChatMessage(role: .system, content: instructions), at: 0)
             }
             return result
-        }
-
-        let responseInstruction: String
-        switch parser {
-        case .hermes:
-            responseInstruction = "For a call, output <tool_call>{\"name\":\"function_name\",\"arguments\":{\"argument\":\"value\"}}</tool_call>. For an ordinary answer, respond naturally without a tool-call wrapper."
-        case .qwen3XML, .qwen3Coder:
-            responseInstruction = "For a call, output <tool_call><function=function_name><parameter=argument>value</parameter></function></tool_call>. For an ordinary answer, respond naturally without a tool-call wrapper."
-        case .foundationModels:
-            // Core AI runs the text protocol: the runtime's native session
-            // tools are not wired to the HTTP layer, so instruct the same
-            // Hermes envelope the server parser understands.
-            responseInstruction = "For a call, output <tool_call>{\"name\":\"function_name\",\"arguments\":{\"argument\":\"value\"}}</tool_call>. For an ordinary answer, respond naturally without a tool-call wrapper."
-        case .none:
-            responseInstruction = "For a call, output exactly {\"tool_calls\":[{\"name\":\"function_name\",\"arguments\":{\"argument\":\"value\"}}]}."
         }
         let protocolPrompt = """
         You can call external functions. \(choiceInstruction)
         \(countInstruction)
-        Use this model family's native \(parser.displayName) tool syntax. \(responseInstruction)
-        Never invent a function name or execute the function yourself. The client executes calls and sends results back with the original call ID. After a tool result is present, answer the user normally unless another call is genuinely necessary.
+        To call functions, output only valid JSON in this exact shape and no markdown:
+        {"tool_calls":[{"name":"function_name","arguments":{"argument":"value"}}]}
+        Never invent a function name or execute the function yourself. The client executes calls and sends their results back as tool messages. After a tool result is present, it is already complete: answer the user normally and never say you are still waiting for it, unless another call is genuinely necessary.
 
         Available functions:
         \(toolList)
@@ -1634,105 +812,40 @@ enum LocalAPIToolCalling {
         return result
     }
 
-    static func nativeConstraintConfiguration(
-        tools: [LocalAPIToolDefinition],
-        choice: LocalAPIToolChoice,
-        parallelToolCalls: Bool,
-        reasoningEnabled: Bool,
-        parser: ModelToolParser = .hermes
-    ) -> MLXToolCallConstraintConfiguration? {
-        guard !tools.isEmpty, choice != .none else { return nil }
-        guard parser != .qwen3XML, parser != .qwen3Coder else { return nil }
-
-        let names: [String]
-        let decision: MLXToolCallConstraintConfiguration.Decision
-        switch choice {
-        case .auto:
-            names = tools.map(\.name)
-            decision = .automatic
-        case .required:
-            names = tools.map(\.name)
-            decision = .required
-        case .function(let name):
-            names = tools.filter { $0.name == name }.map(\.name)
-            decision = .required
-        case .none:
-            return nil
+    /// Strips closed `<think>...</think>` blocks before scanning for JSON tool
+    /// calls, and returns `nil` while a `<think>` block is still open so calls
+    /// drafted inside reasoning (Qwen 4 / Qwen 3.5 / LFM3) are never executed.
+    static func outsideReasoning(_ output: String) -> String? {
+        var outside = ""
+        var start = output.startIndex
+        while let open = output.rangeOfMarker("<think>", from: start) {
+            outside += output[start..<open.lowerBound]
+            guard let close = output.rangeOfMarker("</think>", from: open.upperBound) else { return nil }
+            start = close.upperBound
         }
-
-        let configuration = MLXToolCallConstraintConfiguration(
-            toolNames: names,
-            decision: decision,
-            allowParallelCalls: parallelToolCalls,
-            allowReasoningPrefixes: reasoningEnabled
-        )
-        return configuration.isSuitableForNativeConstraint ? configuration : nil
+        return outside + output[start...]
     }
 
     static func parse(
         _ output: String,
         tools: [LocalAPIToolDefinition],
-        parallelToolCalls: Bool,
-        validateSchemas: Bool = true,
-        parser: ModelToolParser = .hermes,
-        maximumCalls: Int? = nil,
-        attemptRepair: Bool = true
+        parallelToolCalls: Bool
     ) -> [LocalAPIToolCall] {
-        parseResult(
-            output,
-            tools: tools,
-            parallelToolCalls: parallelToolCalls,
-            validateSchemas: validateSchemas,
-            parser: parser,
-            maximumCalls: maximumCalls,
-            attemptRepair: attemptRepair
-        ).calls
-    }
+        let validNames = Set(tools.map(\.name))
+        guard !validNames.isEmpty else { return [] }
 
-    static func parseResult(
-        _ output: String,
-        tools: [LocalAPIToolDefinition],
-        parallelToolCalls: Bool,
-        validateSchemas: Bool = true,
-        parser: ModelToolParser = .hermes,
-        maximumCalls: Int? = nil,
-        attemptRepair: Bool = true
-    ) -> LocalAPIToolCallParseResult {
-        let toolsByName = Dictionary(uniqueKeysWithValues: tools.map { ($0.name, $0) })
-        guard !toolsByName.isEmpty else {
-            return LocalAPIToolCallParseResult(calls: [], failure: nil, dialect: "none")
-        }
-
-        let callLimit = max(1, maximumCalls ?? (parallelToolCalls ? 4 : 1))
-        var parsedCalls: [LocalAPIToolCall] = []
-        /// Well-formed calls to a known tool that only failed schema validation.
-        var schemaRejectedCalls: [LocalAPIToolCall] = []
-        let cleanedOutput = LocalAPIReasoningFilter.removingReasoning(from: output)
-        let dialect = detectedDialect(in: cleanedOutput)
-        var unavailableToolNames: [String] = []
-        var foundToolEnvelope = containsToolCallEnvelope(cleanedOutput)
-
-        // The registered parser is a prompt/template hint, not a guarantee
-        // about what an imported fine-tune emits. Sniff the actual payload so
-        // a Hermes-registered Qwen3-Coder derivative still works.
-        let xmlResult = xmlFunctionCalls(
-                in: cleanedOutput,
-                toolsByName: toolsByName,
-                validateSchemas: validateSchemas
-            )
-        if xmlResult.foundEnvelope {
-            foundToolEnvelope = true
-            parsedCalls.append(contentsOf: xmlResult.calls)
-            unavailableToolNames.append(contentsOf: xmlResult.unavailableToolNames)
-            if parsedCalls.count >= callLimit {
-                return LocalAPIToolCallParseResult(
-                    calls: Array(parsedCalls.prefix(callLimit)),
-                    failure: nil,
-                    dialect: dialect
-                )
+        if output.contains("<tool_call>") && output.contains("<function=") {
+            let calls = LFM3ToolCodec.parse(output, tools: tools).compactMap { call -> LocalAPIToolCall? in
+                guard let json = normalizedArguments(call.arguments) else { return nil }
+                return .init(id: "call_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))", name: call.name, argumentsJSON: json)
             }
+            return parallelToolCalls ? calls : Array(calls.prefix(1))
         }
-        for data in candidateJSONObjects(in: cleanedOutput) {
+
+        guard let searchable = outsideReasoning(output) else { return [] }
+
+        var parsedCalls: [LocalAPIToolCall] = []
+        for data in candidateJSONObjects(in: searchable) {
             guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 continue
             }
@@ -1745,147 +858,26 @@ enum LocalAPIToolCalling {
 
             for rawCall in rawCalls {
                 let function = rawCall["function"] as? [String: Any] ?? rawCall
-                guard let rawName = function["name"] as? String else {
-                    continue
-                }
-                let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let tool = toolsByName[name],
+                guard let name = function["name"] as? String,
+                      validNames.contains(name),
                       let argumentsJSON = normalizedArguments(
                         function["arguments"]
                             ?? function["parameters"]
                             ?? function["args"]
                       ) else {
-                    if !toolsByName.keys.contains(name), !name.isEmpty {
-                        unavailableToolNames.append(name)
-                    }
                     continue
                 }
-                let call = LocalAPIToolCall(
-                    id: nonEmptyString(rawCall["id"] as? String)
+                parsedCalls.append(LocalAPIToolCall(
+                    id: rawCall["id"] as? String
                         ?? "call_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))",
                     name: name,
                     argumentsJSON: argumentsJSON
-                )
-                guard !validateSchemas
-                        || argumentsMatchSchema(argumentsJSON, schemaJSON: tool.parametersJSON) else {
-                    schemaRejectedCalls.append(call)
-                    continue
-                }
-                parsedCalls.append(call)
-                if parsedCalls.count >= callLimit {
-                    return LocalAPIToolCallParseResult(
-                        calls: Array(parsedCalls.prefix(callLimit)),
-                        failure: nil,
-                        dialect: dialect
-                    )
-                }
+                ))
+                if !parallelToolCalls { return parsedCalls }
             }
         }
-        if parsedCalls.isEmpty,
-           attemptRepair,
-           let repaired = repairedToolEnvelope(cleanedOutput),
-           repaired != cleanedOutput {
-            let repairedCalls = parseResult(
-                repaired,
-                tools: tools,
-                parallelToolCalls: parallelToolCalls,
-                validateSchemas: validateSchemas,
-                parser: parser,
-                maximumCalls: maximumCalls,
-                attemptRepair: false
-            )
-            if !repairedCalls.calls.isEmpty { return repairedCalls }
-        }
-        // A named call to a real tool that only fails its schema is still a
-        // tool call. Dropping it turned one extra key into a 502 and told the
-        // caller to shorten their prompt, which never helped.
-        if parsedCalls.isEmpty, !schemaRejectedCalls.isEmpty {
-            RuntimeLogCenter.emit(
-                "Tool call arguments did not match the declared schema; forwarding unvalidated · "
-                    + "tools=\(schemaRejectedCalls.map(\.name).joined(separator: ","))",
-                level: .error,
-                subsystem: "api"
-            )
-            return LocalAPIToolCallParseResult(
-                calls: Array(schemaRejectedCalls.prefix(callLimit)),
-                failure: nil,
-                dialect: dialect
-            )
-        }
-        if parsedCalls.isEmpty, let unavailable = unavailableToolNames.first {
-            RuntimeLogCenter.emit(
-                "Tool call named unavailable tool · parser=\(parser.rawValue) · "
-                    + "tool=\(unavailable) · tools=\(tools.map(\.name).joined(separator: ","))",
-                level: .error,
-                subsystem: "api"
-            )
-            return LocalAPIToolCallParseResult(
-                calls: [],
-                failure: .unavailableTool(unavailable),
-                dialect: dialect
-            )
-        }
-        if parsedCalls.isEmpty, foundToolEnvelope {
-            let detectedDialect = dialect == "none" ? "unknown" : dialect
-            let rawPreview = String(output.prefix(200))
-            RuntimeLogCenter.emit(
-                "Tool call parsing failed · parser=\(parser.rawValue) · "
-                    + "dialect=\(detectedDialect) · "
-                    + "tools=\(tools.map(\.name).joined(separator: ",")) · "
-                    + "raw=\(output.prefix(600))",
-                level: .error,
-                subsystem: "api"
-            )
-            return LocalAPIToolCallParseResult(
-                calls: [],
-                failure: .malformed(
-                    dialect: detectedDialect,
-                    rawPreview: rawPreview
-                ),
-                dialect: detectedDialect
-            )
-        }
-        return LocalAPIToolCallParseResult(
-            calls: Array(parsedCalls.prefix(callLimit)),
-            failure: nil,
-            dialect: dialect
-        )
+        return parsedCalls
     }
-
-    static func toolCallErrorMessage(
-        for result: LocalAPIToolCallParseResult,
-        tools: [LocalAPIToolDefinition]
-    ) -> String {
-        guard let failure = result.failure else {
-            return LocalAPIToolCallFailure.requiredToolMissing.message(
-                declaredTools: tools.map(\.name)
-            )
-        }
-        return failure.message(declaredTools: tools.map(\.name))
-    }
-
-    static func textResponse(from output: String) -> String? {
-        let cleanedOutput = LocalAPIReasoningFilter.removingReasoning(from: output)
-        for data in candidateJSONObjects(in: cleanedOutput) {
-            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  object["response_type"] as? String == "text",
-                  let content = object["content"] as? String else {
-                continue
-            }
-            return content
-        }
-        return nil
-    }
-
-    static func containsToolCallEnvelope(_ output: String) -> Bool {
-        let normalized = LocalAPIReasoningFilter.removingReasoning(from: output).lowercased()
-        return normalized.contains("\"tool_calls\"")
-            || normalized.contains("<tool_call")
-            || (normalized.contains("\"name\"") && normalized.contains("\"arguments\""))
-    }
-
-    static let invalidToolCallMessage =
-        "The on-device model did not produce a usable tool call."
 
     private static func normalizedArguments(_ value: Any?) -> String? {
         if let string = value as? String,
@@ -1902,305 +894,6 @@ enum LocalAPIToolCalling {
             return nil
         }
         return String(data: data, encoding: .utf8)
-    }
-
-    private static func nonEmptyString(_ value: String?) -> String? {
-        guard let value, !value.isEmpty else { return nil }
-        return value
-    }
-
-    /// A single conservative repair pass for common streaming/quantization
-    /// mistakes. Schema validation still runs after repair; malformed output
-    /// is never silently downgraded to ordinary assistant text.
-    private static func repairedToolEnvelope(_ output: String) -> String? {
-        var repaired = output
-            .replacingOccurrences(of: "“", with: "\"")
-            .replacingOccurrences(of: "”", with: "\"")
-            .replacingOccurrences(of: "‘", with: "'")
-            .replacingOccurrences(of: "’", with: "'")
-        repaired = repaired.replacingOccurrences(
-            of: #",\s*([}\]])"#,
-            with: "$1",
-            options: .regularExpression
-        )
-        return repaired
-    }
-
-    /// Qwen3 XML-family templates emit function and parameter tags instead of
-    /// JSON. Parse that native form, then normalize it into OpenAI tool calls.
-    /// The output is only XML-like: a conforming XML parser rejects tags such as
-    /// `<function=get_weather>`, so this intentionally uses a permissive scanner
-    /// backed by regular expressions.
-    private struct XMLFunctionCallResult {
-        let calls: [LocalAPIToolCall]
-        let unavailableToolNames: [String]
-        let foundEnvelope: Bool
-    }
-
-    private static func xmlFunctionCalls(
-        in output: String,
-        toolsByName: [String: LocalAPIToolDefinition],
-        validateSchemas: Bool
-    ) -> XMLFunctionCallResult {
-        let blockPattern = #"(?is)<tool_call\b[^>]*>(.*?)</tool_call\s*>"#
-        guard let blockRegex = try? NSRegularExpression(pattern: blockPattern) else {
-            return XMLFunctionCallResult(calls: [], unavailableToolNames: [], foundEnvelope: false)
-        }
-        let outputRange = NSRange(output.startIndex..<output.endIndex, in: output)
-        let matches = blockRegex.matches(in: output, range: outputRange)
-        var calls: [LocalAPIToolCall] = []
-        var unavailableToolNames: [String] = []
-        let hasOpeningEnvelope = output.range(
-            of: "<tool_call",
-            options: [.caseInsensitive]
-        ) != nil
-
-        let functionPattern = "(?is)<function(?:\\s+name\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^>\\s]+))|\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^>\\s]+)))\\s*>(.*?)</function\\s*>"
-        let parameterPattern = "(?is)<parameter(?:\\s+name\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^>\\s]+))|\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^>\\s]+)))\\s*>(.*?)</parameter\\s*>"
-        guard let functionRegex = try? NSRegularExpression(pattern: functionPattern),
-              let parameterRegex = try? NSRegularExpression(pattern: parameterPattern) else {
-            return XMLFunctionCallResult(
-                calls: [],
-                unavailableToolNames: [],
-                foundEnvelope: hasOpeningEnvelope
-            )
-        }
-
-        for block in matches {
-            guard let bodyRange = Range(block.range(at: 1), in: output) else { continue }
-            let body = String(output[bodyRange])
-            let bodyRangeNS = NSRange(body.startIndex..<body.endIndex, in: body)
-            for function in functionRegex.matches(in: body, range: bodyRangeNS) {
-                guard let rawName = capturedTagValue(function, in: body),
-                      let functionBodyRange = Range(function.range(at: 7), in: body) else {
-                    continue
-                }
-                let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let tool = toolsByName[name] else {
-                    if !name.isEmpty { unavailableToolNames.append(name) }
-                    continue
-                }
-
-                let functionBody = String(body[functionBodyRange])
-                let parameterRange = NSRange(
-                    functionBody.startIndex..<functionBody.endIndex,
-                    in: functionBody
-                )
-                let propertyTypes = schemaPropertyTypes(for: tool)
-                var arguments: [String: Any] = [:]
-                for parameter in parameterRegex.matches(in: functionBody, range: parameterRange) {
-                    guard let rawKey = capturedTagValue(parameter, in: functionBody),
-                          let valueRange = Range(parameter.range(at: 7), in: functionBody) else {
-                        continue
-                    }
-                    let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !key.isEmpty else { continue }
-                    let rawValue = String(functionBody[valueRange])
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    arguments[key] = coerceXMLValue(
-                        rawValue,
-                        schemaType: propertyTypes[key]
-                    )
-                }
-
-                guard let argumentsJSON = normalizedArguments(arguments) else { continue }
-                if validateSchemas,
-                   !argumentsMatchSchema(argumentsJSON, schemaJSON: tool.parametersJSON) {
-                    RuntimeLogCenter.emit(
-                        "XML tool call did not fully match the declared schema; forwarding coerced values · tool=\(name)",
-                        level: .warning,
-                        subsystem: "api"
-                    )
-                }
-                calls.append(LocalAPIToolCall(
-                    id: "call_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))",
-                    name: name,
-                    argumentsJSON: argumentsJSON
-                ))
-            }
-        }
-        return XMLFunctionCallResult(
-            calls: calls,
-            unavailableToolNames: unavailableToolNames,
-            foundEnvelope: hasOpeningEnvelope || !matches.isEmpty
-        )
-    }
-
-    private static func capturedTagValue(
-        _ match: NSTextCheckingResult,
-        in text: String
-    ) -> String? {
-        for index in 1...6 {
-            guard match.range(at: index).location != NSNotFound,
-                  let range = Range(match.range(at: index), in: text) else {
-                continue
-            }
-            return String(text[range])
-        }
-        return nil
-    }
-
-    private static func schemaPropertyTypes(
-        for tool: LocalAPIToolDefinition
-    ) -> [String: String] {
-        guard let data = tool.parametersJSON.data(using: .utf8),
-              let schema = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let properties = schema["properties"] as? [String: Any] else {
-            return [:]
-        }
-        return properties.reduce(into: [:]) { result, entry in
-            guard let property = entry.value as? [String: Any],
-                  let type = property["type"] as? String else { return }
-            result[entry.key] = type.lowercased()
-        }
-    }
-
-    private static func coerceXMLValue(
-        _ rawValue: String,
-        schemaType: String?
-    ) -> Any {
-        switch schemaType {
-        case "number":
-            if let value = Double(rawValue), value.isFinite { return value }
-        case "integer":
-            if let value = Int(rawValue) { return value }
-        case "boolean":
-            switch rawValue.lowercased() {
-            case "true": return true
-            case "false": return false
-            default: break
-            }
-        case "object", "array":
-            if let data = rawValue.data(using: .utf8),
-               let value = try? JSONSerialization.jsonObject(
-                   with: data,
-                   options: [.fragmentsAllowed]
-               ) {
-                if schemaType == "object", value is [String: Any] { return value }
-                if schemaType == "array", value is [Any] { return value }
-            }
-        default:
-            break
-        }
-        // Failed coercion is intentionally lossless. A client can decide how
-        // to handle a schema mismatch instead of losing the whole tool call.
-        return rawValue
-    }
-
-    private static func detectedDialect(in output: String) -> String {
-        guard let opening = output.range(
-            of: "<tool_call",
-            options: [.caseInsensitive]
-        ) else {
-            return output.contains("\"tool_calls\"") ? "json" : "none"
-        }
-        let afterOpening = output[opening.upperBound...]
-        guard let tagEnd = afterOpening.firstIndex(of: ">") else { return "unknown" }
-        let payload = afterOpening[afterOpening.index(after: tagEnd)...]
-        guard let first = payload.first(where: { !$0.isWhitespace }) else {
-            return "unknown"
-        }
-        switch first {
-        case "{": return "json"
-        case "<": return "xml"
-        default: return "unknown"
-        }
-    }
-
-    private static func argumentsMatchSchema(_ argumentsJSON: String, schemaJSON: String) -> Bool {
-        guard let argumentsData = argumentsJSON.data(using: .utf8),
-              let arguments = try? JSONSerialization.jsonObject(with: argumentsData),
-              let schemaData = schemaJSON.data(using: .utf8),
-              let schema = try? JSONSerialization.jsonObject(with: schemaData) else {
-            return false
-        }
-        return validate(arguments, against: schema)
-    }
-
-    private static func validate(_ value: Any, against schemaValue: Any) -> Bool {
-        guard let schema = schemaValue as? [String: Any] else { return true }
-
-        if let enumValues = schema["enum"] as? [Any],
-           !enumValues.contains(where: { jsonValuesEqual(value, $0) }) {
-            return false
-        }
-        if let anyOf = schema["anyOf"] as? [Any],
-           !anyOf.contains(where: { validate(value, against: $0) }) {
-            return false
-        }
-        if let oneOf = schema["oneOf"] as? [Any],
-           oneOf.filter({ validate(value, against: $0) }).count != 1 {
-            return false
-        }
-        if let allOf = schema["allOf"] as? [Any],
-           !allOf.allSatisfy({ validate(value, against: $0) }) {
-            return false
-        }
-
-        if let type = schema["type"] as? String,
-           !matchesJSONType(value, type: type) {
-            return false
-        }
-        if let types = schema["type"] as? [String],
-           !types.contains(where: { matchesJSONType(value, type: $0) }) {
-            return false
-        }
-
-        if let object = value as? [String: Any] {
-            if let required = schema["required"] as? [String],
-               required.contains(where: { object[$0] == nil }) {
-                return false
-            }
-            if let properties = schema["properties"] as? [String: Any] {
-                for (key, propertySchema) in properties {
-                    if let property = object[key],
-                       !validate(property, against: propertySchema) {
-                        return false
-                    }
-                }
-            }
-            if schema["additionalProperties"] as? Bool == false,
-               let properties = schema["properties"] as? [String: Any],
-               object.keys.contains(where: { properties[$0] == nil }) {
-                return false
-            }
-        }
-        if let array = value as? [Any],
-           let itemSchema = schema["items"] {
-            if array.contains(where: { !validate($0, against: itemSchema) }) {
-                return false
-            }
-        }
-        return true
-    }
-
-    private static func matchesJSONType(_ value: Any, type: String) -> Bool {
-        switch type {
-        case "object": return value is [String: Any]
-        case "array": return value is [Any]
-        case "string": return value is String
-        case "boolean": return value is Bool
-        case "number":
-            guard let number = value as? NSNumber else { return false }
-            return CFGetTypeID(number) != CFBooleanGetTypeID()
-        case "integer":
-            guard let number = value as? NSNumber,
-                  CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
-            return number.doubleValue.rounded() == number.doubleValue
-        case "null": return value is NSNull
-        default: return true
-        }
-    }
-
-    private static func jsonValuesEqual(_ lhs: Any, _ rhs: Any) -> Bool {
-        guard let lhsData = try? JSONSerialization.data(
-            withJSONObject: lhs,
-            options: [.fragmentsAllowed, .sortedKeys]
-        ), let rhsData = try? JSONSerialization.data(
-            withJSONObject: rhs,
-            options: [.fragmentsAllowed, .sortedKeys]
-        ) else { return false }
-        return lhsData == rhsData
     }
 
     private static func candidateJSONObjects(in output: String) -> [Data] {
@@ -2240,70 +933,23 @@ enum LocalAPIToolCalling {
 }
 
 enum LocalAPIInferencePolicy {
-    static let minimumDeadlineSeconds = 90
-    static let maximumDeadlineSeconds = 900
-    static let toolTimeoutMessage =
-        "The on-device model did not finish a valid tool call before the generation deadline. Please retry with a smaller context or tool set."
-    static let responseTimeoutMessage =
-        "The on-device model did not finish before the generation deadline. The partial response was not reported as complete."
+    static let maximumResponseTokens = 4_096
+    static let maximumToolSelectionTokens = 256
+    static let toolSelectionDeadline: Duration = .seconds(30)
+    static let responseDeadline: Duration = .seconds(90)
 
-    /// Slow 9B models can legitimately need several minutes for a 2K–4K
-    /// completion. Scale the watchdog with the accepted output budget instead
-    /// of cutting every request off after 90 seconds (roughly 900 tokens on a
-    /// typical phone). The client-disconnect monitor remains immediate.
-    static func deadline(maxTokens: Int, toolCallingEnabled: Bool) -> Duration {
-        let secondsPerToken = toolCallingEnabled ? 0.15 : 0.25
-        let scaled = Int(ceil(Double(maxTokens) * secondsPerToken))
-        return .seconds(
-            min(maximumDeadlineSeconds, max(minimumDeadlineSeconds, scaled))
-        )
+    static func deadline(toolCallingEnabled: Bool) -> Duration {
+        toolCallingEnabled ? toolSelectionDeadline : responseDeadline
     }
 
-    /// `runtimeMaximum` is resolved from the loaded backend/model and is also
-    /// what `/v1/models` advertises. Tool calling does not get a second hidden
-    /// cap: a coding agent may legitimately return prose/code instead of a
-    /// call, and that visible completion owns the caller's full budget.
-    static func maxTokens(requested: Int?, runtimeMaximum: Int) -> Int {
-        min(max(1, requested ?? runtimeMaximum), max(1, runtimeMaximum))
-    }
-}
-
-enum LocalAPIAssistantOutputValidator {
-    static let noAnswerMessage =
-        "Model stopped without text or a valid tool call. Retry, or switch to a compatible model."
-
-    static func hasAnswer(text: String, toolCalls: [LocalAPIToolCall]) -> Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !toolCalls.isEmpty
-    }
-}
-
-struct LocalAPIUsage: Equatable, Sendable {
-    let promptTokens: Int
-    let completionTokens: Int
-
-    var totalTokens: Int { promptTokens + completionTokens }
-
-    init(_ result: AssistantGenerationResult) {
-        promptTokens = result.promptTokenCount
-        completionTokens = result.completionTokenCount
-    }
-
-    var object: [String: Int] {
-        [
-            "prompt_tokens": promptTokens,
-            "completion_tokens": completionTokens,
-            "total_tokens": totalTokens
-        ]
-    }
-
-    /// Usage in the field names the Responses API reports.
-    var responseObject: [String: Int] {
-        [
-            "input_tokens": promptTokens,
-            "output_tokens": completionTokens,
-            "total_tokens": totalTokens
-        ]
+    static func maxTokens(requested: Int?, toolCallingEnabled: Bool) -> Int? {
+        let ceiling = toolCallingEnabled
+            ? maximumToolSelectionTokens
+            : maximumResponseTokens
+        guard let requested else {
+            return toolCallingEnabled ? ceiling : nil
+        }
+        return min(max(1, requested), ceiling)
     }
 }
 
@@ -2313,15 +959,11 @@ enum LocalAPIResponse {
         model: String,
         text: String,
         role: String? = nil,
-        finishReason: String? = nil,
-        reasoningContent: String? = nil
+        finishReason: String? = nil
     ) -> Data {
         var delta: [String: Any] = text.isEmpty ? [:] : ["content": text]
         if let role {
             delta["role"] = role
-        }
-        if let reasoningContent, !reasoningContent.isEmpty {
-            delta["reasoning_content"] = reasoningContent
         }
         let choice: [String: Any] = [
             "index": 0,
@@ -2332,6 +974,27 @@ enum LocalAPIResponse {
             "id": id, "object": "chat.completion.chunk",
             "created": Int(Date().timeIntervalSince1970),
             "model": model, "choices": [choice]
+        ])
+    }
+
+    /// Usage-only chunk for `stream_options.include_usage` requests. Sent as
+    /// the penultimate OpenAI SSE frame with an empty `choices` array.
+    static func openAIUsageChunk(
+        id: String,
+        model: String,
+        usage: (input: Int, output: Int)
+    ) -> Data {
+        json([
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": Int(Date().timeIntervalSince1970),
+            "model": model,
+            "choices": [],
+            "usage": [
+                "prompt_tokens": usage.input,
+                "completion_tokens": usage.output,
+                "total_tokens": usage.input + usage.output
+            ]
         ])
     }
 
@@ -2373,87 +1036,13 @@ enum LocalAPIResponse {
         ])
     }
 
-    static func openAIToolCallFragmentChunk(
-        id: String,
-        model: String,
-        index: Int,
-        callID: String?,
-        name: String?,
-        arguments: String?,
-        includeRole: Bool
-    ) -> Data {
-        var function: [String: Any] = [:]
-        if let name { function["name"] = name }
-        if let arguments { function["arguments"] = arguments }
-        var call: [String: Any] = [
-            "index": index,
-            "function": function
-        ]
-        if let callID { call["id"] = callID }
-        if name != nil { call["type"] = "function" }
-
-        var delta: [String: Any] = ["tool_calls": [call]]
-        if includeRole { delta["role"] = "assistant" }
-        return json([
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": Int(Date().timeIntervalSince1970),
-            "model": model,
-            "choices": [[
-                "index": 0,
-                "delta": delta,
-                "finish_reason": NSNull()
-            ]]
-        ])
-    }
-
-    static func openAIUsageChunk(
-        id: String,
-        model: String,
-        usage: LocalAPIUsage
-    ) -> Data {
-        json([
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": Int(Date().timeIntervalSince1970),
-            "model": model,
-            "choices": [],
-            "usage": usage.object
-        ])
-    }
-
-    static func openAIStreamTerminator(
-        id: String,
-        model: String,
-        finishReason: String,
-        usage: LocalAPIUsage?,
-        includeUsage: Bool
-    ) -> Data {
-        var data = Data("data: ".utf8)
-        data.append(openAIChunk(
-            id: id,
-            model: model,
-            text: "",
-            finishReason: finishReason
-        ))
-        data.append(Data("\n\n".utf8))
-        if includeUsage, let usage {
-            data.append(Data("data: ".utf8))
-            data.append(openAIUsageChunk(id: id, model: model, usage: usage))
-            data.append(Data("\n\n".utf8))
-        }
-        data.append(Data("data: [DONE]\n\n".utf8))
-        return data
-    }
-
     static func openAIChatCompletion(
         id: String,
         model: String,
         text: String,
         toolCalls: [LocalAPIToolCall],
-        reasoningContent: String = "",
         finishReason: String? = nil,
-        usage: LocalAPIUsage? = nil
+        usage: (input: Int, output: Int)? = nil
     ) -> Data {
         var message: [String: Any] = ["role": "assistant"]
         if toolCalls.isEmpty {
@@ -2471,10 +1060,7 @@ enum LocalAPIResponse {
                 ]
             }
         }
-        if !reasoningContent.isEmpty {
-            message["reasoning_content"] = reasoningContent
-        }
-        var payload: [String: Any] = [
+        var object: [String: Any] = [
             "id": id,
             "object": "chat.completion",
             "created": Int(Date().timeIntervalSince1970),
@@ -2482,39 +1068,45 @@ enum LocalAPIResponse {
             "choices": [[
                 "index": 0,
                 "message": message,
-                "finish_reason": finishReason
-                    ?? (toolCalls.isEmpty ? "stop" : "tool_calls")
+                "finish_reason": finishReason ?? (toolCalls.isEmpty ? "stop" : "tool_calls")
             ]]
         ]
         if let usage {
-            payload["usage"] = usage.object
+            object["usage"] = [
+                "prompt_tokens": usage.input,
+                "completion_tokens": usage.output,
+                "total_tokens": usage.input + usage.output
+            ]
         }
-        return json(payload)
+        return json(object)
     }
 
     static func ollamaChat(
         model: String,
         text: String,
         done: Bool,
-        reasoningContent: String = ""
+        doneReason: String? = nil,
+        usage: (input: Int, output: Int)? = nil
     ) -> Data {
-        var message: [String: Any] = ["role": "assistant", "content": text]
-        if !reasoningContent.isEmpty {
-            message["thinking"] = reasoningContent
-        }
-        return json([
+        var object: [String: Any] = [
             "model": model,
             "created_at": ISO8601DateFormatter().string(from: Date()),
-            "message": message,
+            "message": ["role": "assistant", "content": text],
             "done": done,
-            "done_reason": done ? "stop" : NSNull()
-        ])
+            "done_reason": done ? (doneReason ?? "stop") : NSNull()
+        ]
+        if done, let usage {
+            object["prompt_eval_count"] = usage.input
+            object["eval_count"] = usage.output
+        }
+        return json(object)
     }
 
     static func ollamaToolCalls(
         model: String,
         calls: [LocalAPIToolCall],
-        done: Bool
+        done: Bool,
+        usage: (input: Int, output: Int)? = nil
     ) -> Data {
         let toolCalls: [[String: Any]] = calls.map { call in
             let arguments = (try? JSONSerialization.jsonObject(
@@ -2527,7 +1119,7 @@ enum LocalAPIResponse {
                 ]
             ]
         }
-        return json([
+        var object: [String: Any] = [
             "model": model,
             "created_at": ISO8601DateFormatter().string(from: Date()),
             "message": [
@@ -2537,62 +1129,62 @@ enum LocalAPIResponse {
             ],
             "done": done,
             "done_reason": done ? "stop" : NSNull()
-        ])
+        ]
+        if done, let usage {
+            object["prompt_eval_count"] = usage.input
+            object["eval_count"] = usage.output
+        }
+        return json(object)
     }
 
     static func ollamaGenerate(
         model: String,
         text: String,
         done: Bool,
-        reasoningContent: String = ""
+        doneReason: String? = nil,
+        usage: (input: Int, output: Int)? = nil
     ) -> Data {
-        var payload: [String: Any] = [
+        var object: [String: Any] = [
             "model": model,
             "created_at": ISO8601DateFormatter().string(from: Date()),
             "response": text,
             "done": done,
-            "done_reason": done ? "stop" : NSNull()
+            "done_reason": done ? (doneReason ?? "stop") : NSNull()
         ]
-        if !reasoningContent.isEmpty {
-            payload["thinking"] = reasoningContent
+        if done, let usage {
+            object["prompt_eval_count"] = usage.input
+            object["eval_count"] = usage.output
         }
-        return json(payload)
+        return json(object)
     }
 
     static func anthropicMessage(
         id: String,
         model: String,
         text: String,
-        reasoningContent: String = "",
-        usage: LocalAPIUsage? = nil
+        stopReason: String = "end_turn",
+        usage: (input: Int, output: Int)? = nil
     ) -> Data {
-        var payload: [String: Any] = [
+        json([
             "id": id,
             "type": "message",
             "role": "assistant",
             "model": model,
             "content": [["type": "text", "text": text]],
-            "stop_reason": "end_turn",
+            "stop_reason": stopReason,
             "stop_sequence": NSNull(),
             "usage": [
-                "input_tokens": usage?.promptTokens ?? 0,
-                "output_tokens": usage?.completionTokens ?? 0
+                "input_tokens": usage?.input ?? 0,
+                "output_tokens": usage?.output ?? 0
             ]
-        ]
-        // Keep the visible Anthropic text block clean for clients such as
-        // Hermes, while exposing the parsed trace under the same optional
-        // field used by OpenAI-compatible adapters.
-        if !reasoningContent.isEmpty {
-            payload["reasoning_content"] = reasoningContent
-        }
-        return json(payload)
+        ])
     }
 
     static func anthropicToolMessage(
         id: String,
         model: String,
         calls: [LocalAPIToolCall],
-        usage: LocalAPIUsage? = nil
+        usage: (input: Int, output: Int)? = nil
     ) -> Data {
         let content: [[String: Any]] = calls.map { call in
             [
@@ -2613,8 +1205,8 @@ enum LocalAPIResponse {
             "stop_reason": "tool_use",
             "stop_sequence": NSNull(),
             "usage": [
-                "input_tokens": usage?.promptTokens ?? 0,
-                "output_tokens": usage?.completionTokens ?? 0
+                "input_tokens": usage?.input ?? 0,
+                "output_tokens": usage?.output ?? 0
             ]
         ])
     }
@@ -2623,16 +1215,16 @@ enum LocalAPIResponse {
         id: String,
         model: String,
         text: String,
-        toolCalls: [LocalAPIToolCall] = [],
         status: String = "completed",
-        reasoningContent: String = "",
-        usage: LocalAPIUsage? = nil
+        usage: (input: Int, output: Int)? = nil
     ) -> Data {
-        let output: [[String: Any]]
-        let outputText: String
-        if toolCalls.isEmpty {
-            outputText = text
-            output = [[
+        json([
+            "id": id,
+            "object": "response",
+            "created_at": Int(Date().timeIntervalSince1970),
+            "status": status,
+            "model": model,
+            "output": [[
                 "id": "msg_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))",
                 "type": "message",
                 "status": status,
@@ -2642,40 +1234,16 @@ enum LocalAPIResponse {
                     "text": text,
                     "annotations": []
                 ]]
-            ]]
-        } else {
-            outputText = ""
-            output = toolCalls.map { call in
-                [
-                    "id": "fc_\(call.id)",
-                    "type": "function_call",
-                    "status": status,
-                    "call_id": call.id,
-                    "name": call.name,
-                    "arguments": call.argumentsJSON
-                ]
-            }
-        }
-        var payload: [String: Any] = [
-            "id": id,
-            "object": "response",
-            "created_at": Int(Date().timeIntervalSince1970),
-            "status": status,
-            "model": model,
-            "output": output,
-            "output_text": outputText,
+            ]],
+            "output_text": text,
             "error": NSNull(),
             "incomplete_details": NSNull(),
-            "usage": usage?.responseObject ?? [
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "total_tokens": 0
+            "usage": [
+                "input_tokens": usage?.input ?? 0,
+                "output_tokens": usage?.output ?? 0,
+                "total_tokens": (usage?.input ?? 0) + (usage?.output ?? 0)
             ]
-        ]
-        if !reasoningContent.isEmpty {
-            payload["reasoning_content"] = reasoningContent
-        }
-        return json(payload)
+        ])
     }
 
     static func openAIResponseEvent(_ type: String, fields: [String: Any]) -> Data {
@@ -2694,20 +1262,94 @@ enum LocalAPIResponse {
     }
 }
 
+/// `/v1/embeddings` (OpenAI), `/api/embed` and legacy `/api/embeddings` (Ollama),
+/// served by Apple's on-device NaturalLanguage sentence embeddings: no download,
+/// no network, independent of the loaded chat model. Vectors are L2-normalized
+/// and always English-space so an index built over several calls stays comparable.
+enum LocalAPIEmbeddings {
+    static let modelID = "apple-nl-sentence-embedding"
+    static let maxInputs = 256
+
+    struct Request: Equatable {
+        var inputs: [String]
+        var base64 = false
+        var legacy = false   // Ollama `/api/embeddings`: single `prompt` -> `{"embedding": [...]}`
+    }
+
+    /// `input` may be a string or an array of strings; `prompt` is the legacy Ollama field.
+    static func decode(_ body: Data) throws -> Request {
+        guard let raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+            throw LocalAPIProtocolError.malformed("JSON object required")
+        }
+        var request = Request(inputs: [], base64: (raw["encoding_format"] as? String) == "base64")
+        if let one = raw["input"] as? String {
+            request.inputs = [one]
+        } else if let many = raw["input"] as? [String] {
+            request.inputs = many
+        } else if raw["input"] is [Any] {
+            throw LocalAPIProtocolError.unsupported("Token-array input is not supported; send text")
+        } else if let prompt = raw["prompt"] as? String {
+            request.inputs = [prompt]
+            request.legacy = true
+        } else {
+            throw LocalAPIProtocolError.malformed("input must be a string or an array of strings")
+        }
+        guard !request.inputs.isEmpty, request.inputs.count <= maxInputs,
+              request.inputs.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            throw LocalAPIProtocolError.malformed("input must be 1-\(maxInputs) non-empty strings")
+        }
+        return request
+    }
+
+    /// No NaturalLanguage embedding model for this device (served as 503).
+    struct Unavailable: Error {}
+
+    /// Throws `Unavailable`, or `.malformed` when one input has nothing embeddable (400).
+    static func embed(_ inputs: [String]) throws -> [[Float]] {
+        let embedder = OnDeviceEmbedder()
+        guard embedder.isAvailable else { throw Unavailable() }
+        return try inputs.map {
+            try Task.checkCancellation()
+            guard let vector = embedder.embed($0) else {
+                throw LocalAPIProtocolError.malformed("Input could not be embedded")
+            }
+            return vector
+        }
+    }
+
+    static func response(_ vectors: [[Float]], for request: Request, path: String) -> Data {
+        if path == "/api/embed" {
+            return LocalAPIResponse.json(["model": modelID, "embeddings": vectors])
+        }
+        if request.legacy {
+            return LocalAPIResponse.json(["embedding": vectors.first ?? []])
+        }
+        // ponytail: usage is a whitespace word count, not a tokenizer count.
+        let tokens = request.inputs.reduce(0) { $0 + $1.split(whereSeparator: \.isWhitespace).count }
+        return LocalAPIResponse.json([
+            "object": "list",
+            "model": modelID,
+            "data": vectors.enumerated().map { index, vector -> [String: Any] in
+                // The OpenAI Python SDK asks for base64 (little-endian float32) by default.
+                let value: Any = request.base64
+                    ? vector.withUnsafeBufferPointer { Data(buffer: $0) }.base64EncodedString()
+                    : vector
+                return ["object": "embedding", "index": index, "embedding": value]
+            },
+            "usage": ["prompt_tokens": tokens, "total_tokens": tokens]
+        ])
+    }
+}
+
 actor LocalAPIServer {
     enum Event: Sendable {
         case ready
         case failed(String)
     }
 
-    private enum RequestReadError: Error {
-        case timedOut
-        case tooLarge
-        case connectionClosed
-    }
-
     private var listener: NWListener?
     private var listenerID: UUID?
+    private var connections: [UUID: NWConnection] = [:]
     private struct ActiveInference {
         let id: UUID
         let signal: LocalAPIInferenceSignal
@@ -2715,29 +1357,137 @@ actor LocalAPIServer {
         var timedOut = false
     }
     private var activeInference: ActiveInference?
-    private var connectionKeepAlive: [ObjectIdentifier: Bool] = [:]
-    // Streaming bodies use HTTP/1.1 chunked framing. Strict clients, SDKs,
-    // and LAN proxies treat a close-delimited body as incomplete until the
-    // connection drops; an explicit terminating chunk gives every consumer a
-    // real end-of-stream marker.
-    private var chunkedStreamConnections: Set<ObjectIdentifier> = []
-    private var streamingHeadersCommitted: Set<ObjectIdentifier> = []
-    // A 12 MB embedded image expands to ~16 MB in base64 plus JSON overhead.
-    // Keep a finite authenticated-LAN cap while allowing one full-resolution
-    // screenshot/photo request to reach the decoder.
-    private let maxRequestBytes = 20 * 1024 * 1024
-    private let requestTimeout: TimeInterval = 30
+    private var activeEmbedRequests = 0
+    private let maxConcurrentEmbedRequests = 2
+    private let maxRequestBytes = 4 * 1024 * 1024
+    /// Requests that have not presented the API key are cut off at this size,
+    /// so unauthenticated peers cannot make the phone buffer megabytes each.
+    private let maxUnauthenticatedRequestBytes = 64 * 1024
+    /// One inference runs at a time, so a handful of clients is plenty; extra
+    /// connections are dropped instead of each holding a request buffer.
+    private let maxConcurrentConnections = 32
+    private let requestTimeout: TimeInterval = 15
+    private let writeTimeout: TimeInterval = 15
+    private let embedTimeout: Duration = .seconds(30)
+
+    private enum ReadRequestError: Error {
+        case malformed(String)
+        case unsupportedTransferEncoding
+        case dropped
+    }
+
+    struct SSEWrite: Equatable {
+        let data: Data
+        let isFinal: Bool
+    }
+
+    static func openAIToolAwareDeltaWrite(
+        requestID: String,
+        model: String,
+        text: String,
+        startsStream: Bool
+    ) -> SSEWrite {
+        let data = Data("data: ".utf8)
+            + LocalAPIResponse.openAIChunk(
+                id: requestID,
+                model: model,
+                text: text,
+                role: startsStream ? "assistant" : nil
+            )
+            + Data("\n\n".utf8)
+        return SSEWrite(data: data, isFinal: false)
+    }
+
+    static func openAITerminalWrites(
+        requestID: String,
+        model: String,
+        finishReason: String,
+        usage: (input: Int, output: Int)?
+    ) -> [SSEWrite] {
+        var writes: [SSEWrite] = [
+            SSEWrite(
+                data: Data("data: ".utf8)
+                    + LocalAPIResponse.openAIChunk(
+                        id: requestID,
+                        model: model,
+                        text: "",
+                        finishReason: finishReason
+                    )
+                    + Data("\n\n".utf8),
+                isFinal: false
+            )
+        ]
+        if let usage {
+            writes.append(
+                SSEWrite(
+                    data: Data("data: ".utf8)
+                        + LocalAPIResponse.openAIUsageChunk(
+                            id: requestID,
+                            model: model,
+                            usage: usage
+                        )
+                        + Data("\n\n".utf8),
+                    isFinal: false
+                )
+            )
+        }
+        writes.append(SSEWrite(data: Data("data: [DONE]\n\n".utf8), isFinal: true))
+        return writes
+    }
+
+    /// Brute-force guard on bearer authentication. Tracked per remote
+    /// endpoint so an unauthenticated prober cannot lock out every other
+    /// client sharing the API (the key itself already has ~244 bits).
+    private var failedAuthAttempts: [String: [Date]] = [:]
+    private var authLockedUntil: [String: Date] = [:]
+    private static let maxFailedAuthAttempts = 5
+    private static let authAttemptWindow: TimeInterval = 60
+    private static let authLockoutDuration: TimeInterval = 60
+
     var onEvent: (@Sendable (Event) -> Void)?
 
     func setEventHandler(_ handler: @escaping @Sendable (Event) -> Void) {
         onEvent = handler
     }
 
-    func start(port: UInt16) throws {
+    /// Transport for the LAN listener. TLS is the default; plaintext HTTP is an
+    /// explicit user opt-in for clients that cannot verify the certificate pin.
+    enum Transport {
+        case tls(SecIdentity)
+        case plaintext
+    }
+
+    static func encryptedParameters(identity: SecIdentity) throws -> NWParameters {
+        let tls = NWProtocolTLS.Options()
+        guard let securityIdentity = sec_identity_create(identity) else {
+            throw LocalAPIProtocolError.malformed("TLS identity is unavailable")
+        }
+        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, securityIdentity)
+        sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
+        sec_protocol_options_set_peer_authentication_required(tls.securityProtocolOptions, false)
+        return NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+    }
+
+    /// Fresh TCP-only parameters so opting into plain HTTP never shares the
+    /// TLS parameters (bearer authentication still runs on every request).
+    static func plaintextParameters() -> NWParameters {
+        NWParameters(tls: nil, tcp: NWProtocolTCP.Options())
+    }
+
+    static func parameters(for transport: Transport) throws -> NWParameters {
+        switch transport {
+        case .tls(let identity): return try encryptedParameters(identity: identity)
+        case .plaintext: return plaintextParameters()
+        }
+    }
+
+    func start(port: UInt16, transport: Transport) throws {
         guard listener == nil else { return }
-        let params = NWParameters.tcp
+        let params = try Self.parameters(for: transport)
         params.allowLocalEndpointReuse = true
-        params.includePeerToPeer = true
+        // Opt-in: AWDL advertisement reaches nearby devices that are not
+        // on the user's network. The API is designed for the trusted LAN.
+        params.includePeerToPeer = AppSettings.shared.localAPIIncludePeerToPeer
         guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
             throw LocalAPIProtocolError.malformed("Invalid port")
         }
@@ -2754,16 +1504,16 @@ actor LocalAPIServer {
         newListener.start(queue: .global(qos: .userInitiated))
     }
 
+    func start(port: UInt16, identity: SecIdentity) throws {
+        try start(port: port, transport: .tls(identity))
+    }
+
     func stop() {
+        for connection in connections.values { connection.cancel() }
+        connections.removeAll()
         listener?.cancel()
         listener = nil
         listenerID = nil
-        guard let activeInference else { return }
-        activeInference.signal.finish()
-        activeInference.connection.cancel()
-        Task { @MainActor in
-            CodingAssistantService.shared.stopGeneration()
-        }
     }
 
     private func listenerChanged(_ state: NWListener.State, listenerID: UUID) {
@@ -2782,253 +1532,223 @@ actor LocalAPIServer {
     }
 
     private func handle(_ connection: NWConnection) async {
-        let connectionMonitor = LocalAPIConnectionMonitor()
-        let requestBuffer = HTTPRequestBuffer()
-        let connectionID = ObjectIdentifier(connection)
-        connectionKeepAlive[connectionID] = false
-        connection.stateUpdateHandler = { state in
-            switch state {
-            case .failed, .cancelled:
-                connectionMonitor.markDisconnected()
-            default:
-                break
-            }
+        guard listener != nil, connections.count < maxConcurrentConnections else {
+            connection.cancel()
+            return
         }
+        let id = UUID()
+        connections[id] = connection
+        defer { connections[id] = nil; connection.cancel() }
         connection.start(queue: .global(qos: .userInitiated))
-        defer {
-            connectionKeepAlive.removeValue(forKey: connectionID)
-            chunkedStreamConnections.remove(connectionID)
-            streamingHeadersCommitted.remove(connectionID)
-            connectionMonitor.stop()
+        do {
+            let request = try await readRequest(connection)
+            await route(request, connection: connection)
+        } catch ReadRequestError.unsupportedTransferEncoding {
+            await error(connection, status: 501, message: "Transfer-Encoding is not supported", dialect: .openAIChat)
+        } catch ReadRequestError.malformed(let reason) {
+            await error(connection, status: 400, message: reason, dialect: .openAIChat)
+        } catch {
             connection.cancel()
         }
-        while !Task.isCancelled {
-            do {
-                let request = try await readRequest(connection, buffer: requestBuffer)
-                connectionKeepAlive[connectionID] = request.wantsKeepAlive
-                await route(
-                    request,
-                    connection: connection,
-                    connectionMonitor: connectionMonitor
-                )
-                guard connectionKeepAlive[connectionID] == true else { return }
-            } catch let error as RequestReadError {
-                let response: (Int, String) = switch error {
-                case .timedOut: (408, "Request timed out")
-                case .tooLarge: (413, "Request body is too large")
-                case .connectionClosed: (400, "Connection closed before a complete request was received")
+    }
+
+    private func readRequest(_ connection: NWConnection) async throws -> HTTPRequest {
+        var buffer = Data()
+        var keyChecked = false
+        let deadline = Date().addingTimeInterval(requestTimeout)
+        while true {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { throw ReadRequestError.dropped }
+            let chunk = try await receive(connection, timeout: remaining)
+            guard !chunk.isEmpty else { throw ReadRequestError.dropped }
+            buffer.append(chunk)
+            guard buffer.count <= maxRequestBytes else {
+                throw ReadRequestError.dropped
+            }
+            // Large bodies (images, long chats) are fine, but only for callers
+            // that already sent the key in the headers; check once.
+            if !keyChecked, buffer.count > maxUnauthenticatedRequestBytes {
+                let source = Self.sourceKey(for: connection)
+                if let lockedUntil = authLockedUntil[source], lockedUntil > Date() {
+                    throw ReadRequestError.dropped
                 }
-                await respond(
-                    connection,
-                    status: response.0,
-                    contentType: "application/json",
-                    data: LocalAPIResponse.json([
-                        "error": [
-                            "type": "invalid_request_error",
-                            "message": response.1
-                        ]
-                    ])
-                )
-                return
-            } catch {
-                await respond(
-                    connection,
-                    status: 400,
-                    contentType: "application/json",
-                    data: LocalAPIResponse.json([
-                        "error": [
-                            "type": "invalid_request_error",
-                            "message": "Malformed HTTP request"
-                        ]
-                    ])
-                )
-                return
+                guard Self.requestPresentsKey(buffer, key: LocalAPIKeyStore.key()) else {
+                    recordFailedAuthAttempt(for: source)
+                    throw ReadRequestError.dropped
+                }
+                keyChecked = true
+            }
+            switch HTTPRequest.parse(buffer) {
+            case .complete(let request):
+                return request
+            case .incomplete:
+                continue
+            case .unsupportedTransferEncoding:
+                throw ReadRequestError.unsupportedTransferEncoding
+            case .malformed(let reason):
+                throw ReadRequestError.malformed(reason)
             }
         }
     }
 
-    private func readRequest(
-        _ connection: NWConnection,
-        buffer: HTTPRequestBuffer
-    ) async throws -> HTTPRequest {
-        // The timeout bounds connection silence, not the whole upload: a
-        // 20 MB image body over slow Wi-Fi can legitimately outlive a fixed
-        // end-to-end window. A connection that goes quiet for the full
-        // interval is the one that is actually stuck.
-        var idleDeadline = Date().addingTimeInterval(requestTimeout)
-        while true {
-            let remaining = idleDeadline.timeIntervalSinceNow
-            guard remaining > 0 else { throw RequestReadError.timedOut }
-            if let parsed = HTTPRequest.parse(data: buffer.data) {
-                buffer.data.removeFirst(parsed.consumedBytes)
-                return parsed.request
-            }
-            guard buffer.data.count <= maxRequestBytes else {
-                throw RequestReadError.tooLarge
-            }
-            let chunk = try await receive(connection, timeout: remaining)
-            guard !chunk.isEmpty else { throw RequestReadError.connectionClosed }
-            buffer.data.append(chunk)
-            idleDeadline = Date().addingTimeInterval(requestTimeout)
-        }
+    /// True when the request headers (everything before the blank line)
+    /// carry the API key as `Authorization: Bearer` or `X-API-Key`. Mirrors
+    /// the check in `route`; the body is never inspected.
+    static func requestPresentsKey(_ data: Data, key: String) -> Bool {
+        guard let headers = HTTPRequest.parseHeaders(data) else { return false }
+        if let apiKey = headers["x-api-key"], tokensMatch(apiKey, key) { return true }
+        if let token = HTTPRequest.bearerToken(in: headers), tokensMatch(token, key) { return true }
+        return false
     }
 
     private func receive(_ connection: NWConnection, timeout: TimeInterval) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             let once = LocalAPIResumeOnce(continuation)
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) {
-                data, _, _, error in
-                if let error { once.resume(throwing: error) }
-                else { once.resume(returning: data ?? Data()) }
-            }
-            let timeoutTask = Task<Void, Never> {
-                do {
-                    try await Task.sleep(for: .seconds(timeout))
-                } catch {
-                    return
-                }
-                if once.resume(throwing: RequestReadError.timedOut) {
+            // Deadline task is created first and cancelled by the receive
+            // callback, so a fast multi-chunk request does not pile up
+            // sleeping timeout tasks that each hold the connection alive.
+            let timeoutTask = Task {
+                try? await Task.sleep(for: .seconds(timeout))
+                if once.resume(throwing: LocalAPIProtocolError.malformed("Request timed out")) {
                     connection.cancel()
                 }
             }
-            once.setTimeoutTask(timeoutTask)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) {
+                data, _, _, error in
+                timeoutTask.cancel()
+                if let error { once.resume(throwing: error) }
+                else { once.resume(returning: data ?? Data()) }
+            }
         }
     }
 
-    private func route(
-        _ request: HTTPRequest,
-        connection: NWConnection,
-        connectionMonitor: LocalAPIConnectionMonitor
-    ) async {
+    private func route(_ request: HTTPRequest, connection: NWConnection) async {
+        let corsOrigin = LocalAPIValidation.allowedCORSOrigin(
+            origin: request.headers["origin"],
+            settingValue: AppSettings.shared.localAPICORSOrigins
+        )
         // Browser clients send a preflight before requests carrying
         // Authorization / x-api-key. Answer it before authentication so web
-        // agents can reach the same local endpoint as terminal clients.
+        // agents can reach the same local endpoint as terminal clients;
+        // unapproved origins get no CORS headers and browsers block them.
         if request.method == "OPTIONS" {
             await respond(
                 connection,
                 status: 204,
                 contentType: "text/plain",
-                data: Data()
+                data: Data(),
+                corsOrigin: corsOrigin
             )
+            return
+        }
+        if let locked = authLockedUntil[Self.sourceKey(for: connection)], locked > Date() {
+            await error(connection, status: 429, message: "Too many failed attempts; retry later", dialect: Self.dialect(forPath: request.path), corsOrigin: corsOrigin)
             return
         }
         let key = LocalAPIKeyStore.key()
-        let authorized = LocalAPIValidation.isAuthorized(
-            headers: request.headers,
-            key: key
-        )
+        let presentedBearer = HTTPRequest.bearerToken(in: request.headers)
+        let authorized = (presentedBearer.map { Self.tokensMatch($0, key) } ?? false)
+            || (request.headers["x-api-key"].map { Self.tokensMatch($0, key) } ?? false)
         guard authorized else {
-            RuntimeLogCenter.emit(
-                "\(request.method) \(request.path) rejected (unauthorized)",
-                level: .warning,
-                subsystem: "api"
-            )
-            await error(connection, status: 401, message: "Invalid or missing API key", dialect: request.path == "/v1/messages" ? .anthropic : .openAIChat)
+            recordFailedAuthAttempt(for: Self.sourceKey(for: connection))
+            await error(connection, status: 401, message: "Invalid or missing API key", dialect: Self.dialect(forPath: request.path), corsOrigin: corsOrigin)
             return
         }
-        RuntimeLogCenter.emit(
-            "\(request.method) \(request.path)",
-            subsystem: "api"
-        )
-
-        // The request parser only understands Content-Length-delimited
-        // bodies. Answering chunked uploads with 411 instead of a misleading
-        // "JSON body required" 400 tells SDKs and proxies exactly what to fix.
-        if request.method == "POST", request.declaresChunkedBody {
-            await error(
-                connection,
-                status: 411,
-                message: "Transfer-Encoding request bodies are not supported. Send the JSON body with a Content-Length header instead.",
-                dialect: request.path == "/v1/messages" ? .anthropic : .openAIChat
-            )
-            return
-        }
-
-        if request.method == "GET", request.path.hasPrefix("/v1/models/") {
-            await retrieveOpenAIModel(request, connection: connection)
-            return
-        }
-
+        failedAuthAttempts[Self.sourceKey(for: connection)] = nil
+        authLockedUntil[Self.sourceKey(for: connection)] = nil
         switch (request.method, request.path) {
-        case ("GET", "/"), ("GET", "/v1"):
-            await describeAPI(connection)
         case ("GET", "/v1/models"):
-            await listOpenAIModels(connection)
-        case ("GET", "/v1/aider/config"):
-            await aiderConfiguration(connection)
+            await listOpenAIModels(connection, corsOrigin: corsOrigin)
         case ("POST", "/v1/chat/completions"):
-            await run(
-                request,
-                connection: connection,
-                connectionMonitor: connectionMonitor,
-                dialect: .openAIChat
-            )
+            await run(request, connection: connection, dialect: .openAIChat)
         case ("POST", "/v1/responses"):
-            await run(
-                request,
-                connection: connection,
-                connectionMonitor: connectionMonitor,
-                dialect: .openAIResponses
-            )
+            await run(request, connection: connection, dialect: .openAIResponses)
         case ("POST", "/v1/messages"):
-            await run(
-                request,
-                connection: connection,
-                connectionMonitor: connectionMonitor,
-                dialect: .anthropic
-            )
+            await run(request, connection: connection, dialect: .anthropic)
         case ("GET", "/api/tags"):
-            await listOllamaModels(connection)
-        case ("GET", "/api/ps"):
-            await listRunningOllamaModels(connection)
-        case ("GET", "/api/version"):
-            await showOllamaVersion(connection)
+            await listOllamaModels(connection, corsOrigin: corsOrigin)
         case ("POST", "/api/show"):
             await showOllamaModel(request, connection: connection)
         case ("POST", "/api/chat"):
-            await run(
-                request,
-                connection: connection,
-                connectionMonitor: connectionMonitor,
-                dialect: .ollamaChat
-            )
+            await run(request, connection: connection, dialect: .ollamaChat)
         case ("POST", "/api/generate"):
-            await run(
-                request,
-                connection: connection,
-                connectionMonitor: connectionMonitor,
-                dialect: .ollamaGenerate
-            )
+            await run(request, connection: connection, dialect: .ollamaGenerate)
+        case ("POST", "/v1/embeddings"), ("POST", "/api/embed"), ("POST", "/api/embeddings"):
+            await embed(request, connection: connection)
         default:
-            await error(connection, status: 404, message: "Endpoint not supported", dialect: request.path == "/v1/messages" ? .anthropic : .openAIChat)
+            await error(connection, status: 404, message: "Endpoint not supported", dialect: Self.dialect(forPath: request.path), corsOrigin: corsOrigin)
         }
     }
 
-    private enum Dialect {
-        case openAIChat, openAIResponses, anthropic, ollamaChat, ollamaGenerate
-
-        /// The Ollama dialects stream newline-delimited JSON, which has no
-        /// comment syntax to hide a heartbeat in.
-        var usesServerSentEvents: Bool {
-            switch self {
-            case .openAIChat, .openAIResponses, .anthropic: true
-            case .ollamaChat, .ollamaGenerate: false
-            }
-        }
+    private static func dialect(forPath path: String) -> Dialect {
+        if path == "/v1/messages" { return .anthropic }
+        if path.hasPrefix("/api/") { return .ollamaChat }
+        return .openAIChat
     }
 
-    private func run(
-        _ request: HTTPRequest,
-        connection: NWConnection,
-        connectionMonitor: LocalAPIConnectionMonitor,
-        dialect: Dialect
-    ) async {
+    private static func sourceKey(for connection: NWConnection) -> String {
+        // Key by host only — HTTP uses Connection: close, so keying by the
+        // full host:port tuple would give every reconnect a fresh counter
+        // and make the lockout meaningless.
+        if case .hostPort(let host, _) = connection.endpoint {
+            return String(describing: host)
+        }
+        return String(describing: connection.endpoint)
+    }
+
+    private enum Dialect { case openAIChat, openAIResponses, anthropic, ollamaChat, ollamaGenerate }
+
+    /// Constant-time comparison of SHA-256 digests so a timing side
+    /// channel cannot reveal how much of the bearer key matched.
+    private static func tokensMatch(_ presented: String, _ key: String) -> Bool {
+        let presentedDigest = SHA256.hash(data: Data(presented.utf8))
+        let keyDigest = SHA256.hash(data: Data(key.utf8))
+        // XOR-accumulate every digest byte; no early exit on mismatch.
+        var diff = UInt8(0)
+        for (a, b) in zip(presentedDigest, keyDigest) {
+            diff |= a ^ b
+        }
+        return diff == 0
+    }
+
+    private func recordFailedAuthAttempt(for source: String) {
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-Self.authAttemptWindow)
+        var attempts = (failedAuthAttempts[source] ?? []).filter { $0 > cutoff }
+        attempts.append(now)
+        if attempts.count >= Self.maxFailedAuthAttempts {
+            authLockedUntil[source] = now.addingTimeInterval(Self.authLockoutDuration)
+            attempts.removeAll()
+        }
+        failedAuthAttempts[source] = attempts
+        // Prune expired timestamps across ALL sources so single-attempt probes
+        // from distinct endpoints cannot accumulate unboundedly.
+        failedAuthAttempts = failedAuthAttempts.compactMapValues { dates in
+            let fresh = dates.filter { $0 > cutoff }
+            return fresh.isEmpty ? nil : fresh
+        }
+        if failedAuthAttempts.count > 256 {
+            // Evict the longest-idle sources. Clearing every entry would give
+            // a source that is mid-probe a fresh attempt budget.
+            let recent = failedAuthAttempts
+                .sorted { ($0.value.last ?? .distantPast) > ($1.value.last ?? .distantPast) }
+                .prefix(256)
+            failedAuthAttempts = Dictionary(uniqueKeysWithValues: recent.map { ($0.key, $0.value) })
+        }
+        authLockedUntil = authLockedUntil.filter { $0.value > now }
+    }
+
+    private func run(_ request: HTTPRequest, connection: NWConnection, dialect: Dialect) async {
+        let corsOrigin = LocalAPIValidation.allowedCORSOrigin(
+            origin: request.headers["origin"],
+            settingValue: AppSettings.shared.localAPICORSOrigins
+        )
         guard request.headers["content-type"]?.lowercased().hasPrefix("application/json") == true else {
-            await error(connection, status: 415, message: "Content-Type must be application/json", dialect: dialect)
+            await error(connection, status: 415, message: "Content-Type must be application/json", dialect: dialect, corsOrigin: corsOrigin)
             return
         }
         guard let body = request.body else {
-            await error(connection, status: 400, message: "JSON body required", dialect: dialect)
+            await error(connection, status: 400, message: "JSON body required", dialect: dialect, corsOrigin: corsOrigin)
             return
         }
         let decoded: LocalAPIChatRequest
@@ -3046,235 +1766,50 @@ actor LocalAPIServer {
             case .malformed(let value), .unsupported(let value): message = value
             case .unknownModel: message = "Unknown model"
             }
-            await self.error(connection, status: 400, message: message, dialect: dialect)
+            await self.error(connection, status: 400, message: message, dialect: dialect, corsOrigin: corsOrigin)
             return
         } catch {
-            await self.error(connection, status: 400, message: "Malformed request", dialect: dialect)
+            await self.error(connection, status: 400, message: "Malformed request", dialect: dialect, corsOrigin: corsOrigin)
             return
         }
 
-        // Finite JSON responses have a Content-Length and can reuse the
-        // HTTP/1.1 socket. Streaming responses remain close-delimited so SSE
-        // and NDJSON clients get an unambiguous end-of-response marker.
-        if decoded.stream {
-            connectionKeepAlive[ObjectIdentifier(connection)] = false
-        }
-
-        // A completed token stream can reach the HTTP layer a fraction before
-        // the native generation task has unwound its final cache cleanup. Wait
-        // for that drain so a back-to-back Hermes request is not mistaken for
-        // an unloaded/busy model.
-        _ = await CodingAssistantService.shared.waitForGenerationToFinish(
-            timeout: .seconds(5)
-        )
-        let snapshot = await MainActor.run { () -> (String, String, Bool, Bool, Bool, Bool, Bool, ModelCapabilityProfile, Bool, Bool, Int) in
+        let snapshot = await MainActor.run { () -> (String, String, Bool) in
             let service = CodingAssistantService.shared
-            let settings = AppSettings.shared
-            return (
-                service.activeModel.id,
-                service.activeModel.repoID,
-                service.state == .ready,
-                settings.localAPIToolCallingEnabled,
-                settings.localAPIReasoningEnabled,
-                settings.localAPIParallelToolCallsEnabled,
-                settings.localAPIStrictToolSchemasEnabled,
-                ModelCapabilityProfile.resolve(for: service.activeModel),
-                // Only the MLX runtime accepts the native chat-template tool
-                // payload. Core AI has no native-template wiring here — its
-                // tool requests must use the text protocol so the schemas
-                // actually reach the model.
-                service.activeModel.runtime == .mlx,
-                service.isVisionChatCapable,
-                service.localAPIEffectiveMaximumOutputTokens
-            )
+            return (service.activeModel.id, service.activeModel.repoID, service.state == .ready)
         }
-        RuntimeLogCenter.emit(
-            "Inference request accepted for model \(snapshot.0)",
-            subsystem: "api"
-        )
         let usesCurrentOllamaModel = decoded.model.isEmpty
             && (dialect == .ollamaChat || dialect == .ollamaGenerate)
         guard usesCurrentOllamaModel
                 || LocalAPIValidation.modelMatches(decoded.model, id: snapshot.0, repoID: snapshot.1) else {
-            await error(connection, status: 404, message: "Model '\(decoded.model)' is not loaded", dialect: dialect)
+            // Fixed message: echoing the requested model name reflects
+            // attacker-controlled input back into the response.
+            await error(connection, status: 404, message: "Unknown or unloaded model", dialect: dialect, corsOrigin: corsOrigin)
             return
         }
         guard snapshot.2 else {
-            await error(connection, status: 503, message: "The active model is not loaded or is busy", dialect: dialect)
+            await error(connection, status: 503, message: "The active model is not loaded or is busy", dialect: dialect, corsOrigin: corsOrigin)
             return
         }
-        let requestContainsImages = decoded.messages.contains {
-            !$0.imageThumbnails.isEmpty || $0.imageThumbnailData != nil
-        }
-        guard !requestContainsImages || snapshot.9 else {
-            await error(
-                connection,
-                status: 400,
-                message: "The active model is text-only. Load a vision model with its matching mmproj projector.",
-                dialect: dialect
-            )
+        guard let lease = await RemoteInferenceGate.shared.acquire() else {
+            await error(connection, status: 503, message: "Model busy", dialect: dialect, corsOrigin: corsOrigin)
             return
         }
+
         let toolCallingEnabled = (
             dialect == .openAIChat
-                || dialect == .openAIResponses
                 || dialect == .anthropic
                 || dialect == .ollamaChat
         )
-            && snapshot.3
             && !decoded.tools.isEmpty
             && decoded.toolChoice != .none
-        let configuredParallelLimit = await MainActor.run {
-            LocalAPIParallelToolCallsSetting(
-                rawValue: AppSettings.shared.localAPIParallelToolCallsLimit
-            )?.maximumCalls ?? LocalAPIParallelToolCallsSetting.automaticTwo.maximumCalls
-        }
-        let parallelLimit = snapshot.7.effectiveParallelLimit(
-            requestAllowsParallel: decoded.parallelToolCalls,
-            globalEnabled: snapshot.5,
-            configuredMaximumCalls: configuredParallelLimit
-        )
-        let forceNoThinking = decoded.reasoningPreference.forceNoThinking(
-            globalEnabled: snapshot.4
-        )
-        let usesNativeToolTemplate = toolCallingEnabled
-            && snapshot.8
-            && snapshot.7.toolParser != .none
-        let conservativeCounter = LocalAPIConservativeTokenCounter()
-        let countMessages: LocalAPIHistorySelector.TokenCounter = { messages in
-            let prepared = LocalAPIToolCalling.messages(
-                from: messages,
-                tools: toolCallingEnabled ? decoded.tools : [],
-                choice: toolCallingEnabled ? decoded.toolChoice : .none,
-                parallelToolCalls: parallelLimit > 1,
-                parser: snapshot.7.toolParser,
-                nativeTemplate: usesNativeToolTemplate
-            )
-            return conservativeCounter.count(messages: prepared)
-        }
-        let contextWindow = snapshot.7.effectiveContextWindow
-        let defaultOutputTokens = min(snapshot.7.defaultOutputTokens, snapshot.10)
-        let initialOutput: Int
-        do {
-            initialOutput = try LocalAPITokenBudget.resolveOutputTokens(
-                requested: decoded.maxTokens,
-                source: decoded.maxTokensSource,
-                maximum: snapshot.10,
-                defaultValue: defaultOutputTokens,
-                contextWindow: contextWindow,
-                promptTokens: 0
-            )
-        } catch let budgetError as LocalAPITokenBudgetError {
-            await respondBudgetError(
-                connection,
-                error: budgetError,
-                dialect: dialect,
-                contextWindow: contextWindow,
-                originalPrompt: nil,
-                effectivePrompt: nil
-            )
-            return
-        } catch {
-            await self.error(connection, status: 400, message: "Invalid output token limit", dialect: dialect)
-            return
-        }
-        let promptBudget = contextWindow - initialOutput - LocalAPITokenBudget.defaultSafetyReserve
-        guard promptBudget > 0 else {
-            await respondBudgetError(
-                connection,
-                error: .noOutputCapacity(
-                    contextWindow: contextWindow,
-                    promptTokens: 0,
-                    parameter: decoded.maxTokensSource.rawValue
-                ),
-                dialect: dialect,
-                contextWindow: contextWindow,
-                originalPrompt: nil,
-                effectivePrompt: nil
-            )
-            return
-        }
-
-        let history: LocalAPIHistorySelection
-        do {
-            history = try await LocalAPIHistorySelector.select(
-                messages: decoded.messages,
-                promptBudget: promptBudget,
-                counter: countMessages
-            )
-        } catch let selectionError as LocalAPIHistorySelectionError {
-            switch selectionError {
-            case .requiredContentTooLarge(let count):
-                await respondBudgetError(
-                    connection,
-                    error: .contextLengthExceeded(
-                        contextWindow: contextWindow,
-                        promptTokens: count.tokens,
-                        requestedCompletionTokens: initialOutput,
-                        parameter: "messages"
-                    ),
-                    dialect: dialect,
-                    contextWindow: contextWindow,
-                    originalPrompt: count,
-                    effectivePrompt: count
-                )
-            }
-            return
-        } catch {
-            await self.error(connection, status: 400, message: "Unable to prepare request context", dialect: dialect)
-            return
-        }
-        let effectiveCount = history.effectivePrompt
-        let budgetDecision: LocalAPITokenBudgetDecision
-        do {
-            budgetDecision = try LocalAPITokenBudget.makeDecision(
-                contextWindow: contextWindow,
-                maximumOutputTokens: snapshot.10,
-                defaultOutputTokens: defaultOutputTokens,
-                originalPrompt: history.originalPrompt,
-                effectivePrompt: effectiveCount,
-                requestedMaxTokens: decoded.maxTokens,
-                maxTokensSource: decoded.maxTokensSource,
-                inputWasTruncated: history.didTruncate,
-                truncatedMessageCount: history.removedMessageCount,
-                truncatedGroupCount: history.removedGroupCount
-            )
-        } catch let budgetError as LocalAPITokenBudgetError {
-            await respondBudgetError(
-                connection,
-                error: budgetError,
-                dialect: dialect,
-                contextWindow: contextWindow,
-                originalPrompt: history.originalPrompt,
-                effectivePrompt: effectiveCount
-            )
-            return
-        } catch {
-            await self.error(connection, status: 400, message: "Unable to resolve request token budget", dialect: dialect)
-            return
-        }
-
-        guard let lease = await acquireInferenceLease() else {
-            await error(connection, status: 503, message: "Model busy", dialect: dialect)
-            return
-        }
         let inferenceID = UUID()
         let inferenceSignal = LocalAPIInferenceSignal()
-        activeInference = ActiveInference(
-            id: inferenceID,
-            signal: inferenceSignal,
-            connection: connection
-        )
+        let streamBudget = LocalAPIStreamBudget(limit: 4096)
+        activeInference = ActiveInference(id: inferenceID, signal: inferenceSignal, connection: connection)
         let disconnectTask = Task { [weak self] in
-            await connectionMonitor.wait()
-            await self?.cancelInference(
-                inferenceID: inferenceID,
-                reason: "client disconnected"
-            )
+            await self?.monitorDisconnect(connection, inferenceID: inferenceID)
         }
-        let maxTokens = budgetDecision.effectiveMaxTokens
         let inferenceDeadline = LocalAPIInferencePolicy.deadline(
-            maxTokens: maxTokens,
             toolCallingEnabled: toolCallingEnabled
         )
         let deadlineReason = toolCallingEnabled
@@ -3298,559 +1833,188 @@ actor LocalAPIServer {
             }
             disconnectTask.cancel()
             deadlineTask.cancel()
-            RemoteInferenceGate.shared.release(lease)
+            Task { await RemoteInferenceGate.shared.release(lease) }
         }
 
-        let requestedTemperature = decoded.temperature.map { min(max(0, $0), 2) }
-        // Tool selection is a protocol decision, not creative prose. A
-        // deterministic pass materially reduces malformed envelopes on small
-        // Qwen/MLX models while ordinary chat keeps the caller's sampler.
-        let temperature = toolCallingEnabled ? 0 : requestedTemperature
-        let topP = decoded.topP.map { min(max(0, $0), 1) }
-        let inferenceMessages = LocalAPIToolCalling.messages(
-            from: history.messages,
-            tools: toolCallingEnabled ? decoded.tools : [],
-            choice: toolCallingEnabled ? decoded.toolChoice : .none,
-            parallelToolCalls: parallelLimit > 1,
-            parser: snapshot.7.toolParser,
-            nativeTemplate: usesNativeToolTemplate
+        let maxTokens = LocalAPIInferencePolicy.maxTokens(
+            requested: decoded.maxTokens,
+            toolCallingEnabled: toolCallingEnabled
         )
-        let legacyToolConstraint = toolCallingEnabled && !usesNativeToolTemplate
-            ? LocalAPIToolCalling.nativeConstraintConfiguration(
-                tools: decoded.tools,
-                choice: decoded.toolChoice,
-                parallelToolCalls: parallelLimit > 1,
-                reasoningEnabled: !forceNoThinking,
-                parser: snapshot.7.toolParser
-            )
-            : nil
-        let nativeTools = usesNativeToolTemplate
-            ? decoded.tools.map {
-                AssistantNativeToolDefinition(
-                    name: $0.name,
-                    description: $0.description,
-                    parametersJSON: $0.parametersJSON
-                )
-            }
-            : []
-        let nativeToolFormat: AssistantNativeToolFormat? = switch snapshot.7.toolParser {
-        case .hermes: .hermesJSON
-        case .qwen3XML, .qwen3Coder: .qwenXML
-        // Foundation Models performs tool selection through its own runtime;
-        // it does not use the MLX chat-template format adapter.
-        case .foundationModels: nil
-        case .none: nil
+        let temperature = decoded.temperature.map { min(max(0, $0), 2) }
+        let topP = decoded.topP.map { min(max(0, $0), 1) }
+        let (nativeLFM3, opensReasoning) = await MainActor.run {
+            let service = CodingAssistantService.shared
+            return (service.activeModel.chatTemplate.format.hasPrefix("lfm3"), service.promptOpensReasoning())
         }
+        // Thinking prompts that prefill `<think>` (LFM3, Qwen 3.5, Qwen 4)
+        // start the stream inside reasoning. Restore the opening tag before
+        // tool decisions so a call drafted in reasoning is never executed and
+        // clients receive balanced tags.
+        let reasoningPrefix = opensReasoning ? "<think>" : ""
+        let inferenceMessages = LocalAPIToolCalling.messages(
+            from: decoded.messages,
+            tools: decoded.tools,
+            choice: decoded.toolChoice,
+            parallelToolCalls: decoded.parallelToolCalls,
+            nativeLFM3: nativeLFM3
+        )
         let stream = await inferenceStream(
             messages: inferenceMessages,
             maxTokens: maxTokens,
             temperature: temperature,
             topP: topP,
-            jsonMode: false,
-            forceNoThinking: forceNoThinking,
-            toolConstraint: legacyToolConstraint,
-            nativeTools: nativeTools,
-            nativeToolFormat: usesNativeToolTemplate ? nativeToolFormat : nil,
-            signal: inferenceSignal
+            signal: inferenceSignal,
+            inferenceID: inferenceID,
+            budget: streamBudget,
+            connection: connection
         )
 
-        // Only start the stream inside a reasoning block when the chat
-        // template really pre-filled `<think>`. Assuming it from the model
-        // family alone made every no-thinking completion look like unterminated
-        // CoT, which the filter then had to withhold until the generation ended
-        // — the whole answer arrived in one delta.
-        let thinkingEnabled = await MainActor.run {
-            CodingAssistantService.shared.resolvedThinkingEnabled(
-                forceNoThinking: forceNoThinking
-            )
-        }
-        let prefilledReasoningOpen = snapshot.7.streamAssumesPrefilledReasoningOpen
-            && thinkingEnabled
-
         if decoded.stream {
+            await writeStreamingHeaders(connection, dialect: dialect, model: snapshot.0, corsOrigin: corsOrigin)
             let requestID = dialect == .openAIResponses
                 ? "resp_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
                 : "chatcmpl-\(UUID().uuidString)"
             if toolCallingEnabled {
-                var output = ""
-                output.reserveCapacity(min(maxTokens * 4, 256 * 1_024))
-                var streamedText = ""
-                var toolReasoningFilter = LocalAPIReasoningFilter(
-                    prefilledOpening: prefilledReasoningOpen
-                )
-                var toolStartedAssistantRole = false
-                var toolStartedVisibleContent = false
+                var output = reasoningPrefix
+                var calls: [LocalAPIToolCall] = []
                 var streamsAsText = false
-
-                // Actor-isolated: concurrent heartbeat / delta / finisher
-                // callers serialize here and cannot double-write headers.
-                func ensureToolHeaders() async {
-                    await ensureStreamingHeaders(
-                        connection,
-                        dialect: dialect,
-                        model: snapshot.0,
-                        headers: budgetDecision.headers,
-                        responseID: requestID,
-                        inputTokens: budgetDecision.effectivePrompt.tokens
-                    )
-                }
-
-                // A tool request emits nothing while the tool-decision buffer
-                // holds the stream, and prefill can take many seconds on top.
-                // Idle-timeout-prone consumers (browser EventSource, proxies)
-                // abort a silent connection. After a grace window long enough
-                // for a clean tool decision to keep its real HTTP error
-                // status, commit to streaming and keep the connection warm
-                // with SSE comments every client ignores.
-                let headerModel = snapshot.0
-                let headerFields = budgetDecision.headers
-                let headerInputTokens = budgetDecision.effectivePrompt.tokens
-                let toolHeartbeat = dialect.usesServerSentEvents
-                    ? Task { [weak self] in
-                        try? await Task.sleep(for: .seconds(3))
-                        while !Task.isCancelled {
-                            await self?.ensureStreamingHeaders(
-                                connection,
-                                dialect: dialect,
-                                model: headerModel,
-                                headers: headerFields,
-                                responseID: requestID,
-                                inputTokens: headerInputTokens
-                            )
-                            try? await self?.send(connection, Data(": ping\n\n".utf8))
-                            try? await Task.sleep(for: .seconds(15))
-                        }
-                    }
-                    : nil
-                defer { toolHeartbeat?.cancel() }
-
-                func emitToolTextDelta(_ delta: LocalAPIReasoningDelta) async throws {
-                    guard !delta.isEmpty else { return }
-                    await ensureToolHeaders()
-                    streamedText += delta.content
-                    let payload: Data
-                    switch dialect {
-                    case .openAIChat:
-                        let role: String? = toolStartedAssistantRole
-                            ? nil
-                            : "assistant"
-                        toolStartedAssistantRole = true
-                        payload = Data("data: ".utf8) + LocalAPIResponse.openAIChunk(
-                            id: requestID,
-                            model: snapshot.0,
-                            text: delta.content,
-                            role: role,
-                            reasoningContent: delta.reasoning.isEmpty ? nil : delta.reasoning
-                        ) + Data("\n\n".utf8)
-                    case .openAIResponses:
-                        guard !delta.content.isEmpty else { return }
-                        // The message item and its text part are announced
-                        // with the first visible delta — a tool-only
-                        // response never creates them.
-                        let partStart = !toolStartedVisibleContent
-                            ? LocalAPIResponse.openAIResponseEvent(
-                                "response.output_item.added",
-                                fields: [
-                                    "response_id": requestID,
-                                    "output_index": 0,
-                                    "item": [
-                                        "id": "msg_\(requestID)",
-                                        "type": "message",
-                                        "status": "in_progress",
-                                        "role": "assistant",
-                                        "content": []
-                                    ] as [String: Any]
-                                ]
-                            ) + LocalAPIResponse.openAIResponseEvent(
-                                "response.content_part.added",
-                                fields: [
-                                    "response_id": requestID,
-                                    "item_id": "msg_\(requestID)",
-                                    "output_index": 0,
-                                    "content_index": 0,
-                                    "part": [
-                                        "type": "output_text",
-                                        "text": "",
-                                        "annotations": []
-                                    ] as [String: Any]
-                                ]
-                            )
-                            : Data()
-                        toolStartedVisibleContent = true
-                        payload = partStart + LocalAPIResponse.openAIResponseEvent(
-                            "response.output_text.delta",
-                            fields: [
-                                "response_id": requestID,
-                                "item_id": "msg_\(requestID)",
-                                "output_index": 0,
-                                "content_index": 0,
-                                "delta": delta.content
-                            ]
-                        )
-                    case .anthropic:
-                        guard !delta.content.isEmpty else { return }
-                        let blockStart = !toolStartedVisibleContent
-                            ? LocalAPIResponse.anthropicEvent(
-                                "content_block_start",
-                                object: [
-                                    "type": "content_block_start",
-                                    "index": 0,
-                                    "content_block": ["type": "text", "text": ""]
-                                ]
-                            )
-                            : Data()
-                        toolStartedVisibleContent = true
-                        payload = blockStart + LocalAPIResponse.anthropicEvent(
-                            "content_block_delta",
-                            object: [
-                                "type": "content_block_delta",
-                                "index": 0,
-                                "delta": ["type": "text_delta", "text": delta.content]
-                            ]
-                        )
-                    case .ollamaChat:
-                        toolStartedAssistantRole = true
-                        payload = LocalAPIResponse.ollamaChat(
-                            model: snapshot.0,
-                            text: delta.content,
-                            done: false,
-                            reasoningContent: delta.reasoning
-                        ) + Data("\n".utf8)
-                    case .ollamaGenerate:
-                        toolStartedAssistantRole = true
-                        payload = LocalAPIResponse.ollamaGenerate(
-                            model: snapshot.0,
-                            text: delta.content,
-                            done: false,
-                            reasoningContent: delta.reasoning
-                        ) + Data("\n".utf8)
-                    }
-                    try await send(connection, payload)
-                }
-
-                func finishToolTextStream() async {
-                    // The trailing filter delta can be empty, but the error
-                    // and terminator paths below emit in-band SSE events, so
-                    // the streaming headers must exist either way.
-                    await ensureToolHeaders()
-                    do {
-                        try await emitToolTextDelta(toolReasoningFilter.finish())
-                    } catch {
-                        await cancelInference()
-                        connection.cancel()
-                        return
-                    }
-                    let timedOut = activeInference?.id == inferenceID
-                        && activeInference?.timedOut == true
-                    if timedOut {
-                        try? await sendStreamingGenerationTimeout(
-                            connection,
-                            dialect: dialect
-                        )
-                        connection.cancel()
-                        return
-                    }
-                    guard LocalAPIAssistantOutputValidator.hasAnswer(
-                        text: streamedText,
-                        toolCalls: []
-                    ) else {
-                        try? await sendStreamingModelError(
-                            connection,
-                            dialect: dialect
-                        )
-                        connection.cancel()
-                        return
-                    }
-                    switch dialect {
-                    case .openAIChat:
-                        try? await sendFinal(
-                            connection,
-                            LocalAPIResponse.openAIStreamTerminator(
-                                id: requestID,
-                                model: snapshot.0,
-                                finishReason: inferenceSignal.result?.stopReason == .length
-                                    ? "length"
-                                    : "stop",
-                                usage: inferenceSignal.result.map(LocalAPIUsage.init),
-                                includeUsage: decoded.streamIncludeUsage
-                            )
-                        )
-                    case .openAIResponses:
-                        try? await send(connection, LocalAPIResponse.openAIResponseEvent(
-                            "response.output_text.done",
-                            fields: [
-                                "response_id": requestID,
-                                "item_id": "msg_\(requestID)",
-                                "output_index": 0,
-                                "content_index": 0,
-                                "text": streamedText
-                            ]
-                        ))
-                        try? await send(connection, LocalAPIResponse.openAIResponseEvent(
-                            "response.content_part.done",
-                            fields: [
-                                "response_id": requestID,
-                                "item_id": "msg_\(requestID)",
-                                "output_index": 0,
-                                "content_index": 0,
-                                "part": [
-                                    "type": "output_text",
-                                    "text": streamedText,
-                                    "annotations": []
-                                ] as [String: Any]
-                            ]
-                        ))
-                        try? await send(connection, LocalAPIResponse.openAIResponseEvent(
-                            "response.output_item.done",
-                            fields: [
-                                "response_id": requestID,
-                                "output_index": 0,
-                                "item": [
-                                    "id": "msg_\(requestID)",
-                                    "type": "message",
-                                    "status": "completed",
-                                    "role": "assistant",
-                                    "content": [[
-                                        "type": "output_text",
-                                        "text": streamedText,
-                                        "annotations": []
-                                    ]] as [[String: Any]]
-                                ] as [String: Any]
-                            ]
-                        ))
-                        try? await sendFinal(connection, LocalAPIResponse.openAIResponseEvent(
-                            "response.completed",
-                            fields: [
-                                "response": (try? JSONSerialization.jsonObject(
-                                    with: LocalAPIResponse.openAIResponse(
-                                        id: requestID,
-                                        model: snapshot.0,
-                                        text: streamedText,
-                                        reasoningContent: toolReasoningFilter.reasoningText,
-                                        usage: inferenceSignal.result.map(LocalAPIUsage.init)
-                                    )
-                                )) ?? [:]
-                            ]
-                        ))
-                    case .anthropic:
-                        let streamUsage = inferenceSignal.result.map(LocalAPIUsage.init)
-                        try? await send(connection, LocalAPIResponse.anthropicEvent(
-                            "content_block_stop",
-                            object: ["type": "content_block_stop", "index": 0]
-                        ))
-                        try? await send(connection, LocalAPIResponse.anthropicEvent(
-                            "message_delta",
-                            object: [
-                                "type": "message_delta",
-                                "delta": [
-                                    "stop_reason": "end_turn",
-                                    "stop_sequence": NSNull()
-                                ],
-                                "usage": [
-                                    "input_tokens": streamUsage?.promptTokens
-                                        ?? budgetDecision.effectivePrompt.tokens,
-                                    "output_tokens": streamUsage?.completionTokens ?? 0
-                                ]
-                            ]
-                        ))
-                        try? await sendFinal(connection, LocalAPIResponse.anthropicEvent(
-                            "message_stop",
-                            object: ["type": "message_stop"]
-                        ))
-                    case .ollamaChat:
-                        try? await sendFinal(
-                            connection,
-                            LocalAPIResponse.ollamaChat(
-                                model: snapshot.0,
-                                text: "",
-                                done: true,
-                                reasoningContent: toolReasoningFilter.reasoningText
-                            ) + Data("\n".utf8)
-                        )
-                    case .ollamaGenerate:
-                        try? await sendFinal(
-                            connection,
-                            LocalAPIResponse.ollamaGenerate(
-                                model: snapshot.0,
-                                text: "",
-                                done: true,
-                                reasoningContent: toolReasoningFilter.reasoningText
-                            ) + Data("\n".utf8)
-                        )
-                    }
-                    connection.cancel()
-                }
-
-                var decisionFilter = LocalAPIReasoningFilter(
-                    prefilledOpening: prefilledReasoningOpen
-                )
-                var decisionContent = ""
                 do {
                     for await token in stream {
+                        streamBudget.noteConsume()
+                        output += token
                         if streamsAsText {
-                            try await emitToolTextDelta(toolReasoningFilter.consume(token))
+                            try await sendToolAwareTextDelta(
+                                connection,
+                                dialect: dialect,
+                                model: snapshot.0,
+                                requestID: requestID,
+                                text: token,
+                                startsStream: false
+                            )
                             continue
                         }
-                        output += token
-                        // Decide on the post-reasoning view of the stream.
-                        // A thinking model can open with a long <think> block
-                        // and still end in a tool call — the raw prefix says
-                        // "prose", but the tool envelope behind the reasoning
-                        // must stay buffered, not stream as visible text.
-                        let visibleDelta = decisionFilter.consume(token)
-                        decisionContent += visibleDelta.content
-                        if !LocalAPIToolCalling.shouldBufferForToolDecision(decisionContent) {
-                            streamsAsText = true
-                            try await emitToolTextDelta(
-                                toolReasoningFilter.consume(output)
+                        if token.contains("}") || output.contains("</tool_call>") {
+                            calls = LocalAPIToolCalling.parse(
+                                output,
+                                tools: decoded.tools,
+                                parallelToolCalls: decoded.parallelToolCalls
                             )
-                            output.removeAll(keepingCapacity: true)
+                            if !calls.isEmpty {
+                                await cancelInference()
+                                break
+                            }
                         }
-                        if output.count > 100_000 {
-                            await cancelInference()
-                            break
+                        if !LocalAPIToolCalling.shouldBufferForToolDecision(output) {
+                            streamsAsText = true
+                            try await sendToolAwareTextDelta(
+                                connection,
+                                dialect: dialect,
+                                model: snapshot.0,
+                                requestID: requestID,
+                                text: output,
+                                startsStream: true
+                            )
                         }
                     }
-                    if streamsAsText {
-                        await finishToolTextStream()
+                    if let failure = inferenceSignal.failure, !streamsAsText, calls.isEmpty {
+                        try? await sendFinal(
+                            connection,
+                            streamingErrorPayload(dialect: dialect, message: failure)
+                        )
+                        connection.cancel()
                         return
                     }
-                    let parsedToolCalls = LocalAPIToolCalling.parseResult(
-                        output,
-                        tools: decoded.tools,
-                        parallelToolCalls: parallelLimit > 1,
-                        validateSchemas: snapshot.6,
-                        parser: snapshot.7.toolParser,
-                        maximumCalls: parallelLimit
-                    )
-                    let calls = parsedToolCalls.calls
-                    let parsedOutput = LocalAPIReasoningFilter.parse(
-                        output,
-                        prefilledOpening: prefilledReasoningOpen
-                    )
-                    let cleanedOutput = LocalAPIToolCalling.textResponse(from: output)
-                        ?? parsedOutput.content
+                    if streamsAsText {
+                        try await finishToolAwareTextStream(
+                            connection,
+                            dialect: dialect,
+                            model: snapshot.0,
+                            requestID: requestID
+                        )
+                        connection.cancel()
+                        return
+                    }
                     if calls.isEmpty {
-                        let requiredTool = decoded.toolChoice != .auto
-                        let invalidEnvelope = LocalAPIToolCalling.containsToolCallEnvelope(output)
-                        let timedOut = activeInference?.id == inferenceID
-                            && activeInference?.timedOut == true
-                        if requiredTool || invalidEnvelope || timedOut || parsedToolCalls.failure != nil {
-                            // A fast tool decision stays silent, so the
-                            // failure can still carry a real HTTP status —
-                            // the same 502 the non-streaming path returns.
-                            // Once the heartbeat has committed to a 200, the
-                            // error rides the stream instead.
-                            let failureMessage = timedOut
-                                ? LocalAPIInferencePolicy.toolTimeoutMessage
-                                : LocalAPIToolCalling.toolCallErrorMessage(
-                                    for: parsedToolCalls,
-                                    tools: decoded.tools
-                                )
-                            if hasCommittedStreamingHeaders(connection) {
-                                try? await sendStreamingErrorEvent(
-                                    connection,
-                                    dialect: dialect,
-                                    type: timedOut ? "generation_timeout" : "tool_call_error",
-                                    message: failureMessage
-                                )
-                            } else {
-                                await error(
-                                    connection,
-                                    status: 502,
-                                    message: failureMessage,
-                                    dialect: dialect
-                                )
-                            }
-                            return
-                        }
-                        guard LocalAPIAssistantOutputValidator.hasAnswer(
-                            text: cleanedOutput,
-                            toolCalls: calls
-                        ) else {
-                            RuntimeLogCenter.emit(
-                                "Model returned no assistant answer · model=\(snapshot.0)",
-                                level: .error,
-                                subsystem: "api"
-                            )
-                            if hasCommittedStreamingHeaders(connection) {
-                                try? await sendStreamingModelError(
-                                    connection,
-                                    dialect: dialect
-                                )
-                            } else {
-                                await error(
-                                    connection,
-                                    status: 502,
-                                    message: LocalAPIAssistantOutputValidator.noAnswerMessage,
-                                    dialect: dialect
-                                )
-                            }
-                            return
-                        }
-                        try await emitToolTextDelta(LocalAPIReasoningDelta(
-                            reasoning: parsedOutput.reasoning,
-                            content: cleanedOutput
-                        ))
-                        await finishToolTextStream()
-                    } else {
-                        await ensureToolHeaders()
+                        calls = LocalAPIToolCalling.parse(
+                            output,
+                            tools: decoded.tools,
+                            parallelToolCalls: decoded.parallelToolCalls
+                        )
+                    }
+                    if calls.isEmpty,
+                       activeInference?.id == inferenceID,
+                       activeInference?.timedOut == true {
+                        output = "The on-device model did not finish a valid tool call within 30 seconds. Please retry with a smaller context or model."
+                    }
+                    if calls.isEmpty {
                         switch dialect {
                         case .openAIChat:
-                            for (index, call) in calls.enumerated() {
-                                try await send(
-                                    connection,
-                                    Data("data: ".utf8)
-                                        + LocalAPIResponse.openAIToolCallFragmentChunk(
-                                            id: requestID,
-                                            model: snapshot.0,
-                                            index: index,
-                                            callID: call.id,
-                                            name: call.name,
-                                            arguments: "",
-                                            includeRole: index == 0
-                                        )
-                                        + Data("\n\n".utf8)
-                                )
-                                for fragment in Self.fragmented(call.argumentsJSON) {
-                                    try await send(
-                                        connection,
-                                        Data("data: ".utf8)
-                                            + LocalAPIResponse.openAIToolCallFragmentChunk(
-                                                id: requestID,
-                                                model: snapshot.0,
-                                                index: index,
-                                                callID: nil,
-                                                name: nil,
-                                                arguments: fragment,
-                                                includeRole: false
-                                            )
-                                            + Data("\n\n".utf8)
+                            try await send(
+                                connection,
+                                Data("data: ".utf8)
+                                    + LocalAPIResponse.openAIChunk(
+                                        id: requestID,
+                                        model: snapshot.0,
+                                        text: output
                                     )
-                                }
-                            }
+                                    + Data("\n\n".utf8)
+                            )
                             try await sendFinal(
                                 connection,
-                                LocalAPIResponse.openAIStreamTerminator(
-                                    id: requestID,
+                                Data("data: ".utf8)
+                                    + LocalAPIResponse.openAIChunk(
+                                        id: requestID,
+                                        model: snapshot.0,
+                                        text: "",
+                                        finishReason: "stop"
+                                    )
+                                    + Data("\n\ndata: [DONE]\n\n".utf8)
+                            )
+                        case .anthropic:
+                            try await sendAnthropicTextCompletion(
+                                connection,
+                                text: output
+                            )
+                        case .ollamaChat:
+                            try await sendFinal(
+                                connection,
+                                LocalAPIResponse.ollamaChat(
                                     model: snapshot.0,
-                                    finishReason: "tool_calls",
-                                    usage: inferenceSignal.result.map(LocalAPIUsage.init),
-                                    includeUsage: decoded.streamIncludeUsage
+                                    text: output,
+                                    done: true
                                 )
+                                    + Data("\n".utf8)
+                            )
+                        case .openAIResponses, .ollamaGenerate:
+                            break
+                        }
+                    } else {
+                        switch dialect {
+                        case .openAIChat:
+                            try await send(
+                                connection,
+                                Data("data: ".utf8)
+                                    + LocalAPIResponse.openAIToolCallChunk(
+                                        id: requestID,
+                                        model: snapshot.0,
+                                        calls: calls
+                                    )
+                                    + Data("\n\n".utf8)
+                            )
+                            try await sendFinal(
+                                connection,
+                                Data("data: ".utf8)
+                                    + LocalAPIResponse.openAIToolCallChunk(
+                                        id: requestID,
+                                        model: snapshot.0,
+                                        calls: [],
+                                        finishReason: "tool_calls"
+                                    )
+                                    + Data("\n\ndata: [DONE]\n\n".utf8)
                             )
                         case .anthropic:
                             try await sendAnthropicToolCompletion(
                                 connection,
-                                calls: calls,
-                                usage: inferenceSignal.result.map(LocalAPIUsage.init),
-                                inputTokens: budgetDecision.effectivePrompt.tokens
-                            )
-                        case .openAIResponses:
-                            try await sendOpenAIResponseToolCompletion(
-                                connection,
-                                requestID: requestID,
-                                model: snapshot.0,
                                 calls: calls
                             )
                         case .ollamaChat:
@@ -3863,18 +2027,8 @@ actor LocalAPIServer {
                                 )
                                     + Data("\n".utf8)
                             )
-                        case .ollamaGenerate:
-                            // Tool calling is not enabled for this dialect
-                            // today; keep the NDJSON stream terminated if it
-                            // ever is.
-                            try? await sendFinal(
-                                connection,
-                                LocalAPIResponse.ollamaGenerate(
-                                    model: snapshot.0,
-                                    text: "",
-                                    done: true
-                                ) + Data("\n".utf8)
-                            )
+                        case .openAIResponses, .ollamaGenerate:
+                            break
                         }
                     }
                 } catch {
@@ -3885,205 +2039,135 @@ actor LocalAPIServer {
                 connection.cancel()
                 return
             }
-            await ensureStreamingHeaders(
-                connection,
-                dialect: dialect,
-                model: snapshot.0,
-                headers: budgetDecision.headers,
-                responseID: requestID,
-                inputTokens: budgetDecision.effectivePrompt.tokens
-            )
+            if dialect == .anthropic {
+                try? await send(connection, LocalAPIResponse.anthropicEvent(
+                    "content_block_start",
+                    object: [
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": ["type": "text", "text": ""]
+                    ]
+                ))
+            } else if dialect == .openAIChat {
+                // OpenAI-compatible browser/agent SDKs use the first delta to
+                // establish the assistant message. Terminal parsers were
+                // permissive when this role chunk was absent; several web
+                // clients wait indefinitely for it.
+                try? await send(
+                    connection,
+                    Data("data: ".utf8)
+                        + LocalAPIResponse.openAIChunk(
+                            id: requestID,
+                            model: snapshot.0,
+                            text: "",
+                            role: "assistant"
+                        )
+                        + Data("\n\n".utf8)
+                )
+            } else if dialect == .openAIResponses {
+                // Named-event streams must open with response.created before
+                // any delta; clients that switch on event names otherwise
+                // never associate deltas with a response object.
+                try? await send(connection, LocalAPIResponse.openAIResponseEvent(
+                    "response.created",
+                    fields: [
+                        "sequence_number": 0,
+                        "response": (try? JSONSerialization.jsonObject(
+                            with: LocalAPIResponse.openAIResponse(
+                                id: requestID,
+                                model: snapshot.0,
+                                text: "",
+                                status: "in_progress",
+                                usage: nil
+                            )
+                        )) ?? [:]
+                    ]
+                ))
+            }
             var streamedOutput = ""
-            streamedOutput.reserveCapacity(min(maxTokens * 4, 256 * 1_024))
-            var reasoningFilter = LocalAPIReasoningFilter(
-                prefilledOpening: prefilledReasoningOpen
-            )
-            var startedAssistantRole = false
-            var startedVisibleContent = false
-
-            func emitOpenAICompatibleDelta(
-                _ delta: LocalAPIReasoningDelta
-            ) async throws {
-                guard !delta.isEmpty else { return }
-                streamedOutput += delta.content
-                let reasoningContent = delta.reasoning.isEmpty
-                    ? nil
-                    : delta.reasoning
-                let payload: Data
+            var stopFilter = LocalAPIStopSequenceFilter(stopSequences: decoded.stopSequences)
+            var stopTriggered = false
+            var emittedReasoningPrefix = reasoningPrefix.isEmpty
+            func payload(for text: String) -> Data {
                 switch dialect {
                 case .openAIChat:
-                    let role: String? = startedAssistantRole ? nil : "assistant"
-                    startedAssistantRole = true
-                    payload = Data("data: ".utf8) + LocalAPIResponse.openAIChunk(
-                        id: requestID,
-                        model: snapshot.0,
-                        text: delta.content,
-                        role: role,
-                        reasoningContent: reasoningContent
-                    ) + Data("\n\n".utf8)
+                    return Data("data: ".utf8) + LocalAPIResponse.openAIChunk(id: requestID, model: snapshot.0, text: text) + Data("\n\n".utf8)
                 case .openAIResponses:
-                    // Responses API streams visible text only; reasoning is
-                    // attached on the completed response object.
-                    guard !delta.content.isEmpty else { return }
-                    // Announce the message item and text part with the
-                    // first visible delta, mirroring the tool path.
-                    let partStart = !startedVisibleContent
-                        ? LocalAPIResponse.openAIResponseEvent(
-                            "response.output_item.added",
-                            fields: [
-                                "response_id": requestID,
-                                "output_index": 0,
-                                "item": [
-                                    "id": "msg_\(requestID)",
-                                    "type": "message",
-                                    "status": "in_progress",
-                                    "role": "assistant",
-                                    "content": []
-                                ] as [String: Any]
-                            ]
-                        ) + LocalAPIResponse.openAIResponseEvent(
-                            "response.content_part.added",
-                            fields: [
-                                "response_id": requestID,
-                                "item_id": "msg_\(requestID)",
-                                "output_index": 0,
-                                "content_index": 0,
-                                "part": [
-                                    "type": "output_text",
-                                    "text": "",
-                                    "annotations": []
-                                ] as [String: Any]
-                            ]
-                        )
-                        : Data()
-                    startedVisibleContent = true
-                    payload = partStart + LocalAPIResponse.openAIResponseEvent(
-                        "response.output_text.delta",
-                        fields: [
-                            "response_id": requestID,
-                            "item_id": "msg_\(requestID)",
-                            "output_index": 0,
-                            "content_index": 0,
-                            "delta": delta.content
-                        ]
-                    )
+                    return LocalAPIResponse.openAIResponseEvent("response.output_text.delta", fields: [
+                        "response_id": requestID,
+                        "item_id": "msg_\(requestID)",
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": text
+                    ])
                 case .anthropic:
-                    guard !delta.content.isEmpty else { return }
-                    let start = !startedVisibleContent
-                        ? LocalAPIResponse.anthropicEvent("content_block_start", object: [
-                            "type": "content_block_start",
-                            "index": 0,
-                            "content_block": ["type": "text", "text": ""]
-                        ])
-                        : Data()
-                    startedVisibleContent = true
-                    payload = start + LocalAPIResponse.anthropicEvent(
-                        "content_block_delta",
-                        object: [
-                            "type": "content_block_delta",
-                            "index": 0,
-                            "delta": ["type": "text_delta", "text": delta.content]
-                        ]
-                    )
+                    return LocalAPIResponse.anthropicEvent("content_block_delta", object: [
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": ["type": "text_delta", "text": text]
+                    ])
                 case .ollamaChat:
-                    startedAssistantRole = true
-                    payload = LocalAPIResponse.ollamaChat(
-                        model: snapshot.0,
-                        text: delta.content,
-                        done: false,
-                        reasoningContent: reasoningContent ?? ""
-                    ) + Data("\n".utf8)
+                    return LocalAPIResponse.ollamaChat(model: snapshot.0, text: text, done: false) + Data("\n".utf8)
                 case .ollamaGenerate:
-                    startedAssistantRole = true
-                    payload = LocalAPIResponse.ollamaGenerate(
-                        model: snapshot.0,
-                        text: delta.content,
-                        done: false,
-                        reasoningContent: reasoningContent ?? ""
-                    ) + Data("\n".utf8)
+                    return LocalAPIResponse.ollamaGenerate(model: snapshot.0, text: text, done: false) + Data("\n".utf8)
                 }
-                try await send(connection, payload)
             }
-
-            // Prefill on a long prompt can run for many seconds before the
-            // first token. Keep the connection warm with SSE comments, which
-            // every OpenAI-compatible client ignores.
-            let heartbeat = dialect.usesServerSentEvents
-                ? Task { [weak self] in
-                    while !Task.isCancelled {
-                        try await Task.sleep(for: .seconds(15))
-                        try await self?.send(connection, Data(": ping\n\n".utf8))
-                    }
-                }
-                : nil
-            defer { heartbeat?.cancel() }
-
             for await token in stream {
-                heartbeat?.cancel()
-                do {
-                    try await emitOpenAICompatibleDelta(
-                        reasoningFilter.consume(token)
-                    )
-                } catch {
+                streamBudget.noteConsume()
+                let chunk: String
+                if !emittedReasoningPrefix {
+                    emittedReasoningPrefix = true
+                    chunk = reasoningPrefix + token
+                } else {
+                    chunk = token
+                }
+                let step = stopFilter.append(chunk)
+                if !step.emit.isEmpty {
+                    streamedOutput += step.emit
+                    do { try await send(connection, payload(for: step.emit)) }
+                    catch { await cancelInference(); connection.cancel(); return }
+                }
+                if step.stopped {
+                    stopTriggered = true
                     await cancelInference()
-                    connection.cancel()
-                    return
+                    break
                 }
             }
-            do {
-                try await emitOpenAICompatibleDelta(reasoningFilter.finish())
-            } catch {
-                await cancelInference()
-                connection.cancel()
-                return
+            if !stopTriggered, inferenceSignal.failure == nil {
+                let tail = stopFilter.finish()
+                if !tail.isEmpty {
+                    streamedOutput += tail
+                    do { try await send(connection, payload(for: tail)) }
+                    catch { connection.cancel(); return }
+                }
             }
-            let timedOut = activeInference?.id == inferenceID
-                && activeInference?.timedOut == true
-            if timedOut {
-                RuntimeLogCenter.emit(
-                    "Generation deadline reached before a terminal stop · model=\(snapshot.0)",
-                    level: .error,
-                    subsystem: "api"
-                )
-                try? await sendStreamingGenerationTimeout(
-                    connection,
-                    dialect: dialect
-                )
-                connection.cancel()
-                return
-            }
-            guard LocalAPIAssistantOutputValidator.hasAnswer(
-                text: streamedOutput,
-                toolCalls: []
-            ) else {
-                RuntimeLogCenter.emit(
-                    "Model returned no assistant answer · model=\(snapshot.0)",
-                    level: .error,
-                    subsystem: "api"
-                )
-                try? await sendStreamingModelError(
-                    connection,
-                    dialect: dialect
-                )
-                connection.cancel()
-                return
-            }
-            switch dialect {
-            case .openAIChat:
-                let generationResult = inferenceSignal.result
-                let finishReason = generationResult?.stopReason == .length
-                    ? "length"
-                    : "stop"
+            if let failure = inferenceSignal.failure {
                 try? await sendFinal(
                     connection,
-                    LocalAPIResponse.openAIStreamTerminator(
-                        id: requestID,
-                        model: snapshot.0,
-                        finishReason: finishReason,
-                        usage: generationResult.map(LocalAPIUsage.init),
-                        includeUsage: decoded.streamIncludeUsage
-                    )
+                    streamingErrorPayload(dialect: dialect, message: failure)
                 )
+                connection.cancel()
+                return
+            }
+            // A reply cut off by the response deadline is truncated as well;
+            // without this the client is told it finished normally.
+            let deadlineHit = activeInference?.id == inferenceID && activeInference?.timedOut == true
+            let truncation = inferenceSignal.didHitTokenLimit || deadlineHit
+            switch dialect {
+            case .openAIChat:
+                let terminalWrites = Self.openAITerminalWrites(
+                    requestID: requestID,
+                    model: snapshot.0,
+                    finishReason: truncation ? "length" : "stop",
+                    usage: decoded.includeUsage ? inferenceSignal.usage : nil
+                )
+                for write in terminalWrites {
+                    if write.isFinal {
+                        try? await sendFinal(connection, write.data)
+                    } else {
+                        try? await send(connection, write.data)
+                    }
+                }
             case .openAIResponses:
                 try? await send(connection, LocalAPIResponse.openAIResponseEvent("response.output_text.done", fields: [
                     "response_id": requestID,
@@ -4092,53 +2176,28 @@ actor LocalAPIServer {
                     "content_index": 0,
                     "text": streamedOutput
                 ]))
-                try? await send(connection, LocalAPIResponse.openAIResponseEvent("response.content_part.done", fields: [
-                    "response_id": requestID,
-                    "item_id": "msg_\(requestID)",
-                    "output_index": 0,
-                    "content_index": 0,
-                    "part": [
-                        "type": "output_text",
-                        "text": streamedOutput,
-                        "annotations": []
-                    ] as [String: Any]
-                ]))
-                try? await send(connection, LocalAPIResponse.openAIResponseEvent("response.output_item.done", fields: [
-                    "response_id": requestID,
-                    "output_index": 0,
-                    "item": [
-                        "id": "msg_\(requestID)",
-                        "type": "message",
-                        "status": "completed",
-                        "role": "assistant",
-                        "content": [[
-                            "type": "output_text",
-                            "text": streamedOutput,
-                            "annotations": []
-                        ]] as [[String: Any]]
-                    ] as [String: Any]
-                ]))
                 try? await sendFinal(connection, LocalAPIResponse.openAIResponseEvent("response.completed", fields: [
                     "response": (try? JSONSerialization.jsonObject(with: LocalAPIResponse.openAIResponse(
                         id: requestID,
                         model: snapshot.0,
                         text: streamedOutput,
-                        reasoningContent: reasoningFilter.reasoningText,
-                        usage: inferenceSignal.result.map(LocalAPIUsage.init)
+                        status: truncation ? "incomplete" : "completed",
+                        usage: inferenceSignal.usage
                     ))) ?? [:]
                 ]))
             case .anthropic:
-                let streamUsage = inferenceSignal.result.map(LocalAPIUsage.init)
+                let stopReason = stopTriggered
+                    ? "stop_sequence"
+                    : (truncation ? "max_tokens" : "end_turn")
                 try? await send(connection, LocalAPIResponse.anthropicEvent("content_block_stop", object: [
                     "type": "content_block_stop", "index": 0
                 ]))
                 try? await send(connection, LocalAPIResponse.anthropicEvent("message_delta", object: [
                     "type": "message_delta",
-                    "delta": ["stop_reason": "end_turn", "stop_sequence": NSNull()],
+                    "delta": ["stop_reason": stopReason, "stop_sequence": NSNull()],
                     "usage": [
-                        "input_tokens": streamUsage?.promptTokens
-                            ?? budgetDecision.effectivePrompt.tokens,
-                        "output_tokens": streamUsage?.completionTokens ?? 0
+                        "input_tokens": inferenceSignal.usage.input,
+                        "output_tokens": inferenceSignal.usage.output
                     ]
                 ]))
                 try? await sendFinal(connection, LocalAPIResponse.anthropicEvent("message_stop", object: [
@@ -4149,209 +2208,148 @@ actor LocalAPIServer {
                     model: snapshot.0,
                     text: "",
                     done: true,
-                    reasoningContent: reasoningFilter.reasoningText
+                    doneReason: truncation ? "length" : "stop",
+                    usage: inferenceSignal.usage
                 ) + Data("\n".utf8))
             case .ollamaGenerate:
                 try? await sendFinal(connection, LocalAPIResponse.ollamaGenerate(
                     model: snapshot.0,
                     text: "",
                     done: true,
-                    reasoningContent: reasoningFilter.reasoningText
+                    doneReason: truncation ? "length" : "stop",
+                    usage: inferenceSignal.usage
                 ) + Data("\n".utf8))
             }
             connection.cancel()
         } else {
-            var output = ""
-            output.reserveCapacity(min(maxTokens * 4, 256 * 1_024))
+            var output = reasoningPrefix
+            var detectedCalls: [LocalAPIToolCall] = []
+            var stopTriggered = false
             for await token in stream {
+                streamBudget.noteConsume()
                 output += token
+                if let cut = Self.stopCutIndex(in: output, sequences: decoded.stopSequences) {
+                    output = String(output[..<cut])
+                    stopTriggered = true
+                    await cancelInference()
+                    break
+                }
+                if toolCallingEnabled, token.contains("}") || output.contains("</tool_call>") {
+                    detectedCalls = LocalAPIToolCalling.parse(
+                        output,
+                        tools: decoded.tools,
+                        parallelToolCalls: decoded.parallelToolCalls
+                    )
+                    if !detectedCalls.isEmpty {
+                        await cancelInference()
+                        break
+                    }
+                }
             }
-            let parsedOutput = LocalAPIReasoningFilter.parse(
-                output,
-                prefilledOpening: prefilledReasoningOpen
-            )
-            let cleanedOutput = LocalAPIToolCalling.textResponse(from: output)
-                ?? parsedOutput.content
-            let parsedToolCalls = toolCallingEnabled
-                ? LocalAPIToolCalling.parseResult(
-                    output,
-                    tools: decoded.tools,
-                    parallelToolCalls: parallelLimit > 1,
-                    validateSchemas: snapshot.6,
-                    parser: snapshot.7.toolParser,
-                    maximumCalls: parallelLimit
-                )
-                : LocalAPIToolCallParseResult(calls: [], failure: nil, dialect: "none")
-            let detectedCalls = parsedToolCalls.calls
-            let timedOut = activeInference?.id == inferenceID
-                && activeInference?.timedOut == true
-            if timedOut, !toolCallingEnabled {
+            // A failed generation must never be reported as a 200 with
+            // partial text — API clients would treat the turn as complete.
+            if let failure = inferenceSignal.failure, detectedCalls.isEmpty {
+                await error(connection, status: 500, message: failure, dialect: dialect, corsOrigin: corsOrigin)
+                return
+            }
+            if detectedCalls.isEmpty,
+               activeInference?.id == inferenceID,
+               activeInference?.timedOut == true {
                 await error(
                     connection,
                     status: 504,
-                    message: LocalAPIInferencePolicy.responseTimeoutMessage,
-                    dialect: dialect
+                    message: "The on-device model did not finish within the deadline. Please retry with a smaller context or model.",
+                    dialect: dialect,
+                    corsOrigin: corsOrigin
                 )
                 return
             }
-            let invalidToolResponse = toolCallingEnabled
-                && detectedCalls.isEmpty
-                && (
-                    decoded.toolChoice != .auto
-                        || LocalAPIToolCalling.containsToolCallEnvelope(output)
-                        || parsedToolCalls.failure != nil
-                        || timedOut
-                )
-            if invalidToolResponse {
-                await error(
-                    connection,
-                    status: 502,
-                    message: timedOut
-                        ? LocalAPIInferencePolicy.toolTimeoutMessage
-                        : LocalAPIToolCalling.toolCallErrorMessage(
-                            for: parsedToolCalls,
-                            tools: decoded.tools
-                        ),
-                    dialect: dialect
-                )
-                return
-            }
-            guard LocalAPIAssistantOutputValidator.hasAnswer(
-                text: cleanedOutput,
-                toolCalls: detectedCalls
-            ) else {
-                RuntimeLogCenter.emit(
-                    "Model returned no assistant answer · model=\(snapshot.0)",
-                    level: .error,
-                    subsystem: "api"
-                )
-                await error(
-                    connection,
-                    status: 502,
-                    message: LocalAPIAssistantOutputValidator.noAnswerMessage,
-                    dialect: dialect
-                )
-                return
-            }
+            let usage = inferenceSignal.usage
+            let truncation = inferenceSignal.didHitTokenLimit
             let payload: Data
-            let generationUsage = inferenceSignal.result.map(LocalAPIUsage.init)
             switch dialect {
             case .openAIChat:
-                let generationResult = inferenceSignal.result
+                let calls = toolCallingEnabled
+                    ? detectedCalls.isEmpty ? LocalAPIToolCalling.parse(
+                        output,
+                        tools: decoded.tools,
+                        parallelToolCalls: decoded.parallelToolCalls
+                    ) : detectedCalls
+                    : []
                 payload = LocalAPIResponse.openAIChatCompletion(
                     id: "chatcmpl-\(UUID().uuidString)",
                     model: snapshot.0,
-                    text: cleanedOutput,
-                    toolCalls: detectedCalls,
-                    reasoningContent: parsedOutput.reasoning,
-                    finishReason: detectedCalls.isEmpty
-                        ? (generationResult?.stopReason == .length ? "length" : "stop")
-                        : "tool_calls",
-                    usage: generationResult.map(LocalAPIUsage.init)
+                    text: output,
+                    toolCalls: calls,
+                    finishReason: truncation && calls.isEmpty ? "length" : nil,
+                    usage: usage
                 )
             case .openAIResponses:
                 payload = LocalAPIResponse.openAIResponse(
                     id: "resp_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))",
                     model: snapshot.0,
-                    text: cleanedOutput,
-                    toolCalls: detectedCalls,
-                    reasoningContent: parsedOutput.reasoning,
-                    usage: generationUsage
+                    text: output,
+                    status: truncation ? "incomplete" : "completed",
+                    usage: usage
                 )
             case .anthropic:
-                payload = detectedCalls.isEmpty
+                let calls = toolCallingEnabled
+                    ? detectedCalls.isEmpty ? LocalAPIToolCalling.parse(
+                        output,
+                        tools: decoded.tools,
+                        parallelToolCalls: false
+                    ) : detectedCalls
+                    : []
+                let stopReason = stopTriggered
+                    ? "stop_sequence"
+                    : (truncation ? "max_tokens" : "end_turn")
+                payload = calls.isEmpty
                     ? LocalAPIResponse.anthropicMessage(
                         id: "msg_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))",
                         model: snapshot.0,
-                        text: cleanedOutput,
-                        reasoningContent: parsedOutput.reasoning,
-                        usage: generationUsage
+                        text: output,
+                        stopReason: stopReason,
+                        usage: usage
                     )
                     : LocalAPIResponse.anthropicToolMessage(
                         id: "msg_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))",
                         model: snapshot.0,
-                        calls: detectedCalls,
-                        usage: generationUsage
+                        calls: calls,
+                        usage: usage
                     )
             case .ollamaChat:
-                payload = detectedCalls.isEmpty
+                let calls = toolCallingEnabled
+                    ? detectedCalls.isEmpty ? LocalAPIToolCalling.parse(
+                        output,
+                        tools: decoded.tools,
+                        parallelToolCalls: false
+                    ) : detectedCalls
+                    : []
+                payload = calls.isEmpty
                     ? LocalAPIResponse.ollamaChat(
                         model: snapshot.0,
-                        text: cleanedOutput,
+                        text: output,
                         done: true,
-                        reasoningContent: parsedOutput.reasoning
+                        doneReason: truncation ? "length" : "stop",
+                        usage: usage
                     )
                     : LocalAPIResponse.ollamaToolCalls(
                         model: snapshot.0,
-                        calls: detectedCalls,
-                        done: true
+                        calls: calls,
+                        done: true,
+                        usage: usage
                     )
             case .ollamaGenerate:
                 payload = LocalAPIResponse.ollamaGenerate(
                     model: snapshot.0,
-                    text: cleanedOutput,
+                    text: output,
                     done: true,
-                    reasoningContent: parsedOutput.reasoning
+                    doneReason: truncation ? "length" : "stop",
+                    usage: usage
                 )
             }
-            await respond(
-                connection,
-                status: 200,
-                contentType: "application/json",
-                data: payload,
-                headers: budgetDecision.headers
-            )
+            await respond(connection, status: 200, contentType: "application/json", data: payload, corsOrigin: corsOrigin)
         }
-    }
-
-    private func respondBudgetError(
-        _ connection: NWConnection,
-        error budgetError: LocalAPITokenBudgetError,
-        dialect: Dialect,
-        contextWindow: Int,
-        originalPrompt: LocalAPITokenCount?,
-        effectivePrompt: LocalAPITokenCount?
-    ) async {
-        let message: String
-        let parameter: String
-        let code: String
-        switch budgetError {
-        case .invalidRequestedOutput(let parameterName, let value):
-            message = "The requested output token limit \(value) is invalid. It must be greater than zero."
-            parameter = parameterName
-            code = "invalid_value"
-        case .outputLimitExceeded(let parameterName, let requested, let maximum):
-            message = "The requested output token limit \(requested) exceeds this runtime's maximum of \(maximum) tokens."
-            parameter = parameterName
-            code = "max_tokens_exceeded"
-        case .contextLengthExceeded(_, let promptTokens, let completionTokens, let parameterName):
-            message = "This model's maximum context length is \(contextWindow) tokens. The request requires approximately \(promptTokens + completionTokens) tokens: \(promptTokens) prompt tokens plus \(completionTokens) requested completion tokens. Reduce the message content or requested completion length."
-            parameter = parameterName
-            code = "context_length_exceeded"
-        case .noOutputCapacity(_, let promptTokens, let parameterName):
-            message = "This model has no output capacity remaining after the \(promptTokens)-token prompt and required runtime reserve. Reduce the message content."
-            parameter = parameterName
-            code = "context_length_exceeded"
-        }
-        var headers: [String: String] = [
-            "X-Model-Context-Window": String(contextWindow)
-        ]
-        if let originalPrompt {
-            headers["X-Original-Prompt-Tokens"] = String(originalPrompt.tokens)
-        }
-        if let effectivePrompt {
-            headers["X-Effective-Prompt-Tokens"] = String(effectivePrompt.tokens)
-            headers["X-Token-Count-Mode"] = effectivePrompt.mode.rawValue
-        }
-        await error(
-            connection,
-            status: 400,
-            message: message,
-            dialect: dialect,
-            parameter: parameter,
-            code: code,
-            headers: headers
-        )
     }
 
     private func inferenceStream(
@@ -4359,63 +2357,112 @@ actor LocalAPIServer {
         maxTokens: Int?,
         temperature: Double?,
         topP: Double?,
-        jsonMode: Bool,
-        forceNoThinking: Bool,
-        toolConstraint: MLXToolCallConstraintConfiguration?,
-        nativeTools: [AssistantNativeToolDefinition],
-        nativeToolFormat: AssistantNativeToolFormat?,
-        signal: LocalAPIInferenceSignal
+        signal: LocalAPIInferenceSignal,
+        inferenceID: UUID,
+        budget: LocalAPIStreamBudget,
+        connection: NWConnection
     ) async -> AsyncStream<String> {
         AsyncStream { continuation in
             signal.attach(continuation)
             Task { @MainActor in
                 CodingAssistantService.shared.generate(
                     messages: messages,
+                    owner: inferenceID,
                     maxTokensOverride: maxTokens,
                     temperatureOverride: temperature,
                     topPOverride: topP,
-                    jsonMode: jsonMode,
-                    toolConstraint: toolConstraint,
-                    nativeTools: nativeTools,
-                    nativeToolFormat: nativeToolFormat,
-                    forceNoThinking: forceNoThinking,
-                    onToken: { continuation.yield($0) },
-                    onGenerationResult: { signal.record($0) },
-                    onComplete: { _ in signal.finish() }
+                    onToken: { token in
+                        signal.noteOutputToken()
+                        if budget.isOverflowed { return }
+                        if budget.noteYield() {
+                            // The consumer stopped draining the stream (a
+                            // stalled or malicious client). Fail the stream,
+                            // cancel the socket so any blocked write unblocks,
+                            // and stop generation immediately.
+                            signal.fail("The client stopped reading; streaming was cancelled.")
+                            connection.cancel()
+                            Task { @MainActor in
+                                CodingAssistantService.shared.stopGeneration(owner: inferenceID)
+                            }
+                            return
+                        }
+                        continuation.yield(token)
+                    },
+                    onComplete: { _ in
+                        // Usage lives on the MainActor service; hop so the
+                        // final snapshot is captured before the stream
+                        // closes and callers read `signal.usage`.
+                        Task { @MainActor in
+                            let service = CodingAssistantService.shared
+                            let input = service.lastPromptTokens > 0
+                                ? service.lastPromptTokens
+                                : service.estimatedInputTokens
+                            if service.lastOutputTokens > 0 {
+                                signal.setUsage(input: input, output: service.lastOutputTokens)
+                            } else {
+                                signal.setUsage(input: input, output: signal.usage.output)
+                            }
+                            signal.setHitTokenLimit(service.lastGenerationHitTokenLimit)
+                            signal.finish()
+                        }
+                    },
+                    onError: { message in signal.fail(message) }
                 )
             }
-            continuation.onTermination = { termination in
-                // `signal.finish()` is the normal end of a completed request.
-                // Do not cancel the runtime for that case: the callback can be
-                // delivered after the next Hermes request has already started,
-                // and an unconditional stop would cancel the new generation.
-                // Only a consumer-side cancellation means the HTTP client went
-                // away before the model finished.
-                guard case .cancelled = termination else { return }
-                Task { @MainActor in CodingAssistantService.shared.stopGeneration() }
+            continuation.onTermination = { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    // Only stop the generation this request owns — a late
+                    // termination callback must not cancel a newer request.
+                    guard await self.activeInference?.id == inferenceID else { return }
+                    CodingAssistantService.shared.stopGeneration(owner: inferenceID)
+                }
             }
         }
     }
 
-    /// Give a request arriving immediately after another response a small
-    /// hand-off window. The gate remains single-flight; this only removes the
-    /// race between the native completion callback and the next HTTP request.
-    private func acquireInferenceLease() async -> UUID? {
-        for _ in 0..<60 {
-            if let lease = RemoteInferenceGate.shared.acquire() {
-                return lease
-            }
-            do {
-                try await Task.sleep(for: .milliseconds(50))
-            } catch {
-                return nil
+    /// Dialect-appropriate in-stream error frame for SSE responses that
+    /// already sent 200 + streaming headers and cannot switch to an HTTP
+    /// error status anymore.
+    private func streamingErrorPayload(dialect: Dialect, message: String) -> Data {
+        switch dialect {
+        case .openAIChat:
+            return Data("data: ".utf8)
+                + LocalAPIResponse.json(["error": ["message": message, "type": "server_error"]])
+                + Data("\n\n".utf8)
+        case .openAIResponses:
+            return LocalAPIResponse.openAIResponseEvent("error", fields: [
+                "code": "server_error",
+                "message": message
+            ])
+        case .anthropic:
+            return LocalAPIResponse.anthropicEvent("error", object: [
+                "type": "error",
+                "error": ["type": "api_error", "message": message]
+            ])
+        case .ollamaChat, .ollamaGenerate:
+            return LocalAPIResponse.json(["error": message]) + Data("\n".utf8)
+        }
+    }
+
+    /// Earliest occurrence of any stop sequence in `text`. Callers truncate
+    /// the response before that index and end the turn, matching hosted APIs.
+    static func stopCutIndex(in text: String, sequences: [String]) -> String.Index? {
+        var best: String.Index?
+        for sequence in sequences where !sequence.isEmpty {
+            guard let range = text.range(of: sequence) else { continue }
+            if let current = best {
+                if range.lowerBound < current { best = range.lowerBound }
+            } else {
+                best = range.lowerBound
             }
         }
-        return nil
+        return best
     }
 
     private func cancelInference() async {
-        await MainActor.run { CodingAssistantService.shared.stopGeneration() }
+        let owner = activeInference?.id
+        await MainActor.run { CodingAssistantService.shared.stopGeneration(owner: owner) }
     }
 
     private func cancelInference(
@@ -4433,204 +2480,59 @@ actor LocalAPIServer {
         // decode has fully unwound, which previously left clients generating
         // indefinitely after their deadline.
         activeInference?.signal.finish()
+        // On client disconnect or backpressure overflow, cancel the socket too
+        // so any blocked `send()` unblocks immediately. On deadline timeout,
+        // keep the socket open so the handler can deliver 504 / truncated frame
+        // (still bounded by `writeTimeout`).
+        if !timedOut {
+            activeInference?.connection.cancel()
+        }
         await cancelInference()
     }
 
-    private func listOpenAIModels(_ connection: NWConnection) async {
-        let modelSnapshot = await MainActor.run {
-            (
-                CodingAssistantService.shared.activeModel,
-                AppSettings.shared.localAPIToolCallingEnabled,
-                AppSettings.shared.localAPIParallelToolCallsEnabled,
-                LocalAPIParallelToolCallsSetting(
-                    rawValue: AppSettings.shared.localAPIParallelToolCallsLimit
-                )?.maximumCalls ?? LocalAPIParallelToolCallsSetting.automaticTwo.maximumCalls,
-                CodingAssistantService.shared.localAPIEffectiveMaximumOutputTokens
-            )
-        }
-        let model = modelSnapshot.0
-        let profile = ModelCapabilityProfile.resolve(for: model)
-        var capabilities = ["chat", "streaming"]
-        if modelSnapshot.1 {
-            capabilities.append("tools")
-            if modelSnapshot.2,
-               profile.effectiveParallelLimit(
-                   requestAllowsParallel: true,
-                   globalEnabled: true,
-                   configuredMaximumCalls: modelSnapshot.3
-               ) > 1 {
-                capabilities.append("parallel_tool_calls")
+    private func monitorDisconnect(
+        _ connection: NWConnection,
+        inferenceID: UUID
+    ) async {
+        while !Task.isCancelled {
+            let disconnected = await withCheckedContinuation {
+                (continuation: CheckedContinuation<Bool, Never>) in
+                connection.receive(
+                    minimumIncompleteLength: 1,
+                    maximumLength: 1_024
+                ) { data, _, isComplete, error in
+                    continuation.resume(
+                        returning: error != nil
+                            || isComplete
+                            || (data?.isEmpty == true)
+                    )
+                }
+            }
+            if disconnected {
+                await cancelInference(
+                    inferenceID: inferenceID,
+                    reason: "client disconnected"
+                )
+                return
             }
         }
+    }
+
+    private func listOpenAIModels(_ connection: NWConnection, corsOrigin: String?) async {
+        let model = await MainActor.run { CodingAssistantService.shared.activeModel }
         let payload = LocalAPIResponse.json([
             "object": "list",
             "data": [[
                 "id": model.id,
                 "object": "model",
                 "created": 0,
-                "owned_by": "on-device",
-                "root": model.repoID,
-                "context_length": profile.effectiveContextWindow,
-                "context_window": profile.effectiveContextWindow,
-                "max_context_length": profile.effectiveContextWindow,
-                "max_input_tokens": profile.effectiveContextWindow,
-                "context_window_tokens": profile.effectiveContextWindow,
-                "configured_context_length": profile.configuredContextLength,
-                "model_context_length": profile.modelContextLength,
-                "max_kv_cache_tokens": profile.maximumKVCacheTokens,
-                "max_output_tokens": modelSnapshot.4,
-                "default_max_tokens": min(profile.defaultOutputTokens, modelSnapshot.4),
-                "token_count_mode": profile.runtimeLimits.tokenCountMode.rawValue,
-                "tool_parser": profile.toolParser.rawValue,
-                "reasoning_parser": profile.reasoningParser.rawValue,
-                "parallel_tool_call_limit": profile.effectiveParallelLimit(
-                    requestAllowsParallel: true,
-                    globalEnabled: modelSnapshot.2,
-                    configuredMaximumCalls: modelSnapshot.3
-                ),
-                "context_compaction": "automatic",
-                "compaction_threshold": ConversationContextCompactor.triggerFraction,
-                "supports_tools": modelSnapshot.1,
-                "supports_tool_calls": modelSnapshot.1,
-                "capabilities": capabilities
+                "owned_by": "on-device"
             ]]
         ])
-        await respond(connection, status: 200, contentType: "application/json", data: payload)
+        await respond(connection, status: 200, contentType: "application/json", data: payload, corsOrigin: corsOrigin)
     }
 
-    private func aiderConfiguration(_ connection: NWConnection) async {
-        let snapshot = await MainActor.run {
-            (
-                CodingAssistantService.shared.activeModel,
-                AppSettings.shared.localAPIToolCallingEnabled,
-                CodingAssistantService.shared.isVisionChatCapable,
-                CodingAssistantService.shared.localAPIEffectiveMaximumOutputTokens
-            )
-        }
-        let profile = ModelCapabilityProfile.resolve(for: snapshot.0)
-        let export = AiderConfigurationExporter.export(
-            modelID: snapshot.0.id,
-            profile: profile,
-            supportsFunctionCalling: snapshot.1 && profile.toolParser != .none,
-            supportsVision: snapshot.2,
-            effectiveMaximumOutputTokens: snapshot.3
-        )
-        let payload = LocalAPIResponse.json([
-            "model": export.modelName,
-            "metadata_filename": ".aider.model.metadata.json",
-            "metadata_json": export.metadataJSON,
-            "settings_filename": ".aider.model.settings.yml",
-            "settings_yaml": export.settingsYAML,
-            "launch_command": export.launchCommand,
-            "context_window": profile.effectiveContextWindow,
-            "max_output_tokens": snapshot.3,
-            "default_max_tokens": min(profile.defaultOutputTokens, snapshot.3)
-        ])
-        await respond(connection, status: 200, contentType: "application/json", data: payload)
-    }
-
-    private func describeAPI(_ connection: NWConnection) async {
-        let payload = LocalAPIResponse.json([
-            "name": "On Device LAS",
-            "status": "ok",
-            "authentication": ["bearer", "x-api-key"],
-            "openai_base_url": "/v1",
-            "ollama_base_url": "/api",
-            "endpoints": [
-                "/v1/models",
-                "/v1/models/{model}",
-                "/v1/aider/config",
-                "/v1/chat/completions",
-                "/v1/responses",
-                "/v1/messages",
-                "/api/tags",
-                "/api/ps",
-                "/api/version",
-                "/api/show",
-                "/api/chat",
-                "/api/generate"
-            ]
-        ])
-        await respond(
-            connection,
-            status: 200,
-            contentType: "application/json",
-            data: payload
-        )
-    }
-
-    private func retrieveOpenAIModel(
-        _ request: HTTPRequest,
-        connection: NWConnection
-    ) async {
-        let rawID = String(request.path.dropFirst("/v1/models/".count))
-        guard let requested = rawID.removingPercentEncoding, !requested.isEmpty else {
-            await error(
-                connection,
-                status: 404,
-                message: "Model not found",
-                dialect: .openAIChat
-            )
-            return
-        }
-
-        let snapshot = await MainActor.run {
-            (
-                CodingAssistantService.shared.activeModel,
-                CodingAssistantService.shared.localAPIEffectiveMaximumOutputTokens
-            )
-        }
-        guard LocalAPIValidation.modelMatches(
-            requested,
-            id: snapshot.0.id,
-            repoID: snapshot.0.repoID
-        ) else {
-            await error(
-                connection,
-                status: 404,
-                message: "Model '\(requested)' not found",
-                dialect: .openAIChat
-            )
-            return
-        }
-
-        let payload = LocalAPIResponse.json(
-            openAIModelObject(snapshot.0, effectiveMaximumOutputTokens: snapshot.1)
-        )
-        await respond(
-            connection,
-            status: 200,
-            contentType: "application/json",
-            data: payload
-        )
-    }
-
-    private func openAIModelObject(
-        _ model: AssistantModel,
-        effectiveMaximumOutputTokens: Int
-    ) -> [String: Any] {
-        let profile = ModelCapabilityProfile.resolve(for: model)
-        return [
-            "id": model.id,
-            "object": "model",
-            "created": 0,
-            "owned_by": "on-device",
-            "root": model.repoID,
-            "context_length": profile.effectiveContextWindow,
-            "context_window": profile.effectiveContextWindow,
-            "max_context_length": profile.effectiveContextWindow,
-            "max_input_tokens": profile.effectiveContextWindow,
-            "context_window_tokens": profile.effectiveContextWindow,
-            "configured_context_length": profile.configuredContextLength,
-            "model_context_length": profile.modelContextLength,
-            "max_kv_cache_tokens": profile.maximumKVCacheTokens,
-            "max_output_tokens": effectiveMaximumOutputTokens,
-            "default_max_tokens": min(profile.defaultOutputTokens, effectiveMaximumOutputTokens),
-            "token_count_mode": profile.runtimeLimits.tokenCountMode.rawValue
-        ]
-    }
-
-    private func listOllamaModels(_ connection: NWConnection) async {
+    private func listOllamaModels(_ connection: NWConnection, corsOrigin: String?) async {
         let model = await MainActor.run { CodingAssistantService.shared.activeModel }
         let payload = LocalAPIResponse.json([
             "models": [[
@@ -4639,268 +2541,267 @@ actor LocalAPIServer {
                 "modified_at": ISO8601DateFormatter().string(from: Date()),
                 "size": model.downloadSizeBytes ?? 0,
                 "digest": "",
-                "details": [
-                    "parent_model": "",
-                    "family": model.repoID,
-                    "families": [model.repoID],
-                    "format": model.runtime == .llamaCpp ? "gguf" : "mlx"
-                ]
+                "details": ["family": model.repoID, "format": model.runtime == .coreAI ? "coreai" : (model.runtime == .llamaCpp ? "gguf" : "mlx")]
             ]]
         ])
-        await respond(connection, status: 200, contentType: "application/json", data: payload)
+        await respond(connection, status: 200, contentType: "application/json", data: payload, corsOrigin: corsOrigin)
     }
 
-    private func listRunningOllamaModels(_ connection: NWConnection) async {
-        let snapshot = await MainActor.run {
-            (
-                CodingAssistantService.shared.activeModel,
-                CodingAssistantService.shared.state,
-                ProcessInfo.processInfo.physicalMemory
-            )
-        }
-        let isResident: Bool
-        switch snapshot.1 {
-        case .ready, .generating:
-            isResident = true
-        case .unloaded, .loading, .failed:
-            isResident = false
-        }
-
-        let models: [[String: Any]]
-        if isResident {
-            let profile = ModelCapabilityProfile.resolve(for: snapshot.0)
-            models = [[
-                "name": snapshot.0.id,
-                "model": snapshot.0.id,
-                "size": snapshot.0.downloadSizeBytes ?? 0,
-                "digest": "",
-                "details": [
-                    "parent_model": "",
-                    "format": snapshot.0.runtime == .llamaCpp ? "gguf" : "mlx",
-                    "family": snapshot.0.repoID,
-                    "families": [snapshot.0.repoID]
-                ],
-                "expires_at": ISO8601DateFormatter().string(
-                    from: Date().addingTimeInterval(300)
-                ),
-                "size_vram": snapshot.2,
-                "context_length": profile.configuredContextLength
-            ]]
-        } else {
-            models = []
-        }
-
-        await respond(
-            connection,
-            status: 200,
-            contentType: "application/json",
-            data: LocalAPIResponse.json(["models": models])
+    private func embed(_ request: HTTPRequest, connection: NWConnection) async {
+        let dialect = Self.dialect(forPath: request.path)
+        let corsOrigin = LocalAPIValidation.allowedCORSOrigin(
+            origin: request.headers["origin"],
+            settingValue: AppSettings.shared.localAPICORSOrigins
         )
-    }
-
-    private func showOllamaVersion(_ connection: NWConnection) async {
-        let version = Bundle.main.object(
-            forInfoDictionaryKey: "CFBundleShortVersionString"
-        ) as? String ?? "0"
-        await respond(
-            connection,
-            status: 200,
-            contentType: "application/json",
-            data: LocalAPIResponse.json(["version": version])
-        )
+        guard request.headers["content-type"]?.lowercased().hasPrefix("application/json") == true else {
+            await error(connection, status: 415, message: "Content-Type must be application/json", dialect: dialect, corsOrigin: corsOrigin)
+            return
+        }
+        guard activeEmbedRequests < maxConcurrentEmbedRequests else {
+            await error(connection, status: 503, message: "Embedding worker busy; retry shortly", dialect: dialect, corsOrigin: corsOrigin)
+            return
+        }
+        activeEmbedRequests += 1
+        defer { activeEmbedRequests = max(0, activeEmbedRequests - 1) }
+        let timedOut = BridgeFlag()
+        do {
+            let decoded = try LocalAPIEmbeddings.decode(request.body ?? Data())
+            let inputs = decoded.inputs
+            let embedTask = Task.detached { try LocalAPIEmbeddings.embed(inputs) }
+            let disconnectTask = Task {
+                while !Task.isCancelled {
+                    let disconnected = await withCheckedContinuation {
+                        (continuation: CheckedContinuation<Bool, Never>) in
+                        connection.receive(minimumIncompleteLength: 1, maximumLength: 1_024) {
+                            data, _, isComplete, error in
+                            continuation.resume(
+                                returning: error != nil
+                                    || isComplete
+                                    || (data?.isEmpty == true)
+                            )
+                        }
+                    }
+                    if disconnected {
+                        embedTask.cancel()
+                        connection.cancel()
+                        return
+                    }
+                }
+            }
+            let timeout = embedTimeout
+            let timeoutTask = Task {
+                do {
+                    try await Task.sleep(for: timeout)
+                    timedOut.set()
+                    embedTask.cancel()
+                } catch {}
+            }
+            defer {
+                disconnectTask.cancel()
+                timeoutTask.cancel()
+                embedTask.cancel()
+            }
+            let vectors = try await embedTask.value
+            await respond(connection, status: 200, contentType: "application/json",
+                          data: LocalAPIEmbeddings.response(vectors, for: decoded, path: request.path), corsOrigin: corsOrigin)
+        } catch is CancellationError {
+            if timedOut.value {
+                await error(connection, status: 504, message: "Embedding request timed out", dialect: dialect, corsOrigin: corsOrigin)
+            } else {
+                connection.cancel()
+            }
+        } catch is LocalAPIEmbeddings.Unavailable {
+            await error(connection, status: 503, message: "On-device embeddings are unavailable on this device", dialect: dialect, corsOrigin: corsOrigin)
+        } catch LocalAPIProtocolError.malformed(let message), LocalAPIProtocolError.unsupported(let message) {
+            await error(connection, status: 400, message: message, dialect: dialect, corsOrigin: corsOrigin)
+        } catch {
+            await self.error(connection, status: 400, message: "Malformed request", dialect: dialect, corsOrigin: corsOrigin)
+        }
     }
 
     private func showOllamaModel(_ request: HTTPRequest, connection: NWConnection) async {
+        let corsOrigin = LocalAPIValidation.allowedCORSOrigin(
+            origin: request.headers["origin"],
+            settingValue: AppSettings.shared.localAPICORSOrigins
+        )
         guard request.headers["content-type"]?.lowercased().hasPrefix("application/json") == true,
               let body = request.body,
               let raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
-            await error(connection, status: 400, message: "JSON body required", dialect: .ollamaChat)
+            await error(connection, status: 400, message: "JSON body required", dialect: .ollamaChat, corsOrigin: corsOrigin)
             return
         }
         let model = await MainActor.run { CodingAssistantService.shared.activeModel }
-        let profile = ModelCapabilityProfile.resolve(for: model)
-        var capabilities = ["completion"]
-        if model.supportsTools {
-            capabilities.append("tools")
-        }
-        if model.supportsThinking {
-            capabilities.append("thinking")
-        }
         let requested = (raw["model"] ?? raw["name"]) as? String
         guard requested == nil || requested?.isEmpty == true
                 || LocalAPIValidation.modelMatches(requested!, id: model.id, repoID: model.repoID) else {
-            await error(connection, status: 404, message: "Model '\(requested!)' is not loaded", dialect: .ollamaChat)
+            await error(connection, status: 404, message: "Unknown or unloaded model", dialect: .ollamaChat, corsOrigin: corsOrigin)
             return
         }
         let payload = LocalAPIResponse.json([
             "license": "",
             "modelfile": "",
-            "parameters": "num_ctx \(profile.configuredContextLength)",
+            "parameters": "",
             "template": "",
-            "capabilities": capabilities,
-            "modified_at": ISO8601DateFormatter().string(from: Date()),
             "details": [
-                "parent_model": "",
                 "family": model.repoID,
-                "families": [model.repoID],
-                "format": model.runtime == .llamaCpp ? "gguf" : "mlx"
+                "format": model.runtime == .coreAI ? "coreai" : (model.runtime == .llamaCpp ? "gguf" : "mlx")
             ],
-            "model_info": [
-                "general.architecture": model.repoID,
-                "\(model.repoID).context_length": profile.configuredContextLength
-            ]
+            "model_info": ["general.architecture": model.repoID]
         ])
-        await respond(connection, status: 200, contentType: "application/json", data: payload)
+        await respond(connection, status: 200, contentType: "application/json", data: payload, corsOrigin: corsOrigin)
     }
 
-    /// Terminate a stream that already committed to a 200 response with an
-    /// in-band error event. HTTP error statuses are only possible before the
-    /// streaming headers go out.
-    private func sendStreamingErrorEvent(
+    private func sendToolAwareTextDelta(
         _ connection: NWConnection,
         dialect: Dialect,
-        type: String,
-        message: String
+        model: String,
+        requestID: String,
+        text: String,
+        startsStream: Bool
+    ) async throws {
+        switch dialect {
+        case .openAIChat:
+            let write = Self.openAIToolAwareDeltaWrite(
+                requestID: requestID,
+                model: model,
+                text: text,
+                startsStream: startsStream
+            )
+            if write.isFinal {
+                try await sendFinal(connection, write.data)
+            } else {
+                try await send(connection, write.data)
+            }
+        case .anthropic:
+            if startsStream {
+                try await send(connection, LocalAPIResponse.anthropicEvent(
+                    "content_block_start",
+                    object: [
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": ["type": "text", "text": ""]
+                    ]
+                ))
+            }
+            try await send(connection, LocalAPIResponse.anthropicEvent(
+                "content_block_delta",
+                object: [
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": ["type": "text_delta", "text": text]
+                ]
+            ))
+        case .ollamaChat:
+            try await send(
+                connection,
+                LocalAPIResponse.ollamaChat(
+                    model: model,
+                    text: text,
+                    done: false
+                ) + Data("\n".utf8)
+            )
+        case .openAIResponses, .ollamaGenerate:
+            break
+        }
+    }
+
+    private func finishToolAwareTextStream(
+        _ connection: NWConnection,
+        dialect: Dialect,
+        model: String,
+        requestID: String
     ) async throws {
         switch dialect {
         case .openAIChat:
             try await sendFinal(
                 connection,
                 Data("data: ".utf8)
-                    + LocalAPIResponse.json([
-                        "error": ["type": type, "message": message]
-                    ])
+                    + LocalAPIResponse.openAIChunk(
+                        id: requestID,
+                        model: model,
+                        text: "",
+                        finishReason: "stop"
+                    )
                     + Data("\n\ndata: [DONE]\n\n".utf8)
             )
-        case .openAIResponses:
-            try await sendFinal(
-                connection,
-                LocalAPIResponse.openAIResponseEvent(
-                    "error",
-                    fields: [
-                        "error": ["type": type, "message": message]
-                    ]
-                )
-            )
         case .anthropic:
+            try await send(connection, LocalAPIResponse.anthropicEvent(
+                "content_block_stop",
+                object: ["type": "content_block_stop", "index": 0]
+            ))
+            try await send(connection, LocalAPIResponse.anthropicEvent(
+                "message_delta",
+                object: [
+                    "type": "message_delta",
+                    "delta": [
+                        "stop_reason": "end_turn",
+                        "stop_sequence": NSNull()
+                    ],
+                    "usage": ["output_tokens": 0]
+                ]
+            ))
+            try await sendFinal(connection, LocalAPIResponse.anthropicEvent(
+                "message_stop",
+                object: ["type": "message_stop"]
+            ))
+        case .ollamaChat:
             try await sendFinal(
                 connection,
-                LocalAPIResponse.anthropicEvent(
-                    "error",
-                    object: [
-                        "type": "error",
-                        "error": ["type": type, "message": message]
-                    ]
-                )
-            )
-        case .ollamaChat, .ollamaGenerate:
-            try await sendFinal(
-                connection,
-                LocalAPIResponse.json([
-                    "error": message,
-                    "error_type": type
-                ]) + Data("\n".utf8)
-            )
-        }
-    }
-
-    private func sendStreamingModelError(
-        _ connection: NWConnection,
-        dialect: Dialect
-    ) async throws {
-        try await sendStreamingErrorEvent(
-            connection,
-            dialect: dialect,
-            type: "model_no_answer",
-            message: LocalAPIAssistantOutputValidator.noAnswerMessage
-        )
-    }
-
-    private func sendStreamingGenerationTimeout(
-        _ connection: NWConnection,
-        dialect: Dialect
-    ) async throws {
-        try await sendStreamingErrorEvent(
-            connection,
-            dialect: dialect,
-            type: "generation_timeout",
-            message: LocalAPIInferencePolicy.responseTimeoutMessage
-        )
-    }
-
-    private func sendOpenAIResponseToolCompletion(
-        _ connection: NWConnection,
-        requestID: String,
-        model: String,
-        calls: [LocalAPIToolCall]
-    ) async throws {
-        for (index, call) in calls.enumerated() {
-            let item: [String: Any] = [
-                "id": "fc_\(call.id)",
-                "type": "function_call",
-                "status": "in_progress",
-                "call_id": call.id,
-                "name": call.name,
-                "arguments": ""
-            ]
-            try await send(connection, LocalAPIResponse.openAIResponseEvent(
-                "response.output_item.added",
-                fields: [
-                    "response_id": requestID,
-                    "output_index": index,
-                    "item": item
-                ]
-            ))
-            for fragment in Self.fragmented(call.argumentsJSON) {
-                try await send(connection, LocalAPIResponse.openAIResponseEvent(
-                    "response.function_call_arguments.delta",
-                    fields: [
-                        "response_id": requestID,
-                        "item_id": "fc_\(call.id)",
-                        "output_index": index,
-                        "delta": fragment
-                    ]
-                ))
-            }
-            try await send(connection, LocalAPIResponse.openAIResponseEvent(
-                "response.function_call_arguments.done",
-                fields: [
-                    "response_id": requestID,
-                    "item_id": "fc_\(call.id)",
-                    "output_index": index,
-                    "arguments": call.argumentsJSON
-                ]
-            ))
-            var completedItem = item
-            completedItem["status"] = "completed"
-            completedItem["arguments"] = call.argumentsJSON
-            try await send(connection, LocalAPIResponse.openAIResponseEvent(
-                "response.output_item.done",
-                fields: [
-                    "response_id": requestID,
-                    "output_index": index,
-                    "item": completedItem
-                ]
-            ))
-        }
-        try await sendFinal(connection, LocalAPIResponse.openAIResponseEvent(
-            "response.completed",
-            fields: [
-                "response": (try? JSONSerialization.jsonObject(with: LocalAPIResponse.openAIResponse(
-                    id: requestID,
+                LocalAPIResponse.ollamaChat(
                     model: model,
                     text: "",
-                    toolCalls: calls
-                ))) ?? [:]
+                    done: true
+                ) + Data("\n".utf8)
+            )
+        case .openAIResponses, .ollamaGenerate:
+            break
+        }
+    }
+
+    private func sendAnthropicTextCompletion(
+        _ connection: NWConnection,
+        text: String
+    ) async throws {
+        try await send(connection, LocalAPIResponse.anthropicEvent(
+            "content_block_start",
+            object: [
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": ["type": "text", "text": ""]
             ]
+        ))
+        try await send(connection, LocalAPIResponse.anthropicEvent(
+            "content_block_delta",
+            object: [
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": ["type": "text_delta", "text": text]
+            ]
+        ))
+        try await send(connection, LocalAPIResponse.anthropicEvent(
+            "content_block_stop",
+            object: ["type": "content_block_stop", "index": 0]
+        ))
+        try await send(connection, LocalAPIResponse.anthropicEvent(
+            "message_delta",
+            object: [
+                "type": "message_delta",
+                "delta": [
+                    "stop_reason": "end_turn",
+                    "stop_sequence": NSNull()
+                ],
+                "usage": ["output_tokens": 0]
+            ]
+        ))
+        try await sendFinal(connection, LocalAPIResponse.anthropicEvent(
+            "message_stop",
+            object: ["type": "message_stop"]
         ))
     }
 
     private func sendAnthropicToolCompletion(
         _ connection: NWConnection,
-        calls: [LocalAPIToolCall],
-        usage: LocalAPIUsage? = nil,
-        inputTokens: Int? = nil
+        calls: [LocalAPIToolCall]
     ) async throws {
         for (index, call) in calls.enumerated() {
             try await send(connection, LocalAPIResponse.anthropicEvent(
@@ -4916,19 +2817,17 @@ actor LocalAPIServer {
                     ]
                 ]
             ))
-            for fragment in Self.fragmented(call.argumentsJSON) {
-                try await send(connection, LocalAPIResponse.anthropicEvent(
-                    "content_block_delta",
-                    object: [
-                        "type": "content_block_delta",
-                        "index": index,
-                        "delta": [
-                            "type": "input_json_delta",
-                            "partial_json": fragment
-                        ]
+            try await send(connection, LocalAPIResponse.anthropicEvent(
+                "content_block_delta",
+                object: [
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": [
+                        "type": "input_json_delta",
+                        "partial_json": call.argumentsJSON
                     ]
-                ))
-            }
+                ]
+            ))
             try await send(connection, LocalAPIResponse.anthropicEvent(
                 "content_block_stop",
                 object: ["type": "content_block_stop", "index": index]
@@ -4942,10 +2841,7 @@ actor LocalAPIServer {
                     "stop_reason": "tool_use",
                     "stop_sequence": NSNull()
                 ],
-                "usage": [
-                    "input_tokens": usage?.promptTokens ?? inputTokens ?? 0,
-                    "output_tokens": usage?.completionTokens ?? 0
-                ]
+                "usage": ["output_tokens": 0]
             ]
         ))
         try await sendFinal(connection, LocalAPIResponse.anthropicEvent(
@@ -4954,67 +2850,27 @@ actor LocalAPIServer {
         ))
     }
 
-    private func hasCommittedStreamingHeaders(_ connection: NWConnection) -> Bool {
-        streamingHeadersCommitted.contains(ObjectIdentifier(connection))
-    }
-
-    /// Serialized on the actor so the tool-call heartbeat, token path, and
-    /// finisher cannot each emit a 200 preamble.
-    private func ensureStreamingHeaders(
-        _ connection: NWConnection,
-        dialect: Dialect,
-        model: String,
-        headers: [String: String] = [:],
-        responseID: String? = nil,
-        inputTokens: Int? = nil
-    ) async {
-        let id = ObjectIdentifier(connection)
-        guard !streamingHeadersCommitted.contains(id) else { return }
-        streamingHeadersCommitted.insert(id)
-        await writeStreamingHeaders(
-            connection,
-            dialect: dialect,
-            model: model,
-            headers: headers,
-            responseID: responseID,
-            inputTokens: inputTokens
-        )
-    }
-
     private func writeStreamingHeaders(
         _ connection: NWConnection,
         dialect: Dialect,
         model: String,
-        headers: [String: String] = [:],
-        responseID: String? = nil,
-        inputTokens: Int? = nil
+        corsOrigin: String? = nil
     ) async {
-        connectionKeepAlive[ObjectIdentifier(connection)] = false
         let contentType = (dialect == .openAIChat || dialect == .openAIResponses || dialect == .anthropic)
             ? "text/event-stream"
             : "application/x-ndjson"
         var header = "HTTP/1.1 200 OK\r\n"
         header += "Content-Type: \(contentType)\r\n"
         header += "Cache-Control: no-cache, no-transform\r\n"
-        header += "X-Content-Type-Options: nosniff\r\n"
         header += "X-Accel-Buffering: no\r\n"
-        header += "Access-Control-Allow-Origin: *\r\n"
+        if let corsOrigin {
+            header += "Access-Control-Allow-Origin: \(corsOrigin)\r\n"
+            header += "Vary: Origin\r\n"
+        }
         header += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         header += "Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, Anthropic-Version, Anthropic-Beta\r\n"
-        header += "Access-Control-Expose-Headers: X-Token-Usage-Approx, X-Token-Count-Mode, X-Model-Context-Window, X-Original-Prompt-Tokens, X-Effective-Prompt-Tokens, X-Requested-Max-Tokens, X-Effective-Max-Tokens, X-Input-Truncated, X-Truncated-Message-Count\r\n"
-        header += "Access-Control-Allow-Private-Network: true\r\n"
-        header += "Transfer-Encoding: chunked\r\n"
-        header += "Connection: close\r\n"
-        for (name, value) in headers {
-            guard value.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) else { continue }
-            header += "\(name): \(value)\r\n"
-        }
-        header += "\r\n"
+        header += "Connection: close\r\n\r\n"
         try? await send(connection, Data(header.utf8))
-        // Everything after the blank line is response body, so every send
-        // from here on must be chunk-framed. Register only after the header
-        // bytes themselves went out raw.
-        chunkedStreamConnections.insert(ObjectIdentifier(connection))
         if dialect == .anthropic {
             let messageID = "msg_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
             try? await send(connection, LocalAPIResponse.anthropicEvent("message_start", object: [
@@ -5023,42 +2879,13 @@ actor LocalAPIServer {
                     "id": messageID, "type": "message", "role": "assistant",
                     "content": [], "model": model,
                     "stop_reason": NSNull(), "stop_sequence": NSNull(),
-                    "usage": ["input_tokens": inputTokens ?? 0, "output_tokens": 0]
+                    "usage": ["input_tokens": 0, "output_tokens": 0]
                 ]
             ]))
         }
-        if dialect == .openAIResponses, let responseID {
-            // Official SDKs assemble the response object from the event
-            // sequence, so the stream has to open with the item/part events
-            // the deltas attach to — not jump straight to the first delta.
-            let inProgressResponse = (try? JSONSerialization.jsonObject(
-                with: LocalAPIResponse.openAIResponse(
-                    id: responseID,
-                    model: model,
-                    text: "",
-                    status: "in_progress"
-                )
-            )) ?? [:] as [String: Any]
-            try? await send(connection, LocalAPIResponse.openAIResponseEvent(
-                "response.created",
-                fields: ["response": inProgressResponse]
-            ))
-            try? await send(connection, LocalAPIResponse.openAIResponseEvent(
-                "response.in_progress",
-                fields: ["response": inProgressResponse]
-            ))
-        }
     }
 
-    private func error(
-        _ connection: NWConnection,
-        status: Int,
-        message: String,
-        dialect: Dialect,
-        parameter: String? = nil,
-        code: String? = nil,
-        headers: [String: String] = [:]
-    ) async {
+    private func error(_ connection: NWConnection, status: Int, message: String, dialect: Dialect, corsOrigin: String? = nil) async {
         let payload: Data
         if dialect == .anthropic {
             payload = LocalAPIResponse.json([
@@ -5066,32 +2893,14 @@ actor LocalAPIServer {
                 "error": ["type": "invalid_request_error", "message": message]
             ])
         } else if dialect == .openAIChat || dialect == .openAIResponses {
-            var object: [String: Any] = [
-                "message": message,
-                "type": "invalid_request_error"
-            ]
-            if let parameter { object["param"] = parameter }
-            if let code { object["code"] = code }
-            payload = LocalAPIResponse.json(["error": object])
+            payload = LocalAPIResponse.json(["error": ["message": message, "type": "invalid_request_error"]])
         } else {
             payload = LocalAPIResponse.json(["error": message])
         }
-        await respond(
-            connection,
-            status: status,
-            contentType: "application/json",
-            data: payload,
-            headers: headers
-        )
+        await respond(connection, status: status, contentType: "application/json", data: payload, corsOrigin: corsOrigin)
     }
 
-    private func respond(
-        _ connection: NWConnection,
-        status: Int,
-        contentType: String,
-        data: Data,
-        headers: [String: String] = [:]
-    ) async {
+    private func respond(_ connection: NWConnection, status: Int, contentType: String, data: Data, corsOrigin: String? = nil) async {
         let reason: String
         switch status {
         case 200: reason = "OK"
@@ -5099,12 +2908,9 @@ actor LocalAPIServer {
         case 400: reason = "Bad Request"
         case 401: reason = "Unauthorized"
         case 404: reason = "Not Found"
-        case 408: reason = "Request Timeout"
-        case 411: reason = "Length Required"
         case 415: reason = "Unsupported Media Type"
-        case 413: reason = "Payload Too Large"
-        case 422: reason = "Unprocessable Entity"
-        case 502: reason = "Bad Gateway"
+        case 429: reason = "Too Many Requests"
+        case 501: reason = "Not Implemented"
         case 503: reason = "Service Unavailable"
         case 504: reason = "Gateway Timeout"
         default: reason = "Internal Server Error"
@@ -5112,79 +2918,21 @@ actor LocalAPIServer {
         var header = "HTTP/1.1 \(status) \(reason)\r\n"
         header += "Content-Type: \(contentType)\r\n"
         header += "Content-Length: \(data.count)\r\n"
-        header += "Cache-Control: no-store\r\n"
-        header += "X-Content-Type-Options: nosniff\r\n"
-        if status == 401 {
-            header += "WWW-Authenticate: Bearer\r\n"
+        if let corsOrigin {
+            header += "Access-Control-Allow-Origin: \(corsOrigin)\r\n"
+            header += "Vary: Origin\r\n"
         }
-        header += "Access-Control-Allow-Origin: *\r\n"
         header += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         header += "Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, Anthropic-Version, Anthropic-Beta\r\n"
-        header += "Access-Control-Expose-Headers: X-Token-Usage-Approx, X-Token-Count-Mode, X-Model-Context-Window, X-Original-Prompt-Tokens, X-Effective-Prompt-Tokens, X-Requested-Max-Tokens, X-Effective-Max-Tokens, X-Input-Truncated, X-Truncated-Message-Count\r\n"
-        header += "Access-Control-Allow-Private-Network: true\r\n"
-        for (name, value) in headers {
-            guard value.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) else { continue }
-            header += "\(name): \(value)\r\n"
-        }
-        let keepAlive = connectionKeepAlive[ObjectIdentifier(connection)] == true
-        header += keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n"
-        if keepAlive {
-            header += "Keep-Alive: timeout=30\r\n"
-        }
-        header += "\r\n"
+        header += "Connection: close\r\n\r\n"
         var payload = Data(header.utf8)
         payload.append(data)
-        if keepAlive {
-            try? await send(connection, payload)
-        } else {
-            try? await sendFinal(connection, payload)
-        }
-        RuntimeLogCenter.emit(
-            "HTTP response \(status) (\(data.count) bytes)",
-            subsystem: "api"
-        )
-        if !keepAlive {
-            connection.cancel()
-        }
-    }
-
-    /// Frame a body fragment as a single HTTP/1.1 chunk.
-    static func chunkFrame(_ data: Data) -> Data {
-        guard !data.isEmpty else { return Data() }
-        var frame = Data(String(data.count, radix: 16).utf8)
-        frame.append(Data("\r\n".utf8))
-        frame.append(data)
-        frame.append(Data("\r\n".utf8))
-        return frame
-    }
-
-    /// Split streamed tool-call arguments into bounded fragments so clients
-    /// accumulate them as incremental deltas, the way the hosted APIs emit
-    /// them, instead of one unbounded arguments blob.
-    static func fragmented(_ text: String, chunkSize: Int = 48) -> [String] {
-        guard !text.isEmpty else { return [] }
-        let characters = Array(text)
-        guard characters.count > chunkSize else { return [text] }
-        var fragments: [String] = []
-        var start = 0
-        while start < characters.count {
-            let end = min(characters.count, start + chunkSize)
-            fragments.append(String(characters[start..<end]))
-            start = end
-        }
-        return fragments
+        try? await sendFinal(connection, payload)
+        connection.cancel()
     }
 
     private func send(_ connection: NWConnection, _ data: Data) async throws {
-        let payload = chunkedStreamConnections.contains(ObjectIdentifier(connection))
-            ? Self.chunkFrame(data)
-            : data
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            connection.send(content: payload, completion: .contentProcessed { error in
-                if let error { continuation.resume(throwing: error) }
-                else { continuation.resume() }
-            })
-        }
+        try await send(connection, data, context: .defaultMessage, isComplete: true)
     }
 
     /// Finish the HTTP response with a graceful write-side close. Calling
@@ -5192,236 +2940,53 @@ actor LocalAPIServer {
     /// command-line clients often tolerate that, while browser fetch/SSE
     /// stacks keep waiting for a clean end-of-stream.
     private func sendFinal(_ connection: NWConnection, _ data: Data) async throws {
-        let connectionID = ObjectIdentifier(connection)
-        var payload = data
-        if chunkedStreamConnections.contains(connectionID) {
-            payload = Self.chunkFrame(data)
-            // The zero-length chunk terminates the chunked body. The FIN from
-            // `isComplete` then closes an already-complete response instead of
-            // delimiting an open-ended one.
-            payload.append(Data("0\r\n\r\n".utf8))
-            chunkedStreamConnections.remove(connectionID)
-        }
-        try await withCheckedThrowingContinuation {
-            (continuation: CheckedContinuation<Void, Error>) in
+        try await send(connection, data, context: .finalMessage, isComplete: true)
+    }
+
+    private func send(
+        _ connection: NWConnection,
+        _ data: Data,
+        context: NWConnection.ContentContext,
+        isComplete: Bool
+    ) async throws {
+        let timeout = writeTimeout
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let once = LocalAPIResumeOnce(continuation)
+            let timeoutTask = Task {
+                try? await Task.sleep(for: .seconds(timeout))
+                if once.resume(throwing: LocalAPIProtocolError.malformed("Write timed out")) {
+                    connection.cancel()
+                }
+            }
             connection.send(
-                content: payload,
-                contentContext: .finalMessage,
-                isComplete: true,
+                content: data,
+                contentContext: context,
+                isComplete: isComplete,
                 completion: .contentProcessed { error in
-                    if let error { continuation.resume(throwing: error) }
-                    else { continuation.resume() }
+                    timeoutTask.cancel()
+                    if let error { once.resume(throwing: error) }
+                    else { once.resume(returning: ()) }
                 }
             )
         }
     }
 }
 
-// MARK: - Minimal HTTP/1.1 request parser
-
-/// The server intentionally supports only the small HTTP/1.1 subset needed by
-/// local SDK clients. Keep this parser in the local-API target so the dormant
-/// Mac bridge server is not required just to decode a request.
-struct HTTPRequest {
-    let method: String
-    let path: String
-    let version: String
-    let headers: [String: String]
-    let body: Data?
-
-    init?(data: Data) {
-        guard let parsed = Self.parse(data: data) else { return nil }
-        self = parsed.request
-    }
-
-    var wantsKeepAlive: Bool {
-        let tokens = headers["connection"]?
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            ?? []
-        if tokens.contains("close") { return false }
-        if version.uppercased() == "HTTP/1.1" { return true }
-        return tokens.contains("keep-alive")
-    }
-
-    /// True when the body uses `Transfer-Encoding` framing the request parser
-    /// cannot decode. Callers answer these with 411 so chunked-uploading
-    /// clients learn the server needs a Content-Length instead.
-    var declaresChunkedBody: Bool {
-        guard let transferEncoding = headers["transfer-encoding"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              !transferEncoding.isEmpty,
-              transferEncoding.lowercased() != "identity" else {
-            return false
-        }
-        return true
-    }
-
-    fileprivate static func parse(data: Data) -> (request: Self, consumedBytes: Int)? {
-        let separator = Data("\r\n\r\n".utf8)
-        guard let separatorRange = data.range(of: separator),
-              let headerSection = String(
-                  data: data[..<separatorRange.lowerBound],
-                  encoding: .utf8
-              ) else {
-            return nil
-        }
-
-        var lines = headerSection.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
-        lines.removeFirst()
-
-        let parts = requestLine.split(
-            separator: " ",
-            maxSplits: 2,
-            omittingEmptySubsequences: true
-        )
-        guard parts.count >= 2 else { return nil }
-
-        let method = String(parts[0]).uppercased()
-        let rawPath = String(parts[1])
-        let path = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
-        let version = parts.count >= 3 ? String(parts[2]) : "HTTP/1.0"
-
-        var parsedHeaders: [String: String] = [:]
-        for line in lines {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let key = line[..<colon]
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            let value = line[line.index(after: colon)...]
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !key.isEmpty else { continue }
-            parsedHeaders[key] = value
-        }
-
-        let headerByteCount = separatorRange.upperBound
-        let declaredLength = Int(parsedHeaders["content-length"] ?? "0") ?? 0
-        guard declaredLength >= 0,
-              data.count >= headerByteCount + declaredLength else {
-            return nil
-        }
-        let body = declaredLength == 0
-            ? nil
-            : Data(data[headerByteCount..<(headerByteCount + declaredLength)])
-        let request = Self(
-            method: method,
-            path: path,
-            version: version,
-            headers: parsedHeaders,
-            body: body
-        )
-        return (request, headerByteCount + declaredLength)
-    }
-
-    private init(
-        method: String,
-        path: String,
-        version: String,
-        headers: [String: String],
-        body: Data?
-    ) {
-        self.method = method
-        self.path = path
-        self.version = version
-        self.headers = headers
-        self.body = body
-    }
-}
-
-private final class HTTPRequestBuffer: @unchecked Sendable {
-    var data = Data()
-}
-
-final class LocalAPIConnectionMonitor: @unchecked Sendable {
+private final class LocalAPIResumeOnce<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
-    private var disconnected = false
-    private var stopped = false
-    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var continuation: CheckedContinuation<Value, Error>?
 
-    func markDisconnected() {
-        lock.lock()
-        guard !stopped, !disconnected else {
-            lock.unlock()
-            return
-        }
-        disconnected = true
-        let pending = Array(waiters.values)
-        waiters.removeAll(keepingCapacity: false)
-        lock.unlock()
-        pending.forEach { $0.resume() }
-    }
-
-    func stop() {
-        lock.lock()
-        guard !stopped else {
-            lock.unlock()
-            return
-        }
-        stopped = true
-        let pending = Array(waiters.values)
-        waiters.removeAll(keepingCapacity: false)
-        lock.unlock()
-        pending.forEach { $0.resume() }
-    }
-
-    func wait() async {
-        let waiterID = UUID()
-        await withTaskCancellationHandler {
-            await withCheckedContinuation {
-                (continuation: CheckedContinuation<Void, Never>) in
-                lock.lock()
-                if disconnected || stopped || Task.isCancelled {
-                    lock.unlock()
-                    continuation.resume()
-                } else {
-                    waiters[waiterID] = continuation
-                    lock.unlock()
-                }
-            }
-        } onCancel: {
-            cancelWaiter(waiterID)
-        }
-    }
-
-    private func cancelWaiter(_ waiterID: UUID) {
-        lock.lock()
-        let continuation = waiters.removeValue(forKey: waiterID)
-        lock.unlock()
-        continuation?.resume()
-    }
-}
-
-private final class LocalAPIResumeOnce: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Data, Error>?
-    private var timeoutTask: Task<Void, Never>?
-
-    init(_ continuation: CheckedContinuation<Data, Error>) {
+    init(_ continuation: CheckedContinuation<Value, Error>) {
         self.continuation = continuation
     }
 
-    func setTimeoutTask(_ task: Task<Void, Never>) {
-        lock.lock()
-        guard continuation != nil else {
-            lock.unlock()
-            task.cancel()
-            return
-        }
-        timeoutTask = task
-        lock.unlock()
-    }
-
     @discardableResult
-    func resume(returning data: Data) -> Bool {
+    func resume(returning value: Value) -> Bool {
         lock.lock()
         let pending = continuation
         continuation = nil
-        let timeout = timeoutTask
-        timeoutTask = nil
         lock.unlock()
-        timeout?.cancel()
-        pending?.resume(returning: data)
+        pending?.resume(returning: value)
         return pending != nil
     }
 
@@ -5430,20 +2995,93 @@ private final class LocalAPIResumeOnce: @unchecked Sendable {
         lock.lock()
         let pending = continuation
         continuation = nil
-        let timeout = timeoutTask
-        timeoutTask = nil
         lock.unlock()
-        timeout?.cancel()
         pending?.resume(throwing: error)
         return pending != nil
     }
 }
 
-final class LocalAPIInferenceSignal: @unchecked Sendable {
+/// Holds back up to `maxStopSeqLen - 1` characters while streaming so a stop
+/// sequence split across consecutive token chunks is never partially leaked.
+struct LocalAPIStopSequenceFilter {
+    private let stopSequences: [String]
+    private let holdback: Int
+    private var pending = ""
+
+    init(stopSequences: [String]) {
+        self.stopSequences = stopSequences.filter { !$0.isEmpty }
+        let longest = self.stopSequences.map(\.count).max() ?? 0
+        self.holdback = max(0, longest - 1)
+    }
+
+    mutating func append(_ chunk: String) -> (emit: String, stopped: Bool) {
+        guard !chunk.isEmpty else { return ("", false) }
+        pending += chunk
+        if let cut = LocalAPIServer.stopCutIndex(in: pending, sequences: stopSequences) {
+            let beforeStop = String(pending[..<cut])
+            pending = ""
+            return (beforeStop, true)
+        }
+        if holdback == 0 {
+            let toEmit = pending
+            pending = ""
+            return (toEmit, false)
+        }
+        guard pending.count > holdback else { return ("", false) }
+        let emitCount = pending.count - holdback
+        let splitIndex = pending.index(pending.startIndex, offsetBy: emitCount)
+        let toEmit = String(pending[..<splitIndex])
+        pending = String(pending[splitIndex...])
+        return (toEmit, false)
+    }
+
+    mutating func finish() -> String {
+        let remaining = pending
+        pending = ""
+        return remaining
+    }
+}
+
+/// Bounds how many produced-but-unconsumed tokens may queue when a client
+/// stops reading, so a slow reader cannot grow memory while generation runs.
+final class LocalAPIStreamBudget: @unchecked Sendable {
+    private let lock = NSLock()
+    private let limit: Int
+    private var outstanding = 0
+    private var overflowed = false
+
+    init(limit: Int) { self.limit = limit }
+
+    /// Returns true when this token pushes the backlog past the limit.
+    func noteYield() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        outstanding += 1
+        if outstanding > limit {
+            overflowed = true
+            return true
+        }
+        return false
+    }
+
+    func noteConsume() {
+        lock.lock()
+        if outstanding > 0 { outstanding -= 1 }
+        lock.unlock()
+    }
+
+    var isOverflowed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return overflowed
+    }
+}
+
+private final class LocalAPIInferenceSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: AsyncStream<String>.Continuation?
     private var finished = false
-    private var storedResult: AssistantGenerationResult?
+    private var failureMessage: String?
 
     func attach(_ continuation: AsyncStream<String>.Continuation) {
         lock.lock()
@@ -5456,6 +3094,65 @@ final class LocalAPIInferenceSignal: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Records the generation failure and ends the stream. Callers that
+    /// observe `failure` after the stream ends map it to an HTTP error or
+    /// an SSE error frame instead of an empty success.
+    func fail(_ message: String) {
+        lock.lock()
+        if failureMessage == nil { failureMessage = message }
+        lock.unlock()
+        finish()
+    }
+
+    var failure: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return failureMessage
+    }
+
+    // MARK: - Truncation
+
+    private var hitTokenLimit = false
+
+    func setHitTokenLimit(_ value: Bool) {
+        lock.lock()
+        hitTokenLimit = value
+        lock.unlock()
+    }
+
+    var didHitTokenLimit: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return hitTokenLimit
+    }
+
+    // MARK: - Usage accounting
+
+    private var outputTokenCount = 0
+    private var inputTokenEstimate = 0
+
+    /// Called once per streamed piece from the model.
+    func noteOutputToken() {
+        lock.lock()
+        outputTokenCount += 1
+        lock.unlock()
+    }
+
+    /// Overwrites both counts when the runtime reports tokenizer-exact usage.
+    func setUsage(input: Int, output: Int) {
+        lock.lock()
+        inputTokenEstimate = input
+        outputTokenCount = output
+        lock.unlock()
+    }
+
+    /// Final (input, output) token counts for response `usage` fields.
+    var usage: (input: Int, output: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (inputTokenEstimate, outputTokenCount)
+    }
+
     func finish() {
         lock.lock()
         finished = true
@@ -5463,18 +3160,6 @@ final class LocalAPIInferenceSignal: @unchecked Sendable {
         continuation = nil
         lock.unlock()
         pending?.finish()
-    }
-
-    func record(_ result: AssistantGenerationResult) {
-        lock.lock()
-        storedResult = result
-        lock.unlock()
-    }
-
-    var result: AssistantGenerationResult? {
-        lock.lock()
-        defer { lock.unlock() }
-        return storedResult
     }
 }
 
@@ -5492,13 +3177,11 @@ final class LocalAPIManager: ObservableObject {
     @Published private(set) var state: State = .stopped
     @Published private(set) var addresses: [String] = []
     @Published private(set) var apiKey = LocalAPIKeyStore.key()
+    @Published private(set) var publicKeyPin = ""
 
     private let server = LocalAPIServer()
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "com.mesutcydev.ioslocalllm.local-api-network")
-    private var shouldRun = false
-    private var recoveryAttempt = 0
-    private var recoveryTask: Task<Void, Never>?
 
     private init() {
         pathMonitor.pathUpdateHandler = { [weak self] _ in
@@ -5509,65 +3192,66 @@ final class LocalAPIManager: ObservableObject {
         pathMonitor.start(queue: pathQueue)
     }
 
+    /// Prepare copyable connection details without opening a network listener.
+    func prepareClientSetup() throws {
+        if AppSettings.shared.localAPIAllowPlaintext {
+            publicKeyPin = ""
+            return
+        }
+        try BridgeIdentity.shared.generateIfNeeded()
+        guard !BridgeIdentity.shared.publicKeyPin.isEmpty else {
+            throw LocalAPIProtocolError.malformed("TLS identity is unavailable")
+        }
+        publicKeyPin = BridgeIdentity.shared.publicKeyPin
+    }
+
     func start() async {
         guard state == .stopped || isFailed else { return }
-        shouldRun = true
         guard let port = LocalAPIValidation.validPort(AppSettings.shared.localAPIPort) else {
             state = .failed("Port must be between 1024 and 65535.")
-            RuntimeLogCenter.emit(
-                "Server refused to start: invalid port",
-                level: .error,
-                subsystem: "server"
-            )
             return
         }
         updateIdleTimer(running: true)
         state = .starting
-        RuntimeLogCenter.emit("Starting local API server on port \(port)", subsystem: "server")
         addresses = Self.localIPv4Addresses()
         await server.setEventHandler { [weak self] event in
             Task { @MainActor in
                 guard let self else { return }
                 switch event {
-                case .ready:
-                    self.recoveryAttempt = 0
-                    self.state = .running(port: port)
-                    RuntimeLogCenter.emit("Server listening on port \(port)", subsystem: "server")
+                case .ready: self.state = .running(port: port)
                 case .failed(let message):
                     self.state = .failed(message)
                     self.updateIdleTimer(running: false)
-                    RuntimeLogCenter.emit(
-                        "Server failed: \(message)",
-                        level: .error,
-                        subsystem: "server"
-                    )
-                    self.scheduleRecovery()
                 }
             }
         }
         do {
-            try await server.start(port: port)
+            let transport: LocalAPIServer.Transport
+            if AppSettings.shared.localAPIAllowPlaintext {
+                // Opt-in plaintext HTTP: no TLS identity or pin is involved.
+                publicKeyPin = ""
+                transport = .plaintext
+            } else {
+                try BridgeIdentity.shared.generateIfNeeded()
+                guard let identity = BridgeIdentity.shared.identity,
+                      !BridgeIdentity.shared.publicKeyPin.isEmpty else {
+                    throw LocalAPIProtocolError.malformed("TLS identity is unavailable")
+                }
+                publicKeyPin = BridgeIdentity.shared.publicKeyPin
+                transport = .tls(identity)
+            }
+            apiKey = LocalAPIKeyStore.key()
+            try await server.start(port: port, transport: transport)
         } catch {
             state = .failed(error.localizedDescription)
             updateIdleTimer(running: false)
-            RuntimeLogCenter.emit(
-                "Server start failed: \(error.localizedDescription)",
-                level: .error,
-                subsystem: "server"
-            )
-            scheduleRecovery()
         }
     }
 
     func stop() async {
-        shouldRun = false
-        recoveryTask?.cancel()
-        recoveryTask = nil
-        recoveryAttempt = 0
         await server.stop()
         state = .stopped
         updateIdleTimer(running: false)
-        RuntimeLogCenter.emit("Server stopped", subsystem: "server")
     }
 
     func restart() async {
@@ -5586,6 +3270,12 @@ final class LocalAPIManager: ObservableObject {
 
     func rotateKey() {
         apiKey = LocalAPIKeyStore.rotate()
+    }
+
+    func clearCachedCredentialsForWipe() {
+        apiKey = ""
+        publicKeyPin = ""
+        addresses = []
     }
 
     func refreshAddresses() {
@@ -5625,35 +3315,5 @@ final class LocalAPIManager: ObservableObject {
     private func updateIdleTimer(running: Bool) {
         UIApplication.shared.isIdleTimerDisabled =
             running && AppSettings.shared.localAPIKeepScreenAwake
-    }
-
-    private func scheduleRecovery() {
-        guard shouldRun,
-              AppSettings.shared.localAPIEnabled,
-              UIApplication.shared.applicationState == .active,
-              recoveryTask == nil,
-              recoveryAttempt < 5 else { return }
-
-        recoveryAttempt += 1
-        let attempt = recoveryAttempt
-        let delay = min(pow(2.0, Double(attempt - 1)), 8.0)
-        RuntimeLogCenter.emit(
-            "Server recovery scheduled · attempt=\(attempt) · delay=\(Int(delay))s",
-            level: .warning,
-            subsystem: "server"
-        )
-        recoveryTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .seconds(delay))
-            } catch {
-                return
-            }
-            guard let self else { return }
-            self.recoveryTask = nil
-            guard self.shouldRun,
-                  AppSettings.shared.localAPIEnabled,
-                  UIApplication.shared.applicationState == .active else { return }
-            await self.start()
-        }
     }
 }

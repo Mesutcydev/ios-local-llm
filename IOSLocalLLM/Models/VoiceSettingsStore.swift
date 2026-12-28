@@ -17,6 +17,8 @@ final class VoiceSettingsStore: ObservableObject {
     static let selectedEngineKey = "voice.selectedTTSEngine"
     static let selectedVoiceKey = "voice.selectedVoiceID"
     static let selectedKokoroVoiceKey = "voice.selectedKokoroVoiceID"
+    static let selectedParadeeVoiceKey = "voice.selectedParadeeVoiceID"
+    static let selectedSupertonicVoiceKey = "voice.selectedSupertonicVoiceID"
     static let selectedKittenVoiceKey = "voice.selectedKittenVoiceID"
     static let selectedKittenVariantKey = "voice.selectedKittenVariantID"
     static let selectedAppleVoiceKey = "voice.selectedAppleVoiceID"
@@ -60,14 +62,23 @@ final class VoiceSettingsStore: ObservableObject {
     func setRenderingMode(_ mode: VoiceRenderingMode) {
         renderingMode = mode
         defaults.set(mode.rawValue, forKey: Self.renderingModeKey)
+        SpeechPlaybackCoordinator.shared.orb.renderingMode = mode
+        VoicePerformanceMonitor.shared.setRenderingMode(mode)
     }
 
     func selectEngine(_ engine: VoiceEngineKind) {
+        let engineChanged = (selectedEngine != engine)
         selectedEngine = engine
-        if let engineVoice = defaults.string(forKey: Self.voiceKey(for: engine)) {
+        if let engineVoice = defaults.string(forKey: Self.voiceKey(for: engine)), !engineVoice.isEmpty {
             selectedVoiceID = engineVoice
             defaults.set(engineVoice, forKey: Self.selectedVoiceKey)
             defaults.set(engineVoice, forKey: Self.legacyVoiceKey)
+        } else if engineChanged {
+            // Clear any stale voice ID from the previous engine so callers
+            // resolve the new engine's default voice cleanly.
+            selectedVoiceID = ""
+            defaults.set("", forKey: Self.selectedVoiceKey)
+            defaults.set("", forKey: Self.legacyVoiceKey)
         }
         defaults.set(engine.rawValue, forKey: Self.selectedEngineKey)
         defaults.set(engine.rawValue, forKey: Self.legacyEngineKey)
@@ -112,11 +123,40 @@ final class VoiceSettingsStore: ObservableObject {
         print("[VoiceSettings] availability failed; preserving engine=\(selectedEngine.rawValue)")
     }
 
+    /// Resets persisted and in-memory voice preferences during a full data wipe.
+    func resetForWipe() {
+        let keys = [
+            Self.selectedEngineKey,
+            Self.selectedVoiceKey,
+            Self.selectedKokoroVoiceKey,
+            Self.selectedParadeeVoiceKey,
+            Self.selectedSupertonicVoiceKey,
+            Self.selectedKittenVoiceKey,
+            Self.selectedKittenVariantKey,
+            Self.selectedAppleVoiceKey,
+            Self.renderingModeKey,
+            Self.legacyEngineKey,
+            Self.legacyVoiceKey,
+        ]
+        for key in keys {
+            defaults.removeObject(forKey: key)
+        }
+        selectedEngine = .appleSystem
+        selectedVoiceID = ""
+        selectedKittenVariant = .nano08Int8
+        renderingMode = .automatic
+        availabilityState = .ready
+        SpeechPlaybackCoordinator.shared.orb.renderingMode = .automatic
+        VoicePerformanceMonitor.shared.setRenderingMode(.automatic)
+    }
+
     private static func voiceKey(for engine: VoiceEngineKind) -> String {
         switch engine {
         case .appleSystem: return selectedAppleVoiceKey
         case .kittenTTS:   return selectedKittenVoiceKey
         case .kokoro:      return selectedKokoroVoiceKey
+        case .paradee:     return selectedParadeeVoiceKey
+        case .supertonic:  return selectedSupertonicVoiceKey
         }
     }
 }

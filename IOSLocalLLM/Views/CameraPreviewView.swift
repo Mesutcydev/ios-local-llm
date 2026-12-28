@@ -16,6 +16,7 @@ import UIKit
 
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
+    var onPreviewLayer: ((AVCaptureVideoPreviewLayer) -> Void)? = nil
 
     func makeUIView(context: Context) -> PreviewUIView {
         let view = PreviewUIView()
@@ -23,6 +24,8 @@ struct CameraPreviewView: UIViewRepresentable {
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspectFill
         view.previewLayer.backgroundColor = UIColor.black.cgColor
+        view.onWindowAttached = onPreviewLayer
+        onPreviewLayer?(view.previewLayer)
         return view
     }
 
@@ -36,8 +39,17 @@ struct CameraPreviewView: UIViewRepresentable {
 final class PreviewUIView: UIView {
     override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
 
+    var onWindowAttached: ((AVCaptureVideoPreviewLayer) -> Void)?
+
     var previewLayer: AVCaptureVideoPreviewLayer {
         layer as! AVCaptureVideoPreviewLayer
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            onWindowAttached?(previewLayer)
+        }
     }
 
     override func layoutSubviews() {

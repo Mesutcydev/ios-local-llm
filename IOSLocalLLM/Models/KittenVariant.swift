@@ -41,8 +41,7 @@ struct KittenVariantConfiguration: Codable, Equatable, Identifiable, Sendable {
     let artifacts: [KittenArtifact]
 
     var installedDirectory: URL {
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return documents.appendingPathComponent("VoiceModels", isDirectory: true)
+        VoiceModelBundleValidator.voiceModelsRoot()
             .appendingPathComponent("KittenTTS", isDirectory: true)
             .appendingPathComponent(id.directoryName, isDirectory: true)
     }
@@ -104,3 +103,4 @@ enum KittenManifest {
         configurations.first { $0.id == variant }!
     }
 }
+

@@ -35,7 +35,7 @@ final class MacroStore: ObservableObject {
     static let shared = MacroStore()
 
     @Published private(set) var macros: [Macro] = []
-    private let storageKey = "ioslocalllm.macros.v1"
+    private let storageKey = "codelens.macros.v1"
 
     private init() {
         load()
@@ -59,6 +59,12 @@ final class MacroStore: ObservableObject {
     func delete(_ id: UUID) {
         macros.removeAll { $0.id == id }
         save()
+    }
+
+    /// Clears persisted and live user content so a later save cannot restore it.
+    func clearAllForWipe() {
+        macros.removeAll()
+        UserDefaults.standard.removeObject(forKey: storageKey)
     }
 
     // MARK: - Persistence
@@ -124,6 +130,7 @@ final class MacroRunner: ObservableObject {
     /// Set by `cancel()`. Checked between steps so an in-flight chain stops
     /// cleanly the moment the current step's generation returns.
     private var cancelRequested = false
+    private let replyOwner = UUID()
 
     enum Phase: Equatable {
         case idle
@@ -138,7 +145,7 @@ final class MacroRunner: ObservableObject {
     func cancel() {
         guard case .running = phase else { return }
         cancelRequested = true
-        CodingAssistantService.shared.stopGeneration()
+        CodingAssistantService.shared.stopGeneration(owner: replyOwner)
     }
 
     func run(macro: Macro, input: String) async {
@@ -188,6 +195,7 @@ final class MacroRunner: ObservableObject {
             ]
             assistant.generate(
                 messages: messages,
+                owner: replyOwner,
                 onToken: { token in acc.value += token },
                 onComplete: { _ in cont.resume() }
             )

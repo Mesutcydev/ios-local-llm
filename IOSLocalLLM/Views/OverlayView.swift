@@ -16,6 +16,7 @@ struct OverlayView: View {
                     DetectionBoxView(
                         detection: detection,
                         containerSize: geo.size,
+                        frameSize: frameSize,
                         onTap: onTap
                     )
                 }
@@ -29,24 +30,52 @@ struct OverlayView: View {
 struct DetectionBoxView: View {
     let detection: Detection
     let containerSize: CGSize
+    var frameSize: CGSize = .zero
     let onTap: (Detection) -> Void
 
     @State private var isPressed = false
     @Environment(\.koduTheme) private var T
 
     private var rect: CGRect {
-        // Vision boxes: origin bottom-left, y-flipped for SwiftUI
+        // Vision boxes: origin bottom-left, y-flipped for SwiftUI.
+        // Match AVCaptureVideoPreviewLayer's `.resizeAspectFill` projection so
+        // boxes align with the cropped preview instead of stretching 1:1.
         let box = detection.boundingBox
+        let renderedSize: CGSize
+        if frameSize.width > 0, frameSize.height > 0,
+           containerSize.width > 0, containerSize.height > 0 {
+            let scale = max(
+                containerSize.width / frameSize.width,
+                containerSize.height / frameSize.height
+            )
+            renderedSize = CGSize(
+                width: frameSize.width * scale,
+                height: frameSize.height * scale
+            )
+        } else {
+            renderedSize = containerSize
+        }
+        let offsetX = (containerSize.width - renderedSize.width) / 2
+        let offsetY = (containerSize.height - renderedSize.height) / 2
         return CGRect(
-            x: box.minX * containerSize.width,
-            y: (1 - box.maxY) * containerSize.height,
-            width: box.width * containerSize.width,
-            height: box.height * containerSize.height
+            x: offsetX + box.minX * renderedSize.width,
+            y: offsetY + (1 - box.maxY) * renderedSize.height,
+            width: box.width * renderedSize.width,
+            height: box.height * renderedSize.height
         )
     }
 
     private var boxColor: Color {
         detection.confidence >= 0.75 ? T.accent : T.warn
+    }
+
+    private var chipOffsetY: CGFloat {
+        // Keep the label chip inside the viewport when the box touches the top edge.
+        rect.minY < 28 ? Space.xxs : -22
+    }
+
+    private var chipOffsetX: CGFloat {
+        rect.minY < 28 ? Space.xxs : 0
     }
 
     var body: some View {
@@ -61,18 +90,17 @@ struct DetectionBoxView: View {
                 )
 
             // Label chip — flat rectangle in the surface color
-            HStack(spacing: 4) {
+            HStack(spacing: Space.xxs) {
                 Text(detection.label.lowercased())
                     .font(T.mono(10, .semibold))
-                    .tracking(0.3)
                 Text(String(format: "%.0f%%", detection.confidence * 100))
                     .font(T.mono(10))
                     .foregroundColor(T.ink3)
                     .contentTransition(.numericText())
                     .animation(.easeInOut(duration: 0.15), value: detection.confidence)
             }
-            .padding(.horizontal, 5)
-            .padding(.vertical, 2)
+            .padding(.horizontal, Space.xs)
+            .padding(.vertical, Space.hair)
             .background(
                 RoundedRectangle(cornerRadius: 3).fill(T.surface)
             )
@@ -80,7 +108,7 @@ struct DetectionBoxView: View {
                 RoundedRectangle(cornerRadius: 3).stroke(boxColor, lineWidth: 1)
             )
             .foregroundColor(boxColor)
-            .offset(y: -22)
+            .offset(x: chipOffsetX, y: chipOffsetY)
         }
         .position(x: rect.midX, y: rect.midY)
         .onTapGesture {
@@ -91,6 +119,10 @@ struct DetectionBoxView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: detection.confidence)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(detection.label), \(Int((detection.confidence * 100).rounded())) percent confidence")
+        .accessibilityHint("Analyzes this detected region")
+        .accessibilityAddTraits(.isButton)
     }
 }
 

@@ -16,10 +16,7 @@ final class MemoryStore: ObservableObject {
 
     @Published private(set) var facts: [MemoryFact] = []
 
-    /// UserDefaults key for the remembered facts. Exposed so
-    /// `WipeAllDataService` removes the key this store actually writes; it
-    /// used a never-written key, so wipe left every memory fact on disk.
-    static let storageKey = "memoryFacts.v1"
+    private let storageKey = "memoryFacts.v1"
 
     struct MemoryFact: Identifiable, Codable, Hashable {
         var id: UUID
@@ -95,10 +92,16 @@ final class MemoryStore: ObservableObject {
         facts.filter { $0.personaID == nil || $0.personaID == personaID }.count
     }
 
+    /// Clears persisted and live user content so a later save cannot restore it.
+    func clearAllForWipe() {
+        facts.removeAll()
+        UserDefaults.standard.removeObject(forKey: storageKey)
+    }
+
     // MARK: - Persistence
 
     private func load() {
-        guard let data = UserDefaults.standard.data(forKey: Self.storageKey),
+        guard let data = UserDefaults.standard.data(forKey: storageKey),
               let decoded = try? JSONDecoder().decode([MemoryFact].self, from: data)
         else { return }
         facts = decoded
@@ -106,7 +109,7 @@ final class MemoryStore: ObservableObject {
 
     private func persist() {
         if let data = try? JSONEncoder().encode(facts) {
-            UserDefaults.standard.set(data, forKey: Self.storageKey)
+            UserDefaults.standard.set(data, forKey: storageKey)
         }
     }
 }

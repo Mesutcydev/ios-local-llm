@@ -45,6 +45,8 @@ lifecycle are coordinated before inference begins.
 | `IOSLocalLLM/LocalAIRuntimeFoundation/` | Small runtime abstractions and utilities; currently compiled into the app target |
 | `IOSLocalLLM/Services/Bridge/` | Local OpenAI/Anthropic/Ollama routes and paired Mac-agent protocol |
 | `IOSLocalLLMTests/` | Unit, policy, decoding, lifecycle, and service tests |
+| `IOSLocalLLM/Services/MCP/` | Opt-in MCP client config, Keychain credentials, activity log, OAuth 2.1, and session manager |
+| `Packages/MCPCore/` | Zero-dependency Swift 6 MCP client package (JSON-RPC 2.0, Streamable HTTP, Legacy SSE, OAuth 2.1, safety/compaction) |
 | `Packages/VoiceAgentOrb/` | Independently buildable Swift package |
 | `ThirdParty/llama.cpp/` | Upstream llama.cpp submodule |
 | `ThirdParty/whisper.cpp/` | Upstream whisper.cpp submodule |
@@ -81,7 +83,8 @@ sequenceDiagram
 | Model search and download | `HFSearchService.swift`, `HFModelDownloadManager.swift`, `ModelDownloadCenter.swift` | `HighRiskServiceTests.swift` |
 | MLX inference | `CodingAssistantService.swift`, `MLXGenerationGate.swift` | local-runtime and model-category tests |
 | GGUF and llama.cpp | `LlamaCppBridge.swift`, `LlamaCppVLMService.swift` | local-runtime foundation tests |
-| Local API and tools | `Bridge/LocalAPIServer.swift`, `Bridge/ToolRunner.swift` | `LocalAPIServerTests.swift` |
+| Local API and tools | `Bridge/LocalAPIServer.swift`, `Services/ToolRunner.swift`, `Services/ToolRegistry.swift` | `LocalAPIServerTests.swift`, `ToolRunnerTests.swift` |
+| MCP client | `Packages/MCPCore/`, `Services/MCP/MCPManager.swift`, `Services/MCP/MCPCredentialStore.swift` | `MCPCoreTests`, `MCPIntegrationTests.swift` |
 | Retrieval | `KnowledgeBaseService.swift`, `OnDeviceEmbedder.swift` | local-runtime foundation tests |
 | Diagnostics and recovery | `Diagnostics.swift`, `CrashReporter.swift`, `SystemStatusService.swift` | `DiagnosticsTests.swift` |
 

@@ -13,6 +13,7 @@ struct SnippetPickerView: View {
 
     @State private var showEditor = false
     @State private var editing: PromptSnippet?
+    @State private var pendingDeleteSnippet: PromptSnippet?
 
     var body: some View {
         NavigationStack {
@@ -22,34 +23,53 @@ struct SnippetPickerView: View {
                     list
                     createButton
                 }
-                .padding(.bottom, 32)
+                .padding(.bottom, Space.l)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(LiquidPinkBackdrop())
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }.foregroundColor(T.ink)
+                    Button("Done", systemImage: "checkmark") { dismiss() }.foregroundColor(T.ink)
                 }
             }
             .sheet(isPresented: $showEditor) {
                 SnippetEditorView(snippet: editing)
                     .onDisappear { editing = nil }
             }
+            .confirmationDialog(
+                "Delete \(pendingDeleteSnippet?.title ?? "snippet")?",
+                isPresented: Binding(
+                    get: { pendingDeleteSnippet != nil },
+                    set: { if !$0 { pendingDeleteSnippet = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Delete", role: .destructive) {
+                    if let snippet = pendingDeleteSnippet {
+                        store.delete(snippet.id)
+                        HapticManager.impact(.light)
+                    }
+                    pendingDeleteSnippet = nil
+                }
+            } message: {
+                Text("This prompt snippet is permanently removed from this device.")
+            }
         }
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Space.xxs) {
             KCaption(text: "COMPOSER")
             KPageTitle(title: "snippets", size: 28)
             KMono(text: "tap to insert · long-press to edit",
                    size: 11, color: T.ink3)
-                .padding(.top, 2)
+                .padding(.top, Space.hair)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.top, 4)
+        .padding(.horizontal, Space.m)
+        .padding(.top, Space.xxs)
     }
 
     @ViewBuilder
@@ -58,8 +78,8 @@ struct SnippetPickerView: View {
             emptyState
         } else {
             KSection(title: "saved") {
-                ForEach(Array(store.snippets.enumerated()), id: \.offset) { i, s in
-                    if i > 0 { Rectangle().fill(T.rule).frame(height: 1) }
+                ForEach(store.snippets) { s in
+                    if s.id != store.snippets.first?.id { Rectangle().fill(T.rule).frame(height: 1) }
                     row(for: s)
                         .contextMenu {
                             Button {
@@ -67,7 +87,7 @@ struct SnippetPickerView: View {
                                 showEditor = true
                             } label: { Label("Edit", systemImage: "pencil") }
                             Button(role: .destructive) {
-                                store.delete(s.id)
+                                pendingDeleteSnippet = s
                             } label: { Label("Delete", systemImage: "trash") }
                         }
                 }
@@ -76,11 +96,11 @@ struct SnippetPickerView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: Space.s) {
             Image(systemName: "doc.text")
-                .font(.system(size: 36))
+                .font(.system(size: Space.xl))
                 .foregroundColor(T.ink3)
-            VStack(spacing: 4) {
+            VStack(spacing: Space.xxs) {
                 Text("no snippets yet")
                     .font(T.mono(13, .semibold))
                     .foregroundColor(T.ink2)
@@ -88,7 +108,7 @@ struct SnippetPickerView: View {
                     .font(T.sans(11))
                     .foregroundColor(T.ink3)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
+                    .padding(.horizontal, Space.l)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Button {
@@ -96,18 +116,15 @@ struct SnippetPickerView: View {
                 showEditor = true
                 HapticManager.impact(.light)
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "plus").font(.system(size: 11))
+                HStack(spacing: Space.xs) {
+                    Image(systemName: "plus").font(.system(.caption2))
                     Text("create your first").font(T.mono(11, .semibold))
                 }
-                .foregroundColor(T.bg)
-                .padding(.horizontal, 14).padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 6).fill(T.ink))
             }
-            .buttonStyle(.plain)
-            .padding(.top, 4)
+            .glassButton(prominent: true)
+            .padding(.top, Space.xxs)
         }
-        .padding(.vertical, 40)
+        .padding(.vertical, Space.xl)
         .frame(maxWidth: .infinity)
     }
 
@@ -119,7 +136,7 @@ struct SnippetPickerView: View {
             HapticManager.impact(.light)
             dismiss()
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: Space.xxs) {
                 Text(snippet.title)
                     .font(T.mono(13, .semibold))
                     .foregroundColor(T.ink)
@@ -128,8 +145,8 @@ struct SnippetPickerView: View {
                     .lineLimit(2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.s)
         }
         .buttonStyle(.plain)
     }
@@ -139,22 +156,18 @@ struct SnippetPickerView: View {
             editing = nil
             showEditor = true
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: Space.xs) {
                 Image(systemName: "plus")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(.caption, weight: .semibold))
                 Text("new snippet")
                     .font(T.mono(12, .semibold))
-                    .tracking(0.3)
             }
-            .foregroundColor(T.bg)
-            .padding(.horizontal, 16)
-            .frame(height: 44)
             .frame(maxWidth: .infinity)
-            .background(RoundedRectangle(cornerRadius: 8).fill(T.ink))
         }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 16)
-        .padding(.top, 18)
+        .glassButton(prominent: true)
+        .controlSize(.large)
+        .padding(.horizontal, Space.m)
+        .padding(.top, Space.m)
     }
 }
 
@@ -179,10 +192,10 @@ struct SnippetEditorView: View {
                         TextField("snippet title", text: $title)
                             .font(T.sans(14))
                             .foregroundColor(T.ink)
-                            .padding(12)
+                            .padding(Space.s)
                     }
                     KSection(title: "body") {
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: Space.xs) {
                             TextEditor(text: $bodyText)
                                 .font(T.mono(12))
                                 .foregroundColor(T.ink)
@@ -192,21 +205,22 @@ struct SnippetEditorView: View {
                                    size: 10, color: T.ink3)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(10)
+                        .padding(Space.s)
                     }
                 }
-                .padding(.bottom, 24)
+                .padding(.bottom, Space.l)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(LiquidPinkBackdrop())
             .navigationTitle(isNew ? "new snippet" : "edit snippet")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }.foregroundColor(T.ink2)
+                    Button("Cancel", systemImage: "xmark") { dismiss() }.foregroundColor(T.ink2)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Save") { save() }
+                    Button("Save", systemImage: "checkmark") { save() }
                         .foregroundColor(canSave ? T.accent : T.ink3)
                         .disabled(!canSave)
                 }

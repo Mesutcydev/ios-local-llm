@@ -8,7 +8,7 @@ import Combine
 // Used to authenticate downloads of gated repos (google/gemma-3-*,
 // meta-llama/*, mistralai/Ministral-*, etc.).
 //
-// Storage: Generic password under service "com.mesutcydev.ioslocalllm.huggingface".
+// Storage: Generic password under service "com.codelens.huggingface".
 // Accessibility is `AfterFirstUnlockThisDeviceOnly` — survives reboots
 // but never leaves the device or syncs via iCloud Keychain. Encryption
 // is iOS Data Protection, tied to the user's passcode.
@@ -50,7 +50,7 @@ final class HFTokenStore: ObservableObject {
     //
     // Keep these stable — renaming would orphan tokens stored under
     // the old service name and force users to re-enter.
-    private let service = "com.mesutcydev.ioslocalllm.huggingface"
+    private let service = "com.codelens.huggingface"
     private let account = "default-token"
 
     private init() {
@@ -105,29 +105,29 @@ final class HFTokenStore: ObservableObject {
         ]
         let status = SecItemAdd(query as CFDictionary, nil)
         if status == errSecSuccess {
-            lastValidatedUsername = nil
             refresh()
             return true
         }
         return false
     }
 
+    /// Removes the stored token from Keychain. Returns `true` only when a
+    /// token actually existed and was deleted.
     @discardableResult
     func clear() -> Bool {
-        let ok = deleteRaw()
+        let deleted = deleteRaw() == errSecSuccess
         lastValidatedUsername = nil
         refresh()
-        return ok
+        return deleted
     }
 
-    private func deleteRaw() -> Bool {
+    private func deleteRaw() -> OSStatus {
         let query: [String: Any] = [
             kSecClass as String:       kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        return SecItemDelete(query as CFDictionary)
     }
 
     // MARK: - Refresh + mask
@@ -216,10 +216,18 @@ final class HFTokenStore: ObservableObject {
         hasToken && AppSettings.shared.useHFToken
     }
 
+    /// True only for HTTPS requests targeting `huggingface.co` or its
+    /// subdomains, ensuring tokens are never leaked to unrelated hosts.
+    nonisolated static func isHuggingFaceURL(_ url: URL?) -> Bool {
+        guard let url, url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else { return false }
+        return host == "huggingface.co" || host.hasSuffix(".huggingface.co")
+    }
+
     /// Mutates `req` in place, adding the Authorization header when
-    /// `isActive`. No-op otherwise.
+    /// `isActive` and `req` targets an HTTPS Hugging Face host. No-op otherwise.
     func authorize(_ req: inout URLRequest) {
-        guard isActive, let token = currentToken() else { return }
+        guard Self.isHuggingFaceURL(req.url), isActive, let token = currentToken() else { return }
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }
 
@@ -250,7 +258,7 @@ final class HFTokenStore: ObservableObject {
 
         let query: [String: Any] = [
             kSecClass as String:       kSecClassGenericPassword,
-            kSecAttrService as String: "com.mesutcydev.ioslocalllm.huggingface",
+            kSecAttrService as String: "com.codelens.huggingface",
             kSecAttrAccount as String: "default-token",
             kSecReturnData as String:  true,
             kSecMatchLimit as String:  kSecMatchLimitOne,
@@ -268,10 +276,11 @@ final class HFTokenStore: ObservableObject {
         return "Bearer \(token)"
     }
 
-    /// Apply the Authorization header to `req` if available. Identical
-    /// to `authorize(_:)` but callable from any thread.
+    /// Apply the Authorization header to `req` if available and targeting an
+    /// HTTPS Hugging Face host. Identical to `authorize(_:)` but callable from
+    /// any thread.
     nonisolated static func authorize(_ req: inout URLRequest) {
-        guard let header = authorizationHeaderValue() else { return }
+        guard isHuggingFaceURL(req.url), let header = authorizationHeaderValue() else { return }
         req.setValue(header, forHTTPHeaderField: "Authorization")
     }
 }

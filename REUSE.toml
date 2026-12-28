@@ -1,20 +1,24 @@
 version = 1
 
+# REUSE has no "!" exclusions: when several tables match a file, only the LAST
+# one applies. Keep this default first and every third-party table below it.
 [[annotations]]
-path = [
-  "**",
-  "!.git/**",
-  "!ThirdParty/llama.cpp/**",
-  "!ThirdParty/whisper.cpp/**",
-  "!ThirdParty/thinking-orbs/**",
-  "!IOSLocalLLM/Vendor/StableDiffusion/**",
-  "!IOSLocalLLM/Resources/Voice/cmudict.txt",
-  "!IOSLocalLLM/Services/FastVLM.swift",
-  "!LICENSES/**"
-]
+path = "**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Mesut and iOS Local LLM contributors"
 SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "Packages/CoreAITextRuntime/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Apple Inc."
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "Packages/CoreAITextRuntime/Sources/lib/CXGrammar/include/dlpack/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "DLPack contributors"
+SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
 path = "IOSLocalLLM/Services/FastVLM.swift"
@@ -27,3 +31,98 @@ path = "IOSLocalLLM/Resources/Voice/cmudict.txt"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "Carnegie Mellon University"
 SPDX-License-Identifier = "LicenseRef-CMUdict"
+
+[[annotations]]
+path = [
+  "IOSLocalLLM/Resources/Fonts/**",
+  "LICENSES/OpenMono-SIL-OFL-1.1.txt"
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026, Anomaly (Renzhi Li, Ahmed Hatem)"
+SPDX-License-Identifier = "OFL-1.1"
+
+[[annotations]]
+path = [
+  "IOSLocalLLM/Assets.xcassets/ModelLogos/**",
+  "LICENSES/Lobe-Icons-MIT.txt"
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2023 LobeHub"
+SPDX-License-Identifier = "MIT"
+
+# Submodules. Their own notices are authoritative.
+[[annotations]]
+path = ["ThirdParty/llama.cpp/**", "ThirdParty/whisper.cpp/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2023-2026 The ggml authors"
+SPDX-License-Identifier = "MIT"
+
+# Changes to llama.cpp, including code from upstream pull requests and PrismML's
+# fork. See PROVENANCE.md.
+[[annotations]]
+path = "Patches/llama.cpp-*.patch"
+precedence = "aggregate"
+SPDX-FileCopyrightText = [
+  "2023-2026 The ggml authors",
+  "2026 Mesut and iOS Local LLM contributors"
+]
+SPDX-License-Identifier = "MIT"
+
+# Liquid AI's LFM3 engine and the code derived from it. NOT MIT: commercial use
+# is limited to entities with less than $10 million in annual revenue.
+# Text: ThirdParty/lfm3-metal/LICENSE and LICENSES/LFM-Open-License-v1.0.txt.
+[[annotations]]
+path = "ThirdParty/lfm3-metal/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = [
+  "Liquid AI, Inc.",
+  "2026 Mesut and iOS Local LLM contributors"
+]
+SPDX-License-Identifier = "LicenseRef-LFM-Open-License-v1.0"
+
+# The files in that folder that are unmodified.
+[[annotations]]
+path = [
+  "ThirdParty/lfm3-metal/LICENSE",
+  "ThirdParty/lfm3-metal/Engine/lfm.metal",
+  "ThirdParty/lfm3-metal/Engine/vision.h"
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Liquid AI, Inc."
+SPDX-License-Identifier = "LicenseRef-LFM-Open-License-v1.0"
+
+[[annotations]]
+path = "IOSLocalLLM/Vendor/StableDiffusion/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2024 ml-explore", "2024 Apple Inc."]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "ThirdParty/thinking-orbs/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Jakub Antalik"
+SPDX-License-Identifier = "MIT"
+
+# Adapted from thinking-orbs.
+[[annotations]]
+path = [
+  "Packages/VoiceAgentOrb/**",
+  "IOSLocalLLM/Views/Voice/VoiceActivityOrb.swift",
+  "IOSLocalLLM/Views/Voice/ThinkingOrbShaders.metal"
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = [
+  "2026 Jakub Antalik",
+  "2026 Mesut and iOS Local LLM contributors"
+]
+SPDX-License-Identifier = "MIT"
+
+# The Supertonic engine in this file follows Supertone's MIT reference.
+[[annotations]]
+path = "IOSLocalLLM/Services/Voice/OnnxTTSEngines.swift"
+precedence = "aggregate"
+SPDX-FileCopyrightText = [
+  "2025 Supertone Inc.",
+  "2026 Mesut and iOS Local LLM contributors"
+]
+SPDX-License-Identifier = "MIT"

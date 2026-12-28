@@ -9,8 +9,23 @@ claim complete compatibility with every option in the upstream APIs.
 
 ## Local API server
 
-Enable the server in the app's Mac/bridge settings. The default port is
-`11434`, and the UI displays the reachable LAN address and generated API key.
+Open **Home → Local API Server** to manage the listener. The workspace follows
+the app's Studio theme and shows listener state separately from model state.
+The default port is `11434`; connection details, certificate pin, and client
+recipes are available before starting. Entering the page does not start the
+local API.
+
+Start the server explicitly, then choose or load an installed local model.
+API model controls never download weights implicitly and do not offer Apple
+Private Cloud. The model shares the chat runtime and retains the same memory,
+thermal, cancellation, and background-cleanup policies.
+
+Choose OpenAI, Anthropic, or Ollama to copy a pinned HTTPS setup recipe (or a
+plain HTTP recipe when **Allow plain HTTP** is on). The
+displayed recipe masks the API key until revealed; **Copy setup commands**
+includes the actual key. Credential copies use the device-only clipboard.
+Revealed credentials hide when leaving the page or backgrounding the app.
+Rotating the key requires confirmation and clients must then update their key.
 
 Every request requires either:
 
@@ -25,117 +40,70 @@ x-api-key: YOUR_IOS_LOCAL_LLM_KEY
 ```
 
 The key is generated locally, stored in Keychain, and can be rotated from the
-app. Traffic is plain HTTP, so use the server only on a trusted network. The
-listener stops when iOS backgrounds the app.
+app. Traffic uses HTTPS with a locally generated device certificate; clients
+must trust that certificate or verify its public-key pin. Clients that cannot
+verify a pin can enable **Allow plain HTTP** under the Local API page's Server
+settings: the same bearer-authenticated routes then listen on
+`http://IPHONE_IP:11434`, the connection card and copyable recipes switch to
+`http://` without pinning flags, and no TLS pin is shown. Plain HTTP is off by
+default and sends the API key, prompts, and replies unencrypted — use it only
+on a trusted network. The listener stops when iOS backgrounds the app.
 
 ### Implemented routes
 
 | Dialect | Method and route | Notes |
 | --- | --- | --- |
 | OpenAI | `GET /v1/models` | Lists locally available assistant models |
-| OpenAI | `POST /v1/chat/completions` | Text/image chat, streaming, and supported tool calls |
-| OpenAI | `POST /v1/responses` | Text/image input and supported tool calls |
-| Anthropic | `POST /v1/messages` | Text/base64-image messages and supported tool-use blocks |
+| OpenAI | `POST /v1/chat/completions` | Text chat, streaming, and supported tool calls |
+| OpenAI | `POST /v1/responses` | Text input/output compatibility; no tool calling |
+| Anthropic | `POST /v1/messages` | Text messages and supported tool-use blocks |
+| OpenAI | `POST /v1/embeddings` | `input` string or string array, `encoding_format` `float` or `base64`; token-array input is rejected |
+| Ollama | `POST /api/embed`, `POST /api/embeddings` | `input` array / legacy `prompt`; same embedder |
 | Ollama | `GET /api/tags` | Lists available models |
 | Ollama | `POST /api/show` | Returns local model information |
-| Ollama | `POST /api/chat` | Chat, base64 images, and supported tool definitions |
-| Ollama | `POST /api/generate` | Prompt-based generation with optional base64 images |
+| Ollama | `POST /api/chat` | Chat and supported tool definitions |
+| Ollama | `POST /api/generate` | Prompt-based text generation |
 
 Unsupported request options are rejected explicitly rather than silently
 ignored. The route implementation and decoding rules live in
 `IOSLocalLLM/Services/Bridge/LocalAPIServer.swift`.
 
-Image input is intentionally local-only. Send an embedded `data:image/...;base64`
-URL for OpenAI-compatible requests, an Anthropic base64 image source, or an
-Ollama `images` base64 value. The server does not fetch HTTP(S) image URLs,
-because network access must remain explicit and visible in the app. The active
-model must be a native MLX VLM or a GGUF model loaded beside its matching
-`mmproj-*.gguf` projector.
+Clients must trust the device certificate or verify its public-key pin. The
+examples replace CA/hostname validation with an explicit SPKI pin, so never omit
+`--pinnedpubkey` when using `--insecure`. A generic SDK must be configured to
+trust the certificate; changing the URL alone is insufficient.
 
 ### OpenAI-compatible example
 
 ```bash
-export OPENAI_BASE_URL="http://IPHONE_IP:11434/v1"
+export OPENAI_BASE_URL="https://IPHONE_IP:11434/v1"
 export OPENAI_API_KEY="YOUR_IOS_LOCAL_LLM_KEY"
+# Copy this pin from the iPhone screen through a trusted channel.
+export IOS_LOCAL_LLM_TLS_PIN="sha256//PIN_SHOWN_ON_IPHONE"
 
-curl "$OPENAI_BASE_URL/models" \
+curl --insecure --pinnedpubkey "$IOS_LOCAL_LLM_TLS_PIN" "$OPENAI_BASE_URL/models" \
   -H "Authorization: Bearer $OPENAI_API_KEY"
 
-curl "$OPENAI_BASE_URL/chat/completions" \
+curl --insecure --pinnedpubkey "$IOS_LOCAL_LLM_TLS_PIN" "$OPENAI_BASE_URL/chat/completions" \
   -H "Authorization: Bearer $OPENAI_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "LOCAL_MODEL_ID",
     "messages": [{"role": "user", "content": "Explain this Swift error."}],
-    "max_completion_tokens": 4096,
-    "reasoning_effort": "none",
     "stream": false
   }'
 ```
 
 The requested model must be installed and must match a model ID or repository
-ID known to the app. `max_tokens` and `max_completion_tokens` both set the
-visible completion budget; when both are present, `max_completion_tokens`
-wins. The accepted value is clamped to the active runtime's effective limit,
-which is published as `max_output_tokens` by `GET /v1/models`. Prompt/context
-tokens are budgeted separately from completion tokens.
-
-`GET /v1/models` and `GET /v1/models/{id}` also expose local runtime extensions:
-`context_window`, `max_context_length`, `max_input_tokens`,
-`max_output_tokens`, `default_max_tokens`, and `token_count_mode`. These values
-come from the configured runtime/KV limit rather than the model's theoretical
-maximum. Requests that cannot fit after complete old conversation groups are
-removed return HTTP 400 with an OpenAI error code of
-`context_length_exceeded`; the current request is never silently chopped.
-Successful responses expose token-budget diagnostics through
-`X-Token-Usage-Approx`, `X-Token-Count-Mode`, `X-Model-Context-Window`,
-`X-Original-Prompt-Tokens`, `X-Effective-Prompt-Tokens`,
-`X-Requested-Max-Tokens`, `X-Effective-Max-Tokens`, `X-Input-Truncated`, and
-`X-Truncated-Message-Count`. Streaming responses place final completion usage
-in the optional usage SSE chunk.
-
-For Aider, use the authenticated `GET /v1/aider/config` route. It returns
-`.aider.model.metadata.json` and `.aider.model.settings.yml` content keyed by
-the exact `openai/<model-id>` name. The settings YAML contains a real
-`extra_params.max_tokens` request parameter; placing that JSON in Aider's chat
-would only make it prompt text. See [Aider setup](../AIDER_SETUP.md).
-
-For Qwen3-family models, `reasoning_effort: "none"` is the recommended
-OpenAI-compatible no-thinking option. The compatibility decoder also accepts
-`enable_thinking: false`, `think: false`, and
-`chat_template_kwargs.enable_thinking: false`; these are normalized to the
-single model-aware chat-template option used by the runtime. Options are not
-forwarded blindly to model families that do not support them.
-
-OpenAI Chat Completions streaming uses `text/event-stream`. Every successful
-stream ends with a chunk containing `finish_reason` (`stop`, `length`, or
-`tool_calls`) followed by `data: [DONE]`. Set
-`stream_options.include_usage` to `true` to receive the final usage-only chunk.
-Non-stream responses always include exact `prompt_tokens`,
-`completion_tokens`, and `total_tokens` when the backend reports them. A
-deadline or disconnected client cancels its generation and does not emit a
-false successful stop.
-
-Reasoning models (Qwen3 / DeepSeek-R1-style parsers advertised as
-`reasoning_parser` on `/v1/models`) keep the same split in both modes:
-`reasoning_content` holds the chain of thought, and `content` holds only the
-final answer. Streaming emits those fields on `choices[0].delta` as tokens
-arrive; raw markers such as `<think>`, `</think>`, `<reasoning>`, and
-`</reasoning>` are stripped once parsing has started. Clients that only read
-`delta.content` therefore see the same clean answer they would get from a
-non-streaming completion.
-
-Memory and thermal safety gates may refuse a request. Because those limits can
-change while the device heats or cools, clients should query `/v1/models`
-again after a refusal rather than assuming a fixed output limit.
+ID known to the app. Memory and thermal safety gates may refuse or shorten
+work even when a request is otherwise valid.
 
 ## Tool calling
 
-The OpenAI chat/Responses and Anthropic message decoders accept supported function/tool
+The OpenAI chat and Anthropic message decoders accept supported function/tool
 definitions and normalize them into the app's internal tool-call format.
-Tool-choice and parallel-call behavior differ by dialect. Embedded image parts
-remain attached while tool instructions are prepared, allowing a compatible
-vision model to inspect an image and emit native tool calls in the same turn.
+Tool-choice and parallel-call behavior differ by dialect. The Responses
+compatibility route is currently text-only.
 
 Treat a model's emitted tool call as untrusted input:
 
@@ -187,7 +155,7 @@ compatible with the matching LocalCoderBridge implementation.
   written to ordinary logs.
 - Network compatibility does not imply cloud inference. Generation remains
   local unless a separately identified feature explicitly says otherwise.
-- Do not expose the local HTTP listener to an untrusted Wi-Fi network or the
+- Do not expose the local HTTPS listener to an untrusted Wi-Fi network or the
   public internet.
 
 ## Guidance for integrations
@@ -202,3 +170,79 @@ An external agent should:
 4. Prefer streaming for long responses and tolerate an early terminal event.
 5. Avoid retry loops that could worsen memory or thermal pressure.
 6. Keep user approval outside the model for any consequential tool action.
+
+### Native LFM3 functions
+
+LFM3 models receive function schemas in their native `<tools>` prompt section.
+Complete `<tool_call><function=...><parameter=...>` responses are decoded into
+the existing local/API call types. Unknown functions, missing required
+arguments, duplicate parameters, invalid scalar types, incomplete calls, and
+calls inside reasoning are rejected. API calls return to the client for
+execution; local calls keep the existing consent, file-picker, web, parental,
+and tool-depth policies. OpenAI, Anthropic, and Ollama response formats remain
+the same. Audio/Omni checkpoints are non-reasoning; their voice output is
+native 24 kHz PCM. The compatibility HTTP routes remain text-based; realtime
+WebSocket audio and video input are outside this change.
+
+## MCP client
+
+OnDevice LLM includes an opt-in **Model Context Protocol (MCP) client** under
+**Settings → Models & Assistant → MCP Servers** (and the chat overflow menu).
+It connects the on-device assistant to external, user-configured MCP servers
+without bundling a runtime or spawning child processes.
+
+- **Protocol & transports (`Packages/MCPCore`):** Supports MCP revisions
+  `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`. Uses **Streamable
+  HTTP** (`POST`, SSE streaming responses, `Mcp-Session-Id`,
+  `MCP-Protocol-Version`, optional `GET` SSE with `Last-Event-ID`, `DELETE`
+  teardown) with automatic fallback to **legacy HTTP+SSE** in `Auto` mode.
+- **Capabilities:** Tools (`tools/list` + `tools/call` with progress and
+  cooperative cancellation), Resources & templates (`resources/list`,
+  `resources/templates/list`, `resources/read`, subscribe/unsubscribe), Prompts
+  (`prompts/list`, `prompts/get`), Completions (`completion/complete`), Logging
+  (`logging/setLevel`), and user-gated server-to-client requests (`roots/list`,
+  `sampling/createMessage`, `elicitation/create`).
+- **Authentication:** None, Bearer token, custom headers, and **OAuth 2.1 +
+  PKCE (S256)** with RFC 9728 Protected Resource Metadata discovery, RFC 8414 /
+  OIDC Authorization Server discovery, RFC 7591 Dynamic Client Registration (or
+  manual Client ID), RFC 8707 `resource` indicator, `ASWebAuthenticationSession`
+  via `ios-local-llm://mcp-oauth/callback`, and token refresh. All credentials
+  live in a dedicated Keychain namespace (`com.mesutcydev.ioslocalllm.mcp.credentials`)
+  that is cleared completely by **Wipe All Data**.
+- **LAN HTTP & TLS pinning:** HTTPS is required by default. Plaintext `http://`
+  is a per-server opt-in restricted strictly to loopback, `.local`, and private
+  LAN IP ranges. Public plaintext HTTP and cloud metadata addresses are always
+  blocked. Optional SHA-256 leaf certificate pinning matches the Mac Bridge
+  format (`sha256:<hex>`).
+- **Safety & context policy:** Tool names are namespaced (`mcp_<server>_<tool>`),
+  schemas are compacted within a context-window budget (disabled automatically
+  on compact <1,536-token prompt budgets), tool definitions are SHA-256 hashed
+  for rug-pull detection, outputs are sanitized for prompt-injection markers,
+  and calls default to **Ask every time** (with mandatory re-approval whenever
+  a conversation contains private local context or a schema changed).
+  `sampling/createMessage` requires explicit approval, uses only a local
+  downloaded model via `RemoteInferenceGate`, and never uses Apple Private
+  Cloud. Active MCP sessions close when the app backgrounds; the servers that
+  were connected reconnect when it returns.
+- **Timeouts:** `tools/call` may stay silent for 5 minutes. Each
+  `notifications/progress` for the call restarts that limit, up to 30 minutes in
+  total. On a timeout the client sends `notifications/cancelled`. Other requests
+  time out after 60 seconds.
+
+### Live preview of a Linux VM
+
+If a connected server offers the VM tools (`vm_exec`, `vm_read_file`,
+`browser_open`, …) and the companion routes below, the chat shows a live card
+while a model uses them. The routes sit next to the MCP endpoint
+(`https://host/mcp` → `https://host/api/v1/vm`) and use the server's own
+credentials, TLS pin and LAN rules.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/v1/vm` | `{"machine": {"state", "browser_url", "browser_title", "screen_available", "screen_rev", "history": […]}}` |
+| `GET /api/v1/vm/screen?w=<px>&format=jpeg` | Current frame, with `ETag`; answers `304` when nothing changed |
+| `POST /api/v1/vm/control` | `{"token", "expires_in"}`, requested only after the person confirms **Take control** |
+| `POST /api/v1/vm/input` | `{"token", "action": "tap" \| "scroll" \| "type" \| "key" \| "back" \| "reload", …}`; tap coordinates run from 0 to 1000 |
+
+A `404` turns the card off for that server. Frames, commands and typed text stay
+in memory and are never logged. The person can turn the preview off per server.

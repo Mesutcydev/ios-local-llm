@@ -10,25 +10,47 @@ import Combine
 /// safe context without special-casing the C++ bridge itself.
 struct LlamaCppVLMExecutionProfile: Equatable, Sendable {
     let contextSize: UInt32
-    let maxOutputTokens: Int
+    /// Family-level output ceiling. Nil means "adaptive": the caller's
+    /// requested budget and the thermal advisor decide. Memory is bounded by
+    /// the preallocated `contextSize` below, not by answer length, so a fixed
+    /// output cap added truncation without adding safety.
+    let maxOutputTokens: Int?
     let requiresSingleResidency: Bool
 
     static func resolve(repoID: String) -> Self {
         let id = repoID.lowercased()
+        if id.contains("lfm3-vl") || id.contains("lfm3_vl") || id.contains("lfm3vl") {
+            // LFM3 VL at 4K keeps one image plus the Lens prompt bounded.
+            // It is a single-residency model: never stack it with chat.
+            return .init(
+                contextSize: 4_096,
+                maxOutputTokens: 256,
+                requiresSingleResidency: true
+            )
+        }
+        if id.contains("lfm3-omni") {
+            // Matches the Assistant's audio window (30 s of audio ≈ 4.5K
+            // tokens) so either tab can load the instance the other borrows.
+            return .init(
+                contextSize: 8_192,
+                maxOutputTokens: nil,
+                requiresSingleResidency: false
+            )
+        }
         if id.contains("gemma-3") || id.contains("gemma3") {
             // Gemma 3 expands one image to 256 soft tokens. A 1K context still
-            // leaves ample room for the Lens prompt + 192-token answer while
+            // leaves ample room for the Lens prompt + answer while
             // avoiding the multi-GB KV allocation a desktop-style 4K context
             // can create for a 4B model.
             return .init(
                 contextSize: 1_024,
-                maxOutputTokens: 192,
+                maxOutputTokens: nil,
                 requiresSingleResidency: true
             )
         }
         return .init(
             contextSize: 4_096,
-            maxOutputTokens: 256,
+            maxOutputTokens: nil,
             requiresSingleResidency: false
         )
     }
@@ -129,15 +151,68 @@ final class LlamaCppVLMService: ObservableObject {
     // ggml-org's convention is `mmproj-*` for the projector. We
     // resolve the pair via filename prefix.
 
+    /// Imported models are copied to HFModels/local_<name> with a `.repoID`
+    /// sidecar. Some imports were historically registered under the wrong
+    /// category, so a catalog-only lookup missed a valid GGUF vision pair.
+    /// Scan the model roots directly and return every directory that holds a
+    /// complete `<model>.gguf` + `mmproj-*.gguf` pair.
+    nonisolated static func discoveredGGUFVLMDirectories() -> [(repoID: String, directory: URL)] {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let roots = [
+            docs.appendingPathComponent("HFModels", isDirectory: true),
+            docs.appendingPathComponent("GGUFModels", isDirectory: true),
+        ]
+        var result: [(repoID: String, directory: URL)] = []
+        for root in roots {
+            guard let entries = try? FileManager.default.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for directory in entries {
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir),
+                      isDir.boolValue,
+                      LocalModelFileValidator.hasCompleteGGUFVLMPair(in: directory) else { continue }
+                let sidecar = directory.appendingPathComponent(".repoID")
+                let stored = (try? String(contentsOf: sidecar, encoding: .utf8))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let repoID = (stored?.isEmpty == false ? stored! : "local/\(directory.lastPathComponent)")
+                if !result.contains(where: { $0.repoID == repoID }) {
+                    result.append((repoID: repoID, directory: directory))
+                }
+            }
+        }
+        return result
+    }
+
     /// Returns the on-disk directory for `repoID` if both the LLM
     /// and mmproj files exist. nil if not staged yet.
     nonisolated static func stagedDirectory(for repoID: String) -> URL? {
+        if let spec = LFM3DFlash2Catalog.visionSpec(for: repoID) {
+            guard let baseDir = stagedDirectory(for: LFM3DFlash2Catalog.visionBaseRepoID),
+                  LocalModelFileValidator.ggufDFlashDrafter(
+                    in: baseDir,
+                    allowedFiles: [spec.primaryGGUFRelativePath]
+                  ) != nil else {
+                return nil
+            }
+            return baseDir
+        }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let flattened = repoID.replacingOccurrences(of: "/", with: "_")
+        let tail = repoID.split(separator: "/").last.map(String.init) ?? repoID
         let candidates: [URL] = [
             docs.appendingPathComponent("HFModels").appendingPathComponent(repoID),
             docs.appendingPathComponent("HFModels").appendingPathComponent(flattened),
+            // Files-app imports use repoID "local/local_<name>" but copy into
+            // HFModels/local_<name>. Probe the tail directly so an imported
+            // GGUF VLM pair is recognized instead of asking for a download.
+            docs.appendingPathComponent("HFModels").appendingPathComponent(tail),
             docs.appendingPathComponent("GGUFModels").appendingPathComponent(flattened),
+            docs.appendingPathComponent("GGUFModels").appendingPathComponent(tail),
+            docs.appendingPathComponent("LLMModels").appendingPathComponent(flattened),
+            docs.appendingPathComponent("LLMModels").appendingPathComponent(tail),
         ]
         for dir in candidates {
             if hasGGUFPair(in: dir) { return dir }
@@ -162,6 +237,25 @@ final class LlamaCppVLMService: ObservableObject {
     /// case-insensitive source of truth as the probe — see `ggufProjector`.
     nonisolated static func resolveMmprojPath(in dir: URL) -> String? {
         LocalModelFileValidator.ggufProjector(in: dir)?.path
+    }
+
+    /// Resolves an optional paired DFlash2 speculative drafter inside `dir`.
+    /// Plain `LiquidAI/LFM3-VL-2B-GGUF` intentionally stays drafter-free so
+    /// users can choose plain vs. DFlash2 explicitly.
+    nonisolated static func resolveDraftPath(for repoID: String, in dir: URL) -> String? {
+        if let spec = LFM3DFlash2Catalog.visionSpec(for: repoID) {
+            return LocalModelFileValidator.ggufDFlashDrafter(
+                in: dir,
+                allowedFiles: [spec.primaryGGUFRelativePath]
+            )?.path
+        }
+        if repoID.caseInsensitiveCompare(LFM3DFlash2Catalog.visionBaseRepoID) == .orderedSame {
+            return nil
+        }
+        if repoID.hasPrefix("local/") {
+            return LocalModelFileValidator.ggufDFlashDrafter(in: dir)?.path
+        }
+        return nil
     }
 
     // MARK: - Memory estimate
@@ -201,6 +295,10 @@ final class LlamaCppVLMService: ObservableObject {
     /// first. Concurrent calls on the same repoID are guarded via
     /// `loadingRepoID` (same pattern as LensInferenceLoop.switchTo).
     func switchTo(repoID: String) async {
+        guard ConsumerModelPolicy.allows(repoID: repoID) else {
+            ToastCenter.shared.error("Model unavailable", detail: "Research-only FastVLM weights are unavailable in this app.")
+            return
+        }
         // Claim the transition before the first await. A same- or different-
         // repo request arriving during native teardown/load must not enter a
         // second constructor and stack two GGUF models in memory.
@@ -221,6 +319,17 @@ final class LlamaCppVLMService: ObservableObject {
             }
         }
 
+        if activeRepoID != repoID,
+           DualRoleModelPolicy.sharesGGUFRuntime(repoID: repoID),
+           let shared = CodingAssistantService.shared.residentGGUF(for: repoID) {
+            await unloadForModelSwitch()
+            guard loadingTransitionID == transitionID else { return }
+            MLXVisionService.shared.unload()
+            FastVLMService.shared.unload()
+            attach(shared, repoID: repoID)
+            return
+        }
+
         if activeRepoID == repoID, vlm != nil {
             // A resident Lens model still owns the device exclusively. Returning
             // to it from Assistant must drain the chat/MLX runtimes first.
@@ -228,6 +337,9 @@ final class LlamaCppVLMService: ObservableObject {
             MLXVisionService.shared.unload()
             FastVLMService.shared.unload()
             await MLXGenerationGate.shared.clearCacheWhenIdle()
+            // A cancelled describe may still be in prefill; `.ready` now
+            // would let the retry decode the same context concurrently.
+            await drainInference()
             guard loadingTransitionID == transitionID,
                   activeRepoID == repoID,
                   vlm != nil else { return }
@@ -257,19 +369,73 @@ final class LlamaCppVLMService: ObservableObject {
         let shortName = repoID.split(separator: "/").last.map(String.init) ?? repoID
         let profile = LlamaCppVLMExecutionProfile.resolve(repoID: repoID)
 
+        if let reason = DeviceSafetyMonitor.shared.stopReason {
+            state = .failed(reason.detail)
+            return
+        }
+        if let remaining = MemoryAdvisor.pressureCooldownRemaining {
+            let secs = max(1, Int(remaining.rounded(.up)))
+            state = .failed("iOS just reported a memory-pressure spike. Wait ~\(secs)s for it to recover memory, then retry.")
+            return
+        }
+
         // Memory gate — mirror of LensInferenceLoop.switchTo's pre-flight.
         // GGUF loads offload everything Metal accepts (n_gpu_layers = 999)
         // with no other check, so refuse when the estimated load peak
         // exceeds the live per-process headroom. Recovery first: unload
         // the chat LLM (the cross-tab model) and re-measure before
         // giving up.
-        let estimated = Self.estimatedWeightBytes(repoID: repoID)
-        let peak = Int64(Double(estimated) * MemoryAdvisor.loadSpikeMultiplier)
-        let needed = peak + MemoryAdvisor.loadHeadroomReserve
+        let rawDraftPath = Self.resolveDraftPath(for: repoID, in: dir)
+        var extraFiles: [URL] = [URL(fileURLWithPath: mmprojPath)]
+        if let rawDraftPath {
+            extraFiles.append(URL(fileURLWithPath: rawDraftPath))
+        }
+        var activeDraftPath = rawDraftPath
+        var weightLayout = LlamaCppVLM.inspectWeightLayout(
+            llmPath: llmPath,
+            extraFiles: extraFiles
+        )
+        let highMemoryDevice = ProcessInfo.processInfo.physicalMemory >= 11_000_000_000
+        let streamMoE = weightLayout.hasMoEExperts
+            && weightLayout.residentWeightBytes > GGUFLoadPolicy.metalBudget
+            && weightLayout.denseNonExpertBytes > 0
+            && weightLayout.denseNonExpertBytes <= GGUFLoadPolicy.metalBudget
+            && (AppSettings.shared.largeModelLowMemoryEnabled || highMemoryDevice)
+        func estimatedBytes(for layout: GGUFWeightLayout) -> UInt64 {
+            if streamMoE {
+                return UInt64(max(0, layout.denseNonExpertBytes))
+            } else if layout.hasLazyTables {
+                return UInt64(max(0, layout.residentWeightBytes))
+            } else {
+                return UInt64(max(0, layout.totalFileBytes))
+            }
+        }
+        var estimated = estimatedBytes(for: weightLayout)
+        var peak = Int64(Double(estimated) * MemoryAdvisor.loadSpikeMultiplier)
+        var needed = peak + MemoryAdvisor.loadHeadroomReserve
 
         var available = MemoryAdvisor.availableMemoryForModel
+        if activeDraftPath != nil, available < needed {
+            let withoutDraftLayout = LlamaCppVLM.inspectWeightLayout(
+                llmPath: llmPath,
+                extraFiles: [URL(fileURLWithPath: mmprojPath)]
+            )
+            let withoutDraftEst = estimatedBytes(for: withoutDraftLayout)
+            let withoutDraftNeeded = Int64(Double(withoutDraftEst) * MemoryAdvisor.loadSpikeMultiplier) + MemoryAdvisor.loadHeadroomReserve
+            if available >= withoutDraftNeeded {
+                Diagnostics.shared.notice(
+                    "GGUF VLM skipping DFlash2 drafter due to tight headroom · \(repoID) · required=\(needed.formattedBytes) · available=\(available.formattedBytes)",
+                    category: "lens"
+                )
+                activeDraftPath = nil
+                weightLayout = withoutDraftLayout
+                estimated = withoutDraftEst
+                peak = Int64(Double(estimated) * MemoryAdvisor.loadSpikeMultiplier)
+                needed = withoutDraftNeeded
+            }
+        }
         Diagnostics.shared.breadcrumb(
-            "GGUF VLM preflight · \(repoID) · context=\(profile.contextSize) · peak=\(peak.formattedBytes) · required=\(needed.formattedBytes) · available=\(available.formattedBytes)",
+            "GGUF VLM preflight · \(repoID) · context=\(profile.contextSize) · draft=\(activeDraftPath != nil) · peak=\(peak.formattedBytes) · required=\(needed.formattedBytes) · available=\(available.formattedBytes) · moeStream=\(streamMoE)",
             category: "lens"
         )
         if available < needed {
@@ -292,6 +458,7 @@ final class LlamaCppVLMService: ObservableObject {
         state = .loading("Preparing \(shortName)…")
 
         // Off the MainActor — model load is heavy I/O + Metal warmup.
+        let draftPathToLoad = activeDraftPath
         let loaded: LlamaCppVLM
         let taskID = transitionID
         do {
@@ -299,7 +466,11 @@ final class LlamaCppVLMService: ObservableObject {
                 try LlamaCppVLM(
                     llmPath: llmPath,
                     mmprojPath: mmprojPath,
-                    contextSize: profile.contextSize
+                    draftModelPath: draftPathToLoad,
+                    contextSize: profile.contextSize,
+                    enableAudio: repoID.lowercased().contains("lfm3-omni"),
+                    streamMoEExpertsFromStorage: streamMoE,
+                    lazyModeOn: weightLayout.hasLazyTables
                 )
             }
             loadingTask = task
@@ -333,7 +504,7 @@ final class LlamaCppVLMService: ObservableObject {
         self.modelDisplayName = shortName
         state = .ready
         Diagnostics.shared.notice(
-            "GGUF VLM ready · \(shortName) · context=\(profile.contextSize) · footprint=\(MemoryAdvisor.physFootprint.formattedBytes)",
+            "GGUF VLM ready · \(shortName) · context=\(profile.contextSize) · dflash2=\(loaded.usesDFlash2) · footprint=\(MemoryAdvisor.physFootprint.formattedBytes)",
             category: "lens"
         )
         ToastCenter.shared.success("Vision model ready", detail: shortName)
@@ -398,6 +569,46 @@ final class LlamaCppVLMService: ObservableObject {
         autoreleasepool { }
     }
 
+    // MARK: - Shared LFM3 Omni runtime
+
+    /// The resident instance when it is `repoID` and idle (not loading or
+    /// mid-generation). Handing over a model while `describe()` is unwinding on
+    /// a detached thread would cause the borrower to hit `generationInProgress`.
+    func residentModel(for repoID: String) -> LlamaCppVLM? {
+        guard loadingRepoID == nil,
+              state == .ready,
+              activeRepoID?.caseInsensitiveCompare(repoID) == .orderedSame else { return nil }
+        return vlm
+    }
+
+    /// Synchronous so a tab or mode switch can take the Assistant's Omni
+    /// before that side releases it. No-op unless both roles select it.
+    func adoptAssistantRuntime() {
+        let repoID = LocalModelRegistry.storedVisionSelectionID(AppSettings.shared.cameraVisualModelID)
+        guard loadingRepoID == nil,
+              DualRoleModelPolicy.sharesGGUFRuntime(repoID: repoID),
+              let shared = CodingAssistantService.shared.residentGGUF(for: repoID),
+              vlm !== shared else { return }
+        // Dropping a different model frees memory; adopting allocates none.
+        if vlm != nil { unload() }
+        attach(shared, repoID: repoID)
+    }
+
+    /// Cancel and wait, so a borrower never overlaps a cancelled decode.
+    func drainInference() async {
+        let task = inferenceTask
+        cancelCurrentInference()
+        _ = await task?.value
+    }
+
+    private func attach(_ model: LlamaCppVLM, repoID: String) {
+        vlm = model
+        activeRepoID = repoID
+        modelDisplayName = repoID.split(separator: "/").last.map(String.init) ?? repoID
+        state = .ready
+        Diagnostics.shared.breadcrumb("GGUF VLM shared with Assistant · \(modelDisplayName)", category: "lens")
+    }
+
     /// Cancel any in-flight inference without unloading.
     func cancelCurrentInference() {
         inferenceTask?.cancel()
@@ -443,7 +654,7 @@ final class LlamaCppVLMService: ObservableObject {
         let profile = LlamaCppVLMExecutionProfile.resolve(repoID: activeRepoID ?? "")
         let tokenCap = min(
             maxTokens,
-            profile.maxOutputTokens,
+            profile.maxOutputTokens ?? .max,
             DeviceSafetyMonitor.shared.recommendedMaxTokens
         )
 
@@ -480,7 +691,9 @@ final class LlamaCppVLMService: ObservableObject {
                             // mid-flight, and flipping back to .ready
                             // would show "ready" with nothing loaded.
                             if case .generating = self?.state { self?.state = .ready }
-                            ModelResidency.shared.schedulePrefetch(currentTab: .lens)
+                            // Do not re-arm speculative disk I/O after every
+                            // vision response; load-triggered prefetch is
+                            // sufficient and avoids heating idle sessions.
                             // Persist per-model avg tok/s so the picker can
                             // surface a perf pill alongside the install /
                             // RAM badges. tokens=0 because mtmd doesn't
@@ -515,9 +728,11 @@ final class LlamaCppVLMService: ObservableObject {
             } catch {
                 Task { @MainActor in
                     self?.inferenceTask = nil
-                    self?.state = .failed(error.localizedDescription)
-                    ToastCenter.shared.error("Inference failed",
-                                              detail: error.localizedDescription)
+                    if case .generating = self?.state {
+                        self?.state = .failed(error.localizedDescription)
+                        ToastCenter.shared.error("Inference failed",
+                                                  detail: error.localizedDescription)
+                    }
                 }
                 completionGuard.fire(0)
             }

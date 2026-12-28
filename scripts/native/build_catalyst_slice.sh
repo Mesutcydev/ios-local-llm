@@ -19,7 +19,7 @@ repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source_root="${repository_root}/ThirdParty/${framework_name}.cpp"
 xcframework="${source_root}/build-apple/${framework_name}.xcframework"
 build_dir="${source_root}/build-maccatalyst"
-catalyst_min_os_version="${CATALYST_MIN_OS_VERSION:-14.0}"
+catalyst_min_os_version="${CATALYST_MIN_OS_VERSION:-18.0}"
 target_triple="arm64-apple-ios${catalyst_min_os_version}-macabi"
 
 if [[ ! -d "$xcframework" ]]; then
@@ -45,9 +45,10 @@ cmake_args=(
   -DCMAKE_SHARED_LINKER_FLAGS="$triple_flags"
   -DBUILD_SHARED_LIBS=OFF
   -DGGML_METAL=ON
+  -DGGML_METAL_NDEBUG=ON
   -DGGML_METAL_EMBED_LIBRARY=ON
   -DGGML_BLAS_DEFAULT=ON
-  -DGGML_METAL_USE_BF16=ON
+  -DGGML_CPU_ARM_ARCH=armv8.4-a+dotprod+fp16
   -DGGML_NATIVE=OFF
   -DGGML_OPENMP=OFF
 )
@@ -111,6 +112,8 @@ if [[ "$framework_name" == llama ]]; then
     "${build_dir}/ggml/src/ggml-metal/libggml-metal.a"
     "${build_dir}/ggml/src/ggml-blas/libggml-blas.a"
     "${build_dir}/tools/mtmd/libmtmd.a"
+    "${build_dir}/vendor/hash/libvendor-hash.a"
+    "${build_dir}/vendor/wuffs/libvendor-wuffs.a"
   )
 else
   header_sources=(
@@ -166,7 +169,7 @@ plutil -insert CFBundleVersion -string 1 "$info_plist"
 plutil -insert MinimumOSVersion -string "$catalyst_min_os_version" "$info_plist"
 plutil -insert CFBundleSupportedPlatforms -json '["MacOSX"]' "$info_plist"
 plutil -insert DTPlatformName -string macosx "$info_plist"
-plutil -insert LSMinimumSystemVersion -string 11.0 "$info_plist"
+plutil -insert LSMinimumSystemVersion -string 13.0 "$info_plist"
 
 temporary_dir="${build_dir}/merge-input"
 mkdir -p "$temporary_dir" "${build_dir}/dSYMs"

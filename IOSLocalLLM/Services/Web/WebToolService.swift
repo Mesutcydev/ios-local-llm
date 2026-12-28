@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 // MARK: - WebToolService
 // The public entry point for the Web Tool. Orchestrates:
@@ -40,9 +41,13 @@ public final class WebToolService: ObservableObject {
     }
 
     // Settings persisted as JSON in UserDefaults (key keeps it scoped).
-    private let settingsKey = "ioslocalllm.webtool.settings.v1"
+    private let settingsKey = "codelens.webtool.settings.v1"
+    private let persistSettings: Bool
+    private let pageCollector: (@MainActor (QueryOrURL) async throws -> [WebFetchedPage])?
+    private var pendingWork: [UUID: Task<Result<WebContextPackage, WebToolError>, Never>] = [:]
+    private var activeRunID: UUID?
     @Published public var settings: WebToolSettings = WebToolSettings() {
-        didSet { saveSettings() }
+        didSet { if persistSettings { saveSettings() } }
     }
 
     private let decision = WebToolDecisionEngine()
@@ -55,36 +60,82 @@ public final class WebToolService: ObservableObject {
                                                     limiter: limiter,
                                                     extractor: extractor)
     private let reranker = WebPassageReranker()
+    private let allowsExternalWebAccess: @MainActor () -> Bool
 
-    private init() { loadSettings() }
+    init(persistSettings: Bool = true,
+         allowsExternalWebAccess: @escaping @MainActor () -> Bool = { AgeAssuranceService.shared.allowsExternalWebAccess },
+         pageCollector: (@MainActor (QueryOrURL) async throws -> [WebFetchedPage])? = nil) {
+        self.persistSettings = persistSettings
+        self.allowsExternalWebAccess = allowsExternalWebAccess
+        self.pageCollector = pageCollector
+        if persistSettings { loadSettings() }
+    }
 
     // MARK: - Public API
 
     /// Returns the routing decision for `message`. The caller (chat view)
     /// handles the permission sheet UI; we only return what's needed.
     public func decide(for message: String) -> WebToolDecision {
-        decision.decide(message: message, settings: settings)
+        guard allowsExternalWebAccess() else {
+            return .noWebNeeded(reason: "Web Access is unavailable in Local Safe Mode.")
+        }
+        return decision.decide(message: message, settings: settings)
     }
 
     /// Executes the Web Tool against `payload` and returns a `WebContextPackage`
     /// the prompt builder can stitch into the system prompt. Caller is
     /// responsible for permission gating BEFORE calling this.
     public func runWebTool(for payload: QueryOrURL, originalMessage: String) async -> Result<WebContextPackage, WebToolError> {
-        await limiter.resetRequestBudget()
-        phase = .searching
+        guard allowsExternalWebAccess() else {
+            phase = .idle
+            return .failure(.webAccessDisabled)
+        }
+        guard settings.mode != .off, settings.hasAcceptedPrivacyDisclosure else {
+            phase = .awaitingPermission
+            return .failure(.permissionDenied)
+        }
+        cancel()
+        let id = UUID()
+        activeRunID = id
+        let work = Task { await performWebTool(for: payload, originalMessage: originalMessage) }
+        pendingWork[id] = work
+        let result = await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+        pendingWork.removeValue(forKey: id)
+        guard activeRunID == id else { return .failure(.cancelled) }
+        activeRunID = nil
+        if case .failure(.cancelled) = result { phase = .idle }
+        return result
+    }
 
+    private func performWebTool(for payload: QueryOrURL, originalMessage: String) async -> Result<WebContextPackage, WebToolError> {
         do {
+            await limiter.resetRequestBudget()
+            try Task.checkCancellation()
+            phase = .searching
             let pages = try await collectPages(payload: payload)
+            try Task.checkCancellation()
             guard !pages.isEmpty else {
                 phase = .failed("No usable web sources.")
                 return .failure(.noResults)
             }
-            // 4. Sanitize each page's extracted text.
+            // 4. Sanitize each page's extracted text AND metadata fields.
             var sanitized: [WebFetchedPage] = []
             sanitized.reserveCapacity(pages.count)
             for page in pages {
+                guard WebSearchService.isValidWebURL(page.finalURL) else { continue }
                 let result = sanitizer.sanitize(page.extractedText)
-                if result.didRedact {
+                let titleOutcome = sanitizer.sanitize(page.title)
+                let siteOutcome = sanitizer.sanitize(page.siteName)
+                let langOutcome = page.language.map { sanitizer.sanitize($0) }
+                let didRedact = result.didRedact
+                    || titleOutcome.didRedact
+                    || siteOutcome.didRedact
+                    || (langOutcome?.didRedact == true)
+                if didRedact {
                     let entry = WebActivityLogEntry(
                         kind: .injectionFlagged, provider: nil,
                         queryOrURL: page.finalURL.absoluteString,
@@ -94,16 +145,25 @@ public final class WebToolService: ObservableObject {
                     )
                     WebActivityLogger.shared.record(entry)
                 }
+                let safeTitle = WebContextCompressor.sanitizeMetadataField(titleOutcome.sanitized, maxLength: 200)
+                let safeSite = WebContextCompressor.sanitizeMetadataField(siteOutcome.sanitized, maxLength: 100)
+                let safeLang = langOutcome.map {
+                    WebContextCompressor.sanitizeMetadataField($0.sanitized, maxLength: 32)
+                }.flatMap { $0.isEmpty ? nil : $0 }
                 sanitized.append(WebFetchedPage(
                     url: page.url, finalURL: page.finalURL,
-                    title: page.title, siteName: page.siteName,
+                    title: safeTitle, siteName: safeSite,
                     fetchedAt: page.fetchedAt, statusCode: page.statusCode,
                     extractedText: result.sanitized,
                     excerpt: String(result.sanitized.prefix(280)),
                     wordCount: result.sanitized.split(whereSeparator: { $0.isWhitespace }).count,
-                    contentType: page.contentType, language: page.language,
+                    contentType: page.contentType, language: safeLang,
                     error: page.error
                 ))
+            }
+            guard !sanitized.isEmpty else {
+                phase = .failed("No usable web sources.")
+                return .failure(.noResults)
             }
 
             // 5. Rerank passages by the original user message.
@@ -119,6 +179,7 @@ public final class WebToolService: ObservableObject {
             phase = .ready(pkg)
             return .success(pkg)
         } catch let err as WebToolError {
+            guard !Task.isCancelled else { return .failure(.cancelled) }
             phase = .failed(err.localizedDescription)
             WebActivityLogger.shared.record(.init(
                 kind: .error, provider: settings.provider,
@@ -128,23 +189,37 @@ public final class WebToolService: ObservableObject {
             ))
             return .failure(err)
         } catch {
+            guard !Task.isCancelled else { return .failure(.cancelled) }
             phase = .failed(error.localizedDescription)
             return .failure(.parsingFailed(reason: error.localizedDescription))
         }
     }
 
     public func cancel() {
+        for work in pendingWork.values { work.cancel() }
+        activeRunID = nil
         phase = .idle
+    }
+
+    public func cancelAndWait() async {
+        let work = Array(pendingWork.values)
+        cancel()
+        for task in work { _ = await task.value }
     }
 
     // MARK: - Pipeline (search + fetch)
 
     private func collectPages(payload: QueryOrURL) async throws -> [WebFetchedPage] {
+        if let pageCollector { return try await pageCollector(payload) }
+        if !settings.allowOnCellular, await WebNetworkPathCheck.isCellularOnly() {
+            throw WebToolError.cellularBlocked
+        }
         switch payload {
         case .url(let url):
             phase = .fetching(done: 0, total: 1)
             let started = Date()
-            let page = try await fetcher.fetch(url, isDirectUserURL: true)
+            let page = try await fetcher.fetch(url, isDirectUserURL: true, allowOnCellular: settings.allowOnCellular)
+            try Task.checkCancellation()
             let elapsed = Int(Date().timeIntervalSince(started) * 1000)
             WebActivityLogger.shared.record(.init(
                 kind: .fetch, provider: nil, queryOrURL: url.absoluteString,
@@ -155,11 +230,14 @@ public final class WebToolService: ObservableObject {
             return [page]
 
         case .query(let q):
+            let trimmedQuery = q.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedQuery.isEmpty else { throw WebToolError.noResults }
             phase = .searching
             let started = Date()
-            let results = try await search.search(query: q, settings: settings)
+            let results = try await search.search(query: trimmedQuery, settings: settings)
+            try Task.checkCancellation()
             WebActivityLogger.shared.record(.init(
-                kind: .search, provider: settings.provider, queryOrURL: q,
+                kind: .search, provider: settings.provider, queryOrURL: trimmedQuery,
                 statusCode: 200, bytesIn: nil,
                 durationMs: Int(Date().timeIntervalSince(started) * 1000),
                 fromCache: false, note: "\(results.count) results"
@@ -171,6 +249,17 @@ public final class WebToolService: ObservableObject {
 
             var pages: [WebFetchedPage] = []
             for (i, r) in topResults.enumerated() {
+                try Task.checkCancellation()
+                guard WebSearchService.isValidWebURL(r.url) else {
+                    WebActivityLogger.shared.record(.init(
+                        kind: .error, provider: nil,
+                        queryOrURL: r.url.absoluteString, statusCode: nil,
+                        bytesIn: nil, durationMs: nil,
+                        fromCache: false, note: "Rejected non-http(s) search result URL"
+                    ))
+                    phase = .fetching(done: i + 1, total: topResults.count)
+                    continue
+                }
                 // Tavily / Exa give us raw content — skip the fetch.
                 if let raw = r.rawContent, !raw.isEmpty {
                     let p = WebFetchedPage(
@@ -185,7 +274,8 @@ public final class WebToolService: ObservableObject {
                 } else {
                     do {
                         let fetchStart = Date()
-                        let p = try await fetcher.fetch(r.url, isDirectUserURL: false)
+                        let p = try await fetcher.fetch(r.url, isDirectUserURL: false, allowOnCellular: settings.allowOnCellular)
+                        try Task.checkCancellation()
                         WebActivityLogger.shared.record(.init(
                             kind: .fetch, provider: nil,
                             queryOrURL: r.url.absoluteString,
@@ -195,7 +285,10 @@ public final class WebToolService: ObservableObject {
                             fromCache: false, note: nil
                         ))
                         pages.append(p)
+                    } catch WebToolError.cellularBlocked {
+                        throw WebToolError.cellularBlocked
                     } catch let err as WebToolError {
+                        try Task.checkCancellation()
                         WebActivityLogger.shared.record(.init(
                             kind: .error, provider: nil,
                             queryOrURL: r.url.absoluteString, statusCode: nil,
@@ -230,6 +323,40 @@ public final class WebToolService: ObservableObject {
         switch payload {
         case .query(let q): return q
         case .url(let u): return u.absoluteString
+        }
+    }
+}
+
+/// One-shot NWPathMonitor check used to fail fast with `WebToolError.cellularBlocked`
+/// when `WebToolSettings.allowOnCellular` is false and the device only has cellular.
+enum WebNetworkPathCheck {
+    static func isCellularOnly() async -> Bool {
+        await withCheckedContinuation { continuation in
+            let monitor = NWPathMonitor()
+            let queue = DispatchQueue(label: "com.codelens.webtool.pathcheck")
+            let lock = NSLock()
+            var finished = false
+            func finish(_ value: Bool) {
+                lock.lock()
+                let shouldResume = !finished
+                finished = true
+                lock.unlock()
+                if shouldResume {
+                    monitor.cancel()
+                    continuation.resume(returning: value)
+                }
+            }
+            monitor.pathUpdateHandler = { path in
+                let cellularOnly = path.status == .satisfied
+                    && path.usesInterfaceType(.cellular)
+                    && !path.usesInterfaceType(.wifi)
+                    && !path.usesInterfaceType(.wiredEthernet)
+                finish(cellularOnly)
+            }
+            monitor.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 0.25) {
+                finish(false)
+            }
         }
     }
 }

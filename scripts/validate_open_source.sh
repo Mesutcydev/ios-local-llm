@@ -32,6 +32,9 @@ required_files=(
   Docs/VALIDATION.md
   Docs/XCODE_SECURITY_SETTINGS.md
   IOSLocalLLM/LocalAIRuntimeFoundation/README.md
+  scripts/fetch_onnxruntime_pods.sh
+  scripts/onnxruntime-podspecs/onnxruntime-c.podspec.json
+  scripts/onnxruntime-podspecs/onnxruntime-objc.podspec.json
   codemeta.json
   llms.txt
   .github/CODEOWNERS
@@ -42,9 +45,14 @@ required_files=(
   Packages/VoiceAgentOrb/LICENSE
   Packages/VoiceAgentOrb/NOTICE
   Packages/VoiceAgentOrb/README.md
+  Packages/MCPCore/LICENSE
+  Packages/MCPCore/README.md
   IOSLocalLLM/Vendor/StableDiffusion/LICENSE
   IOSLocalLLM/Resources/Voice/LICENSE
   LICENSES/Apple-Sample-Code-License.txt
+  Patches/llama.cpp-ptq1_0.patch
+  Patches/llama.cpp-qwen4-apple-perf.patch
+  Patches/llama.cpp-dflash2-perf.patch
 )
 
 for required_file in "${required_files[@]}"; do
@@ -59,7 +67,7 @@ if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   exit 1
 fi
 
-blocked_pattern='(^|/)(Pods|vendor|DerivedData|XcodePublisher_Logs|xcuserdata|BundledVLM|BundledVoiceModels|FastVLM-0\.5B-fp16)(/|$)|\.(p8|p12|mobileprovision|ipa|xcarchive|pkg|gguf|safetensors|onnx|npz)$|(^|/)(ExportOptions\.plist|MEMORY\.md|CLAUDE\.rtf)$'
+blocked_pattern='(^|/)(Pods|vendor|DerivedData|XcodePublisher_Logs|xcuserdata|BundledVLM|BundledVoiceModels|BundledSafety|FastVLM-0\.5B-fp16)(/|$)|\.(p8|p12|mobileprovision|ipa|xcarchive|pkg|gguf|safetensors|onnx|npz|mlmodel)$|(^|/)(ExportOptions\.plist|MEMORY\.md|CLAUDE\.rtf)$'
 blocked_files="$(git ls-files | grep -E "$blocked_pattern" || true)"
 if [[ -n "$blocked_files" ]]; then
   echo "error: publish-unsafe files are tracked:" >&2
@@ -100,6 +108,7 @@ python3 - <<'PY'
 import json
 import plistlib
 import re
+import subprocess
 from pathlib import Path
 
 project_text = Path("project.yml").read_text(encoding="utf-8")
@@ -143,6 +152,44 @@ if root_package["versionInfo"] != version:
 changelog_text = Path("CHANGELOG.md").read_text(encoding="utf-8")
 if f"## [{version}]" not in changelog_text:
     raise SystemExit(f"error: CHANGELOG.md has no {version} release section")
+
+with Path("codemeta.json").open(encoding="utf-8") as codemeta_file:
+    codemeta = json.load(codemeta_file)
+if codemeta.get("version") != version:
+    raise SystemExit(
+        f"error: codemeta.json version {codemeta.get('version')!r} does not match {version}"
+    )
+
+podfile_text = Path("Podfile").read_text(encoding="utf-8")
+podlock_text = Path("Podfile.lock").read_text(encoding="utf-8")
+if "vendor/onnxruntime-1.23.0" not in podfile_text or ":path =>" not in podfile_text:
+    raise SystemExit(
+        "error: Podfile must consume the vendored ONNX Runtime 1.23.0 pods "
+        "staged by scripts/fetch_onnxruntime_pods.sh"
+    )
+if (
+    "onnxruntime-objc (1.23.0)" not in podlock_text
+    or "./vendor/onnxruntime-1.23.0/onnxruntime-objc" not in podlock_text
+):
+    raise SystemExit(
+        "error: Podfile.lock must lock the vendored ONNX Runtime 1.23.0 pods "
+        "(run pod install with scripts/fetch_onnxruntime_pods.sh staged)"
+    )
+
+submodule_ls = subprocess.run(
+    ["git", "ls-tree", "HEAD", "ThirdParty/llama.cpp"],
+    check=True,
+    capture_output=True,
+    text=True,
+).stdout.split()
+if len(submodule_ls) < 3 or submodule_ls[1] != "commit":
+    raise SystemExit("error: cannot resolve the pinned llama.cpp submodule commit")
+llama_revision = submodule_ls[2][:9]
+for doc_path in ("SETUP_INSTRUCTIONS.md", "THIRD_PARTY_NOTICES.md"):
+    if llama_revision not in Path(doc_path).read_text(encoding="utf-8"):
+        raise SystemExit(
+            f"error: {doc_path} does not mention the pinned llama.cpp revision {llama_revision}"
+        )
 PY
 
 unpinned_actions="$(
@@ -161,8 +208,20 @@ retired_brand_matches="$(
     . \
     ':!ThirdParty/**' \
     ':!Pods/**' \
+    ':!Docs/Releases/**' \
     ':!scripts/validate_open_source.sh' \
-    ':!*.pbxproj' || true
+    ':!*.pbxproj' |
+    python3 -c '
+import re, sys
+# The existing App Store identity is immutable. Allow its exact bundle IDs,
+# while still rejecting retired branding in product copy on the same line.
+pattern = re.compile(r"CodeLens|code lens|CODELENS|LOCAL AI STUDIO|Local AI Studio|LOCAL_AI_STUDIO")
+for line in sys.stdin:
+    content = line.split(":", 2)[-1]
+    content = re.sub(r"com\.codelens\.CodeLens(?:UITests|Tests|\.share)?\b", "", content)
+    if pattern.search(content):
+        print(line, end="")
+' || true
 )"
 if [[ -n "$retired_brand_matches" ]]; then
   echo "error: retired project branding remains in tracked source:" >&2
@@ -172,13 +231,25 @@ fi
 
 for executable_script in \
   scripts/build_native_frameworks.sh \
+  scripts/fetch_onnxruntime_pods.sh \
   scripts/native/build_catalyst_slice.sh \
-  scripts/native/build_whisper_ios.sh; do
+  scripts/native/build_whisper_ios.sh \
+  scripts/validate_app_release.sh \
+  scripts/validate_dco.sh \
+  scripts/validate_altstore_source.sh \
+  scripts/package_adhoc_sideloadable_ipa.sh \
+  scripts/package_sideloadable_ipa.sh \
+  scripts/download_voice_models.sh \
+  scripts/export_fastvlm_coreml.sh \
+  scripts/package_background_assets.sh; do
   if [[ ! -x "$executable_script" ]]; then
     echo "error: build script is not executable: $executable_script" >&2
     exit 1
   fi
   bash -n "$executable_script"
 done
+
+python3 scripts/audit_localizations.py
+python3 scripts/audit_ui_metrics.py
 
 echo "Repository hygiene checks passed."

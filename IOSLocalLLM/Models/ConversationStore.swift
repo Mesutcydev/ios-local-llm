@@ -1,29 +1,73 @@
 import Foundation
+import UIKit
 
 // MARK: - Persistent conversation storage
 // Saves to ~/Documents/conversations.json via Codable.
 // Each conversation is a named list of messages.
 
+@MainActor
 final class ConversationStore: ObservableObject {
     static let shared = ConversationStore()
 
     @Published private(set) var conversations: [StoredConversation] = []
 
-    private let fileURL: URL = {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return docs.appendingPathComponent("conversations.json")
-    }()
+    private let fileURL: URL
+    /// True while conversations.json exists but could not be read. Nothing is
+    /// saved over the file until a load succeeds.
+    private var loadBlocked = false
 
-    private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
-    private var saveTask: Task<Void, Never>?
-    private var persistRetryCount = 0
+    private let ioQueue = DispatchQueue(label: "com.codelens.conversation-store.io", qos: .utility)
+    private let stateLock = NSLock()
+    nonisolated(unsafe) private var saveGeneration: UInt64 = 0
+    nonisolated(unsafe) private var saveTask: Task<Void, Never>?
+    nonisolated(unsafe) private var persistRetryCount = 0
+    nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
 
-    init() {
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
+    private static var defaultFileURL: URL {
+        let appSupport = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Conversations", isDirectory: true)
+        try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        return appSupport.appendingPathComponent("conversations.json")
+    }
+
+    init(fileURL: URL? = nil) {
+        if let fileURL {
+            self.fileURL = fileURL
+        } else {
+            let target = Self.defaultFileURL
+            // One-time migration out of Documents/ (which is visible in Files
+            // via UIFileSharingEnabled) into Application Support/Conversations/.
+            let legacy = FileManager.default
+                .urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("conversations.json")
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: target.path), fm.fileExists(atPath: legacy.path) {
+                try? fm.moveItem(at: legacy, to: target)
+            }
+            self.fileURL = target
+        }
         decoder.dateDecodingStrategy = .iso8601
         load()
+        // Retry a blocked load once the file can be read again.
+        for name in [UIApplication.protectedDataDidBecomeAvailableNotification,
+                     UIApplication.didBecomeActiveNotification] {
+            let token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.loadBlocked else { return }
+                    self.load()
+                }
+            }
+            observerTokens.append(token)
+        }
+    }
+
+    deinit {
+        saveTask?.cancel()
+        for token in observerTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 
     // MARK: - CRUD
@@ -64,13 +108,15 @@ final class ConversationStore: ObservableObject {
         contextMemory: ConversationContextMemory? = nil,
         assistantModelID: String? = nil
     ) {
-        if conversations.contains(where: { $0.id == id }) {
-            update(id: id, messages: messages)
-            if let idx = conversations.firstIndex(where: { $0.id == id }) {
-                conversations[idx].contextMemory = contextMemory
-                if let assistantModelID {
-                    conversations[idx].assistantModelID = assistantModelID
-                }
+        if let idx = conversations.firstIndex(where: { $0.id == id }) {
+            conversations[idx].messages = messages.map(StoredMessage.init)
+            conversations[idx].updatedAt = .now
+            if conversations[idx].title == "New Chat", let first = messages.first(where: { $0.role == .user }) {
+                conversations[idx].title = String(first.content.prefix(40))
+            }
+            conversations[idx].contextMemory = contextMemory
+            if let assistantModelID {
+                conversations[idx].assistantModelID = assistantModelID
             }
         } else {
             var conv = StoredConversation()
@@ -99,28 +145,61 @@ final class ConversationStore: ObservableObject {
     // MARK: - Persistence
 
     private func load() {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            loadBlocked = false
+            return
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch {
+            // Unreadable is not corrupt. The file is protected until the
+            // device is unlocked, so a launch while locked (a background
+            // download finishing, for example) cannot read it. Keep the file,
+            // save nothing over it, and retry when it becomes readable.
+            Diagnostics.shared.error(
+                "conversation read failed: \(error.localizedDescription)",
+                category: "conversations"
+            )
+            loadBlocked = true
+            return
+        }
+        loadBlocked = false
         let stored: [StoredConversation]
         do {
-            let data = try Data(contentsOf: fileURL)
             stored = try decoder.decode([StoredConversation].self, from: data)
         } catch {
             Diagnostics.shared.error(
                 "conversation load failed: \(error.localizedDescription)",
                 category: "conversations"
             )
+            // Quarantine the unreadable file so the next debounced save can't
+            // silently overwrite the only copy of the user's history.
+            let quarantine = fileURL.deletingLastPathComponent()
+                .appendingPathComponent(
+                    "conversations-corrupt-\(Int(Date().timeIntervalSince1970)).json")
+            try? FileManager.default.moveItem(at: fileURL, to: quarantine)
             return
         }
         // One-time cleanup: older builds let a thinking model's raw "<think>…"
         // output become the conversation title (visible in History / Home).
         // Strip any reasoning so the list reads cleanly.
         var changed = false
-        conversations = stored.map { conv in
+        let loaded: [StoredConversation] = stored.map { conv in
             guard conv.title.contains("<think>") else { return conv }
             var c = conv
             c.title = Self.stripReasoningFromTitle(conv.title)
             changed = true
             return c
+        }
+        // Chats started while the load was blocked exist only in memory.
+        let unsaved = conversations
+        if unsaved.isEmpty {
+            conversations = loaded
+        } else {
+            conversations = (unsaved + loaded.filter { l in !unsaved.contains { $0.id == l.id } })
+                .sorted { $0.updatedAt > $1.updatedAt }
+            changed = true
         }
         if changed { scheduleSave() }
     }
@@ -138,48 +217,75 @@ final class ConversationStore: ObservableObject {
         return s.isEmpty ? "Chat" : String(s.prefix(60))
     }
 
+    nonisolated private func nextSaveGeneration() -> UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        saveGeneration &+= 1
+        return saveGeneration
+    }
+
+    nonisolated private func isCurrentGeneration(_ gen: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return saveGeneration == gen
+    }
+
     private func scheduleSave() {
+        guard !loadBlocked else { return }
+        let gen = nextSaveGeneration()
         saveTask?.cancel()
-        // Snapshot NOW, on the caller (the main actor, where every create/
-        // update/delete/setTitle mutation happens). The debounced write then
-        // encodes this immutable copy off-main instead of reading the live
-        // @Published `conversations` array — which previously raced concurrent
-        // main-actor mutations (a non-Sendable Array read+write data race that
-        // can corrupt the COW buffer / crash). Each new mutation re-snapshots
-        // and cancels the prior task, so the latest state still wins.
         let snapshot = conversations
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled else { return }
-            self?.persist(snapshot)
+            guard !Task.isCancelled, let self, self.isCurrentGeneration(gen) else { return }
+            self.enqueuePersist(snapshot, generation: gen)
         }
     }
 
-    private func persist(_ snapshot: [StoredConversation]) {
+    nonisolated private func enqueuePersist(_ snapshot: [StoredConversation], generation: UInt64) {
+        ioQueue.async { [weak self] in
+            self?.persistLocked(snapshot, generation: generation)
+        }
+    }
+
+    nonisolated private func persistLocked(_ snapshot: [StoredConversation], generation: UInt64) {
+        // Discard stale writes or writes superseded by `flush()` / `clearAllForWipe()`.
+        guard isCurrentGeneration(generation) else { return }
         do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(snapshot)
+            guard isCurrentGeneration(generation) else { return }
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
             // At-rest encryption: .completeUnlessOpen means the file is encrypted
             // until first unlock after boot, then stays accessible while the
-            // device is unlocked. Best compromise between background access
-            // (we need to read at launch even from sleep) and protection.
+            // device is unlocked.
             try data.write(to: fileURL, options: [.atomic, .completeFileProtectionUnlessOpen])
-            persistRetryCount = 0
+            stateLock.lock(); persistRetryCount = 0; stateLock.unlock()
+            guard isCurrentGeneration(generation) else { return }
             SpotlightIndexer.reindexAll(snapshot)
         } catch {
+            guard isCurrentGeneration(generation) else { return }
             Diagnostics.shared.error(
                 "conversation persist failed: \(error.localizedDescription)",
                 category: "conversations"
             )
-            if persistRetryCount < 2 {
-                persistRetryCount += 1
-                saveTask = Task { [weak self] in
+            stateLock.lock()
+            let canRetry = persistRetryCount < 2
+            if canRetry { persistRetryCount += 1 } else { persistRetryCount = 0 }
+            stateLock.unlock()
+            if canRetry {
+                Task { [weak self] in
                     try? await Task.sleep(for: .milliseconds(750))
-                    guard !Task.isCancelled else { return }
-                    self?.persist(snapshot)
+                    guard !Task.isCancelled, let self, self.isCurrentGeneration(generation) else { return }
+                    self.enqueuePersist(snapshot, generation: generation)
                 }
             } else {
-                persistRetryCount = 0
-                DispatchQueue.main.async {
+                Task { @MainActor in
                     ToastCenter.shared.error(
                         "Couldn't save conversations",
                         detail: "Your latest changes may be lost if the app closes. Try again."
@@ -193,18 +299,29 @@ final class ConversationStore: ObservableObject {
     /// background so the user's most recent turn isn't lost if the app is
     /// suspended/terminated within the 500 ms save window.
     func flush() {
+        guard !loadBlocked else { return }
+        let gen = nextSaveGeneration()
         saveTask?.cancel()
-        persist(conversations)
+        saveTask = nil
+        let snapshot = conversations
+        ioQueue.sync {
+            persistLocked(snapshot, generation: gen)
+        }
     }
 
-    /// Clear all in-memory conversations for a privacy wipe. Cancels any
-    /// pending debounced save so a stray flush()/scheduleSave can't rewrite
-    /// conversations.json — or rebuild the Spotlight index — from memory after
-    /// WipeAllDataService has deleted the file and the index on disk.
+    /// Clear all in-memory conversations for a privacy wipe. Advances the
+    /// generation counter, clears `loadBlocked`, invalidates pending Spotlight
+    /// work, and drains the serial I/O queue so no in-flight debounced save
+    /// can rewrite conversations.json or rebuild Spotlight after
+    /// WipeAllDataService deletes them.
     func clearAllForWipe() {
+        loadBlocked = false
+        SpotlightIndexer.cancelPendingForWipe()
+        _ = nextSaveGeneration()
         saveTask?.cancel()
         saveTask = nil
         conversations = []
+        ioQueue.sync { }
     }
 
     /// Public title update — used by ConversationTitler.
@@ -233,9 +350,13 @@ final class ConversationStore: ObservableObject {
         guard let conv = conversations.first(where: { $0.id == id }) else {
             return ([], false)
         }
-        let all = conv.messages.map(\.chatMessage)
-        if all.count <= pageSize { return (all, false) }
-        return (Array(all.suffix(pageSize)), true)
+        let count = max(0, pageSize)
+        if conv.messages.count <= count {
+            return (conv.messages.map(\.chatMessage), false)
+        }
+        // Slice the stored transcript before restoring display messages. Long
+        // histories should only allocate/convert the page the caller needs.
+        return (conv.messages.suffix(count).map(\.chatMessage), conv.messages.count > count)
     }
 
     /// Returns the next-older window of messages for incremental scroll-back.
@@ -243,16 +364,16 @@ final class ConversationStore: ObservableObject {
     /// can paginate without keeping cursors).
     func olderMessages(for id: UUID, before: Int, pageSize: Int = 200) -> [ChatMessage] {
         guard let conv = conversations.first(where: { $0.id == id }) else { return [] }
-        let all = conv.messages.map(\.chatMessage)
-        let endIdx = Swift.max(0, all.count - before)
-        let startIdx = Swift.max(0, endIdx - pageSize)
-        return Array(all[startIdx..<endIdx])
+        let offset = min(conv.messages.count, max(0, before))
+        let endIdx = conv.messages.count - offset
+        let count = min(endIdx, max(0, pageSize))
+        return conv.messages[(endIdx - count)..<endIdx].map(\.chatMessage)
     }
 }
 
 // MARK: - Codable models
 
-struct StoredConversation: Identifiable, Codable {
+struct StoredConversation: Identifiable, Codable, Sendable {
     var id: UUID
     var title: String
     var messages: [StoredMessage]
@@ -277,13 +398,18 @@ struct StoredConversation: Identifiable, Codable {
 
     // MARK: - Export
 
+    private static let markdownDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateStyle = .medium
+        df.timeStyle = .short
+        return df
+    }()
+
     /// Plain markdown export — pastes nicely into Notes, Obsidian, GitHub, etc.
     var markdownExport: String {
         var out = "# \(title)\n\n"
-        let df = DateFormatter()
-        df.dateStyle = .medium; df.timeStyle = .short
-        out += "_Created \(df.string(from: createdAt)) · "
-        out += "Last updated \(df.string(from: updatedAt))_\n\n---\n\n"
+        out += "_Created \(Self.markdownDateFormatter.string(from: createdAt)) · "
+        out += "Last updated \(Self.markdownDateFormatter.string(from: updatedAt))_\n\n---\n\n"
         for m in messages where m.role != "system" {
             let heading = m.role == "user" ? "### You" : "### Assistant"
             out += "\(heading)\n\n\(m.content)\n\n"
@@ -302,14 +428,13 @@ struct StoredConversation: Identifiable, Codable {
     /// True when any message body matches `query` (case-insensitive),
     /// or when the title matches. Empty query returns true.
     func matches(_ query: String) -> Bool {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty { return true }
-        if title.lowercased().contains(q) { return true }
-        return messages.contains { $0.content.lowercased().contains(q) }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return q.isEmpty || title.localizedStandardContains(q)
+            || messages.contains { $0.content.localizedStandardContains(q) }
     }
 }
 
-struct StoredMessage: Codable {
+struct StoredMessage: Codable, Sendable {
     var id: UUID
     var role: String        // "user" | "assistant" | "system"
     var content: String
@@ -321,6 +446,19 @@ struct StoredMessage: Codable {
     var generationDuration: TimeInterval?
     var generationModelID: String?
     var generationExecutionLocation: ModelExecutionLocation?
+    var hitTokenLimit: Bool?
+    /// The reply was stopped, or was still streaming when it was saved.
+    /// Optional keeps conversations written by older builds decodable.
+    var wasInterrupted: Bool?
+    /// Native tool-call payload for template replay (LFM3). Optional for
+    /// backward compatibility with older conversation files.
+    var toolCallJSON: String?
+    /// Whether this reply used structured JSON output mode.
+    var isJSONMode: Bool?
+    /// Compressed thumbnail(s) attached to the turn. Optional for backward
+    /// compatibility.
+    var imageThumbnailData: Data?
+    var imageThumbnails: [ChatMessage.ImageAttachment]?
 
     init(_ msg: ChatMessage) {
         self.id = msg.id
@@ -332,6 +470,12 @@ struct StoredMessage: Codable {
         self.generationDuration = msg.generationDuration
         self.generationModelID = msg.generationModelID
         self.generationExecutionLocation = msg.generationExecutionLocation
+        self.hitTokenLimit = msg.hitTokenLimit
+        self.wasInterrupted = (msg.wasInterrupted || msg.isStreaming) ? true : nil
+        self.toolCallJSON = msg.toolCallJSON
+        self.isJSONMode = msg.isJSONMode ? true : nil
+        self.imageThumbnailData = msg.imageThumbnailData
+        self.imageThumbnails = msg.imageThumbnails.isEmpty ? nil : msg.imageThumbnails
     }
 
     var chatMessage: ChatMessage {
@@ -341,10 +485,16 @@ struct StoredMessage: Codable {
             content: content,
             modelContent: modelContent,
             timestamp: timestamp,
+            wasInterrupted: wasInterrupted ?? false,
+            imageThumbnailData: imageThumbnailData,
+            imageThumbnails: imageThumbnails ?? [],
+            isJSONMode: isJSONMode ?? false,
             generationTokensPerSecond: generationTokensPerSecond,
             generationDuration: generationDuration,
             generationModelID: generationModelID,
-            generationExecutionLocation: generationExecutionLocation
+            generationExecutionLocation: generationExecutionLocation,
+            hitTokenLimit: hitTokenLimit,
+            toolCallJSON: toolCallJSON
         )
     }
 }
@@ -385,23 +535,10 @@ enum ConversationShareFormatter {
 /// Persistent, model-facing memory for the part of a transcript that no
 /// longer fits verbatim. `compactedThroughMessageID` makes compaction
 /// incremental: later sends summarize only newly-expired turns.
-struct ConversationContextMemory: Codable, Equatable {
+struct ConversationContextMemory: Codable, Equatable, Sendable {
     var summary: String
     var compactedThroughMessageID: UUID
     var updatedAt: Date
-    var schemaVersion: Int? = 2
-    var originalTokenCount: Int? = nil
-    var compactedTokenCount: Int? = nil
-    var state: ConversationRecoveryState? = nil
-}
-
-struct ConversationRecoveryState: Codable, Equatable {
-    var goal: String?
-    var constraints: [String]
-    var decisions: [String]
-    var openItems: [String]
-    var toolState: [String]
-    var artifacts: [String]
 }
 
 struct ConversationContextPreparation {
@@ -476,7 +613,8 @@ enum ConversationContextCompactor {
         }
         let completedCut = stride(from: provisionalCut, through: 1, by: -1)
             .first { cut in
-                isSafeBoundary(activeDialog[cut - 1])
+                let role = activeDialog[cut - 1].role
+                return role == .assistant || role == .tool
             }
         guard let cut = completedCut, activeDialog.count - cut >= 2 else {
             return .init(messages: current, memory: validMemory, didCompact: false)
@@ -488,28 +626,16 @@ enum ConversationContextCompactor {
             return .init(messages: current, memory: validMemory, didCompact: false)
         }
 
-        let state = mergedState(previous: validMemory?.state, expired: expired)
         let summary = mergedSummary(
             previous: validMemory?.summary,
             expired: expired,
-            state: state,
             maxCharacters: max(600, Int(Double(maxTokens * 4) * memoryFraction))
         )
-        var memory = ConversationContextMemory(
+        let memory = ConversationContextMemory(
             summary: summary,
             compactedThroughMessageID: boundaryID,
-            updatedAt: .now,
-            schemaVersion: 2,
-            originalTokenCount: estimateTokens(current),
-            compactedTokenCount: nil,
-            state: state
+            updatedAt: .now
         )
-        let compactedMessages = assemble(
-            systemMessages: systemMessages,
-            memory: memory,
-            dialog: recent
-        )
-        memory.compactedTokenCount = estimateTokens(compactedMessages)
         return .init(
             messages: assemble(
                 systemMessages: systemMessages,
@@ -553,7 +679,6 @@ enum ConversationContextCompactor {
     private static func mergedSummary(
         previous: String?,
         expired: [ChatMessage],
-        state: ConversationRecoveryState,
         maxCharacters: Int
     ) -> String {
         var sections: [String] = []
@@ -561,7 +686,6 @@ enum ConversationContextCompactor {
             sections.append("Earlier memory:\n\(previous)")
         }
         sections.append("Newly compacted turns:\n" + expired.map(summaryLine).joined(separator: "\n"))
-        sections.append(recoveryStateText(state))
         return bounded(sections.joined(separator: "\n\n"), maxCharacters: maxCharacters)
     }
 
@@ -577,97 +701,13 @@ enum ConversationContextCompactor {
             .replacingOccurrences(of: "\\s+", with: " ",
                                   options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let lineLimit = message.role == .tool ? 240 : 700
-        if content.count > lineLimit {
-            content = bounded(content, maxCharacters: lineLimit)
+        if content.count > 700 {
+            content = bounded(content, maxCharacters: 700)
         }
         if !message.imageThumbnails.isEmpty || message.imageThumbnailData != nil {
             content += " [image attached]"
         }
         return "- \(label): \(content)"
-    }
-
-    private static func isSafeBoundary(_ message: ChatMessage) -> Bool {
-        if message.role == .tool { return true }
-        guard message.role == .assistant else { return false }
-        let value = message.contentForModel.lowercased()
-        return !value.contains("tool_call")
-            && !value.contains("[previous tool calls]")
-    }
-
-    private static func mergedState(
-        previous: ConversationRecoveryState?,
-        expired: [ChatMessage]
-    ) -> ConversationRecoveryState {
-        var state = previous ?? .init(
-            goal: nil,
-            constraints: [],
-            decisions: [],
-            openItems: [],
-            toolState: [],
-            artifacts: []
-        )
-        for message in expired {
-            let content = message.contentForModel
-                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !content.isEmpty else { continue }
-            if state.goal == nil, message.role == .user {
-                state.goal = bounded(content, maxCharacters: 360)
-            }
-            let lower = content.lowercased()
-            if lower.contains("must ") || lower.contains("should ")
-                || lower.contains("don't ") || lower.contains("do not ") {
-                appendUnique(bounded(content, maxCharacters: 320), to: &state.constraints, limit: 8)
-            }
-            if lower.contains("decided") || lower.contains("selected") || lower.contains("will use") {
-                appendUnique(bounded(content, maxCharacters: 320), to: &state.decisions, limit: 8)
-            }
-            if lower.contains("todo") || lower.contains("remaining")
-                || lower.contains("failed") || lower.contains("error") || content.hasSuffix("?") {
-                appendUnique(bounded(content, maxCharacters: 320), to: &state.openItems, limit: 8)
-            }
-            if message.role == .tool || lower.contains("tool_call") || lower.contains("call_id=") {
-                appendUnique(bounded(content, maxCharacters: 240), to: &state.toolState, limit: 6)
-            }
-            for artifact in artifactReferences(in: content) {
-                appendUnique(artifact, to: &state.artifacts, limit: 12)
-            }
-        }
-        return state
-    }
-
-    private static func recoveryStateText(_ state: ConversationRecoveryState) -> String {
-        var lines = ["[RECOVERY STATE v2]"]
-        if let goal = state.goal { lines.append("Goal: \(goal)") }
-        func add(_ title: String, _ values: [String]) {
-            guard !values.isEmpty else { return }
-            lines.append("\(title):")
-            lines.append(contentsOf: values.map { "- \($0)" })
-        }
-        add("Constraints", state.constraints)
-        add("Decisions", state.decisions)
-        add("Open items", state.openItems)
-        add("Tool state", state.toolState)
-        add("Artifacts", state.artifacts)
-        return lines.joined(separator: "\n")
-    }
-
-    private static func artifactReferences(in text: String) -> [String] {
-        let pattern = #"(?:https?://[^\s<>]+|/(?:[^\s/:]+/)+[^\s<>]+)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.matches(in: text, range: range).compactMap {
-            Range($0.range, in: text).map {
-                String(text[$0]).trimmingCharacters(in: .punctuationCharacters)
-            }
-        }
-    }
-
-    private static func appendUnique(_ value: String, to values: inout [String], limit: Int) {
-        guard !value.isEmpty, !values.contains(value) else { return }
-        values.append(value)
-        if values.count > limit { values.removeFirst(values.count - limit) }
     }
 
     /// Preserve both the original goal at the beginning and the most recent

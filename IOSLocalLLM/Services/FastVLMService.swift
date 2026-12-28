@@ -88,6 +88,8 @@ final class FastVLMService: ObservableObject {
     // MARK: - Internal state
 
     private var modelContainer: ModelContainer?
+    private var activeLoadID: UUID?
+    private var activeGenerationID: UUID?
     private var generationTask: Task<Void, Never>?
     private static var didRegister = false
 
@@ -104,6 +106,14 @@ final class FastVLMService: ObservableObject {
     /// If the model weights are not yet downloaded, all components report `.unloaded`
     /// with a clear message. The UI can then prompt the user to download.
     func load() async {
+        guard ConsumerModelPolicy.allows(repoID: "apple/FastVLM-0.5B-MLX") else {
+            let reason = "FastVLM research weights are unavailable in the consumer app. Choose a compatible vision model in Models."
+            componentStatus.encoder = .failed(reason)
+            componentStatus.projector = .failed(reason)
+            componentStatus.decoder = .failed(reason)
+            componentStatus.tokenizer = .failed(reason)
+            return
+        }
         // Re-entrancy guard. The download-completed observer and a manual
         // load can call load() concurrently; both would reach
         // loadContainer() since every await below yields the MainActor.
@@ -196,6 +206,8 @@ final class FastVLMService: ObservableObject {
         loadProgress = 0
         loadStatusMessage = "Preparing FastVLM…"
         let loadStart = Date()
+        let loadID = UUID()
+        activeLoadID = loadID
 
         // Step 5: Load via VLMModelFactory
         do {
@@ -215,10 +227,11 @@ final class FastVLMService: ObservableObject {
                 ) { progress in
                     let fraction = progress.fractionCompleted
                     let pct = Int(fraction * 100)
-                    Task { @MainActor [weakSelf, fraction, pct] in
+                    Task { @MainActor [weakSelf, loadID, fraction, pct] in
                         // Hops are unordered — drop stale fractions so the
                         // percentage can't render backwards.
                         guard let weakSelf,
+                              weakSelf.activeLoadID == loadID,
                               fraction >= weakSelf.loadProgress else { return }
                         weakSelf.loadProgress = fraction
                         // Weights are local — every byte read is a "Preparing"
@@ -227,6 +240,10 @@ final class FastVLMService: ObservableObject {
                         weakSelf.loadStatusMessage = "Preparing \(pct)%"
                     }
                 }
+            }
+            guard activeLoadID == loadID else {
+                await MLXGenerationGate.shared.clearCacheWhenIdle()
+                return
             }
             modelContainer = container
             let elapsedMs = Date().timeIntervalSince(loadStart) * 1000
@@ -318,14 +335,25 @@ final class FastVLMService: ObservableObject {
                 repetitionPenalty: nil
             )
 
+            if let stopReason = DeviceSafetyMonitor.shared.stopReason {
+                continuation.finish(throwing: FastVLMError.decoderNotLoaded(stopReason.detail))
+                return
+            }
+
             // A second analyze() must not leave the previous generation
             // running concurrently — cancel it before handing over the slot
             // (mirrors CodingAssistantService.generate).
             generationTask?.cancel()
+            let genID = UUID()
+            activeGenerationID = genID
             generationTask = Task { [weak self] in
                 guard let self else { return }
                 self.isGenerating = true
-                defer { self.isGenerating = false }
+                defer {
+                    if self.activeGenerationID == genID {
+                        self.isGenerating = false
+                    }
+                }
 
                 do {
                     // generate() is synchronous; run inside actor-isolated perform.
@@ -376,7 +404,7 @@ final class FastVLMService: ObservableObject {
                                         continuation.yield(text)
                                     case .info(let completion):
                                         info = completion
-                                    case .toolCall:
+                                    case .toolCall, .rejectedToolCall:
                                         break
                                     }
                                 }
@@ -441,6 +469,9 @@ final class FastVLMService: ObservableObject {
     }
 
     func unload() {
+        guard modelContainer != nil || generationTask != nil || activeLoadID != nil || isGenerating else {
+            return
+        }
         // Same drain-before-clear pattern as CodingAssistantService.unload():
         // flushing the MLX buffer pool while a generation task is mid-Metal
         // command-buffer races the completion handler into
@@ -448,6 +479,8 @@ final class FastVLMService: ObservableObject {
         // container, then clear the pool only after the in-flight task
         // has actually ended.
         let inflight = generationTask
+        activeLoadID = nil
+        activeGenerationID = nil
         generationTask = nil
         inflight?.cancel()
         isGenerating = false
@@ -459,6 +492,21 @@ final class FastVLMService: ObservableObject {
             await MLXGenerationGate.shared.clearCacheWhenIdle()
             autoreleasepool { }
         }
+    }
+
+    func unloadAndWaitForCleanup() async {
+        let inflight = generationTask
+        activeLoadID = nil
+        activeGenerationID = nil
+        generationTask = nil
+        inflight?.cancel()
+        isGenerating = false
+        modelContainer = nil
+        componentStatus = FastVLMComponentStatus()
+        debugInfo = nil
+        if let inflight { _ = await inflight.value }
+        await MLXGenerationGate.shared.clearCacheWhenIdle()
+        autoreleasepool { }
     }
 
     // MARK: - Helpers

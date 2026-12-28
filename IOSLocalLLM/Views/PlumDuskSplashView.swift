@@ -4,6 +4,7 @@ struct PlumDuskSplashView: View {
     let onFinished: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @State private var startDate = Date.now
 
     var body: some View {
@@ -11,13 +12,14 @@ struct PlumDuskSplashView: View {
             SplashFrame(
                 time: reduceMotion
                     ? 6.0
-                    : min(7.0, context.date.timeIntervalSince(startDate))
+                    : min(7.0, context.date.timeIntervalSince(startDate) * 4)
             )
         }
         .ignoresSafeArea()
         .allowsHitTesting(true)
+        .onTapGesture(perform: onFinished)
         .task(id: reduceMotion) {
-            let duration = reduceMotion ? 1.2 : 7.0
+            let duration = voiceOverEnabled ? 0.0 : (reduceMotion ? 0.25 : 1.8)
             try? await Task.sleep(for: .seconds(duration))
             guard !Task.isCancelled else { return }
             onFinished()
@@ -44,17 +46,16 @@ private struct SplashFrame: View {
             let glowSize = size.width * CGFloat((620.0 + sin(time * 1.3) * 40.0) / 1080.0)
 
             ZStack {
-                SplashPalette.plum
+                SplashPalette.silverEdge
                 RadialGradient(
                     colors: [
-                        SplashPalette.roseTop,
-                        SplashPalette.roseMid,
-                        SplashPalette.deepMid,
-                        SplashPalette.plum,
+                        SplashPalette.silverHighlight,
+                        SplashPalette.silverMid,
+                        SplashPalette.silverEdge,
                     ],
-                    center: UnitPoint(x: 0.5, y: -0.08),
+                    center: UnitPoint(x: 0.5, y: 0.28),
                     startRadius: 0,
-                    endRadius: size.height * 1.08
+                    endRadius: size.height * 0.9
                 )
 
                 Circle()
@@ -75,10 +76,10 @@ private struct SplashFrame: View {
                     .scaleEffect(logoScale, anchor: .top)
                     .position(x: size.width * 0.5, y: logoTop + eyeHeight * 0.5)
 
-                Text("iOS Local LLM")
+                Text("OnDevice LLM")
                     .font(.system(size: size.width * (96.0 / 1080.0), weight: .semibold))
                     .tracking(-0.7)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(SplashPalette.ink)
                     .opacity(titleIn)
                     .offset(y: CGFloat((1.0 - titleIn) * 13.0))
                     .position(x: size.width * 0.5, y: size.height * (1135.0 / 1920.0))
@@ -86,14 +87,14 @@ private struct SplashFrame: View {
                 Text("LOCAL AI WORKBENCH")
                     .font(.system(size: size.width * (40.0 / 1080.0), weight: .regular, design: .monospaced))
                     .tracking(size.width * (12.8 / 1080.0))
-                    .foregroundStyle(.white.opacity(0.78))
+                    .foregroundStyle(SplashPalette.ink.opacity(0.78))
                     .opacity(subtitleIn)
                     .offset(y: CGFloat((1.0 - subtitleIn) * 9.0))
                     .position(x: size.width * 0.5, y: size.height * (1250.0 / 1920.0))
 
-                Text("Private. No account. No cloud.")
+                Text("Local AI. Optional connected features.")
                     .font(.system(size: size.width * (30.0 / 1080.0), weight: .regular, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.62))
+                    .foregroundStyle(SplashPalette.ink.opacity(0.68))
                     .opacity(taglineIn)
                     .position(x: size.width * 0.5, y: size.height * (1680.0 / 1920.0))
             }
@@ -133,8 +134,8 @@ private struct AnimatedEyeMark: View {
             ZStack {
                 ZStack {
                     Circle()
-                        .fill(Color(red: 0.969, green: 0.937, blue: 0.957))
-                        .overlay(Circle().stroke(SplashPalette.plum.opacity(0.18), lineWidth: 1.5))
+                        .fill(Color(white: 0.97))
+                        .overlay(Circle().stroke(SplashPalette.ink.opacity(0.18), lineWidth: 1.5))
                         .frame(width: size.width * 0.36, height: size.width * 0.36)
                         .position(
                             x: size.width * CGFloat((100.0 + look * 0.25) / 200.0),
@@ -142,7 +143,7 @@ private struct AnimatedEyeMark: View {
                         )
 
                     Circle()
-                        .fill(Color(red: 0.125, green: 0.012, blue: 0.059))
+                        .fill(SplashPalette.ink)
                         .frame(width: size.width * 0.17, height: size.width * 0.17)
                         .position(
                             x: size.width * CGFloat((100.0 + look * 1.25) / 200.0),
@@ -240,8 +241,8 @@ private enum SplashMotion {
 }
 
 private enum SplashPalette {
-    static let roseTop = Color(red: 0.886, green: 0.227, blue: 0.612)
-    static let roseMid = Color(red: 0.769, green: 0.122, blue: 0.494)
-    static let deepMid = Color(red: 0.635, green: 0.071, blue: 0.400)
-    static let plum = Color(red: 0.486, green: 0.043, blue: 0.306)
+    static let silverHighlight = Color(white: 0.84)
+    static let silverMid = Color(white: 0.75)
+    static let silverEdge = Color(white: 0.66)
+    static let ink = Color(white: 0.10)
 }

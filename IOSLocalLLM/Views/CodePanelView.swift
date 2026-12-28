@@ -29,17 +29,15 @@ struct CodePanelView: View {
                         copyFeedback ? "Copied!" : "Copy",
                         systemImage: copyFeedback ? "checkmark.circle.fill" : "doc.on.doc"
                     )
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(Capsule().fill(copyFeedback ? Color.green : Color.blue))
+                    .font(.system(.footnote, weight: .semibold))
                 }
+                .glassButton(prominent: true)
                 .padding()
             }
             .navigationTitle("\(language) Code")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
+                ToolbarItem(placement: .topBarTrailing) { Button("Done", systemImage: "checkmark") { dismiss() } }
             }
         }
     }
@@ -55,7 +53,7 @@ struct SyntaxHighlightedText: View {
 
     var body: some View {
         Text(highlighted)
-            .font(.system(size: 13, design: .monospaced))
+            .scaledFont(size: 13, design: .monospaced)
             .frame(maxWidth: .infinity, alignment: .leading)
             .textSelection(.enabled)
     }

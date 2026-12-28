@@ -2,10 +2,28 @@ import SwiftUI
 
 struct UnsupportedDeviceView: View {
     @Environment(\.koduTheme) private var T
+    @ObservedObject private var localization = LocalizationService.shared
 
-    // Two columns now — the gate is RAM-based, so iPhones and iPads
-    // share the same "8 GB+" rule and we can show both pathways
-    // without misleading anyone into thinking only iPhones qualify.
+    // The gate is RAM-based, so iPhones and iPads share the same "8 GB+"
+    // rule and we can show both pathways without misleading anyone into
+    // thinking only iPhones qualify. The Mac build runs the same gate, but
+    // there the card names Macs.
+    private struct SupportedCard: Identifiable {
+        let title: String
+        let items: [String]
+        var id: String { title }
+    }
+
+    private var supportedCards: [SupportedCard] {
+        #if targetEnvironment(macCatalyst)
+        [SupportedCard(title: "Supported Macs",
+                       items: ["Apple silicon Mac (M1 or later)", "8 GB RAM or more"])]
+        #else
+        [SupportedCard(title: "Supported iPhones", items: supportedPhones),
+         SupportedCard(title: "Supported iPads", items: supportedTablets)]
+        #endif
+    }
+
     private let supportedPhones = [
         "iPhone 15 Pro / Pro Max",
         "iPhone 16 / Plus / Pro / Pro Max / Air",
@@ -16,6 +34,14 @@ struct UnsupportedDeviceView: View {
         "iPad Air with M1, M2, or M3",
         "iPad mini (A17 Pro)",
     ]
+
+    private var deviceIcon: String {
+        #if targetEnvironment(macCatalyst)
+        return "laptopcomputer"
+        #else
+        return DeviceCompatibility.isiPad() ? "ipad.and.iphone.slash" : "iphone.slash"
+        #endif
+    }
 
     /// Diagnostic line for the current device — helps the user
     /// understand exactly why they're seeing this screen. Built off
@@ -31,16 +57,14 @@ struct UnsupportedDeviceView: View {
         ZStack {
             LiquidPinkBackdrop()
             ScrollView {
-                VStack(spacing: 28) {
+                VStack(spacing: Space.l) {
                     Spacer().frame(height: 8)
 
-                    Image(systemName: DeviceCompatibility.isiPad()
-                          ? "ipad.and.iphone.slash"
-                          : "iphone.slash")
-                        .font(.system(size: 52, weight: .thin))
+                    Image(systemName: deviceIcon)
+                        .font(.system(size: Space.xl, weight: .thin))
                         .foregroundColor(T.ink3)
 
-                    VStack(spacing: 10) {
+                    VStack(spacing: Space.s) {
                         Text("Device Not Supported")
                             .font(T.display(22, .semibold))
                             .foregroundColor(T.ink)
@@ -49,32 +73,25 @@ struct UnsupportedDeviceView: View {
                             .foregroundColor(T.ink2)
                             .multilineTextAlignment(.center)
                             .lineSpacing(3)
-                            .padding(.horizontal, 28)
+                            .padding(.horizontal, Space.l)
                     }
 
-                    // iPhone column.
-                    supportedCard(
-                        title: "Supported iPhones",
-                        items: supportedPhones
-                    )
-
-                    // iPad column.
-                    supportedCard(
-                        title: "Supported iPads",
-                        items: supportedTablets
-                    )
+                    // iPhone and iPad columns on iOS; one Mac card on Catalyst.
+                    ForEach(supportedCards) { card in
+                        supportedCard(title: card.title, items: card.items)
+                    }
 
                     // Diagnostic + "why".
-                    VStack(spacing: 6) {
+                    VStack(spacing: Space.xs) {
                         KMono(text: "WHY?", size: 10, color: T.ink4)
                         Text("Under 8 GB the OS evicts the model mid-inference and the app crashes or freezes. We'd rather block install than ship that experience.")
                             .font(T.sans(12))
                             .foregroundColor(T.ink3)
                             .multilineTextAlignment(.center)
                             .lineSpacing(3)
-                            .padding(.horizontal, 32)
+                            .padding(.horizontal, Space.l)
                         KMono(text: diagnosticLine, size: 9.5, color: T.ink4)
-                            .padding(.top, 6)
+                            .padding(.top, Space.xs)
                     }
 
                     Spacer().frame(height: 24)
@@ -85,13 +102,13 @@ struct UnsupportedDeviceView: View {
 
     @ViewBuilder
     private func supportedCard(title: String, items: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            KMono(text: title.uppercased(), size: 10, color: T.ink4)
-            VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: Space.s) {
+            KMono(text: localization.t(title).uppercased(), size: 10, color: T.ink4)
+            VStack(alignment: .leading, spacing: Space.xs) {
                 ForEach(items, id: \.self) { item in
-                    HStack(spacing: 8) {
+                    HStack(spacing: Space.s) {
                         Image(systemName: "checkmark")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(.caption2, weight: .semibold))
                             .foregroundColor(T.good)
                         Text(item)
                             .font(T.sans(13))
@@ -101,8 +118,8 @@ struct UnsupportedDeviceView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .kGlass(cornerRadius: 14, fallbackFill: T.surface)
-        .padding(.horizontal, 24)
+        .padding(Space.m)
+        .kGlass(cornerRadius: Radius.card, fallbackFill: T.surface)
+        .padding(.horizontal, Space.l)
     }
 }

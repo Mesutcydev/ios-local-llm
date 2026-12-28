@@ -15,9 +15,12 @@ struct MicDictationButton: View {
     @State private var showDeniedSheet = false
 
     @Environment(\.koduTheme) private var T
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var localization = LocalizationService.shared
 
     /// When true, show the recording state inline as a chip; otherwise toggle the icon only.
     var compact: Bool = false
+    var composerStyle: Bool = false
 
     var body: some View {
         Button {
@@ -27,6 +30,9 @@ struct MicDictationButton: View {
             iconLabel
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(localization.t(dictation.isRecording ? "Stop dictation" : "Dictate a message"))
+        .accessibilityValue(localization.t(dictation.isRecording ? "Listening" : "Ready"))
+        .onDisappear { dictation.stop() }
         .alert("Microphone access needed",
                isPresented: $showDeniedSheet) {
             Button("Open Settings") {
@@ -44,37 +50,44 @@ struct MicDictationButton: View {
 
     @ViewBuilder
     private var iconLabel: some View {
-        if dictation.isRecording {
+        if composerStyle {
+            Image(systemName: dictation.isRecording ? "stop.fill" : "mic")
+                .font((dictation.isRecording ? Font.callout : .title3).weight(.medium))
+                .foregroundStyle(dictation.isRecording ? T.bad : T.ink2)
+                .frame(width: Size.control, height: Size.control)
+                .background(dictation.isRecording ? T.bad.opacity(0.10) : .clear, in: Circle())
+                .contentShape(Circle())
+        } else if dictation.isRecording {
             // Recording: red pulsing dot + level meter
-            HStack(spacing: 6) {
+            HStack(spacing: Space.xs) {
                 Circle()
                     .fill(T.bad)
                     .frame(width: 8, height: 8)
-                    .scaleEffect(1 + CGFloat(dictation.levelMeter) * 0.6)
-                    .animation(.easeOut(duration: 0.15), value: dictation.levelMeter)
+                    .scaleEffect(reduceMotion ? 1 : 1 + CGFloat(dictation.levelMeter) * 0.6)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: dictation.levelMeter)
                 if !compact {
                     Text("listening")
                         .font(T.mono(11, .semibold))
                         .foregroundColor(T.bad)
                 }
             }
-            .padding(.horizontal, compact ? 0 : 8)
+            .padding(.horizontal, compact ? 0 : Space.xs)
             .frame(width: compact ? 36 : nil, height: 36)
             .background(
-                RoundedRectangle(cornerRadius: 6)
+                RoundedRectangle(cornerRadius: Radius.inner)
                     .fill(T.bad.opacity(0.12))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 6)
+                RoundedRectangle(cornerRadius: Radius.inner)
                     .stroke(T.bad.opacity(0.4), lineWidth: 1)
             )
         } else {
             // Idle: standard mic icon button
             Image(systemName: "mic")
-                .font(.system(size: 14))
+                .font(.system(.subheadline))
                 .foregroundColor(T.ink2)
-                .frame(width: 36, height: 36)
-                .kGlass(cornerRadius: 6, fallbackFill: T.surface)
+                .frame(width: Size.control, height: Size.control)
+                .kGlass(cornerRadius: Radius.inner, fallbackFill: T.surface)
         }
     }
 

@@ -1,5 +1,8 @@
+import MCPCore
 import SwiftUI
 import PhotosUI
+import UniformTypeIdentifiers
+import WebKit
 import Vision
 import CoreImage
 import os
@@ -29,6 +32,205 @@ private struct AssistantRuntimeDetailsSheetHost: View {
     }
 }
 
+/// Keeps `AppSettings` and per-model override observation scoped to the
+/// composer so flipping the reasoning switch or editing settings does not
+/// invalidate the full chat transcript view.
+private struct AssistantComposerHost: View {
+    @Bindable var draft: ComposerDraft
+    @FocusState.Binding var isFocused: Bool
+    let canGenerate: Bool
+    let isGenerating: Bool
+    let hasCustomSampling: Bool
+    let modelName: String
+    let modelVendor: ModelVendor
+    let repoID: String
+    let supportsThinkingSwitch: Bool
+    let hasAttachments: Bool
+    let onModel: () -> Void
+    let onVoice: () -> Void
+    let onAdd: () -> Void
+    let onPhoto: () -> Void
+    let onFile: () -> Void
+    let onMCP: () -> Void
+    let onSampling: () -> Void
+    let onSend: () -> Void
+    let onStop: () -> Void
+
+    @ObservedObject private var appSettings = AppSettings.shared
+    @ObservedObject private var modelSettingsStore = AssistantModelSettingsStore.shared
+
+    private var thinkingEnabled: Bool {
+        modelSettingsStore.effectiveSettings(
+            for: repoID,
+            supportsThinking: supportsThinkingSwitch,
+            appSettings: appSettings
+        ).thinkingEnabled
+    }
+
+    private func setThinkingEnabled(_ newValue: Bool) {
+        if var override = modelSettingsStore.settings(for: repoID) {
+            override.thinkingEnabled = newValue
+            modelSettingsStore.save(
+                override,
+                for: repoID,
+                supportsThinking: supportsThinkingSwitch
+            )
+        } else {
+            appSettings.assistantThinking = newValue
+        }
+        CodingAssistantService.shared.rewarmGGUFSystemPrompt()
+    }
+
+    var body: some View {
+        AssistantComposer(
+            text: $draft.text,
+            isFocused: $isFocused,
+            canSend: canGenerate && (hasAttachments || draft.text.contains { !$0.isWhitespace }),
+            isGenerating: isGenerating,
+            hasCustomSampling: hasCustomSampling,
+            modelName: modelName,
+            modelVendor: modelVendor,
+            hasAttachments: hasAttachments,
+            thinking: supportsThinkingSwitch ? thinkingEnabled : nil,
+            onThinking: supportsThinkingSwitch ? setThinkingEnabled : nil,
+            onModel: onModel,
+            onVoice: onVoice,
+            onAdd: onAdd,
+            onPhoto: onPhoto,
+            onFile: onFile,
+            onMCP: onMCP,
+            onSampling: onSampling,
+            onSend: onSend,
+            onStop: onStop
+        )
+    }
+}
+
+/// The unsent message. Only the composer reads it, so typing doesn't redraw
+/// the conversation.
+@Observable
+final class ComposerDraft {
+    var text = ""
+}
+
+/// Bounded in-memory cache so SwiftUI body passes never re-decode the same
+/// JPEG thumbnail bytes on the main thread during token streaming.
+@MainActor
+private final class ThumbnailImageCache {
+    static let shared = ThumbnailImageCache()
+    private let cache: NSCache<NSData, UIImage> = {
+        let c = NSCache<NSData, UIImage>()
+        c.countLimit = 64
+        return c
+    }()
+
+    func image(for data: Data) -> UIImage? {
+        let key = data as NSData
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        guard let decoded = UIImage(data: data) else { return nil }
+        cache.setObject(decoded, forKey: key, cost: data.count)
+        return decoded
+    }
+}
+
+/// Extracted inline action bar for completed assistant messages so streaming
+/// ticks in other bubbles skip invalidating completed message actions.
+private struct AssistantMessageActionBar: View, Equatable {
+    let messageID: UUID
+    let content: String
+    let isLastAssistant: Bool
+    let isAssistantReady: Bool
+    let copyLabel: String
+    let regenerateLabel: String
+    let onCopy: () -> Void
+    let onRegenerate: () -> Void
+    let onShare: () -> Void
+    let onQuickAction: (QuickActionKind) -> Void
+
+    @Environment(\.koduTheme) private var T
+
+    static func == (lhs: AssistantMessageActionBar, rhs: AssistantMessageActionBar) -> Bool {
+        lhs.messageID == rhs.messageID
+            && lhs.content == rhs.content
+            && lhs.isLastAssistant == rhs.isLastAssistant
+            && lhs.isAssistantReady == rhs.isAssistantReady
+            && lhs.copyLabel == rhs.copyLabel
+            && lhs.regenerateLabel == rhs.regenerateLabel
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.xs) {
+            HStack(spacing: Space.xs) {
+                Button(action: onCopy) {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(.caption))
+                        .foregroundColor(T.ink3)
+                        .frame(minWidth: Size.control, minHeight: Size.control)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(copyLabel)
+
+                if isLastAssistant {
+                    Button(action: onRegenerate) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(.caption))
+                            .foregroundColor(T.ink3)
+                            .frame(minWidth: Size.control, minHeight: Size.control)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(regenerateLabel)
+                    .disabled(!isAssistantReady)
+                }
+
+                Button(action: onShare) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(.caption))
+                        .foregroundColor(T.ink3)
+                        .frame(minWidth: Size.control, minHeight: Size.control)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Share response")
+
+                Spacer()
+            }
+            if isLastAssistant, isAssistantReady {
+                AssistantQuickActions(
+                    disabled: !isAssistantReady,
+                    onAction: onQuickAction
+                )
+            }
+        }
+        .padding(.horizontal, Space.m)
+        .padding(.bottom, Space.s)
+    }
+}
+
+/// Takes only the data, so the photo isn't decoded again each time the composer
+/// around it redraws.
+private struct ComposerThumbnail: View {
+    let data: Data
+    @Environment(\.koduTheme) private var T
+
+    var body: some View {
+        if let image = ThumbnailImageCache.shared.image(for: data) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: Size.feature, height: Size.feature)
+                .clipShape(RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Radius.inner, style: .continuous)
+                        .stroke(T.rule, lineWidth: 0.5)
+                )
+        }
+    }
+}
+
 // MARK: - CodingAssistantView
 
 struct CodingAssistantView: View {
@@ -38,15 +240,34 @@ struct CodingAssistantView: View {
     let isActive: Bool
     var onClose: () -> Void = {}
 
-    @StateObject private var assistant = CodingAssistantService.shared
-    @StateObject private var store = ConversationStore.shared
-    @StateObject private var bridge = AppBridge.shared
+    @ObservedObject private var assistant = CodingAssistantService.shared
+    @ObservedObject private var mcpManager = MCPManager.shared
+    @ObservedObject private var store = ConversationStore.shared
+    @ObservedObject private var bridge = AppBridge.shared
     @ObservedObject private var personaStore = PersonaStore.shared
     @ObservedObject private var legal = LegalAcceptanceManager.shared
     @ObservedObject private var loc = LocalizationService.shared
+    @ObservedObject private var imageGen = ImageGenerationService.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var immediateReanchorTask: Task<Void, Never>?
+    @State private var reanchorTask: Task<Void, Never>?
+    @State private var imageGenReloadTask: Task<Void, Never>?
+    @State private var activeTurnTask: Task<Void, Never>?
+    @State private var activeImageGenTask: Task<Void, Never>?
+    @AppStorage("hasSeenOnboarding") private var hasSeenOnboarding: Bool = false
+    @State private var reopenOnboardingAfterSettingsDismiss = false
+    @State private var activeWebPermissionRequest: WebPermissionRequest? = nil
+    @State private var webPermissionResolved = false
+    @State private var hasInsertedMCPPrompt = false
+    @State private var isAnalyzingImageWithVLM = false
+    @State private var activeToolTurnDepth: Int = 0
 
     @State private var messages: [ChatMessage] = []
-    @State private var inputText: String = ""
+    @State private var draft = ComposerDraft()
+    private var inputText: String {
+        get { draft.text }
+        nonmutating set { draft.text = newValue }
+    }
     // Per-send sampler overrides. nil → fall back to AppSettings defaults
     // inside CodingAssistantService.generate(). Cleared after each
     // successful send so the override is genuinely "for the next message
@@ -60,7 +281,9 @@ struct CodingAssistantView: View {
     @State private var showSamplerControls = false
     @State private var nextSendJSONMode: Bool = false
     @State private var nextSendCollectLogprobs: Bool = false
-    @State private var scrollProxy: ScrollViewProxy?
+    @State private var scrollPosition = ScrollPosition(edge: .bottom)
+    @State private var scrollTracker = ConversationScrollTracker()
+    @State private var showsJumpToLatest = false
     @State private var showClearConfirm = false
     @State private var showConversationPicker = false
     @State private var showPhotoPicker = false
@@ -75,8 +298,11 @@ struct CodingAssistantView: View {
     @State private var showCompare = false
     @State private var showMacros = false
     @State private var showWebSettings = false
-    @State private var showDownloadCenter = false
-    @State private var showUnsafeModelLoadConfirmation = false
+    @State private var showMCPSettings = false
+    @State private var showMCPResourcePromptPicker = false
+    @State private var mcpPickerInitialTab: MCPResourcePromptPickerView.PickerTab? = nil
+    @State private var showQuickHelp = false
+    @State private var showTightModelLoadConfirmation = false
     @State private var sharePayload: AssistantSharePayload?
     @State private var pendingWebPermission: WebPermissionRequest? = nil
     /// Consent gate for a web_search the *model* requested via a tool call
@@ -85,9 +311,31 @@ struct CodingAssistantView: View {
     @State private var pendingToolWeb: ToolWebApproval? = nil
     /// Consent/UI bridge for a model-initiated `file_read` tool call.
     @State private var pendingToolFile: ToolFileRequest? = nil
+    /// Approval gate for model-initiated calendar and reminder tool calls.
+    @State private var pendingToolPersonal: ToolPersonalApproval? = nil
+    @State private var pendingToolMCP: ToolMCPApproval? = nil
+    @State private var mcpToolProgress: String? = nil
+    @State private var activeMCPToolTask: Task<Void, Never>? = nil
+    @State private var activeMCPToolRunID: UUID? = nil
+    @State private var openMCPSettingsAfterPickerDismiss = false
+    /// Presents the document picker only after the inline file-approval
+    /// card is accepted. The generate loop itself does not change.
+    @State private var showToolFilePicker = false
+    /// Name of the in-flight tool (web_search, file_read, …). Overlay-only;
+    /// never persisted into the transcript.
+    @State private var runningToolName: String? = nil
+    /// The call whose result is pending, kept until web/file approval
+    /// finishes so the result turn can record it (`ChatMessage.toolCallJSON`).
+    @State private var pendingToolCall: ToolCall? = nil
+    /// Set by Stop. Late tool completions still persist their result card
+    /// but must not start another generate.
+    @State private var userAbortedToolTurn = false
+    /// Marks this chat's replies, so its Stop never drops another screen's.
+    @State private var replyOwner = UUID()
     /// Assistant message ids that already tried the "final answer only"
     /// recovery pass after ending inside an open reasoning block.
     @State private var reasoningRecoveryMessageIDs: Set<UUID> = []
+    @State private var autoContinuedMessageIDs: Set<UUID> = []
     /// Calls recognized before generation naturally stops. Detecting a
     /// complete JSON object lets us cancel decoding immediately instead of
     /// making the user wait while a small model rambles after its tool call.
@@ -106,6 +354,7 @@ struct CodingAssistantView: View {
     /// Text-only chat models temporarily hand attached images to the selected
     /// visual model, then resume with the resulting on-device description.
     @State private var isPreparingImageContext = false
+    @State private var visionDownloadPrompt: DownloadableModel?
     @State private var emptyVisualRecoveryMessageIDs: Set<UUID> = []
     /// Cited indices the LLM emitted in its last reply — used to filter the
     /// citations panel.
@@ -155,41 +404,36 @@ struct CodingAssistantView: View {
         let prompt: String
         let depth: Int
     }
+
+    struct ToolPersonalApproval: Identifiable {
+        let id = UUID()
+        let name: String
+        let action: PersonalDataTool.Action
+        let depth: Int
+    }
+
+    struct ToolMCPApproval: Identifiable {
+        let id = UUID()
+        let call: ToolCall
+        let info: RegisteredMCPTool
+        let argumentsSummary: String
+        let isTainted: Bool
+        let depth: Int
+        /// Set when the tool is paused: the card asks to trust it, not to run it.
+        var pausedTool: MCPTool? = nil
+    }
     /// Filter text for in-conversation search. Non-empty value swaps the
     /// scrollview into a filtered view that only shows matching messages.
     @State private var conversationFilter: String = ""
     @State private var showConversationSearch = false
     @FocusState private var inputFocused: Bool
-    @State private var isNearConversationBottom = true
-    /// Remember whether the user was following the live answer before the
-    /// composer left the layout. When it returns, re-anchor only in that case;
-    /// someone who deliberately scrolled up should not be pulled away.
-    @State private var followedGenerationAtBottom = true
+    @State private var vmPreview = LinuxVMPreviewController()
     @Environment(\.koduTheme) private var T
-
-    // MARK: - Two-route flow
-    //
-    //   .landing — hero "Meet [Model]" + suggestion cards + a collapsed
-    //              "Ask anything…" pill that acts as a button. Always
-    //              the home of the Assistant tab.
-    //   .chat    — conversation thread + real composer. Opened by
-    //              tapping the collapsed pill or any chip. Back chevron
-    //              returns to .landing without losing history.
-    //
-    // On tab-open we always reset to .landing so the user gets a clean
-    // welcome screen each time (matches the reference design). The
-    // active conversation lives in CodingAssistantService.messages and
-    // is one tap away.
-    enum Route: Equatable { case landing, chat }
-    @State private var route: Route = .chat
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     /// The floating tab bar overlays the assistant page instead of living in
-    /// the layout flow, so we need two separate numbers:
-    ///   • reserved height for scroll content so rows don't disappear behind it
-    ///   • a much smaller visual gap so the pinned composer hugs the bar
-    /// Using one large value for both is what created the visible "dead band"
-    /// under the landing pill and chat composer.
-    private let floatingTabBarReservedHeight: CGFloat = 28
+    /// the layout flow; this small visual gap keeps the pinned composer just
+    /// above the bar.
     private let floatingTabBarVisualGap: CGFloat = 16
     /// A dedicated target after every message and its trailing actions.
     ///
@@ -206,28 +450,45 @@ struct CodingAssistantView: View {
         // SwiftUI kept this subtree resident across a tab switch.
         NavigationStack {
             VStack(spacing: 0) {
-                // Chat-route only — the landing shows the model
-                // identity in its hero block so duplicating the
-                // status bar above the welcome screen would clutter.
-                if route == .chat {
+                // An iPhone in landscape has about 90 pt between the
+                // navigation bar and the keyboard: the composer needs it.
+                // With no model downloaded the empty state already offers
+                // "Choose a model"; a second "Not loaded · Choose" strip
+                // above it repeats the same action. Editing hides that
+                // empty state, so restore the runtime status while typing.
+                if !(verticalSizeClass == .compact && inputFocused),
+                   !(needsModelDownload && messages.isEmpty && !inputFocused) {
                     modelStatusBar
+                }
 
-                    if showConversationSearch {
-                        conversationSearchBar
+                if !(verticalSizeClass == .compact && inputFocused),
+                   !mcpManager.servers.isEmpty {
+                    MCPChatStatusBar {
+                        inputFocused = false
+                        mcpPickerInitialTab = .servers
+                        showMCPResourcePromptPicker = true
                     }
                 }
-                if route == .landing {
-                    landingContent
-                } else {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 0) {
-                                if filteredMessages.isEmpty {
+
+                if showConversationSearch {
+                    conversationSearchBar
+                }
+                ScrollView {
+                            // Eager VStack (not LazyVStack): a single tall
+                            // streaming bubble next to short user prompts
+                            // causes LazyVStack's off-screen height estimator
+                            // to oscillate contentSize.height by thousands of
+                            // points mid-stream. Completed bubbles are gated
+                            // by `.equatable()` so prior turns skip redraws.
+                            VStack(alignment: .leading, spacing: 0) {
+                                if filteredMessages.isEmpty && !inputFocused {
                                     ChatThreadEmptyState(
                                         isFiltering: showConversationSearch
                                             && !conversationFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                                         modelName: assistant.activeDisplayName,
                                         modelStatus: modelStatusDescriptor.title,
+                                        isPreparing: isModelPreparing,
+                                        needsModelDownload: needsModelDownload,
                                         loadFailure: modelLoadFailure,
                                         failureCanRetry: !hasPermanentModelCapacityFailure,
                                         onRetry: {
@@ -237,29 +498,46 @@ struct CodingAssistantView: View {
                                             showModelPicker = true
                                         },
                                         onTryAnyway: hasPermanentModelCapacityFailure
-                                            ? { showUnsafeModelLoadConfirmation = true }
+                                            ? { showTightModelLoadConfirmation = true }
                                             : nil,
                                         onSuggestion: { suggestion in
                                             inputText = suggestion
                                             inputFocused = true
                                         }
                                     )
-                                    .padding(.horizontal, 16)
-                                    .padding(.top, 22)
+                                    .padding(.horizontal, Space.m)
+                                    .padding(.top, Space.l)
                                 }
+                                let lastAssistantID = messages.last(where: { $0.role == .assistant })?.id
+                                let generatingNow = isGenerating
+                                let assistantReady = assistant.state == .ready
+                                let copyLabel = loc.t("Copy text")
+                                let regenerateLabel = loc.t("Regenerate")
                                 ForEach(filteredMessages) { msg in
                                     VStack(spacing: 0) {
-                                        MessageBubble(message: msg) { imgData in
-                                            analyzeImageWithVLM(imageData: imgData)
-                                        }
+                                        MessageBubble(
+                                            message: msg,
+                                            isAnalyzeDisabled: generatingNow,
+                                            onAnalyzeImage: { imgData in
+                                                analyzeImageWithVLM(imageData: imgData)
+                                            },
+                                            onSendFromUser: { text in
+                                                HapticManager.messageSent()
+                                                sendOffline(text: text)
+                                            }
+                                        )
                                             .equatable()
                                             .contextMenu {
                                                 Button {
-                                                    UIPasteboard.general.string = msg.content
+                                                    // Cards copy as Markdown so
+                                                    // the transcript stays lossless.
+                                                    UIPasteboard.general.string = msg.role == .assistant
+                                                        ? AnswerComponents.markdown(msg.content)
+                                                        : msg.content
                                                     HapticManager.impact(.light)
                                                     ToastCenter.shared.info(loc.t("Copied"))
                                                 } label: {
-                                                    Label(loc.t("Copy text"), systemImage: "doc.on.doc")
+                                                    Label(copyLabel, systemImage: "doc.on.doc")
                                                 }
                                                 if msg.role == .user {
                                                     Button {
@@ -270,276 +548,242 @@ struct CodingAssistantView: View {
                                                               systemImage: "pencil.line")
                                                     }
                                                 }
+                                                if msg.role == .assistant && !msg.isStreaming && !msg.content.isEmpty {
+                                                    // Guideline 1.2: a way to report objectionable AI output.
+                                                    // Sends nothing; it opens Support.
+                                                    Button {
+                                                        if let url = URL(string: LegalDocuments.supportURL) {
+                                                            UIApplication.shared.open(url)
+                                                        }
+                                                    } label: {
+                                                        Label(loc.t("Report"), systemImage: "flag")
+                                                    }
+                                                }
                                                 if msg.role == .assistant && !msg.isStreaming,
-                                                   messages.last(where: { $0.role == .assistant })?.id == msg.id {
+                                                   lastAssistantID == msg.id {
                                                     Button {
                                                         regenerateLastResponse()
                                                         HapticManager.impact(.medium)
                                                     } label: {
-                                                        Label(loc.t("Regenerate"), systemImage: "arrow.clockwise")
+                                                        Label(regenerateLabel, systemImage: "arrow.clockwise")
                                                     }
                                                 }
                                             }
                                         // Inline action bar for completed assistant messages
                                         if msg.role == .assistant && !msg.isStreaming && !msg.content.isEmpty {
-                                            VStack(alignment: .leading, spacing: 6) {
-                                                HStack(spacing: 16) {
-                                                    Button {
-                                                        UIPasteboard.general.string = msg.content
-                                                        HapticManager.impact(.light)
-                                                        ToastCenter.shared.info("Copied")
-                                                    } label: {
-                                                        Image(systemName: "doc.on.doc")
-                                                            .font(.system(size: 12))
-                                                            .foregroundColor(T.ink3)
-                                                    }
-                                                    .buttonStyle(.plain)
-                                                if messages.last(where: { $0.role == .assistant })?.id == msg.id {
-                                                        Button {
-                                                            regenerateLastResponse()
-                                                            HapticManager.impact(.medium)
-                                                        } label: {
-                                                            Image(systemName: "arrow.clockwise")
-                                                                .font(.system(size: 12))
-                                                                .foregroundColor(T.ink3)
-                                                    }
-                                                    .buttonStyle(.plain)
-                                                    .disabled(assistant.state != .ready)
-                                                }
-                                                Button {
-                                                    sharePayload = AssistantSharePayload(text: msg.content)
+                                            AssistantMessageActionBar(
+                                                messageID: msg.id,
+                                                content: msg.content,
+                                                isLastAssistant: lastAssistantID == msg.id,
+                                                isAssistantReady: assistantReady,
+                                                copyLabel: copyLabel,
+                                                regenerateLabel: regenerateLabel,
+                                                onCopy: {
+                                                    UIPasteboard.general.string = AnswerComponents.markdown(msg.content)
                                                     HapticManager.impact(.light)
-                                                } label: {
-                                                    Image(systemName: "square.and.arrow.up")
-                                                        .font(.system(size: 12))
-                                                        .foregroundColor(T.ink3)
-                                                }
-                                                .buttonStyle(.plain)
-                                                .accessibilityLabel("Share response")
-                                                Spacer()
-                                                }
-                                                // Quick-action chips on the LAST assistant message
-                                                // only. Each chip sends a follow-up prompt that
-                                                // reframes the previous reply. Mirrors the
-                                                // "continue / shorter / more formal" actions
-                                                // ChatGPT and Claude surface. Kept off non-final
-                                                // messages because a "continue" tap on an older
-                                                // turn would be confusing — the model would
-                                                // continue from the LATEST reply regardless.
-                                                if messages.last(where: { $0.role == .assistant })?.id == msg.id,
-                                                   assistant.state == .ready {
-                                                    AssistantQuickActions(
-                                                        disabled: assistant.state != .ready,
-                                                        onAction: { sendQuickAction($0) }
-                                                    )
-                                                }
-                                            }
-                                            .padding(.horizontal, 14)
-                                            .padding(.bottom, 8)
+                                                    ToastCenter.shared.info("Copied")
+                                                },
+                                                onRegenerate: {
+                                                    regenerateLastResponse()
+                                                    HapticManager.impact(.medium)
+                                                },
+                                                onShare: {
+                                                    sharePayload = AssistantSharePayload(text: AnswerComponents.markdown(msg.content))
+                                                    HapticManager.impact(.light)
+                                                },
+                                                onQuickAction: { sendQuickAction($0) }
+                                            )
+                                            .equatable()
                                         }
                                     }
                                     .id(msg.id)
-                                    // Fade + lift in as each bubble crosses the
-                                    // viewport edge. Identity phase pins the
-                                    // fully-rendered state; the .topLeading and
-                                    // .bottomLeading phases interpolate from a
-                                    // slight y-offset + reduced opacity so new
-                                    // messages "rise into view" instead of just
-                                    // appearing. Default `.threshold(.visible(...))`
-                                    // is what the user actually sees as the
-                                    // animated zone.
-                                    .scrollTransition(.animated.threshold(.visible(0.05))) { content, phase in
-                                        content
-                                            .opacity(phase.isIdentity ? 1 : 0)
-                                            .offset(y: phase.isIdentity ? 0 : 8)
-                                            .scaleEffect(phase.isIdentity ? 1 : 0.985,
-                                                         anchor: .topLeading)
-                                    }
                                 }
-                                // Web sources panel, shown only when the last
-                                // assistant reply used the Web Tool.
-                                if !lastUsedCitedIndices.isEmpty {
-                                    WebSourcesView(
-                                        citations: lastWebCitations,
-                                        citedIndices: lastUsedCitedIndices,
-                                        onRetryWithWeb: nil,
-                                        onAnswerOffline: nil
-                                    )
-                                    .padding(.horizontal, 16)
-                                    .padding(.top, 8)
-                                }
-                                // The safe-area inset reserves the composer's
-                                // measured height. This small tail is only visual
+                                VStack(spacing: 0) { activityCards }
+                                    .animation(reduceMotion ? .default : AppAnimation.state, value: visibleActivityCards)
+                                // The composer row reserves its measured
+                                // height. This small tail is only visual
                                 // breathing room below the final message.
                                 Color.clear
                                     .frame(height: 12)
                                     .id(conversationBottomAnchorID)
                             }
-                            .padding(.vertical, 12)
+                            .padding(.vertical, Space.s)
+                            .frame(maxWidth: AppLayout.readingWidth)
+                            .frame(maxWidth: .infinity)
                         }
+                        .scrollPosition($scrollPosition)
+                        .clipped()
+                        .accessibilityIdentifier("assistant.conversation.scroll")
                         .scrollDismissesKeyboard(.interactively)
-                        // Tap empty space in the chat area to dismiss the keyboard
-                        .simultaneousGesture(
-                            TapGesture().onEnded { inputFocused = false }
-                        )
-                        .onAppear { scrollProxy = proxy }
-                        // Throttle auto-scroll: only react to length-bucket
-                        // changes so we don't redraw on every token (which
-                        // can pile up at 30–50 t/s and starve the UI).
-                        .onChange(of: messages.last?.content.count.bucketed(by: 24)) { _, _ in
-                            if isNearConversationBottom, !messages.isEmpty {
-                                withAnimation(.easeOut(duration: 0.12)) {
-                                    proxy.scrollTo(conversationBottomAnchorID, anchor: .bottom)
+                        .onChange(of: pendingToolWeb?.id) { _, id in
+                            if id != nil { beginFollowingConversationTurn() }
+                        }
+                        .onChange(of: pendingToolFile?.id) { _, id in
+                            if id != nil { beginFollowingConversationTurn() }
+                        }
+                        .onChange(of: pendingToolPersonal?.id) { _, id in
+                            if id != nil { beginFollowingConversationTurn() }
+                        }
+                        .onChange(of: pendingToolMCP?.id) { _, id in
+                            if id != nil { beginFollowingConversationTurn() }
+                        }
+                        .onChange(of: runningToolName) { _, name in
+                            if name != nil, scrollTracker.state.isFollowing {
+                                scrollTracker.state.lastRequestedTargetOffsetY = nil
+                                if let metrics = scrollTracker.state.lastMetrics {
+                                    let action = scrollTracker.state.scrollGeometryChanged(
+                                        to: metrics,
+                                        hasMessages: !messages.isEmpty
+                                    )
+                                    scheduleConversationScroll(action)
                                 }
                             }
                         }
-                        .onScrollGeometryChange(for: Bool.self) { geometry in
-                            let visibleBottom = geometry.contentOffset.y + geometry.containerSize.height
-                            return visibleBottom >= geometry.contentSize.height - 96
-                        } action: { _, nearBottom in
-                            isNearConversationBottom = nearBottom
+                        .onScrollPhaseChange { oldPhase, newPhase, context in
+                            let metrics = ConversationScrollMetrics.evaluate(
+                                contentOffsetY: context.geometry.contentOffset.y,
+                                containerHeight: context.geometry.containerSize.height,
+                                contentHeight: context.geometry.contentSize.height,
+                                topInset: context.geometry.contentInsets.top,
+                                bottomInset: context.geometry.contentInsets.bottom
+                            )
+                            let action = scrollTracker.state.scrollPhaseChanged(
+                                from: ConversationScrollPhase(oldPhase),
+                                to: ConversationScrollPhase(newPhase),
+                                metrics: metrics,
+                                hasMessages: !messages.isEmpty
+                            )
+                            if scrollTracker.state.phase.isUserDriven {
+                                scrollTracker.cancelPendingFlush()
+                            }
+                            scheduleConversationScroll(action)
+                        }
+                        .onScrollGeometryChange(for: ConversationScrollMetrics.self) { geometry in
+                            ConversationScrollMetrics.evaluate(
+                                contentOffsetY: geometry.contentOffset.y,
+                                containerHeight: geometry.containerSize.height,
+                                contentHeight: geometry.contentSize.height,
+                                topInset: geometry.contentInsets.top,
+                                bottomInset: geometry.contentInsets.bottom
+                            )
+                        } action: { _, metrics in
+                            let action = scrollTracker.state.scrollGeometryChanged(
+                                to: metrics,
+                                hasMessages: !messages.isEmpty
+                            )
+                            scheduleConversationScroll(action)
                         }
                         .onChange(of: inputFocused) { _, focused in
-                            // When focusing, scroll the last message to bottom so it
-                            // doesn't end up behind the composer
+                            // When focusing, re-engage follow so the latest message
+                            // slides cleanly above the keyboard and composer.
                             if focused, !messages.isEmpty {
-                                isNearConversationBottom = true
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    proxy.scrollTo(conversationBottomAnchorID, anchor: .bottom)
-                                }
+                                beginFollowingConversationTurn()
                             }
                         }
-                    }
                     .overlay(alignment: .bottomTrailing) {
-                        if !isNearConversationBottom, !messages.isEmpty {
-                            Button {
-                                isNearConversationBottom = true
-                                if !messages.isEmpty {
-                                    withAnimation(AppAnimation.state) {
-                                        scrollProxy?.scrollTo(conversationBottomAnchorID, anchor: .bottom)
-                                    }
+                        ZStack {
+                            if showsJumpToLatest, !messages.isEmpty {
+                                Button {
+                                    let action = scrollTracker.state.jumpToLatest(hasMessages: !messages.isEmpty)
+                                    syncJumpToLatestVisibility()
+                                    applyConversationScrollAction(
+                                        action,
+                                        metrics: scrollTracker.state.lastMetrics,
+                                        largeJump: true
+                                    )
+                                } label: {
+                                    Image(systemName: "arrow.down")
+                                        .font(.system(.subheadline, weight: .semibold))
+                                        .frame(width: Size.control, height: Size.control)
+                                        .kClearGlass(in: Circle(), interactive: true)
+                                        .contentShape(Circle())
                                 }
-                            } label: {
-                                Image(systemName: "arrow.down")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .frame(width: 44, height: 44)
-                                    .background(.thinMaterial, in: Circle())
-                                    .overlay(Circle().stroke(T.rule, lineWidth: 0.5))
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Jump to latest message")
+                                .padding(Space.m)
+                                .transition(.scale(scale: 0.85).combined(with: .opacity))
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Jump to latest message")
-                            .padding(16)
                         }
+                        .animation(reduceMotion ? nil : AppAnimation.quick, value: showsJumpToLatest)
                     }
-                }
+                // The composer is a measured sibling of the conversation.
+                // Keyboard avoidance shrinks the scroll viewport; no welcome
+                // content or message can draw behind the editor's row. Keeping
+                // inputBar mounted during generation keeps AssistantComposer's
+                // Stop button active and avoids tearing down Catalyst's
+                // MacComposerTextView on every turn.
+                LinuxVMPreviewHost(
+                    preview: vmPreview,
+                    needsRoom: inputFocused || verticalSizeClass == .compact
+                )
+                .avoidingDisplayDivision()
+                inputBar
+                    // Same edge as bubbles, cards and the status row.
+                    .padding(.horizontal, Space.screenMargin)
+                    .avoidingDisplayDivision()
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("assistant.composer")
+                    // Once the keyboard is visible the floating tab bar is
+                    // gone, so its full visual gap should disappear too.
+                    .padding(
+                        .bottom,
+                        inputFocused ? Space.s : floatingTabBarVisualGap
+                    )
             }
+            // When the column cannot fit above the keyboard, keep the composer
+            // visible and let the top slide under the navigation bar instead.
+            .frame(maxHeight: .infinity, alignment: .bottom)
             .background(LiquidPinkBackdrop())
-            // Pin the composer + toolbar above the keyboard.
-            //
-            // Layout when keyboard is up:
-            //   [ chat content                       ]
-            //   [ text field                         ]
-            //   [ Studio-themed accessory toolbar    ]   ← KeyboardToolbar
-            //   [ system keyboard                    ]
-            //
-            // Layout when keyboard is down:
-            //   [ chat content                       ]
-            //   [ text field                         ]   ← toolbar hidden
-            //   [ small gap + clear floating tab bar ]
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                // Real composer only on the chat route — the landing has
-                // its own fake "Ask anything…" pill that acts as a
-                // button. Showing a real input bar on the landing would
-                // pop the keyboard and defeat the welcome-screen feel.
-                if route == .chat {
-                    if !isGenerating {
-                        inputBar
-                            .padding(.horizontal, 12)
-                            // Once the keyboard is visible the floating tab bar is
-                            // gone, so its full visual gap should disappear too.
-                            .padding(
-                                .bottom,
-                                inputFocused ? AssistantSpacing.xxSmall : floatingTabBarVisualGap
-                            )
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                } else {
-                    // Landing route — pinned "Ask anything…" pill.
-                    // Previously placed inside the scroll content with a
-                    // trailing Spacer pushing it up, which left a big
-                    // empty band below it before the floating tab bar.
-                    // Anchoring via safeAreaInset keeps it flush above
-                    // the tab bar regardless of scroll position.
-                    askAnythingPill
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, floatingTabBarVisualGap)
+            .onChange(of: isGenerating) { wasGenerating, generating in
+                if wasGenerating, !generating, scrollTracker.state.isFollowing {
+                    reanchorAfterReplyLayout(immediate: false)
                 }
             }
-            // Leading chat apps dismiss entry focus when a request starts and
-            // retain a dedicated Stop action. Our Stop remains in the top
-            // toolbar, so the large composer can get out of the answer's way.
-            .animation(.easeOut(duration: 0.18), value: isGenerating)
-            .onChange(of: isGenerating) { wasGenerating, generating in
-                if !wasGenerating, generating {
-                    followedGenerationAtBottom = isNearConversationBottom
-                } else if wasGenerating, !generating, followedGenerationAtBottom {
-                    // The safe-area inset changes the ScrollView's viewport
-                    // after the composer transition completes. Re-anchor after
-                    // that layout pass so the footer and quick actions remain
-                    // entirely above the composer instead of underneath it.
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(220))
-                        guard !isGenerating, !messages.isEmpty else { return }
-                        isNearConversationBottom = true
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            scrollProxy?.scrollTo(conversationBottomAnchorID, anchor: .bottom)
-                        }
-                    }
+            // A finished reply swaps its streamed text for the final markdown
+            // (a dramatically shorter height for wrapped HTML/code blocks) and
+            // gains its action bar. Snap immediately on the swap so the scroll
+            // offset never sits stranded over empty white space, then settle
+            // once the composer row finishes returning.
+            .onChange(of: messages.last?.isStreaming) { wasStreaming, streaming in
+                if wasStreaming == true, streaming == false, scrollTracker.state.isFollowing {
+                    reanchorAfterReplyLayout(immediate: true)
                 }
             }
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                // Back chevron — chat route only. Returns to the
-                // landing without clearing the conversation.
-                if route == .chat {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button {
-                            inputFocused = false
-                            KeyboardDismiss.now()
-                            onClose()
-                            HapticManager.impact(.light)
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundColor(T.ink)
-                        }
-                        .accessibilityLabel("Back")
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        inputFocused = false
+                        KeyboardDismiss.now()
+                        onClose()
+                        HapticManager.impact(.light)
+                    } label: {
+                        Label("Back", systemImage: "chevron.backward")
+                            .font(.system(.callout, weight: .semibold))
+                            .foregroundColor(T.ink)
                     }
+                    .accessibilityLabel("Back")
                 }
                 ToolbarItem(placement: .principal) {
                     assistantPickerPill
                 }
+                .adaptingToolbarAxis()
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     // Stop button — only while generating.
-                    if case .generating = assistant.state {
+                    if isGenerating {
                         Button {
-                            if let idx = messages.lastIndex(where: { $0.isStreaming }) {
-                                messages[idx].wasInterrupted = true
-                            }
-                            assistant.stopGeneration()
+                            stopGeneration()
                         } label: {
-                            Image(systemName: "stop.circle.fill")
+                            Label("Stop generation", systemImage: "stop.circle.fill")
                                 .foregroundColor(.red)
-                                // Variable-color pulse on the stop glyph
-                                // while it's visible — signals that the
-                                // generation can be interrupted right now
-                                // without being as loud as a full bounce.
                                 .symbolEffect(
                                     .variableColor.iterative.dimInactiveLayers,
-                                    options: .repeating
+                                    options: .repeating,
+                                    isActive: !reduceMotion
                                 )
                         }
+                        .keyboardShortcut(.escape, modifiers: [])
                         // Scale+fade transition for entry/exit rather than
                         // the default snap. Catches the eye when the model
                         // starts generating and reads as deliberate when
@@ -556,162 +800,102 @@ struct CodingAssistantView: View {
                             showConversationPicker = true
                             HapticManager.impact(.light)
                         } label: {
-                            Image(systemName: "clock.arrow.circlepath")
+                            Label(loc.t("Past conversations"), systemImage: "clock.arrow.circlepath")
                                 .foregroundColor(T.accent)
                         }
                         .accessibilityLabel(loc.t("Past conversations"))
                         .transition(.scale(scale: 0.6).combined(with: .opacity))
                     }
-                    // Overflow menu — groups secondary actions so iOS never
-                    // collapses toolbar items into the unreliable "..." button.
-                    // Voice conversation lives here too (was a separate top
-                    // button); the input bar's mic still provides one-tap
-                    // dictation, so the top row stays uncluttered.
-                    Menu {
-                        Button {
-                            clearConversation()
-                            if route != .chat { openChat() }
-                            HapticManager.impact(.medium)
-                        } label: {
-                            Label(loc.t("New conversation"), systemImage: "square.and.pencil")
-                        }
-                        if !store.conversations.isEmpty {
-                            Button {
-                                showConversationPicker = true
-                                HapticManager.impact(.light)
-                            } label: {
-                                Label(loc.t("Past conversations"), systemImage: "clock.arrow.circlepath")
-                            }
-                        }
-                        Divider()
-                        Button {
-                            showVoiceMode = true
-                            HapticManager.impact(.light)
-                        } label: {
-                            Label(loc.t("Voice conversation"), systemImage: "waveform")
-                        }
-                        Button {
-                            showImageGen = true
-                            HapticManager.impact(.light)
-                        } label: {
-                            Label(loc.t("Image generation"), systemImage: "wand.and.stars")
-                        }
-                        // (Past conversations now lives as a dedicated toolbar
-                        // button — see the topBarTrailing History button above.)
-                        // Mac bridge probe — moved off the top bar where it
-                        // was elbowing the model picker. The label inlines
-                        // the current state so the menu still surfaces it
-                        // at a glance.
-                        Button {
-                            HapticManager.impact(.light)
-                            probeBridge()
-                        } label: {
-                            Label("\(loc.t("Mac bridge")): \(bridgePillLabel)",
-                                  systemImage: bridgePillMenuIcon)
-                        }
-                        Button {
-                            showPersonaPicker = true
-                            HapticManager.impact(.light)
-                        } label: {
-                            Label("\(loc.t("Persona")): \(PersonaStore.shared.active.name)",
-                                  systemImage: PersonaStore.shared.active.icon)
-                        }
-                        Button {
-                            showSettings = true
-                            HapticManager.impact(.light)
-                        } label: {
-                            Label(loc.t("Settings"), systemImage: "gearshape")
-                        }
-                        Button {
-                            diagnoseAppErrors()
-                            HapticManager.impact(.light)
-                        } label: {
-                            Label(loc.t("Diagnose app errors"), systemImage: "stethoscope")
-                        }
-                        Divider()
-                        if route == .chat {
-                            Button {
-                                showConversationSearch.toggle()
-                                if !showConversationSearch { conversationFilter = "" }
-                                HapticManager.impact(.light)
-                            } label: {
-                                Label(loc.t(showConversationSearch ? "Hide search" : "Search messages"),
-                                      systemImage: showConversationSearch
-                                        ? "magnifyingglass.circle.fill"
-                                        : "magnifyingglass")
-                            }
-                            if messages.contains(where: {
-                                ($0.role == .user || $0.role == .assistant)
-                                    && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            }) {
-                                Button {
-                                    shareCurrentConversation()
-                                } label: {
-                                    Label(loc.t("Share conversation"),
-                                          systemImage: "square.and.arrow.up")
-                                }
-                            }
-                        }
-                        // Web Tool settings
-                        Button {
-                            showWebSettings = true
-                            HapticManager.impact(.light)
-                        } label: {
-                            Label(
-                                loc.t(WebToolService.shared.settings.mode == .off
-                                    ? "Web Tool (off)" : "Web Tool settings"),
-                                systemImage: WebToolService.shared.settings.mode == .off
-                                    ? "globe.slash" : "globe"
-                            )
-                        }
-                        Divider()
-                        // Power-user / diagnostic actions grouped under one
-                        // "Advanced" submenu so the top-level menu stays short
-                        // and uncluttered (these are rarely-used vs. the chat
-                        // essentials above).
-                        Menu {
-                            Button {
-                                showBenchmark = true
-                                HapticManager.impact(.light)
-                            } label: {
-                                Label(loc.t("Benchmark model"), systemImage: "speedometer")
-                            }
-                            // A/B compare — heavier workflow, max-tier only.
-                            if !DeviceTierAdvisor.shouldHideHeavyFeatures {
-                                Button {
-                                    showCompare = true
-                                    HapticManager.impact(.light)
-                                } label: {
-                                    Label(loc.t("Compare models"), systemImage: "rectangle.split.2x1")
-                                }
-                            }
-                            Button {
-                                showMacros = true
-                                HapticManager.impact(.light)
-                            } label: {
-                                Label(loc.t("Run macro"), systemImage: "arrow.triangle.branch")
-                            }
-                        } label: {
-                            Label(loc.t("Advanced"), systemImage: "slider.horizontal.3")
-                        }
-                        // Clear conversation — destructive, at the bottom
-                        if !messages.isEmpty {
-                            Divider()
-                            Button(role: .destructive) {
-                                showClearConfirm = true
-                            } label: {
-                                Label(loc.t("Clear conversation"), systemImage: "trash")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .foregroundColor(.secondary)
+                }
+                .primaryToolbarAction()
+                if #available(iOS 27.0, *) {
+                    ToolbarOverflowMenu {
+                        secondaryToolbarActions
                     }
-                    .accessibilityLabel(loc.t("More options"))
+                } else {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            secondaryToolbarActions
+                        } label: {
+                            Label(loc.t("More options"), systemImage: "ellipsis.circle")
+                        }
+                    }
                 }
             }
             .confirmationDialog("Clear conversation?", isPresented: $showClearConfirm) {
                 Button("Clear", role: .destructive) { clearConversation() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                // Cancel in-flight or pending MCP tool work so background disconnect
+                // errors never trigger local LLM generation while entering background.
+                if activeMCPToolTask != nil || pendingToolMCP != nil {
+                    noteInterruptedMCPTool()
+                    userAbortedToolTurn = true
+                    activeMCPToolTask?.cancel()
+                    activeMCPToolTask = nil
+                    activeMCPToolRunID = nil
+                    mcpToolProgress = nil
+                    pendingToolMCP = nil
+                    runningToolName = nil
+                }
+                // A reply in flight is only in memory; write it before the
+                // app can be suspended or killed.
+                guard messages.last?.isStreaming == true else { return }
+                checkpointConversation()
+                store.flush()
+            }
+            .onChange(of: assistant.activeSelectionID) { _, _ in
+                if activeMCPToolTask != nil || pendingToolMCP != nil {
+                    userAbortedToolTurn = true
+                    activeMCPToolTask?.cancel()
+                    activeMCPToolTask = nil
+                    activeMCPToolRunID = nil
+                    mcpToolProgress = nil
+                    pendingToolMCP = nil
+                    runningToolName = nil
+                }
+            }
+            .onChange(of: mcpManager.servers) { _, updated in
+                if updated.isEmpty {
+                    vmPreview.close()
+                }
+                if let pending = pendingToolMCP,
+                   updated.first(where: { $0.id == pending.info.serverID && $0.enabled }) == nil {
+                    pendingToolMCP = nil
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .appDidWipeAllData)) { _ in
+                vmPreview.resetForWipe()
+            }
+            .onChange(of: mcpManager.connectionStates) { _, states in
+                if let pending = pendingToolMCP,
+                   states[pending.info.serverID]?.isConnected != true {
+                    pendingToolMCP = nil
+                }
+            }
+            .onDisappear {
+                cancelActiveTurnTasks()
+                pendingToolMCP = nil
+            }
+            .alert(
+                loc.t("vision model"),
+                isPresented: Binding(
+                    get: { visionDownloadPrompt != nil },
+                    set: { if !$0 { visionDownloadPrompt = nil } }
+                ),
+                presenting: visionDownloadPrompt
+            ) { model in
+                Button(loc.t("Download")) {
+                    model.start()
+                    ToastCenter.shared.info(
+                        model.displayName,
+                        detail: loc.t("Download this model in the Model Center to enable it.")
+                    )
+                }
+                Button(loc.t("Cancel"), role: .cancel) {}
+            } message: { model in
+                Text(model.displayName + " · " + model.sizeLabel + "\n"
+                    + loc.t("Download this model in the Model Center to enable it."))
             }
             .sheet(isPresented: $showConversationPicker) {
                 ConversationPickerView(store: store) { conv in
@@ -740,14 +924,23 @@ struct CodingAssistantView: View {
                     topP: $nextSendTopP,
                     topK: $nextSendTopK,
                     repetitionPenalty: $nextSendRepetitionPenalty,
-                    defaults: assistant.effectiveGenerationSettings
+                    defaults: assistant.effectiveGenerationSettings,
+                    topPApplies: !assistant.isMetal4EngineActive
                 )
             }
             .sheet(item: $sharePayload) { payload in
                 ShareSheet(items: [payload.text])
             }
-            .sheet(isPresented: $showSettings) {
-                SettingsView(assistant: CodingAssistantService.shared)
+            .sheet(isPresented: $showSettings, onDismiss: {
+                if reopenOnboardingAfterSettingsDismiss {
+                    reopenOnboardingAfterSettingsDismiss = false
+                    AppSettings.shared.hasSeenOnboarding = false
+                }
+            }) {
+                SettingsView(
+                    assistant: CodingAssistantService.shared,
+                    onShowOnboardingAgain: { reopenOnboardingAfterSettingsDismiss = true }
+                )
             }
             .sheet(isPresented: $showBenchmark) {
                 BenchmarkView()
@@ -761,15 +954,72 @@ struct CodingAssistantView: View {
             .sheet(isPresented: $showWebSettings) {
                 WebSettingsView()
             }
-            .sheet(isPresented: $showDownloadCenter) {
-                ModelDownloadCenterView()
+            .sheet(isPresented: $showMCPSettings) {
+                MCPSettingsView()
+                    .preferredColorScheme(AppSettings.shared.resolvedColorScheme)
             }
-            .sheet(isPresented: $showUnsafeModelLoadConfirmation) {
-                UnsafeModelLoadConfirmationSheet(
+            .sheet(isPresented: $showMCPResourcePromptPicker, onDismiss: {
+                if openMCPSettingsAfterPickerDismiss {
+                    openMCPSettingsAfterPickerDismiss = false
+                    showMCPSettings = true
+                }
+            }) {
+                MCPResourcePromptPickerView(
+                    initialTab: $mcpPickerInitialTab,
+                    onAttachResource: { name, text in
+                        let safeName = ToolPromptBuilder.sanitizePromptLabel(name)
+                        let escapedBody = text.replacingOccurrences(of: "```", with: "'''")
+                        let (capped, truncated) = FileAttachmentService.capToBytes(
+                            escapedBody,
+                            cap: FileAttachmentService.perFileByteCap
+                        )
+                        let payload = "[MCP RESOURCE (untrusted external data): \(safeName)]\n\(capped)"
+                        let pseudoURL = URL(string: "mcp://resource") ?? FileManager.default.temporaryDirectory
+                        let attachment = FileAttachmentService.Attachment(
+                            id: UUID(),
+                            url: pseudoURL,
+                            displayName: safeName,
+                            byteSize: capped.utf8.count,
+                            extractedText: payload,
+                            kind: .text,
+                            warning: truncated ? loc.t("Truncated to 64 KB") : nil
+                        )
+                        let totalBytes = pendingAttachments.reduce(0) { $0 + $1.byteSize }
+                        guard pendingAttachments.count < FileAttachmentService.maxAttachmentsPerSend,
+                              totalBytes + attachment.byteSize <= FileAttachmentService.totalByteCap else {
+                            ToastCenter.shared.error(
+                                loc.t("Attachment limit reached"),
+                                detail: loc.t("Remove an attachment before adding another MCP resource.")
+                            )
+                            return
+                        }
+                        pendingAttachments.append(attachment)
+                        HapticManager.impact(.medium)
+                    },
+                    onInsertPrompt: { promptText in
+                        hasInsertedMCPPrompt = true
+                        if inputText.isEmpty {
+                            inputText = promptText
+                        } else {
+                            inputText += (inputText.hasSuffix("\n") ? "" : "\n") + promptText
+                        }
+                        inputFocused = true
+                    },
+                    onOpenSettings: {
+                        openMCPSettingsAfterPickerDismiss = true
+                    }
+                )
+                .preferredColorScheme(AppSettings.shared.resolvedColorScheme)
+            }
+            .sheet(isPresented: $showQuickHelp) {
+                QuickHelpSheet(screen: .assistant)
+            }
+            .sheet(isPresented: $showTightModelLoadConfirmation) {
+                TightModelLoadConfirmationSheet(
                     modelName: assistant.activeModel.displayName
                 ) {
                     Task {
-                        await assistant.load(allowUnsafeMemoryLoad: true)
+                        await assistant.load(reselectFromSettings: false, allowTightMemoryFit: true)
                     }
                 }
             }
@@ -787,43 +1037,45 @@ struct CodingAssistantView: View {
                     onCancel: { showFilePicker = false }
                 )
             }
-            .sheet(item: $pendingWebPermission) { req in
+            .sheet(item: $pendingWebPermission, onDismiss: {
+                if let unresolved = activeWebPermissionRequest, !webPermissionResolved {
+                    // Swipe-dismissed without tapping a button — fall back to
+                    // offline send instead of silently dropping the message.
+                    sendOffline(text: unresolved.originalText)
+                }
+                activeWebPermissionRequest = nil
+                webPermissionResolved = false
+            }) { req in
                 WebPermissionSheet(
                     reason: req.reason,
                     payload: req.payload,
                     onAllowOnce: {
-                        Task { await runWithWebTool(payload: req.payload,
-                                                     originalText: req.originalText) }
+                        webPermissionResolved = true
+                        launchActiveTurnTask {
+                            await runWithWebTool(payload: req.payload,
+                                                 originalText: req.originalText)
+                        }
                     },
                     onAlwaysAllow: {
+                        webPermissionResolved = true
                         WebToolService.shared.settings.mode = .alwaysAllow
-                        Task { await runWithWebTool(payload: req.payload,
-                                                     originalText: req.originalText) }
+                        launchActiveTurnTask {
+                            await runWithWebTool(payload: req.payload,
+                                                 originalText: req.originalText)
+                        }
                     },
                     onCancel: {
+                        webPermissionResolved = true
                         // User declined — fall back to offline.
                         sendOffline(text: req.originalText)
                     }
                 )
+                .onAppear {
+                    activeWebPermissionRequest = req
+                    webPermissionResolved = false
+                }
             }
-            .sheet(item: $pendingToolWeb) { req in
-                WebPermissionSheet(
-                    reason: "The assistant wants to search the web to answer your question.",
-                    payload: req.payload,
-                    onAllowOnce: {
-                        Task { await runToolWebAndFollowUp(query: req.query, payload: req.payload, depth: req.depth) }
-                    },
-                    onAlwaysAllow: {
-                        WebToolService.shared.settings.mode = .alwaysAllow
-                        Task { await runToolWebAndFollowUp(query: req.query, payload: req.payload, depth: req.depth) }
-                    },
-                    onCancel: {
-                        // Declined — let the model answer offline with a note.
-                        declineToolWebAndFollowUp(depth: req.depth)
-                    }
-                )
-            }
-            .sheet(item: $pendingToolFile) { req in
+            .sheet(isPresented: $showToolFilePicker) {
                 FileAttachmentPicker(
                     existing: [],
                     onPick: { added, errors in
@@ -838,18 +1090,13 @@ struct CodingAssistantView: View {
                         } else {
                             result = FileAttachmentService.renderForPrompt(added)
                         }
-                        let depth = req.depth
+                        let depth = pendingToolFile?.depth ?? 0
                         pendingToolFile = nil
+                        showToolFilePicker = false
                         feedToolResultAndFollowUp(name: "file_read", result: result, depth: depth)
                     },
                     onCancel: {
-                        let depth = req.depth
-                        pendingToolFile = nil
-                        feedToolResultAndFollowUp(
-                            name: "file_read",
-                            result: "The user cancelled file selection.",
-                            depth: depth
-                        )
+                        showToolFilePicker = false
                     }
                 )
                 .ignoresSafeArea()
@@ -857,7 +1104,18 @@ struct CodingAssistantView: View {
             .fullScreenCover(isPresented: $showVoiceMode) {
                 VoiceConversationView()
             }
-            .sheet(isPresented: $showImageGen) {
+            .sheet(isPresented: $showImageGen, onDismiss: {
+                // Diffusion unloaded the assistant; reload once any generation ends,
+                // ONLY if the Assistant tab is still active (never load on top of Lens).
+                imageGenReloadTask?.cancel()
+                imageGenReloadTask = Task { @MainActor in
+                    while !Task.isCancelled && imageGen.isRunning {
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                    }
+                    guard !Task.isCancelled, isActive else { return }
+                    await ensureModelReady()
+                }
+            }) {
                 ImageGenerationView()
             }
             .sheet(isPresented: $showPersonaPicker) {
@@ -872,6 +1130,16 @@ struct CodingAssistantView: View {
                     }
                     inputFocused = true
                 }
+            }
+            .onDisappear {
+                scrollTracker.cancelPendingFlush()
+                immediateReanchorTask?.cancel()
+                immediateReanchorTask = nil
+                reanchorTask?.cancel()
+                reanchorTask = nil
+                imageGenReloadTask?.cancel()
+                imageGenReloadTask = nil
+                cancelActiveTurnTasks()
             }
         }
         // Auto-prepare the model when the assistant tab appears.
@@ -941,27 +1209,192 @@ struct CodingAssistantView: View {
                         generationDuration: 31
                     )
                 ]
-                route = .chat
             }
 #endif
-            consumeBridge()
-            consumeSharedText()
-            consumeNewChat()
-            consumeOpenConversation()
+            consumeAllPendingBridgePayloads()
         }
         .onChange(of: bridge.pendingNewChat) { _, _ in consumeNewChat() }
         .onChange(of: bridge.pendingOpenConversationID) { _, _ in consumeOpenConversation() }
         .onChange(of: bridge.pendingCode) { _, _ in consumeBridge() }
         // Text/URL handoff from the share extension. AppBridge sets
         // `pendingSharedText` and flips `requestedTab` to assistant; we
-        // pull the payload here, prefill the composer, and switch the
-        // assistant into the chat route so the user lands directly on
-        // the message they're about to send.
+        // pull the payload here and prefill the composer once launch gates
+        // have cleared and the Assistant tab is active.
         .onChange(of: bridge.pendingSharedText) { _, _ in consumeSharedText() }
+        .onChange(of: canConsumeIncomingBridgePayloads) { _, ready in
+            if ready {
+                consumeAllPendingBridgePayloads()
+            }
+        }
         .onChange(of: isActive) { _, active in
             if !active {
                 inputFocused = false
                 KeyboardDismiss.now()
+            }
+        }
+    }
+
+    private var canConsumeIncomingBridgePayloads: Bool {
+        !legal.needsAnyAcceptance && hasSeenOnboarding && isActive
+    }
+
+    private func consumeAllPendingBridgePayloads() {
+        consumeBridge()
+        consumeSharedText()
+        consumeNewChat()
+        consumeOpenConversation()
+    }
+
+    // Shared by native system overflow and the pre-iOS 27 menu.
+    @ViewBuilder
+    private var secondaryToolbarActions: some View {
+        Button {
+            clearConversation()
+            HapticManager.impact(.medium)
+        } label: {
+            Label(loc.t("New conversation"), systemImage: "square.and.pencil")
+        }
+        if !store.conversations.isEmpty {
+            Button {
+                showConversationPicker = true
+                HapticManager.impact(.light)
+            } label: {
+                Label(loc.t("Past conversations"), systemImage: "clock.arrow.circlepath")
+            }
+        }
+        Divider()
+        Button {
+            showVoiceMode = true
+            HapticManager.impact(.light)
+        } label: {
+            Label(loc.t("Voice conversation"), systemImage: "waveform")
+        }
+        Button {
+            showImageGen = true
+            HapticManager.impact(.light)
+        } label: {
+            Label(loc.t("Image generation"), systemImage: "wand.and.stars")
+        }
+        // (Past conversations now lives as a dedicated toolbar
+        // button — see the topBarTrailing History button above.)
+        // Mac bridge probe — moved off the top bar where it
+        // was elbowing the model picker. The label inlines
+        // the current state so the menu still surfaces it
+        // at a glance.
+        Button {
+            HapticManager.impact(.light)
+            probeBridge()
+        } label: {
+            Label("\(loc.t("Mac bridge")): \(bridgePillLabel)",
+                  systemImage: bridgePillMenuIcon)
+        }
+        Button {
+            showPersonaPicker = true
+            HapticManager.impact(.light)
+        } label: {
+            Label("\(loc.t("Persona")): \(PersonaStore.shared.active.name)",
+                  systemImage: PersonaStore.shared.active.icon)
+        }
+        Button {
+            showSettings = true
+            HapticManager.impact(.light)
+        } label: {
+            Label(loc.t("Settings"), systemImage: "gearshape")
+        }
+        Button {
+            showQuickHelp = true
+            HapticManager.impact(.light)
+        } label: {
+            Label(loc.t("Assistant guide"), systemImage: "questionmark.circle")
+        }
+        Button {
+            diagnoseAppErrors()
+            HapticManager.impact(.light)
+        } label: {
+            Label(loc.t("Diagnose app errors"), systemImage: "stethoscope")
+        }
+        Divider()
+        Button {
+            showConversationSearch.toggle()
+            if !showConversationSearch { conversationFilter = "" }
+            HapticManager.impact(.light)
+        } label: {
+            Label(loc.t(showConversationSearch ? "Hide search" : "Search messages"),
+                  systemImage: showConversationSearch
+                    ? "magnifyingglass.circle.fill"
+                    : "magnifyingglass")
+        }
+        if messages.contains(where: {
+            ($0.role == .user || $0.role == .assistant)
+                && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
+            Button {
+                shareCurrentConversation()
+            } label: {
+                Label(loc.t("Share conversation"),
+                      systemImage: "square.and.arrow.up")
+            }
+        }
+        // Web Tool settings
+        Button {
+            showWebSettings = true
+            HapticManager.impact(.light)
+        } label: {
+            Label(
+                loc.t(WebToolService.shared.settings.mode == .off
+                    ? "Web Tool (off)" : "Web Tool settings"),
+                systemImage: WebToolService.shared.settings.mode == .off
+                    ? "globe.slash" : "globe"
+            )
+        }
+        Button {
+            showMCPSettings = true
+            HapticManager.impact(.light)
+        } label: {
+            Label(
+                mcpManager.connectedServerCount > 0
+                    ? loc.t("MCP Servers ({{0}})").replacingOccurrences(of: "{{0}}", with: "\(mcpManager.connectedServerCount)")
+                    : loc.t("MCP Servers"),
+                systemImage: "server.rack"
+            )
+        }
+        Divider()
+        // Power-user / diagnostic actions grouped under one
+        // "Advanced" submenu so the top-level menu stays short
+        // and uncluttered (these are rarely-used vs. the chat
+        // essentials above).
+        Menu {
+            Button {
+                showBenchmark = true
+                HapticManager.impact(.light)
+            } label: {
+                Label(loc.t("Benchmark model"), systemImage: "speedometer")
+            }
+            // A/B compare — heavier workflow, max-tier only.
+            if !DeviceTierAdvisor.shouldHideHeavyFeatures {
+                Button {
+                    showCompare = true
+                    HapticManager.impact(.light)
+                } label: {
+                    Label(loc.t("Compare models"), systemImage: "rectangle.split.2x1")
+                }
+            }
+            Button {
+                showMacros = true
+                HapticManager.impact(.light)
+            } label: {
+                Label(loc.t("Run macro"), systemImage: "arrow.triangle.branch")
+            }
+        } label: {
+            Label(loc.t("Advanced"), systemImage: "slider.horizontal.3")
+        }
+        // Clear conversation — destructive, at the bottom
+        if !messages.isEmpty {
+            Divider()
+            Button(role: .destructive) {
+                showClearConfirm = true
+            } label: {
+                Label(loc.t("Clear conversation"), systemImage: "trash")
             }
         }
     }
@@ -971,15 +1404,15 @@ struct CodingAssistantView: View {
     /// Filters `messages` by `conversationFilter`. When search is off or
     /// the query is empty, returns everything.
     private var filteredMessages: [ChatMessage] {
-        let q = conversationFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = conversationFilter.trimmingCharacters(in: .whitespacesAndNewlines)
         guard showConversationSearch, !q.isEmpty else { return messages }
-        return messages.filter { $0.content.lowercased().contains(q) }
+        return messages.filter { $0.content.localizedStandardContains(q) }
     }
 
     private var conversationSearchBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Space.s) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 12))
+                .font(.system(.caption))
                 .foregroundColor(T.ink3)
             TextField("filter messages…", text: $conversationFilter)
                 .font(T.mono(12))
@@ -991,17 +1424,20 @@ struct CodingAssistantView: View {
                     conversationFilter = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 13))
+                        .font(.system(.footnote))
                         .foregroundColor(T.ink3)
+                        .frame(minWidth: Size.control, minHeight: Size.control)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Clear")
             }
             Text("\(filteredMessages.count)/\(messages.count)")
                 .font(T.mono(10))
                 .foregroundColor(T.ink3)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, Space.s)
+        .padding(.vertical, Space.s)
         .kClearGlass(in: Rectangle(), fallbackFill: T.surface)
         .overlay(Rectangle().fill(T.rule).frame(height: 1), alignment: .bottom)
     }
@@ -1009,6 +1445,7 @@ struct CodingAssistantView: View {
     // MARK: - Bridge consumption
 
     private func consumeBridge() {
+        guard canConsumeIncomingBridgePayloads else { return }
         guard let pending = bridge.consume() else { return }
         inputText = pending.prefillPrompt
         inputFocused = true
@@ -1023,6 +1460,7 @@ struct CodingAssistantView: View {
     /// refuse outright. The user can still edit the framing before
     /// hitting send.
     private func consumeSharedText() {
+        guard canConsumeIncomingBridgePayloads else { return }
         guard let payload = bridge.pendingSharedText else { return }
         bridge.pendingSharedText = nil
 
@@ -1034,20 +1472,19 @@ struct CodingAssistantView: View {
             prefill = "Help me with this link (I can't fetch it for you — just react to the URL itself):\n\n\(payload.body)"
         }
 
-        // Make sure we're on the chat route so the composer is mounted —
-        // dropping text into landing-route state would silently lose it.
-        if route != .chat { route = .chat }
         inputText = prefill
 
-        // "Ask iOS Local LLM" App Intent path: fire the prompt automatically so a
+        // "Ask OnDevice LLM" App Intent path: fire the prompt automatically so a
         // Siri/Shortcuts request actually produces an answer. Defer one run
         // loop so the @State write above is committed before sendMessage()
         // reads `inputText`, and give ensureModelReady() a beat to kick in.
         if payload.autoSend {
             inputFocused = false
-            Task { @MainActor in
+            launchActiveTurnTask {
                 try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled, canConsumeIncomingBridgePayloads else { return }
                 await ensureModelReady()
+                guard !Task.isCancelled, canConsumeIncomingBridgePayloads else { return }
                 sendMessage()
             }
         } else {
@@ -1058,9 +1495,9 @@ struct CodingAssistantView: View {
 
     /// Drains a pending "New Chat" request set by the App Intent.
     private func consumeNewChat() {
+        guard canConsumeIncomingBridgePayloads else { return }
         guard bridge.pendingNewChat else { return }
         bridge.pendingNewChat = false
-        if route != .chat { route = .chat }
         clearConversation()
         inputText = ""
         inputFocused = true
@@ -1069,10 +1506,10 @@ struct CodingAssistantView: View {
 
     /// Drains a pending "open this conversation" request from a Spotlight tap.
     private func consumeOpenConversation() {
+        guard canConsumeIncomingBridgePayloads else { return }
         guard let id = bridge.pendingOpenConversationID else { return }
         bridge.pendingOpenConversationID = nil
         guard let conv = store.conversations.first(where: { $0.id == id }) else { return }
-        if route != .chat { route = .chat }
         loadConversation(conv)
         HapticManager.impact(.light)
     }
@@ -1080,6 +1517,11 @@ struct CodingAssistantView: View {
     // MARK: - Conversation management
 
     private func clearConversation() {
+        // A reply still streaming belongs to the chat being left: stop it so
+        // it is saved as stopped and the model is free for the next chat.
+        if isGenerating || activeTurnTask != nil || activeImageGenTask != nil || activeMCPToolTask != nil || messages.contains(where: { $0.isStreaming }) {
+            stopGeneration()
+        }
         if let id = currentConversationID {
             store.saveConversation(
                 id: id,
@@ -1090,11 +1532,19 @@ struct CodingAssistantView: View {
         }
         messages = []
         currentConversationID = nil
+        hasInsertedMCPPrompt = false
+        activeToolTurnDepth = 0
+        vmPreview.close()
         conversationContextMemory = nil
+        scrollTracker.state.reset(snapImmediatelyOnNextLayout: false)
+        syncJumpToLatestVisibility()
         restoreDefaultModelForNewConversation()
     }
 
     private func loadConversation(_ conv: StoredConversation) {
+        if isGenerating || activeTurnTask != nil || activeImageGenTask != nil || activeMCPToolTask != nil || messages.contains(where: { $0.isStreaming }) {
+            stopGeneration()
+        }
         if !messages.isEmpty, let id = currentConversationID {
             store.saveConversation(
                 id: id,
@@ -1105,30 +1555,50 @@ struct CodingAssistantView: View {
         }
         messages = conv.messages.map { $0.chatMessage }
         currentConversationID = conv.id
+        hasInsertedMCPPrompt = false
+        activeToolTurnDepth = 0
+        vmPreview.close()
         conversationContextMemory = conv.contextMemory
+        scrollTracker.state.reset(snapImmediatelyOnNextLayout: !messages.isEmpty)
+        syncJumpToLatestVisibility()
         if conv.assistantModelID == ApplePrivateCloud.modelID,
            ApplePrivateCloud.isSupportedOnCurrentOS {
             guard assistant.activeSelectionID != ApplePrivateCloud.modelID else {
                 return
             }
+            let isDefault = AppSettings.shared.assistantModelID == ApplePrivateCloud.modelID
             Task {
-                await assistant.selectApplePrivateCloud(persistAsDefault: false)
+                await assistant.selectApplePrivateCloud(
+                    persistAsDefault: false,
+                    scopedToConversation: !isDefault
+                )
             }
             return
         }
         let storedModel = conv.assistantModelID.flatMap {
             AssistantModelCatalog.selection(forStoredID: $0)
         }
-        let targetModel = storedModel ?? AssistantModelCatalog.currentSelection()
+        let defaultModel = AssistantModelCatalog.currentSelection()
+        let resolved = AssistantModelCatalog.resolvedConversationModel(
+            storedModel: storedModel,
+            defaultModel: defaultModel
+        )
+        let targetModel = resolved.model
         guard targetModel.id != assistant.activeSelectionID else { return }
         Task {
-            await assistant.switchTo(targetModel, persistAsDefault: false)
+            await assistant.switchTo(
+                targetModel,
+                persistAsDefault: false,
+                scopedToConversation: resolved.isConversationScoped
+            )
         }
     }
 
-    /// A new thread always starts from the explicit default. Switching a
-    /// model inside another conversation must not leak into future chats.
+    /// Restores the explicit default when leaving an archived conversation
+    /// that auto-loaded a different model, without bouncing away from a model
+    /// the user just explicitly selected in the chat picker.
     private func restoreDefaultModelForNewConversation() {
+        guard assistant.isActiveModelConversationScoped else { return }
         if AppSettings.shared.assistantModelID == ApplePrivateCloud.modelID,
            ApplePrivateCloud.isSupportedOnCurrentOS {
             guard assistant.activeSelectionID != ApplePrivateCloud.modelID else {
@@ -1144,6 +1614,23 @@ struct CodingAssistantView: View {
         Task {
             await assistant.switchTo(defaultModel, persistAsDefault: false)
         }
+    }
+
+    /// Saves the turn before its reply finishes, so a kill mid-reply (how a
+    /// large model usually ends a session) keeps the prompt. The empty reply
+    /// placeholder is left out; a partial reply is stored as stopped. No
+    /// auto-title here: that runs after the first complete reply.
+    private func checkpointConversation() {
+        let turn = messages.filter { !($0.isStreaming && $0.content.isEmpty) }
+        guard turn.contains(where: { $0.role != .system }) else { return }
+        let id = currentConversationID ?? UUID()
+        currentConversationID = id
+        store.saveConversation(
+            id: id,
+            messages: turn,
+            contextMemory: conversationContextMemory,
+            assistantModelID: assistant.activeSelectionID
+        )
     }
 
     private func persistCurrentConversation() {
@@ -1184,18 +1671,18 @@ struct CodingAssistantView: View {
                 showModelPicker = true
                 Task { await assistant.refreshApplePrivateCloudStatus() }
                 HapticManager.impact(.light)
-            } else if hasPermanentModelCapacityFailure {
+            } else if hasPermanentModelCapacityFailure || needsModelDownload {
                 showModelPicker = true
                 HapticManager.impact(.light)
             } else if canLoadSelectedModel {
-                Task { await assistant.load() }
+                Task { await assistant.load(reselectFromSettings: false, allowDownload: false) }
                 HapticManager.impact(.medium)
             } else {
                 showRuntimeDetails = true
                 HapticManager.impact(.light)
             }
         } label: {
-            HStack(spacing: AppSpacing.small) {
+            HStack(spacing: Space.s) {
                 if isModelPreparing {
                     ProgressView()
                         .controlSize(.small)
@@ -1209,13 +1696,13 @@ struct CodingAssistantView: View {
                         .foregroundStyle(statusColor)
                         .accessibilityHidden(true)
                 }
-                Text(
+                Text(loc.t(
                     modelStatusDescriptor.title == "Ready"
                         ? (assistant.activeExecutionLocation == .applePrivateCloud
                             ? "Ready via Apple Private Cloud"
                             : "Ready on device")
                         : modelStatusDescriptor.title
-                )
+                ))
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(T.ink2)
                 if modelStatusDescriptor.title != "Ready" {
@@ -1225,18 +1712,18 @@ struct CodingAssistantView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                Spacer(minLength: AppSpacing.small)
+                Spacer(minLength: Space.s)
                 if canLoadSelectedModel {
                     Label(
-                        hasPermanentModelCapacityFailure ? "Choose" : "Load",
-                        systemImage: hasPermanentModelCapacityFailure
+                        hasPermanentModelCapacityFailure || needsModelDownload ? "Choose" : "Load",
+                        systemImage: hasPermanentModelCapacityFailure || needsModelDownload
                             ? "square.stack.3d.up.fill"
                             : "arrow.down.circle.fill"
                     )
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(T.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, Space.s)
+                        .padding(.vertical, Space.xs)
                         .background(
                             Capsule()
                                 .fill(T.accent.opacity(T.isDark ? 0.18 : 0.10))
@@ -1246,30 +1733,37 @@ struct CodingAssistantView: View {
                         .foregroundStyle(T.ink3)
                 }
             }
-            .padding(.horizontal, AppSpacing.large)
-            .frame(minHeight: 38)
+            .padding(.horizontal, Space.m)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Runtime status: \(modelStatusDescriptor.title)")
-        .accessibilityHint(
+        .accessibilityLabel(loc.t("Runtime status: \(loc.t(modelStatusDescriptor.title))"))
+        .accessibilityHint(loc.t(
             canLoadSelectedModel
-                ? (hasPermanentModelCapacityFailure
+                ? (hasPermanentModelCapacityFailure || needsModelDownload
                     ? "Shows compatible on-device models"
                     : "Loads the selected on-device model")
                 : "Shows on-device model and performance details"
-        )
-        .accessibilityValue(isModelPreparing ? "In progress" : modelStatusDescriptor.title)
+        ))
+        .accessibilityValue(loc.t(isModelPreparing ? "In progress" : modelStatusDescriptor.title))
     }
 
     private var canLoadSelectedModel: Bool {
         guard assistant.activeExecutionLocation != .applePrivateCloud else {
             return false
         }
+        // Image generation unloaded the assistant to fit its weights and
+        // reloads it when done; a Load tap here would fight the diffusion run.
+        guard !imageGen.isRunning else { return false }
         return switch assistant.state {
         case .unloaded, .failed: true
         default: false
         }
+    }
+
+    private var needsModelDownload: Bool {
+        canLoadSelectedModel && !assistant.selectedModelIsInstalled
     }
 
     private var isModelPreparing: Bool {
@@ -1296,223 +1790,6 @@ struct CodingAssistantView: View {
         return MemoryAdvisor.isHardCapacityFailure(modelLoadFailure)
     }
 
-    // Legacy status implementation retained temporarily for source-level
-    // compatibility with its helper views; it is no longer rendered.
-    @ViewBuilder
-    private var legacyModelStatusBar: some View {
-        let safety = DeviceSafetyMonitor.shared
-        let descriptor = modelStatusDescriptor
-        HStack(spacing: 10) {
-            // Tappable model name → Models tab (the unified hub owns
-            // assistant-model selection now).
-            Button {
-                AppBridge.shared.requestTab(.models)
-                HapticManager.impact(.light)
-            } label: {
-                HStack(spacing: 10) {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(descriptor.color.opacity(T.isDark ? 0.24 : 0.14))
-                        .frame(width: 30, height: 30)
-                        .overlay {
-                            Image(systemName: descriptor.symbol)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(descriptor.color)
-                        }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(assistant.activeDisplayName)
-                            .font(T.sans(12, .semibold))
-                            .foregroundColor(T.ink)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .minimumScaleFactor(0.85)
-                        HStack(spacing: 6) {
-                            Text(descriptor.title)
-                                .font(T.mono(9.5, .semibold))
-                                .tracking(0)
-                                .foregroundColor(descriptor.color)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                            if let badge = descriptor.badge {
-                                Text(badge)
-                                    .font(T.mono(8.5, .semibold))
-                                    .foregroundColor(descriptor.color)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(
-                                        Capsule()
-                                            .fill(descriptor.color.opacity(T.isDark ? 0.22 : 0.12))
-                                    )
-                                    .overlay(
-                                        Capsule()
-                                            .stroke(descriptor.color.opacity(0.25), lineWidth: 0.5)
-                                    )
-                            }
-                        }
-                    }
-                    .layoutPriority(1)
-                    Spacer(minLength: 6)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundColor(T.ink3)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                // Fill only the space the row offers. Intrinsic fixed sizing
-                // let long imported filenames extend beyond the screen and
-                // push Retry/status controls off the trailing edge.
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .kGlassCapsule(tint: descriptor.color.opacity(T.isDark ? 0.10 : 0.05),
-                               fallbackFill: T.surface)
-            }
-            .buttonStyle(.plain)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .layoutPriority(1)
-            .accessibilityLabel("Change model")
-
-            Spacer(minLength: 2)
-            // Web Tool badge — appears when the Web Tool is active or paused.
-            WebStatusBadge()
-            // Memory chip — shows how many facts are in scope for the active
-            // persona. Tap to navigate to the memory editor (Settings sheet).
-            memoryChip
-            // Network activity dot — red glow when ANY URLSession request is
-            // in flight (model download, HF search). Reinforces local-first
-            // promise: when the dot is dark, nothing is leaving the device.
-            networkActivityDot
-            // Thermal / low-power pill — only visible when the device is
-            // noticeably warm or in low-power mode. Helps the user understand
-            // why responses are shorter or paused.
-            if let label = safety.statusLabel {
-                let color: Color = {
-                    switch safety.statusColor {
-                    case "red":    return T.bad
-                    case "orange": return T.warn
-                    default:       return T.ink2
-                    }
-                }()
-                HStack(spacing: 4) {
-                    Image(systemName: "thermometer.medium")
-                        .font(.system(size: 9))
-                    Text(label).font(T.mono(10, .semibold))
-                }
-                .foregroundColor(color)
-                .padding(.horizontal, 6).padding(.vertical, 3)
-                .kGlass(cornerRadius: 4,
-                        tint: color.opacity(0.4),
-                        fallbackFill: color.opacity(0.12),
-                        fallbackStroke: color.opacity(0.4))
-            }
-            if case .generating = assistant.state {
-                KMono(text: String(format: "%.1f t/s", assistant.tokenRate),
-                       size: 11, weight: .semibold, color: T.ink)
-            }
-            // Thermal token cap chip — visible whenever the device is warm
-            // enough that inference is capped below the user's setting.
-            // Helps the user understand why replies are shorter than expected.
-            let configuredMaxTokens = assistant.effectiveGenerationSettings.maxTokens
-            let effectiveMax = min(
-                configuredMaxTokens,
-                DeviceSafetyMonitor.shared.recommendedMaxTokens
-            )
-            if AppSettings.shared.thermalWarningsEnabled,
-               effectiveMax < configuredMaxTokens {
-                HStack(spacing: 2) {
-                    Image(systemName: "arrow.down")
-                        .font(.system(size: 8, weight: .semibold))
-                    Text("\(effectiveMax) tok")
-                        .font(T.mono(10, .semibold))
-                }
-                .foregroundColor(T.warn)
-                .padding(.horizontal, 5).padding(.vertical, 2)
-                .background(T.warn.opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 4))
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(T.warn.opacity(0.3), lineWidth: 0.5))
-            }
-            if case .loading = assistant.state {
-                ProgressView().progressViewStyle(.circular).scaleEffect(0.6).tint(T.accent)
-            }
-            if case .failed = assistant.state {
-                Button {
-                    Task { await assistant.load() }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10))
-                        Text("retry")
-                            .font(T.mono(10, .semibold))
-                    }
-                    .foregroundColor(T.warn)
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .kGlass(cornerRadius: 4,
-                            tint: T.warn.opacity(0.3),
-                            fallbackFill: T.warn.opacity(0.12),
-                            fallbackStroke: T.warn.opacity(0.3))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .kClearGlass(in: Rectangle(), fallbackFill: T.bg)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(T.rule).frame(height: 0.5)
-        }
-    }
-
-    // Memory chip — reflects how many facts are in scope for the active persona.
-    @ViewBuilder
-    private var memoryChip: some View {
-        let active = PersonaStore.shared.active
-        let count = MemoryStore.shared.countInScope(forPersonaID: active.id)
-        if count > 0 {
-            Button {
-                showSettings = true
-                HapticManager.impact(.light)
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "brain.head.profile")
-                        .font(.system(size: 9))
-                    Text("\(count)")
-                        .font(T.mono(10, .semibold))
-                }
-                .foregroundColor(T.accent)
-                .padding(.horizontal, 5).padding(.vertical, 3)
-                .kGlass(cornerRadius: 4,
-                        tint: T.accent.opacity(0.3),
-                        fallbackFill: T.accentSoft,
-                        fallbackStroke: .clear)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(count) memory facts active")
-        }
-    }
-
-    // Network activity dot — green when idle, red glow when ≥1 request is in flight.
-    @ViewBuilder
-    private var networkActivityDot: some View {
-        let mon = NetworkActivityMonitor.shared
-        Circle()
-            .fill(mon.isActive ? T.bad : T.good.opacity(0.65))
-            .frame(width: 6, height: 6)
-            .shadow(color: mon.isActive ? T.bad.opacity(0.7) : .clear, radius: 3)
-            .accessibilityLabel(mon.isActive ? "Network active" : "No network activity")
-            .help(mon.topLabel ?? (mon.isActive ? "Network in use" : "Local-only"))
-    }
-
-    private var statusGlyph: String {
-        if assistant.activeExecutionLocation == .applePrivateCloud {
-            return assistant.applePrivateCloudGenerationState == .generating ? "◐" : "●"
-        }
-        switch assistant.state {
-        case .ready:      return "●"
-        case .generating: return "◐"
-        case .loading:    return "◐"
-        case .failed:     return "✕"
-        case .unloaded:   return "○"
-        }
-    }
     private var statusColor: Color {
         if assistant.activeExecutionLocation == .applePrivateCloud {
             if assistant.applePrivateCloudGenerationState == .generating {
@@ -1598,32 +1875,44 @@ struct CodingAssistantView: View {
         return first.uppercased() + trimmed.dropFirst()
     }
 
+    private var activeModelVendor: ModelVendor {
+        if assistant.activeExecutionLocation == .applePrivateCloud {
+            return .apple
+        }
+        return ModelVendor.infer(
+            from: assistant.activeModel.repoID,
+            displayName: assistant.activeDisplayName
+        )
+    }
+
     private var assistantPickerPill: some View {
         Button {
             showModelPicker = true
             HapticManager.impact(.light)
         } label: {
-            VStack(spacing: 1) {
-                HStack(spacing: 4) {
-                    Text(loc.t("assistant"))
-                        .font(.headline)
-                        .foregroundStyle(T.ink)
-                    Image(systemName: "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(T.ink3)
-                }
-                Text(assistant.activeDisplayName)
-                    .font(.caption)
-                    .foregroundStyle(T.ink3)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: 210)
+            ViewThatFits(in: .horizontal) {
+                ModelPickerGlassPill(
+                    vendor: activeModelVendor,
+                    title: assistant.activeDisplayName
+                )
+                .fixedSize(horizontal: true, vertical: false)
+
+                ModelPickerGlassPill(
+                    vendor: activeModelVendor,
+                    title: assistant.activeDisplayName
+                )
+                .frame(minWidth: 120, idealWidth: 160, maxWidth: 230)
+
+                ModelBrandIcon(vendor: activeModelVendor, size: Size.glyph)
+                    .frame(width: Size.control, height: Size.control)
+                    .modifier(ModelPickerGlassCapsuleModifier())
+                    .contentShape(Circle())
             }
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Assistant, \(assistant.activeDisplayName)")
         .accessibilityHint("Shows available assistant models")
+        .accessibilityIdentifier("assistant.header.modelPicker")
     }
 
     // MARK: - Bridge status pill
@@ -1645,33 +1934,6 @@ struct CodingAssistantView: View {
     //   .unreachable  — red,   "mac ✗"
 
     @ViewBuilder
-    private var bridgeStatusPill: some View {
-        Button {
-            HapticManager.impact(.light)
-            probeBridge()
-        } label: {
-            HStack(spacing: 5) {
-                bridgePillIcon
-                Text(bridgePillLabel)
-                    .font(T.mono(9.5, .semibold))
-                    .foregroundColor(bridgePillColor)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(
-                Capsule().fill(bridgePillColor.opacity(T.isDark ? 0.18 : 0.10))
-            )
-            .overlay(
-                Capsule().stroke(bridgePillColor.opacity(0.35), lineWidth: 0.5)
-            )
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Mac bridge: \(bridgePillLabel). Tap to test connection.")
-        .onAppear { refreshBridgeStateFromStore() }
-    }
-
-    @ViewBuilder
     private var bridgePillIcon: some View {
         switch bridgePillState {
         case .probing:
@@ -1680,11 +1942,11 @@ struct CodingAssistantView: View {
                 .frame(width: 10, height: 10)
         case .connected:
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(.caption2, weight: .semibold))
                 .foregroundColor(bridgePillColor)
         case .unreachable:
             Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(.caption2, weight: .semibold))
                 .foregroundColor(bridgePillColor)
         case .notPaired, .unknown:
             Circle()
@@ -1709,11 +1971,11 @@ struct CodingAssistantView: View {
 
     private var bridgePillLabel: String {
         switch bridgePillState {
-        case .unknown:                 return "mac?"
-        case .notPaired:               return "no mac"
-        case .probing:                 return "checking…"
-        case .connected(let ms):       return "mac ✓ \(ms)ms"
-        case .unreachable:             return "mac ✗"
+        case .unknown:                 return LocalizationService.shared.t("mac?")
+        case .notPaired:               return LocalizationService.shared.t("no mac")
+        case .probing:                 return LocalizationService.shared.t("checking…")
+        case .connected(let ms):       return LocalizationService.shared.t("mac ✓ \(ms)ms")
+        case .unreachable:             return LocalizationService.shared.t("mac ✗")
         }
     }
 
@@ -1724,24 +1986,6 @@ struct CodingAssistantView: View {
         case .probing:        return T.accent
         case .connected:      return .green
         case .unreachable:    return .red
-        }
-    }
-
-    /// Cheap synchronous refresh: just check the pairing store. If
-    /// there's no paired Mac with a bearer, the pill renders gray
-    /// "no mac" without firing a network probe. Real reachability
-    /// requires a tap (or a `/mac …` send).
-    private func refreshBridgeStateFromStore() {
-        let hasPaired = BridgePairingStore.shared.firstAgentClient() != nil
-        switch bridgePillState {
-        // Don't clobber a fresh probe result — only refresh when we
-        // haven't probed yet OR the previous result is stale.
-        case .unknown:
-            bridgePillState = hasPaired ? .unknown : .notPaired
-        case .notPaired:
-            if hasPaired { bridgePillState = .unknown }
-        case .connected, .unreachable, .probing:
-            if !hasPaired { bridgePillState = .notPaired }
         }
     }
 
@@ -1775,606 +2019,26 @@ struct CodingAssistantView: View {
         let name = assistant.activeDisplayName.lowercased()
         if assistant.activeExecutionLocation == .applePrivateCloud {
             if assistant.applePrivateCloudGenerationState == .generating {
-                return "\(name) · generating…"
+                return LocalizationService.shared.t("\(name) · generating…")
             }
             switch assistant.applePrivateCloudStatus {
-            case .ready: return "\(name) · ready"
-            case .approachingLimit: return "\(name) · nearing daily limit"
-            case .limitReached: return "\(name) · daily limit reached"
-            case .offline: return "\(name) · offline"
-            default: return "\(name) · unavailable"
+            case .ready: return LocalizationService.shared.t("\(name) · ready")
+            case .approachingLimit: return LocalizationService.shared.t("\(name) · nearing daily limit")
+            case .limitReached: return LocalizationService.shared.t("\(name) · daily limit reached")
+            case .offline: return LocalizationService.shared.t("\(name) · offline")
+            default: return LocalizationService.shared.t("\(name) · unavailable")
             }
         }
         switch assistant.state {
-        case .ready:             return "\(name) · ready"
-        case .generating:        return "\(name) · generating…"
+        case .ready:             return LocalizationService.shared.t("\(name) · ready")
+        case .generating:        return LocalizationService.shared.t("\(name) · generating…")
         case .loading(let msg):  return msg.lowercased()
-        case .failed:            return "\(name) · load failed — tap to switch"
-        case .unloaded:          return "\(name) · not loaded"
+        case .failed:            return LocalizationService.shared.t("\(name) · load failed — tap to switch")
+        case .unloaded:          return LocalizationService.shared.t("\(name) · not loaded")
         }
     }
 
-    // MARK: - Model load banner (shown in empty state)
-
-    @ViewBuilder
-    private var modelLoadBanner: some View {
-        switch assistant.state {
-        case .loading(let msg):
-            let progress = Self.percentage(in: msg)
-            let isDownload = msg.lowercased().contains("download")
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    Image(systemName: isDownload
-                          ? "arrow.down.circle.fill"
-                          : "bolt.fill")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundColor(T.accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(loc.t(isDownload ? "Downloading" : "Preparing")) \(assistant.activeModel.displayName)")
-                            .font(T.sans(14, .semibold))
-                            .foregroundColor(T.ink)
-                        Text(isDownload
-                             ? loc.t("One-time download — subsequent launches are instant.")
-                             : loc.t("Decoding cached weights into memory."))
-                            .font(T.sans(11))
-                            .foregroundColor(T.ink2)
-                            .lineLimit(2)
-                    }
-                    Spacer(minLength: 4)
-                    if let progress {
-                        Text("\(Int(progress * 100))%")
-                            .font(T.mono(11, .semibold))
-                            .foregroundColor(T.accent)
-                            .contentTransition(.numericText())
-                            .animation(.easeOut(duration: 0.15), value: progress)
-                    }
-                }
-                if let progress {
-                    ProgressView(value: progress)
-                        .tint(T.accent)
-                        .progressViewStyle(.linear)
-                } else {
-                    Capsule()
-                        .fill(T.accent.opacity(0.18))
-                        .frame(height: 4)
-                        .shimmer(isActive: true, duration: 1.2)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .kGlass(cornerRadius: 14, fallbackFill: T.surface)
-            .shimmer(isActive: progress == nil, duration: 1.6)
-            .padding(.horizontal, 16)
-
-        case .failed(let err):
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 13))
-                        .foregroundColor(T.bad)
-                    Text(loc.t("Model failed to load"))
-                        .font(T.sans(13, .semibold))
-                        .foregroundColor(T.ink)
-                    Spacer()
-                }
-                Text(err)
-                    .font(T.mono(11))
-                    .foregroundColor(T.ink2)
-                    .lineLimit(2)
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await ensureModelReady() }
-                        HapticManager.impact(.light)
-                    } label: {
-                        Text("Retry")
-                            .font(T.sans(12, .semibold))
-                            .foregroundColor(T.ink)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(T.surface)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .stroke(T.glassBorder, lineWidth: 0.5)
-                                    )
-                            )
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        AppBridge.shared.requestTab(.models)
-                        HapticManager.impact(.light)
-                    } label: {
-                        Text("Switch model")
-                            .font(T.sans(12, .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(T.accent)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(14)
-            .kGlass(cornerRadius: 14, tint: T.bad.opacity(T.isDark ? 0.08 : 0.04))
-            .padding(.horizontal, 16)
-
-        case .unloaded:
-            if !legal.needsAcceptance {
-                HStack(spacing: 12) {
-                    Image(systemName: "arrow.down.circle")
-                        .font(.system(size: 18))
-                        .foregroundColor(T.ink3)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(loc.t("No model loaded"))
-                            .font(T.sans(13, .semibold))
-                            .foregroundColor(T.ink)
-                        Text("\(assistant.activeModel.displayName) · \(loc.t("tap to load or choose another"))")
-                            .font(T.mono(11))
-                            .foregroundColor(T.ink2)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button {
-                        Task { await ensureModelReady() }
-                        HapticManager.impact(.medium)
-                    } label: {
-                        Text("Load")
-                            .font(T.sans(12, .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(T.accent)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    Button {
-                        showModelPicker = true
-                        HapticManager.impact(.light)
-                    } label: {
-                        Text("Choose")
-                            .font(T.sans(12, .semibold))
-                            .foregroundColor(T.accent)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .kGlass(cornerRadius: 14, fallbackFill: T.surface)
-                .padding(.horizontal, 16)
-            }
-
-        default:
-            EmptyView()
-        }
-    }
-
-    // MARK: - Landing (new)
-    //
-    // Welcome page shown when the user opens the Assistant tab. Hero
-    // pattern "Meet [Model Name]" + a model-state pill + horizontal
-    // suggestion chips + a collapsed "Ask anything…" pill that acts
-    // as the entry-point button to the chat thread. The chat thread
-    // lives behind `route == .chat`.
-    //
-    // We deliberately do NOT show the model status bar / context bar
-    // here — those are chat-page chrome. The landing's hero block
-    // carries the model identity instead, in a friendlier voice
-    // ("Meet Qwen 2.5 Coder" reads as a welcome; a status pill reads
-    // as a system message).
-
-    private var landingContent: some View {
-        GeometryReader { geo in
-            ScrollView {
-                VStack(spacing: 24) {
-                    Spacer().frame(height: 24)
-                    landingHero
-                    landingStatusPill
-                    landingSuggestionsRow
-                    landingImageGenCard
-                    // Clearance so the last card rests above the pinned pill,
-                    // while the scroll view itself bleeds under it (see
-                    // .ignoresSafeArea below) — the cards refract through the
-                    // pill's clear glass as they scroll, the tab-bar effect.
-                    Color.clear.frame(height: floatingTabBarReservedHeight + 64)
-                }
-                .frame(minHeight: geo.size.height, alignment: .top)
-            }
-            // Let the cards scroll *behind* the "Ask anything…" pill so its
-            // clear glass has live content to refract. Container inset only —
-            // keyboard avoidance is untouched.
-            .ignoresSafeArea(.container, edges: .bottom)
-        }
-        // The "Ask anything…" pill lives in the safeAreaInset block
-        // below the body (route-gated) so it's pinned to the bottom
-        // instead of pushed up by trailing scroll spacers.
-    }
-
-    private var landingHero: some View {
-        VStack(spacing: 10) {
-            KCaption(
-                text: assistant.activeExecutionLocation == .applePrivateCloud
-                    ? "APPLE PRIVATE CLOUD"
-                    : "ON-DEVICE ASSISTANT"
-            )
-
-            Text(assistant.activeDisplayName)
-                .font(T.display(30, .semibold))
-                .tracking(0)
-                .foregroundColor(T.ink)
-                .multilineTextAlignment(.center)
-                .lineLimit(3)
-                .minimumScaleFactor(0.78)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 24)
-
-            Text(
-                assistant.activeExecutionLocation == .applePrivateCloud
-                    ? "Advanced reasoning through Apple Private Cloud Compute. A network connection is required."
-                    : "Runs entirely on your device via \(assistant.activeModel.runtime.label). No servers, no API keys, no telemetry."
-            )
-                .font(T.sans(13.5))
-                .foregroundColor(T.ink2)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-                .padding(.top, 4)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    /// Model-state pill below the hero. Pulses on the leading dot
-    /// while loading or generating so the page feels alive; carries
-    /// the loading percentage when available; collapses to a quiet
-    /// "Ready" / "Failed" / "Tap to start" otherwise.
-    private var landingStatusPill: some View {
-        Group {
-            if assistant.activeExecutionLocation == .applePrivateCloud {
-                ApplePrivateCloudLandingStatusPill(
-                    status: assistant.applePrivateCloudStatus,
-                    generationState: assistant.applePrivateCloudGenerationState,
-                    onRefresh: { Task { await assistant.refreshApplePrivateCloudStatus() } }
-                )
-            } else {
-                LandingStatusPillView(
-                    state: assistant.state,
-                    modelName: assistant.activeDisplayName,
-                    theme: T,
-                    onRepair: { Task { await ensureModelReady() } }
-                )
-            }
-        }
-    }
-
-    /// Curated suggestion chips — each is a tap-to-open shortcut that
-    /// pre-fills the composer with a templated prompt and switches to
-    /// the chat route. Generic (Explain / Identify / Write / Review /
-    /// Translate) so they apply to any persona.
-    private var landingSuggestionsRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                landingChip(
-                    title: "Explain",
-                    subtitle: "a complex topic simply",
-                    systemImage: "lightbulb.fill",
-                    prompt: "Explain in simple terms: "
-                )
-                landingChip(
-                    title: "Identify",
-                    subtitle: "what this code does",
-                    systemImage: "eye.viewfinder",
-                    prompt: "Identify what this code does, line by line:\n\n```\n\n```"
-                )
-                landingChip(
-                    title: "Write",
-                    subtitle: "professionally",
-                    systemImage: "pencil.line",
-                    prompt: "Write a professional version of: "
-                )
-                landingChip(
-                    title: "Review",
-                    subtitle: "for bugs",
-                    systemImage: "shield.checkered",
-                    prompt: "Review this code for bugs and edge cases:\n\n```\n\n```"
-                )
-                landingChip(
-                    title: "Translate",
-                    subtitle: "to any language",
-                    systemImage: "character.bubble",
-                    prompt: "Translate the following:\n\n"
-                )
-            }
-            .padding(.leading, 16)
-            // Trailing inset is short on purpose so the next chip "peeks"
-            // past the screen edge, signalling more content to scroll into.
-            .padding(.trailing, 40)
-        }
-        // Soft right-edge fade reinforces the scroll affordance — without
-        // it the cut-off third chip looks like a layout bug.
-        .overlay(alignment: .trailing) {
-            LinearGradient(
-                colors: [T.bg.opacity(0), T.bg],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .frame(width: 36)
-            .allowsHitTesting(false)
-        }
-    }
-
-    /// Prominent, full-width entry to on-device image generation. Sits on the
-    /// landing screen (the launch tab) so the feature is reachable in one tap
-    /// instead of being buried under Models → Images.
-    private var landingImageGenCard: some View {
-        Button {
-            showImageGen = true
-            HapticManager.impact(.medium)
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "wand.and.stars")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(width: 40, height: 40)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(T.roseHi))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(loc.t("Generate an image"))
-                        .font(T.sans(15, .semibold))
-                        .foregroundColor(T.ink)
-                    Text(loc.t("On-device text-to-image — SDXL Turbo & Stable Diffusion"))
-                        .font(T.mono(10))
-                        .foregroundColor(T.ink3)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(T.ink3)
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .kGlass(
-                cornerRadius: 16,
-                fallbackFill: T.surface,
-                fallbackStroke: T.rule
-            )
-            .padding(.horizontal, 16)
-        }
-        .buttonStyle(KTactileButtonStyle())
-    }
-
-    private func landingChip(title: String, subtitle: String, systemImage: String, prompt: String) -> some View {
-        Button {
-            openChat(prefill: prompt)
-            HapticManager.impact(.light)
-        } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(T.accent)
-                        .frame(width: 28, height: 28)
-                        .background(Circle().fill(T.accentSoft))
-                    
-                    Text(loc.t(title))
-                        .font(T.sans(14, .semibold))
-                        .foregroundColor(T.ink)
-                }
-                
-                Text(loc.t(subtitle))
-                    .font(T.mono(10.5))
-                    .foregroundColor(T.ink3)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(height: 32, alignment: .topLeading)
-            }
-            .frame(width: 158, alignment: .leading)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 14)
-            .kGlass(
-                cornerRadius: 14,
-                fallbackFill: T.surface,
-                fallbackStroke: T.rule
-            )
-        }
-        .buttonStyle(KTactileButtonStyle())
-    }
-
-    /// The "Ask anything…" pill at the bottom of the landing. The body
-    /// (plus + text) opens the chat composer; the trailing waveform is a
-    /// SEPARATE tap target that opens hands-free voice mode.
-    ///
-    /// Previously the whole pill was a single Button and the waveform was
-    /// decorative — so tapping the obvious "voice" affordance silently opened
-    /// the text composer instead. Splitting the interaction gives the icon its
-    /// own hit region while keeping the visuals identical.
-    private var askAnythingPill: some View {
-        HStack(spacing: 10) {
-            // Body — opens the chat composer. `.contentShape(Rectangle())`
-            // makes the whole zone (including the trailing Spacer) tappable.
-            Button {
-                openChat()
-                HapticManager.impact(.light)
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(T.ink3)
-                        .frame(width: 30, height: 30)
-                        .background(Circle().fill(T.surface2))
-                        .overlay(Circle().stroke(T.glassBorder, lineWidth: 0.5))
-                    Text(loc.t("Ask anything…"))
-                        .font(T.sans(14))
-                        .foregroundColor(T.ink3)
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            // Trailing waveform — opens voice mode (same destination as the
-            // chat toolbar's "Voice conversation").
-            Button {
-                showVoiceMode = true
-                HapticManager.impact(.light)
-            } label: {
-                Image(systemName: "waveform")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(T.accent)
-                    .frame(width: 30, height: 30)
-                    .background(Circle().fill(T.accentSoft))
-                    .overlay(Circle().stroke(T.accent.opacity(0.40), lineWidth: 0.5))
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(loc.t("Voice conversation"))
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 8)
-        .kGlass(
-            cornerRadius: 24,
-            fallbackFill: T.surface,
-            fallbackStroke: T.rule
-        )
-    }
-
-    // MARK: - Route transitions
-
-    /// Open the chat route. Optionally pre-fill the composer (used by
-    /// suggestion chips) and focus the field after the transition
-    /// settles so the keyboard appears at the right moment.
-    private func openChat(prefill: String? = nil) {
-        if let prefill {
-            inputText = prefill
-        }
-        withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
-            route = .chat
-        }
-        // Focus after the transition so SwiftUI doesn't fight the
-        // keyboard appearing mid-animation.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
-            inputFocused = true
-        }
-    }
-
-    /// Return to the landing route without clearing the conversation.
-    /// Use the back chevron on the chat-route toolbar.
-    private func returnToLanding() {
-        inputFocused = false
-        withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
-            route = .landing
-        }
-    }
-
-    // MARK: - Empty state (legacy — kept for the chat route fallback)
-
-    private var emptyStateView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                if assistant.activeExecutionLocation != .applePrivateCloud {
-                    modelLoadBanner
-                }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        KCaption(text: "local-first ai assistant")
-                    Text("Run open language models on your phone.")
-                    .font(T.display(30, .semibold))
-                    .tracking(0)
-                    .foregroundColor(T.ink)
-                    .lineLimit(nil)
-                    .fixedSize(horizontal: false, vertical: true)
-                    Text(
-                        assistant.activeExecutionLocation == .applePrivateCloud
-                            ? "Advanced reasoning through Apple Private Cloud Compute. A network connection is required."
-                            : "\(assistant.activeModel.displayName) runs entirely on-device via \(assistant.activeModel.runtime.label). No servers. No keys. No telemetry."
-                    )
-                        .font(T.sans(14))
-                        .foregroundColor(T.ink2)
-                        .padding(.top, 8)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 16)
-
-                // Capability matrix
-                VStack(spacing: 0) {
-                    ForEach(Array(capabilityRows.enumerated()), id: \.offset) { i, row in
-                        if i > 0 { Rectangle().fill(T.rule).frame(height: 1) }
-                        HStack {
-                            KMono(text: row.0, size: 11, color: T.ink3)
-                                .frame(width: 110, alignment: .leading)
-                            KMono(text: row.1, size: 11, color: T.ink)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                    }
-                }
-                // Liquid Glass spec table — translucent material catches the
-                // backdrop bloom for the warm-rose ambience.
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .kGlass(cornerRadius: 16, fallbackFill: T.surface)
-                .padding(.horizontal, 16)
-
-                // Suggestion chips
-                VStack(alignment: .leading, spacing: 6) {
-                    KCaption(text: "try")
-                        .padding(.horizontal, 16)
-                    VStack(spacing: 6) {
-                        ForEach(suggestions, id: \.self) { suggestion in
-                            Button {
-                                inputText = suggestion
-                                inputFocused = true
-                                HapticManager.impact(.light)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Text("›")
-                                        .font(T.mono(13, .semibold))
-                                        .foregroundColor(T.accent)
-                                    Text(suggestion)
-                                        .font(T.sans(13))
-                                        .foregroundColor(T.ink)
-                                        .multilineTextAlignment(.leading)
-                                    Spacer()
-                                    Image(systemName: "arrow.up.left")
-                                        .font(.system(size: 10))
-                                        .foregroundColor(T.ink3)
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 12)
-                                // Liquid Glass row — translucent material with
-                                // a hairline highlight; rose-soft hover via
-                                // accentSofter would go here once we model
-                                // press-state.
-                                .kGlass(cornerRadius: 14, fallbackFill: T.surface)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                }
-
-                Spacer(minLength: floatingTabBarReservedHeight + 16)
-            }
-            .padding(.vertical, 8)
-        }
-    }
-
-    /// Computed so the "model" row reflects whatever the user actually has
-    /// loaded (Qwen2.5-Coder, Llama 3.2, DeepSeek, etc.) instead of being
-    /// pinned to a single name.
-    private var capabilityRows: [(String, String)] {
-        [
-            ("runtime",   "MLX · Metal · ANE"),
-            ("model",     assistant.activeDisplayName),
-            ("streaming", "token-by-token"),
-            ("storage",   "sandboxed · on-device"),
-        ]
-    }
+    // MARK: - Suggestions (empty state helper)
 
     private var suggestions: [String] {
         switch personaStore.active.id {
@@ -2432,8 +2096,7 @@ struct CodingAssistantView: View {
 
     // MARK: - Input bar
 
-    /// Slim composer — just the text field. All actions live in the
-    /// `KeyboardToolbar` mounted below this view via `safeAreaInset`.
+    /// Attachment previews and adaptive editing actions in the bottom row.
     private var inputBar: some View {
         VStack(spacing: 0) {
             // Attached-photo chips — sits ABOVE the file chips so the
@@ -2442,61 +2105,29 @@ struct CodingAssistantView: View {
             // photos before sending. Supports multiple images (Feature #11).
             if !pendingImageThumbnails.isEmpty || pendingImageThumbnail != nil {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(Array(pendingImageThumbnails.enumerated()), id: \.offset) { idx, att in
-                            if let ui = UIImage(data: att.data) {
-                                ZStack(alignment: .topTrailing) {
-                                    Image(uiImage: ui)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 48, height: 48)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .stroke(T.rule, lineWidth: 0.5)
-                                        )
-                                    Button {
-                                        pendingImageThumbnails.remove(at: idx)
-                                        if pendingImageThumbnails.isEmpty {
-                                            pendingImageThumbnail = nil
-                                        }
-                                        HapticManager.impact(.light)
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 14))
-                                            .foregroundColor(T.ink)
-                                            .background(Circle().fill(T.bg))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .offset(x: 5, y: -5)
-                                }
-                            }
-                        }
-                        // Single-image backward compat chip
-                        if let pendingImg = pendingImageThumbnail,
-                           pendingImageThumbnails.isEmpty,
-                           let ui = UIImage(data: pendingImg) {
+                    HStack(spacing: Space.s) {
+                        let photos = pendingImageThumbnails.isEmpty
+                            ? [pendingImageThumbnail].compactMap { $0 }
+                            : pendingImageThumbnails.map(\.data)
+                        ForEach(Array(photos.enumerated()), id: \.offset) { idx, data in
                             ZStack(alignment: .topTrailing) {
-                                Image(uiImage: ui)
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: 56, height: 56)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .stroke(T.rule, lineWidth: 0.5)
-                                    )
+                                ComposerThumbnail(data: data)
                                 Button {
-                                    pendingImageThumbnail = nil
+                                    if pendingImageThumbnails.indices.contains(idx) {
+                                        pendingImageThumbnails.remove(at: idx)
+                                    }
+                                    pendingImageThumbnail = pendingImageThumbnails.first?.data
                                     HapticManager.impact(.light)
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 16))
+                                        .font(.system(.subheadline))
                                         .foregroundColor(T.ink)
                                         .background(Circle().fill(T.bg))
+                                        .offset(x: 5, y: -5)
+                                        .minimumInteractiveSize(alignment: .topTrailing)
                                 }
                                 .buttonStyle(.plain)
-                                .offset(x: 6, y: -6)
+                                .accessibilityLabel(loc.t("Remove photo"))
                             }
                         }
                         if !pendingImageThumbnails.isEmpty || pendingImageThumbnail != nil {
@@ -2505,63 +2136,59 @@ struct CodingAssistantView: View {
                                 .fixedSize(horizontal: true, vertical: false)
                         }
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, Space.m)
                 }
-                .padding(.top, 8)
+                .padding(.top, Space.s)
             }
             // Attached-file chips — horizontal scroll above the field.
             if !pendingAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: Space.xs) {
                         ForEach(pendingAttachments) { att in
                             FileAttachmentChip(attachment: att) {
                                 pendingAttachments.removeAll { $0.id == att.id }
                             }
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
+                    .padding(.horizontal, Space.s)
+                    .padding(.top, Space.s)
                 }
             }
-            AssistantComposer(
-                text: $inputText,
+            AssistantComposerHost(
+                draft: draft,
                 isFocused: $inputFocused,
-                canSend: canSendMessage,
+                canGenerate: assistant.canGenerateSelectedTarget,
                 isGenerating: isGenerating,
                 hasCustomSampling: samplerOverrideActive,
+                modelName: assistant.activeDisplayName,
+                modelVendor: activeModelVendor,
+                repoID: assistant.activeModel.repoID,
+                supportsThinkingSwitch: assistant.activeThinkingSwitch,
+                hasAttachments: !pendingAttachments.isEmpty || !pendingImageThumbnails.isEmpty || pendingImageThumbnail != nil,
+                onModel: { inputFocused = false; showModelPicker = true },
+                onVoice: { inputFocused = false; showVoiceMode = true },
                 onAdd: { showSnippetPicker = true },
                 onPhoto: { showPhotoPicker = true },
                 onFile: { showFilePicker = true },
+                onMCP: { inputFocused = false; mcpPickerInitialTab = nil; showMCPResourcePromptPicker = true },
                 onSampling: { showSamplerControls = true },
                 onSend: sendMessage,
                 onStop: stopGeneration
             )
         }
-        .kClearGlass(
-            in: RoundedRectangle(cornerRadius: AssistantRadius.composer, style: .continuous),
-            fallbackFill: T.surface,
-            fallbackStroke: T.rule2
-        )
-        // Clear glass alone lets the scroll view's final answer remain legible
-        // underneath the field and toolbar. Use the page color as a nearly
-        // opaque optical backing so the composer is still glass-edged, but is
-        // also a real visual boundary when it is pinned above the keyboard.
         .background(
-            T.bg.opacity(inputFocused ? 0.99 : 0.96),
-            in: RoundedRectangle(cornerRadius: AssistantRadius.composer, style: .continuous)
+            T.isDark ? Color(white: T.isOLED ? 0.10 : 0.16) : Color.white,
+            in: RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
         )
-        .overlay(alignment: .top) {
-            Capsule()
-                .fill(Color.white.opacity(T.isDark ? 0.12 : 0.42))
-                .frame(height: AppStroke.hairline)
-                .padding(.horizontal, AssistantSpacing.medium)
+        .overlay {
+            RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
+                .strokeBorder(T.ink.opacity(inputFocused ? 0.24 : 0.12), lineWidth: 1)
                 .allowsHitTesting(false)
         }
-        .clipShape(RoundedRectangle(cornerRadius: AssistantRadius.composer, style: .continuous))
-        .shadow(color: Color.black.opacity(T.isDark ? 0.16 : 0.08), radius: 12, y: 5)
-        .contentShape(RoundedRectangle(cornerRadius: AssistantRadius.composer, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous))
+        .shadow(color: Color.black.opacity(T.isDark ? 0 : 0.04), radius: 12, y: 4)
+        .contentShape(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous))
         .zIndex(20)
-        .animation(.easeOut(duration: 0.18), value: inputFocused)
     }
 
     private func shareCurrentConversation() {
@@ -2576,25 +2203,415 @@ struct CodingAssistantView: View {
         HapticManager.impact(.light)
     }
 
+    /// Which activity cards are up, so one card replacing another animates and
+    /// a progress tick doesn't.
+    private var visibleActivityCards: [Bool] {
+        [pendingToolWeb != nil, pendingToolFile != nil, pendingToolPersonal != nil,
+         pendingToolMCP != nil, runningToolName != nil, imageActivityStatus != nil,
+         !lastUsedCitedIndices.isEmpty]
+    }
+
+    @ViewBuilder
+    private var activityCards: some View {
+        if let last = messages.last(where: { $0.role == .assistant }),
+           last.isStreaming,
+           pendingToolWeb == nil,
+           pendingToolFile == nil,
+           pendingToolPersonal == nil,
+           pendingToolMCP == nil,
+           runningToolName == nil,
+           let name = detectedStreamingToolCalls[last.id]?.name {
+            AssistantLiveStatusRow(
+                title: AssistantActivity.statusTitle(.preparingTool(name)),
+                symbol: AssistantActivity.symbol(forTool: name)
+            )
+        }
+        if let req = pendingToolWeb {
+            let webProviderName: String = {
+                switch req.payload {
+                case .url: return loc.t("direct fetch")
+                case .query: return WebToolService.shared.settings.provider.displayName
+                }
+            }()
+            AssistantApprovalCard(
+                toolName: "web_search",
+                reason: loc.t("Only the query or URL below is sent to {{0}} (which receives your IP address and may retain queries). Chat history and attachments stay on this device.")
+                    .replacingOccurrences(of: "{{0}}", with: webProviderName),
+                detail: webApprovalDetail(req.payload),
+                onAllowOnce: {
+                    WebToolService.shared.settings.acceptPrivacyDisclosure()
+                    pendingToolWeb = nil
+                    launchActiveTurnTask {
+                        await runToolWebAndFollowUp(query: req.query, payload: req.payload, depth: req.depth)
+                    }
+                },
+                onAlwaysAllow: {
+                    WebToolService.shared.settings.acceptPrivacyDisclosure()
+                    WebToolService.shared.settings.mode = .alwaysAllow
+                    pendingToolWeb = nil
+                    launchActiveTurnTask {
+                        await runToolWebAndFollowUp(query: req.query, payload: req.payload, depth: req.depth)
+                    }
+                },
+                onDecline: {
+                    pendingToolWeb = nil
+                    declineToolWebAndFollowUp(depth: req.depth)
+                }
+            )
+        }
+        if let req = pendingToolFile {
+            AssistantFileApprovalCard(
+                prompt: req.prompt,
+                onChoose: { showToolFilePicker = true },
+                onDecline: {
+                    let depth = req.depth
+                    pendingToolFile = nil
+                    feedToolResultAndFollowUp(
+                        name: "file_read",
+                        result: "The user cancelled file selection.",
+                        depth: depth
+                    )
+                }
+            )
+        }
+        if let req = pendingToolPersonal {
+            let text = PersonalDataTool.summary(req.action)
+            AssistantApprovalCard(
+                toolName: req.name,
+                reason: text.reason,
+                detail: text.detail,
+                onAllowOnce: {
+                    pendingToolPersonal = nil
+                    launchActiveTurnTask { await runPersonalToolAndFollowUp(req) }
+                },
+                onAlwaysAllow: nil,   // always asks: calendar text is untrusted input
+                onDecline: {
+                    pendingToolPersonal = nil
+                    feedToolResultAndFollowUp(
+                        name: req.name,
+                        result: "The user declined this request. Do not retry it.",
+                        depth: req.depth
+                    )
+                }
+            )
+        }
+        if let req = pendingToolMCP, let tool = req.pausedTool {
+            let isNew = mcpManager.isNewTool(serverID: req.info.serverID, toolName: tool.name)
+            AssistantApprovalCard(
+                toolName: req.call.name,
+                reason: loc.t(isNew
+                    ? "{{0}} added this tool after you trusted the server. It stays off until you review it."
+                    : "{{0}} changed this tool after you trusted it. It stays off until you review it.")
+                    .replacingOccurrences(of: "{{0}}", with: req.info.serverName),
+                detail: [tool.description ?? "", tool.inputSchema.canonicalJSONString(prettyPrinted: true)]
+                    .filter { !$0.isEmpty }.joined(separator: "\n\n"),
+                allowLabel: loc.t("Trust and continue"),
+                onAllowOnce: {
+                    pendingToolMCP = nil
+                    mcpManager.trustTools([tool], serverID: req.info.serverID)
+                    // The model never saw this tool's schema, so its arguments
+                    // were a guess. Show it the schema and let it call again.
+                    feedToolResultAndFollowUp(
+                        name: req.call.name,
+                        result: ToolRunner.unusableCallResult(req.call),
+                        depth: req.depth,
+                        didRun: false
+                    )
+                },
+                onAlwaysAllow: nil,
+                onDecline: {
+                    pendingToolMCP = nil
+                    feedToolResultAndFollowUp(
+                        name: req.call.name,
+                        result: "The user declined turning on MCP tool '\(req.info.originalName)'. Do not retry it.",
+                        depth: req.depth,
+                        didRun: false
+                    )
+                }
+            )
+        } else if let req = pendingToolMCP {
+            let serverCfg = mcpManager.server(for: req.info.serverID)
+            let canAllowReadOnly = !req.isTainted
+                && !req.info.rugPulled
+                && req.info.annotations?.readOnlyHint == true
+                && req.info.annotations?.destructiveHint != true
+                && req.info.annotations?.openWorldHint == false
+            let allowReadOnly: (() -> Void)? = canAllowReadOnly
+                ? {
+                    mcpManager.acceptPrivacyDisclosure()
+                    mcpManager.setApprovalPolicy(serverID: req.info.serverID, policy: .allowReadOnly)
+                    pendingToolMCP = nil
+                    runMCPToolAndFollowUp(call: req.call, info: req.info, depth: req.depth)
+                }
+                : nil
+            let reasonText: String = {
+                if req.isTainted {
+                    return loc.t("This conversation includes private local context. Confirm before calling {{0}} on {{1}} ({{2}}).")
+                        .replacingOccurrences(of: "{{0}}", with: req.info.originalName)
+                        .replacingOccurrences(of: "{{1}}", with: req.info.serverName)
+                        .replacingOccurrences(of: "{{2}}", with: req.info.serverHost)
+                }
+                return loc.t("Send these arguments to external MCP server {{0}} ({{1}}) to run {{2}}?")
+                    .replacingOccurrences(of: "{{0}}", with: req.info.serverName)
+                    .replacingOccurrences(of: "{{1}}", with: req.info.serverHost)
+                    .replacingOccurrences(of: "{{2}}", with: req.info.originalName)
+            }()
+            let warnings: [String] = {
+                var items: [String] = []
+                if req.info.annotations?.destructiveHint == true {
+                    items.append(loc.t("Destructive hint: this tool may modify or delete external data."))
+                }
+                if req.info.annotations?.openWorldHint != false {
+                    items.append(loc.t("Open-world tool: may interact with external services."))
+                }
+                if serverCfg?.allowInsecureLANHTTP == true,
+                   serverCfg?.endpointURL?.scheme?.lowercased() == "http" {
+                    items.append(loc.t("Unencrypted LAN HTTP connection."))
+                }
+                return items
+            }()
+            AssistantApprovalCard(
+                toolName: req.call.name,
+                reason: reasonText,
+                detail: req.argumentsSummary,
+                warningBanner: warnings.isEmpty ? nil : warnings.joined(separator: " "),
+                alwaysAllowLabel: canAllowReadOnly
+                    ? loc.t("Allow read-only on {{0}}").replacingOccurrences(of: "{{0}}", with: req.info.serverName)
+                    : nil,
+                onAllowOnce: {
+                    mcpManager.acceptPrivacyDisclosure()
+                    pendingToolMCP = nil
+                    runMCPToolAndFollowUp(call: req.call, info: req.info, depth: req.depth)
+                },
+                onAlwaysAllow: allowReadOnly,
+                onDecline: {
+                    pendingToolMCP = nil
+                    feedToolResultAndFollowUp(
+                        name: req.call.name,
+                        result: "The user declined calling MCP tool '\(req.info.originalName)'. Do not retry it.",
+                        depth: req.depth
+                    )
+                }
+            )
+        }
+        if let name = runningToolName, pendingToolWeb == nil, pendingToolFile == nil, pendingToolPersonal == nil, pendingToolMCP == nil {
+            AssistantRunningToolCard(name: name, progressText: mcpToolProgress)
+        }
+        if let status = imageActivityStatus {
+            AssistantImageGenerationCard(status: status)
+        }
+        if !lastUsedCitedIndices.isEmpty {
+            AssistantCitationCard(
+                citations: lastWebCitations,
+                citedIndices: lastUsedCitedIndices
+            )
+        }
+    }
+
+    private var imageActivityStatus: AssistantActivity.ImageStatus? {
+        switch imageGen.state {
+        case .downloading(let p): return .downloading(p)
+        case .loading: return .loading
+        case .generating(let p): return .generating(p)
+        case .checking: return .checking
+        case .failed(let msg): return .failed(msg)
+        case .idle, .ready: return nil
+        }
+    }
+
+    private func webApprovalDetail(_ payload: QueryOrURL) -> String {
+        switch payload {
+        case .query(let q): return "Query: \(q)"
+        case .url(let u): return "URL: \(u.absoluteString)"
+        }
+    }
+
+    private func syncJumpToLatestVisibility() {
+        let next = scrollTracker.state.showsJumpToLatest && !messages.isEmpty
+        if showsJumpToLatest != next {
+            showsJumpToLatest = next
+        }
+    }
+
+    private func scheduleConversationScroll(
+        _ action: ConversationScrollAction,
+        largeJump: Bool = false
+    ) {
+        let nextShowsJump = scrollTracker.state.showsJumpToLatest && !messages.isEmpty
+        guard action != .none || showsJumpToLatest != nextShowsJump else { return }
+        scrollTracker.enqueue(action, largeJump: largeJump) { queuedAction, latestMetrics, isLargeJump in
+            syncJumpToLatestVisibility()
+            applyConversationScrollAction(
+                queuedAction,
+                metrics: latestMetrics,
+                largeJump: isLargeJump
+            )
+        }
+    }
+
+    private func beginFollowingConversationTurn() {
+        let action = scrollTracker.state.beginFollowingTurn(hasMessages: !messages.isEmpty)
+        scheduleConversationScroll(action, largeJump: true)
+    }
+
+    private func applyConversationScrollAction(
+        _ action: ConversationScrollAction,
+        metrics: ConversationScrollMetrics?,
+        largeJump: Bool = false
+    ) {
+        guard !messages.isEmpty else { return }
+        switch action {
+        case .none:
+            return
+        case .snapToBottom:
+            snapToConversationBottomImmediately(metrics: metrics)
+        case .followBottom(_, let animated):
+            let performScroll = {
+                if let metrics {
+                    scrollPosition.scrollTo(y: metrics.bottomScrollPositionY)
+                } else {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
+            }
+            if !animated || reduceMotion {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    performScroll()
+                }
+            } else {
+                let curve: Animation = largeJump ? AppAnimation.state : .smooth(duration: 0.2)
+                withAnimation(curve) {
+                    performScroll()
+                }
+            }
+        }
+    }
+
+    /// Snaps the transcript to the bottom without animation so a large
+    /// streaming-to-CodeBlock height collapse never leaves the viewport
+    /// stranded over an empty background.
+    private func snapToConversationBottomImmediately(metrics: ConversationScrollMetrics? = nil) {
+        guard !messages.isEmpty else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if let metrics = metrics ?? scrollTracker.state.lastMetrics {
+                scrollPosition.scrollTo(y: metrics.bottomScrollPositionY)
+            } else {
+                scrollPosition.scrollTo(edge: .bottom)
+            }
+        }
+    }
+
+    /// Re-anchors immediately when a reply swaps from streaming text to final
+    /// markdown, then settles once the composer row finishes laying out so the
+    /// footer and quick actions sit cleanly above the composer.
+    /// Deliberately not gated on `isGenerating`: a hidden title generation
+    /// (or a tool follow-up) may already be running, and following the
+    /// conversation is still right then.
+    private func reanchorAfterReplyLayout(immediate: Bool = false) {
+        if immediate {
+            immediateReanchorTask?.cancel()
+            immediateReanchorTask = Task { @MainActor in
+                await Task.yield()
+                guard !Task.isCancelled, !messages.isEmpty,
+                      scrollTracker.state.isFollowing,
+                      !scrollTracker.state.phase.isUserDriven else { return }
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
+            }
+        }
+        reanchorTask?.cancel()
+        reanchorTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, !messages.isEmpty,
+                  scrollTracker.state.isFollowing,
+                  !scrollTracker.state.phase.isUserDriven else { return }
+            let metrics = scrollTracker.state.lastMetrics
+            if let metrics, metrics.distanceFromBottom > ConversationAutoFollowState.followEpsilon {
+                scrollTracker.state.lastRequestedTargetOffsetY = metrics.maxOffsetY
+                applyConversationScrollAction(
+                    .followBottom(targetOffsetY: metrics.maxOffsetY, animated: true),
+                    metrics: metrics
+                )
+            }
+        }
+    }
+
     private var isGenerating: Bool {
-        if isPreparingImageContext { return true }
+        if isPreparingImageContext || isAnalyzingImageWithVLM { return true }
+        if pendingToolWeb != nil || pendingToolFile != nil || pendingToolPersonal != nil || pendingToolMCP != nil || runningToolName != nil {
+            return true
+        }
+        // A reply waiting for its model to load can be stopped as well.
+        if case .loading = assistant.state, messages.last?.isStreaming == true { return true }
         return assistant.isGeneratingSelectedTarget
     }
 
-    private var canSendMessage: Bool {
-        guard assistant.canGenerateSelectedTarget else { return false }
-        let hasText = !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasFile = !pendingAttachments.isEmpty
-        let hasSupportedImage = !pendingImageThumbnails.isEmpty || pendingImageThumbnail != nil
-        return hasText || hasFile || hasSupportedImage
+    @MainActor
+    private func launchActiveTurnTask(_ operation: @escaping @MainActor () async -> Void) {
+        activeTurnTask?.cancel()
+        activeTurnTask = Task { @MainActor in
+            await operation()
+        }
+    }
+
+    @MainActor
+    private func cancelActiveTurnTasks() {
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
+        activeImageGenTask?.cancel()
+        activeImageGenTask = nil
+        activeMCPToolTask?.cancel()
+        activeMCPToolTask = nil
+        activeMCPToolRunID = nil
+        mcpToolProgress = nil
+        isPreparingImageContext = false
+        isAnalyzingImageWithVLM = false
+        runningToolName = nil
+        LlamaCppVLMService.shared.cancelCurrentInference()
+        MLXVisionService.shared.cancelCurrentInference()
+        FastVLMService.shared.stopGeneration()
     }
 
     private func stopGeneration() {
+        userAbortedToolTurn = true
+        cancelActiveTurnTasks()
+        pendingToolWeb = nil
+        pendingToolFile = nil
+        pendingToolPersonal = nil
+        pendingToolMCP = nil
+        showToolFilePicker = false
         if let idx = messages.lastIndex(where: { $0.isStreaming }) {
             messages[idx].wasInterrupted = true
+            messages[idx].isStreaming = false
         }
-        assistant.stopGeneration()
+        assistant.stopGeneration(owner: replyOwner)
         HapticManager.impact(.medium)
+    }
+
+    /// Shared failure handler for every `assistant.generate(...)` path so
+    /// backend/model/consent/decode errors surface clearly in the assistant
+    /// bubble and toast instead of leaving silent blank bubbles.
+    @MainActor
+    private func handleGenerationError(messageID: UUID, errorMessage: String) {
+        let trimmed = errorMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let display = trimmed.isEmpty
+            ? loc.t("Generation failed. Please try again.")
+            : trimmed
+        if let idx = messages.firstIndex(where: { $0.id == messageID }) {
+            if messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                messages[idx].content = display
+            }
+            messages[idx].wasInterrupted = true
+            messages[idx].isStreaming = false
+        }
+        ToastCenter.shared.error(loc.t("Generation failed"), detail: display)
+        persistCurrentConversation()
     }
 
     private func assistantStreamingMessage() -> ChatMessage {
@@ -2617,38 +2634,9 @@ struct CodingAssistantView: View {
             0,
             Date().timeIntervalSince(messages[idx].timestamp)
         )
-    }
-
-    /// Pastes clipboard text into the composer (called from KeyboardToolbar).
-    private func pasteFromClipboard() {
-        if let text = UIPasteboard.general.string, !text.isEmpty {
-            inputText = text
-            inputFocused = true
-            HapticManager.impact(.light)
+        if assistant.lastGenerationHitTokenLimit {
+            messages[idx].hitTokenLimit = true
         }
-    }
-
-    @available(*, deprecated, message: "Moved to KeyboardToolbar")
-    private var sendButton: some View {
-        let canSend = (!inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || (assistant.isVisionChatCapable
-                && (!pendingImageThumbnails.isEmpty || pendingImageThumbnail != nil)))
-            && assistant.state == .ready
-
-        return Button { sendMessage() } label: {
-            Image(systemName: "arrow.up")
-                .font(.system(size: 14, weight: .bold))
-                .foregroundColor(.white)
-                .frame(width: 36, height: 36)
-                .background(
-                    Circle().fill(
-                        canSend ? AnyShapeStyle(T.accentStrong) : AnyShapeStyle(T.ink3)
-                    )
-                )
-        }
-        .buttonStyle(.plain)
-        .disabled(!canSend)
-        .animation(.easeInOut(duration: 0.15), value: canSend)
     }
 
     // MARK: - Web Tool send path
@@ -2657,9 +2645,15 @@ struct CodingAssistantView: View {
     /// existing offline path. On any Web Tool failure, falls back to a plain
     /// offline send so the user always gets an answer.
     private func runWithWebTool(payload: QueryOrURL, originalText: String) async {
+        let conversationID = currentConversationID
+        runningToolName = "web_search"
         let result = await WebToolService.shared.runWebTool(
             for: payload, originalMessage: originalText
         )
+        runningToolName = nil
+        guard !Task.isCancelled,
+              !userAbortedToolTurn,
+              currentConversationID == conversationID else { return }
         switch result {
         case .success(let pkg):
             lastWebCitations = pkg.citations
@@ -2669,11 +2663,15 @@ struct CodingAssistantView: View {
             if messages.isEmpty {
                 let persona = PersonaStore.shared.active
                 var prompt = persona.systemPrompt
+                prompt += "\n\n" + CodingAssistantService.groundingPrompt
                 prompt += "\n\n" + CodingAssistantService.responseFormattingPrompt
                 let memory = MemoryStore.shared.contextBlock(forPersonaID: persona.id)
                 if !memory.isEmpty { prompt += "\n\n" + memory }
                 if AppSettings.shared.toolsEnabled {
-                    prompt += ToolRunner.systemPromptAddendum
+                    prompt += ToolPromptBuilder.systemPromptAddendum(
+                        includeMCP: true,
+                        inputBudgetTokens: assistant.currentInputBudget
+                    )
                 }
                 prompt += WebToolPromptBuilder.systemAddition()
                 messages.append(ChatMessage(role: .system, content: prompt))
@@ -2685,11 +2683,17 @@ struct CodingAssistantView: View {
                     content: WebToolPromptBuilder.systemAddition()
                 ))
             }
-            let userPayload = WebToolPromptBuilder.userMessageWithContext(
+            let attachedBlock = FileAttachmentService.renderForPrompt(pendingAttachments)
+            let hadAttachments = !pendingAttachments.isEmpty
+            pendingAttachments.removeAll()
+            let webPayload = WebToolPromptBuilder.userMessageWithContext(
                 originalMessage: originalText, pkg: pkg
             )
+            let userPayload = hadAttachments ? (attachedBlock + "\n\n" + webPayload) : webPayload
             sendAfterPromptBuild(text: userPayload, displayText: originalText,
                                   validCitations: Set(pkg.citations.map(\.index)))
+        case .failure(.cancelled):
+            return
         case .failure(let err):
             ToastCenter.shared.error(
                 "Web Tool failed",
@@ -2705,8 +2709,8 @@ struct CodingAssistantView: View {
     private func sendAfterPromptBuild(text promptText: String,
                                        displayText: String,
                                        validCitations: Set<Int>) {
-        let pendingImage = pendingImageThumbnail
         let pendingImages = pendingImageThumbnails
+        let pendingImage = pendingImages.first?.data ?? pendingImageThumbnail
         let imageAttachments: [ChatMessage.ImageAttachment] = {
             var imgs = pendingImages
             if imgs.isEmpty, let pi = pendingImage {
@@ -2726,6 +2730,8 @@ struct CodingAssistantView: View {
         let assistantMsg = assistantStreamingMessage()
         messages.append(assistantMsg)
         let msgID = assistantMsg.id
+        beginFollowingConversationTurn()
+        checkpointConversation()
 
         // The visible turn keeps `displayText`; its persisted model-facing
         // content keeps the web excerpts available to later follow-ups.
@@ -2744,14 +2750,14 @@ struct CodingAssistantView: View {
     /// the selected chat model. This prevents a heavyweight selection such as
     /// Bonsai 27B from being loaded merely to inspect a small diagnostics log.
     private func diagnoseAppErrors() {
-        if route != .chat { route = .chat }
         inputFocused = false
-        let instructions = "You are analyzing diagnostics from iOS Local LLM, an on-device iOS AI app that runs local models (MLX / Core ML). Identify the most likely root cause(s), ranked, and give concrete prioritized fixes or user actions. Be concise and specific. If nothing looks wrong, say the device looks healthy. Do not invent log lines that are not present."
+        let instructions = "You are analyzing diagnostics from OnDevice LLM, an on-device iOS AI app that runs local models (MLX / Core ML). Identify the most likely root cause(s), ranked, and give concrete prioritized fixes or user actions. Be concise and specific. If nothing looks wrong, say the device looks healthy. Do not invent log lines that are not present."
         let displayText = loc.t("Diagnose my app's recent errors and suggest fixes.")
         messages.append(ChatMessage(role: .user, content: displayText))
         let reply = ChatMessage(role: .assistant, content: "", isStreaming: true)
         messages.append(reply)
         let messageID = reply.id
+        beginFollowingConversationTurn()
 
         SafeOnDeviceAnalysisCoordinator.shared.analyze(
             prompt: Diagnostics.shared.analysisContext(),
@@ -2802,9 +2808,26 @@ struct CodingAssistantView: View {
     /// user-visible transcript.
     @MainActor
     private func preparedRuntimeContext(_ source: [ChatMessage]) -> [ChatMessage] {
+        // Refresh the runtime tool catalog non-destructively so existing/reopened
+        // chats pick up newly connected MCP servers and drop disconnected or
+        // rug-pulled schemas without baking ephemeral tool listings into stored history.
+        let refreshedSource: [ChatMessage] = source.enumerated().map { idx, msg in
+            guard idx == 0, msg.role == .system else { return msg }
+            var copy = msg
+            if AppSettings.shared.toolsEnabled {
+                let stripped = ToolPromptBuilder.strippingToolAddendum(from: copy.content)
+                copy.content = stripped + ToolPromptBuilder.systemPromptAddendum(
+                    includeMCP: true,
+                    inputBudgetTokens: assistant.currentInputBudget
+                )
+            } else {
+                copy.content = ToolPromptBuilder.strippingToolAddendum(from: copy.content)
+            }
+            return copy
+        }
         let previous = conversationContextMemory
         let prepared = ConversationContextCompactor.prepare(
-            messages: source,
+            messages: refreshedSource,
             existingMemory: previous,
             maxTokens: assistant.currentInputBudget
         )
@@ -2816,11 +2839,18 @@ struct CodingAssistantView: View {
     }
 
     @MainActor
-    private func stopAfterCompleteToolCallIfNeeded(messageID: UUID) {
-        guard AppSettings.shared.toolsEnabled,
+    private func stopAfterCompleteToolCallIfNeeded(messageID: UUID, token: String) {
+        // Every tool-call format ends in one of these, so other tokens can't
+        // have completed one.
+        guard token.utf8.contains(where: { "}>`".utf8.contains($0) }),
+              AppSettings.shared.toolsEnabled,
               detectedStreamingToolCalls[messageID] == nil,
               let body = messages.first(where: { $0.id == messageID })?.content,
-              let call = ToolRunner.extractCall(from: body) else { return }
+              let call = ToolRunner.extractCall(
+                  from: body,
+                  reasoningPrefilled: assistant.promptOpensReasoning(),
+                  includingUnusable: true
+              ) else { return }
         detectedStreamingToolCalls[messageID] = call
         assistant.stopGeneration()
     }
@@ -2851,13 +2881,16 @@ struct CodingAssistantView: View {
         nextSendJSONMode = false
         nextSendCollectLogprobs = false
         let runtimeMessages = preparedRuntimeContext(llmMessages)
+        let didFail = OSAllocatedUnfairLock(initialState: false)
         assistant.generate(
             messages: runtimeMessages,
+            owner: replyOwner,
             temperatureOverride: tempOverride,
             topPOverride: topPOverride,
             samplerConfig: sc,
             jsonMode: jm,
             collectLogprobs: cl,
+            batchesText: true,
             onToken: { token in
                 Task { @MainActor in
                     if let idx = self.messages.firstIndex(where: { $0.id == msgID }) {
@@ -2866,6 +2899,7 @@ struct CodingAssistantView: View {
                 }
             },
             onComplete: { rate in
+                if didFail.withLock({ $0 }) { return }
                 Task { @MainActor in
                     if let idx = self.messages.firstIndex(where: { $0.id == msgID }) {
                         let raw = self.messages[idx].content
@@ -2881,17 +2915,29 @@ struct CodingAssistantView: View {
                         ) {
                             return
                         }
-                        if !validCitations.isEmpty {
-                            let cited = WebToolPromptBuilder.citedIndices(in: raw)
-                            self.lastUsedCitedIndices = cited.intersection(validCitations)
-                            let cleaned = WebToolPromptBuilder.filterFakeCitations(
-                                answer: raw, validIndices: validCitations
+                        if self.assistant.lastGenerationHitTokenLimit {
+                            // The model exhausted its reply budget mid-answer
+                            // (no EOS). Say so — a silently truncated bubble
+                            // reads as a complete answer otherwise.
+                            ToastCenter.shared.info(
+                                "Reply reached the token limit",
+                                detail: "The answer may be incomplete — send \"continue\" or raise Response length in assistant settings."
                             )
-                            self.messages[idx].content = cleaned
+                        }
+                        if !validCitations.isEmpty {
+                            let final = WebToolPromptBuilder.finalizedAnswer(raw, validIndices: validCitations)
+                            self.lastUsedCitedIndices = final.shownIndices
+                            self.messages[idx].content = final.answer
                         }
                     }
                     self.persistCurrentConversation()
                     HapticManager.analysisComplete()
+                }
+            },
+            onError: { errMsg in
+                didFail.withLock { $0 = true }
+                Task { @MainActor in
+                    self.handleGenerationError(messageID: msgID, errorMessage: errMsg)
                 }
             }
         )
@@ -2905,7 +2951,8 @@ struct CodingAssistantView: View {
     private func recoverUnfinishedReasoningIfNeeded(
         messageID: UUID,
         contextMessages: [ChatMessage],
-        validCitations: Set<Int> = []
+        validCitations: Set<Int> = [],
+        depth: Int = 0
     ) -> Bool {
         guard !reasoningRecoveryMessageIDs.contains(messageID),
               let idx = messages.firstIndex(where: { $0.id == messageID }) else {
@@ -2913,7 +2960,7 @@ struct CodingAssistantView: View {
         }
         let raw = messages[idx].content
         guard ReasoningCompletionGuard.needsFinalAnswerRecovery(raw) else {
-            return false
+            return autoContinueTruncatedReplyIfNeeded(messageID: messageID, depth: depth)
         }
 
         reasoningRecoveryMessageIDs.insert(messageID)
@@ -2928,12 +2975,15 @@ struct CodingAssistantView: View {
         recoveryContext.append(ChatMessage(role: .assistant, content: raw))
         recoveryContext.append(ChatMessage(role: .user, content: ReasoningCompletionGuard.recoveryPrompt))
 
+        let didFail = OSAllocatedUnfairLock(initialState: false)
         assistant.generate(
             messages: recoveryContext,
+            owner: replyOwner,
             maxTokensOverride: 768,
             temperatureOverride: 0.2,
             topPOverride: 0.9,
             forceNoThinking: true,
+            batchesText: true,
             onToken: { token in
                 Task { @MainActor in
                     if let idx = self.messages.firstIndex(where: { $0.id == messageID }) {
@@ -2942,25 +2992,35 @@ struct CodingAssistantView: View {
                 }
             },
             onComplete: { rate in
+                if didFail.withLock({ $0 }) { return }
                 Task { @MainActor in
                     if let idx = self.messages.firstIndex(where: { $0.id == messageID }) {
                         let raw = self.messages[idx].content
                         if !validCitations.isEmpty {
-                            let cited = WebToolPromptBuilder.citedIndices(in: raw)
-                            self.lastUsedCitedIndices = cited.intersection(validCitations)
-                            self.messages[idx].content = WebToolPromptBuilder.filterFakeCitations(
-                                answer: raw,
-                                validIndices: validCitations
-                            )
+                            let final = WebToolPromptBuilder.finalizedAnswer(raw, validIndices: validCitations)
+                            self.lastUsedCitedIndices = final.shownIndices
+                            self.messages[idx].content = final.answer
                         }
                         self.messages[idx].isStreaming = false
                         self.recordGenerationMetrics(
                             messageID: messageID,
                             tokensPerSecond: rate
                         )
+                        if self.assistant.lastGenerationHitTokenLimit {
+                            ToastCenter.shared.info(
+                                "Reply reached the token limit",
+                                detail: "The answer may be incomplete — send \"continue\" or raise Response length in assistant settings."
+                            )
+                        }
                     }
                     self.persistCurrentConversation()
                     HapticManager.analysisComplete()
+                }
+            },
+            onError: { errMsg in
+                didFail.withLock { $0 = true }
+                Task { @MainActor in
+                    self.handleGenerationError(messageID: messageID, errorMessage: errMsg)
                 }
             }
         )
@@ -3015,7 +3075,99 @@ struct CodingAssistantView: View {
         return resized.jpegData(compressionQuality: 0.75)
     }
 
+    /// Card slash commands: `/diagram /flowchart /mindmap /graph /chart
+    /// /table /timeline /checklist /compare /steps` force a card reply for
+    /// the request that follows. A deterministic trigger beats keyword-level
+    /// instruction gating for small on-device models that still waver.
+    /// Deliberately excludes every other slash command (/mac …).
+    static func cardSlashCommand(in text: String) -> (command: String, kind: String)? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return nil }
+        let token = trimmed.dropFirst().prefix(while: { !$0.isWhitespace && $0 != "/" }).lowercased()
+        let kind: String
+        switch token {
+        case "diagram", "flowchart", "mindmap": kind = "diagram"
+        case "graph", "chart", "bar", "line":   kind = "chart"
+        case "table":      kind = "table"
+        case "timeline":   kind = "timeline"
+        case "checklist":  kind = "checklist"
+        case "compare":    kind = "compare"
+        case "steps":      kind = "steps"
+        default: return nil
+        }
+        return (String(token), kind)
+    }
+
+    struct MCPSlashMatch: Equatable {
+        let command: String
+        let serverName: String
+        let serverSlug: String
+        let tool: RegisteredMCPTool?
+        let prompt: String
+    }
+
+    /// Parses `/<slug>:<tool> …`, `/<alias> …`, or `/<slug> …` for currently
+    /// connected MCP tools. Returns `nil` for built-in card/Mac slash commands
+    /// and unknown tokens. All invocations still go through the normal MCP
+    /// approval and safety gates.
+    static func mcpSlashCommand(
+        in text: String,
+        tools: [RegisteredMCPTool] = ToolRegistry.shared.activeMCPTools,
+        serverSlugsByID: [UUID: String] = [:]
+    ) -> MCPSlashMatch? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/"), !tools.isEmpty else { return nil }
+        let afterSlash = trimmed.dropFirst()
+        let token = String(afterSlash.prefix(while: { !$0.isWhitespace }))
+        guard !token.isEmpty else { return nil }
+        let lowered = token.lowercased()
+        let rest = String(afterSlash.dropFirst(token.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Never hijack built-in card commands or /mac.
+        let builtIns: Set<String> = [
+            "diagram", "flowchart", "mindmap", "graph", "chart", "bar", "line",
+            "table", "timeline", "checklist", "compare", "steps", "mac"
+        ]
+        if builtIns.contains(lowered) { return nil }
+
+        let active = tools.filter { !$0.rugPulled }
+        func slug(for tool: RegisteredMCPTool) -> String {
+            serverSlugsByID[tool.serverID] ?? MCPNamespace.slugify(tool.serverName, maxLength: 18)
+        }
+
+        // 1. Exact tool match: /<slug>:<originalName> or /<alias>
+        for tool in active {
+            let s = slug(for: tool)
+            let qualified = "\(s):\(tool.originalName)".lowercased()
+            if lowered == qualified || lowered == tool.alias.lowercased() {
+                return MCPSlashMatch(
+                    command: "/\(token)",
+                    serverName: tool.serverName,
+                    serverSlug: s,
+                    tool: tool,
+                    prompt: rest
+                )
+            }
+        }
+
+        // 2. Server match: /<slug>
+        if let first = active.first(where: { slug(for: $0).lowercased() == lowered }) {
+            let s = slug(for: first)
+            return MCPSlashMatch(
+                command: "/\(token)",
+                serverName: first.serverName,
+                serverSlug: s,
+                tool: nil,
+                prompt: rest
+            )
+        }
+
+        return nil
+    }
+
     private func sendMessage() {
+        userAbortedToolTurn = false
+        activeToolTurnDepth = 0
         let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         // Image-only sends work for both native multimodal models and text
         // models bridged through the selected on-device visual model.
@@ -3036,15 +3188,30 @@ struct CodingAssistantView: View {
         KeyboardDismiss.now()
         HapticManager.messageSent()
 
-        if !assistant.isVisionChatCapable,
-           !pendingImageThumbnails.isEmpty || pendingImageThumbnail != nil {
-            isPreparingImageContext = true
-            ToastCenter.shared.info(
-                "Analyzing image on device",
-                detail: "The visual model will hand its description to \(assistant.activeDisplayName)."
+        let hasPendingImages = !pendingImageThumbnails.isEmpty || pendingImageThumbnail != nil
+        if hasPendingImages {
+            let route = VisionRoutingPolicy.chatImageRoute(
+                isVisionChatCapable: assistant.isVisionChatCapable,
+                isLocalDownloaded: assistant.activeExecutionLocation == .localDownloaded,
+                isResident: assistant.isSelectedLocalModelResident,
+                activeModelSupportsVision: assistant.activeModelSupportsVision
             )
-            Task { await sendWithVisualGrounding(displayText: text) }
-            return
+            switch route {
+            case .nativeActiveModel:
+                break
+            case .loadActiveModelFirst:
+                isPreparingImageContext = true
+                launchActiveTurnTask { await loadVisionAssistantOrGround(displayText: text) }
+                return
+            case .externalGrounding:
+                isPreparingImageContext = true
+                ToastCenter.shared.info(
+                    "Analyzing image on device",
+                    detail: "The visual model will hand its description to \(assistant.activeDisplayName)."
+                )
+                launchActiveTurnTask { await sendWithVisualGrounding(displayText: text) }
+                return
+            }
         }
 
         // Web Tool decision happens BEFORE we start generation. If the user's
@@ -3057,20 +3224,28 @@ struct CodingAssistantView: View {
                                           originalText: text)
             return   // user will hit a button in WebPermissionSheet
         case .webRecommended(_, let query):
-            Task { await runWithWebTool(payload: .query(query), originalText: text) }
+            launchActiveTurnTask { await runWithWebTool(payload: .query(query), originalText: text) }
             return
         case .directURL(let url):
-            Task { await runWithWebTool(payload: .url(url), originalText: text) }
+            launchActiveTurnTask { await runWithWebTool(payload: .url(url), originalText: text) }
             return
         case .noWebNeeded, .blocked:
             break   // fall through to offline path
         }
 
-        sendOffline(text: text)
+        let slugMap = Dictionary(uniqueKeysWithValues: mcpManager.servers.map { ($0.id, $0.slug) })
+        let mcpCommand = Self.mcpSlashCommand(in: text, serverSlugsByID: slugMap)
+        sendOffline(text: text, cardCommand: Self.cardSlashCommand(in: text), mcpCommand: mcpCommand)
     }
 
-    /// Pure offline send (no web context).
-    private func sendOffline(text: String, visualContext: String? = nil) {
+    /// Pure offline send (no web context). `cardCommand` is set when the
+    /// user invoked a card slash command — it rides as a hard directive on
+    /// the model-visible turn, while the displayed text stays untouched.
+    private func sendOffline(text: String, visualContext: String? = nil,
+                             cardCommand: (command: String, kind: String)? = nil,
+                             mcpCommand: MCPSlashMatch? = nil) {
+        userAbortedToolTurn = false
+        activeToolTurnDepth = 0
         let attachments = pendingAttachments
         let attachmentBlock = FileAttachmentService.renderForPrompt(attachments)
         // On-device RAG: pull the most relevant excerpts from the Knowledge
@@ -3083,11 +3258,15 @@ struct CodingAssistantView: View {
             // System prompt = persona + memory facts (scoped to persona) + tool instructions
             let persona = PersonaStore.shared.active
             var prompt = persona.systemPrompt
+            prompt += "\n\n" + CodingAssistantService.groundingPrompt
             prompt += "\n\n" + CodingAssistantService.responseFormattingPrompt
             let memory = MemoryStore.shared.contextBlock(forPersonaID: persona.id)
             if !memory.isEmpty { prompt += "\n\n" + memory }
             if AppSettings.shared.toolsEnabled {
-                prompt += ToolRunner.systemPromptAddendum
+                prompt += ToolPromptBuilder.systemPromptAddendum(
+                    includeMCP: true,
+                    inputBudgetTokens: assistant.currentInputBudget
+                )
             }
             if !attachments.isEmpty {
                 prompt += FileAttachmentService.systemPromptAddendum
@@ -3107,8 +3286,8 @@ struct CodingAssistantView: View {
         // Display message: bare user text. The LLM sees the same chat history
         // but with the attachment block prepended to JUST the latest turn —
         // we build that snapshot below and pass it through `streamAssistantReply`.
-        let pendingImage = pendingImageThumbnail
         let pendingImages = pendingImageThumbnails
+        let pendingImage = pendingImages.first?.data ?? pendingImageThumbnail
         let imageAttachments: [ChatMessage.ImageAttachment] = {
             var imgs = pendingImages
             if imgs.isEmpty, let pi = pendingImage {
@@ -3128,11 +3307,65 @@ struct CodingAssistantView: View {
         let assistantMsg = assistantStreamingMessage()
         messages.append(assistantMsg)
         let msgID = assistantMsg.id
+        beginFollowingConversationTurn()
 
         // Keep grounding on the user turn itself. `content` remains the small
         // bubble text while `modelContent` survives follow-ups and persistence.
         if let lastUserIdx = messages.lastIndex(where: { $0.role == .user }) {
             var prefix = ""
+            if let cardCommand {
+                // A worked example rides ON the turn: small models copy a
+                // pattern placed next to their generation point far more
+                // reliably than they follow rules summarized in the system
+                // prompt (observed on Nemotron 2B, which wrote 1-node
+                // diagrams from rules alone).
+                let example: String
+                switch cardCommand.kind {
+                case "diagram":
+                    example = "{\"type\":\"diagram\",\"kind\":\"flow\",\"title\":\"…\",\"nodes\":[{\"id\":\"a\",\"label\":\"First step\"},{\"id\":\"b\",\"label\":\"Second step\"},{\"id\":\"c\",\"label\":\"Decision\",\"shape\":\"decision\"},{\"id\":\"d\",\"label\":\"Done\",\"shape\":\"terminal\"}],\"edges\":[[\"a\",\"b\"],[\"b\",\"c\"],[\"c\",\"d\",\"yes\"]]}"
+                case "chart":
+                    example = "{\"type\":\"chart\",\"kind\":\"bar\",\"title\":\"…\",\"unit\":\"units\",\"points\":[[\"Step 1\",4],[\"Step 2\",7],[\"Step 3\",5],[\"Step 4\",9]]}"
+                case "table":
+                    example = "{\"type\":\"table\",\"title\":\"…\",\"columns\":[\"Name\",\"Detail\"],\"rows\":[[\"First\",\"…\"],[\"Second\",\"…\"],[\"Third\",\"…\"]]}"
+                case "checklist":
+                    example = "{\"type\":\"checklist\",\"title\":\"…\",\"items\":[\"First\",\"Second\",\"Third\"]}"
+                case "compare":
+                    example = "{\"type\":\"compare\",\"title\":\"…\",\"left\":{\"label\":\"Option A\",\"points\":[\"…\",\"…\"]},\"right\":{\"label\":\"Option B\",\"points\":[\"…\",\"…\"]}}"
+                case "timeline":
+                    example = "{\"type\":\"timeline\",\"title\":\"…\",\"items\":[[\"When\",\"What\"],[\"When\",\"What\"]]}"
+                case "steps":
+                    example = "{\"type\":\"steps\",\"title\":\"…\",\"items\":[\"First\",\"Second\",\"Third\"]}"
+                default:
+                    example = ""
+                }
+                let exampleLine = example.isEmpty
+                    ? ""
+                    : " Fill it in for this exact request, with 4-5 items (a diagram: 4-5 nodes connected by edges). The shape, to copy:\n\n```cards\n\(example)\n```\n\n"
+                prefix += """
+                [CARDS DIRECTIVE] /\(cardCommand.command): the user explicitly requested a \(cardCommand.kind) card. Answer ONLY with a fenced code block tagged cards containing that component's JSON.\(exampleLine)At most one short sentence before the block. Never say you cannot draw and never describe the structure in words instead of writing the block.
+
+                """
+            }
+            if let mcpCommand {
+                if let tool = mcpCommand.tool {
+                    let safeParams = ToolPromptBuilder.sanitizeParametersJSON(tool.parametersJSON)
+                    prefix += """
+                    [MCP SLASH COMMAND] \(mcpCommand.command): the user explicitly asked to invoke the MCP tool `\(tool.alias)` (\(tool.originalName) on \(tool.serverName)). Parameters schema: \(safeParams). Emit the tool call now with appropriate arguments; the app will ask the user for approval when required.
+
+                    """
+                } else {
+                    prefix += """
+                    [MCP SLASH COMMAND] \(mcpCommand.command): the user explicitly asked to use the connected MCP server "\(mcpCommand.serverName)" (tools prefixed `mcp_\(mcpCommand.serverSlug)_`). Choose and emit the best matching tool call now; the app will ask the user for approval when required.
+
+                    """
+                }
+            } else if AppSettings.shared.toolsEnabled {
+                prefix += ToolPromptBuilder.turnSchemaHints(
+                    for: ToolRegistry.shared.activeMCPTools,
+                    query: text,
+                    inputBudgetTokens: assistant.currentInputBudget
+                )
+            }
             if let kb { prefix += kb.block + "\n\n" }
             if !attachmentBlock.isEmpty { prefix += attachmentBlock + "\n" }
             if let visualContext, !visualContext.isEmpty {
@@ -3147,6 +3380,7 @@ struct CodingAssistantView: View {
                 messages[lastUserIdx].modelContent = "\(prefix)\(text)"
             }
         }
+        checkpointConversation()
         let llmMessages = messages.filter { $0.id != msgID }
         // Files are one-shot — clear after handing them to the model.
         if !attachments.isEmpty { pendingAttachments.removeAll() }
@@ -3172,6 +3406,7 @@ struct CodingAssistantView: View {
         // Wrap the generate kickoff in a small inline helper so the
         // `/mac` async-augment path can call it with a rewritten
         // message list without duplicating the closure bodies.
+        let conversationID = currentConversationID
         let startGenerate: @MainActor ([ChatMessage]) -> Void = { finalMessages in
             // Bind the optional logprob hook to a typed local first — a
             // `closure : nil` ternary can't be type-inferred inline inside a
@@ -3183,23 +3418,27 @@ struct CodingAssistantView: View {
             } else {
                 logprobHandler = nil
             }
+            let didFail = OSAllocatedUnfairLock(initialState: false)
             self.assistant.generate(
                 messages: finalMessages,
+                owner: replyOwner,
                 temperatureOverride: tempOverride,
                 topPOverride: topPOverride,
                 samplerConfig: samplerCfg,
                 jsonMode: useJSON,
                 collectLogprobs: useLogprobs,
+                batchesText: true,
                 onToken: { token in
                     Task { @MainActor in
                         if let idx = self.messages.firstIndex(where: { $0.id == msgID }) {
                             self.messages[idx].content += token
-                            self.stopAfterCompleteToolCallIfNeeded(messageID: msgID)
+                            self.stopAfterCompleteToolCallIfNeeded(messageID: msgID, token: token)
                         }
                     }
                 },
                 onLogprobToken: logprobHandler,
                 onComplete: { rate in
+                    if didFail.withLock({ $0 }) { return }
                     Task { @MainActor in
                         if let idx = self.messages.firstIndex(where: { $0.id == msgID }) {
                             if visualContext != nil,
@@ -3224,7 +3463,11 @@ struct CodingAssistantView: View {
                         let toolCall = AppSettings.shared.toolsEnabled
                             ? streamedCall ?? self.messages
                                 .first(where: { $0.id == msgID })
-                                .flatMap({ ToolRunner.extractCall(from: $0.content) })
+                                .flatMap({ ToolRunner.extractCall(
+                                from: $0.content,
+                                reasoningPrefilled: self.assistant.promptOpensReasoning(),
+                                includingUnusable: true
+                            ) })
                             : nil
                         if let call = toolCall {
                             // Tool protocol JSON is transport, not an answer.
@@ -3232,7 +3475,9 @@ struct CodingAssistantView: View {
                             // it with the eventual natural-language synthesis.
                             self.messages.removeAll { $0.id == msgID }
                             self.persistCurrentConversation()
-                            await self.executeToolCallAndFollowUp(call)
+                            self.launchActiveTurnTask {
+                                await self.executeToolCallAndFollowUp(call, depth: 0)
+                            }
                             return
                         }
                         if self.recoverUnfinishedReasoningIfNeeded(
@@ -3243,6 +3488,12 @@ struct CodingAssistantView: View {
                         }
                         self.persistCurrentConversation()
                         HapticManager.analysisComplete()
+                    }
+                },
+                onError: { errMsg in
+                    didFail.withLock { $0 = true }
+                    Task { @MainActor in
+                        self.handleGenerationError(messageID: msgID, errorMessage: errMsg)
                     }
                 }
             )
@@ -3255,11 +3506,14 @@ struct CodingAssistantView: View {
         // through to the un-augmented prompt (just with the `/mac`
         // token stripped) so chat keeps working when the Mac is off.
         if BridgeAgentMode.shared.isMacCommand(text) {
-            Task { @MainActor in
+            launchActiveTurnTask {
                 let augmented = await BridgeAgentMode.shared.augmented(
                     messages: runtimeMessages,
                     userText: text
                 )
+                guard !Task.isCancelled,
+                      !self.userAbortedToolTurn,
+                      self.currentConversationID == conversationID else { return }
                 startGenerate(augmented)
             }
         } else {
@@ -3275,6 +3529,43 @@ struct CodingAssistantView: View {
     private static let maxToolDepth = 5
 
     private func executeToolCallAndFollowUp(_ call: ToolCall, depth: Int = 0) async {
+        let conversationID = currentConversationID
+        activeToolTurnDepth = depth
+        guard !Task.isCancelled,
+              AssistantActivity.shouldFollowUpAfterTool(aborted: userAbortedToolTurn) else { return }
+        pendingToolCall = call
+        if call.isUnusable {
+            if let info = ToolRegistry.shared.mcpInfo(forAlias: call.name), info.rugPulled,
+               let tool = mcpManager.pausedTools(serverID: info.serverID).first(where: { $0.name == info.originalName }) {
+                pendingToolMCP = ToolMCPApproval(
+                    call: call, info: info, argumentsSummary: "", isTainted: false, depth: depth, pausedTool: tool
+                )
+            } else {
+                feedToolResultAndFollowUp(name: call.name, result: ToolRunner.unusableCallResult(call), depth: depth, didRun: false)
+            }
+            return
+        }
+        // "Write a website" needs no search, however the model reads it. Skip
+        // before the consent sheet; the reply then runs without tools.
+        if call.name == "web_search",
+           let request = AssistantActivity.latestUserRequest(messages),
+           AssistantActivity.isOfflineAuthoringRequest(request) {
+            lastWebCitations = []
+            feedToolResultAndFollowUp(name: "web_search",
+                                      result: AssistantActivity.skippedToolResult,
+                                      depth: depth)
+            return
+        }
+        // Likewise "an HTML page with a pastel background" gets drawn instead
+        // of written. Skip the image unless the user asked for a picture.
+        if call.name == "generate_image",
+           let request = AssistantActivity.latestUserRequest(messages),
+           AssistantActivity.isCodeRequestWithoutImage(request) {
+            feedToolResultAndFollowUp(name: "generate_image",
+                                      result: AssistantActivity.skippedToolResult,
+                                      depth: depth)
+            return
+        }
         // Web access is consent-gated. When the model asks to search and the
         // user's mode is "ask every time", ToolRunner.runWebSearch would just
         // hard-fail (it can't pop UI from inside the runner). Intercept here
@@ -3287,11 +3578,23 @@ struct CodingAssistantView: View {
                 .trimmingCharacters(in: .whitespacesAndNewlines),
            !q.isEmpty {
             let payload = webPayload(from: q)
-            switch WebToolService.shared.settings.mode {
+            switch WebToolService.shared.settings.effectiveAccessMode {
             case .askEveryTime:
                 pendingToolWeb = ToolWebApproval(query: q, payload: payload, depth: depth)
                 return   // resumed by the sheet's buttons
             case .alwaysAllow:
+                // Private local context (calendar, knowledge base, local files,
+                // images, or /mac context) must not be exfiltrated via an
+                // automatic outbound search after indirect prompt injection;
+                // require explicit per-request approval when tainted.
+                let hasPrivateContext = AssistantActivity.hasTaintedOrPrivateContext(
+                    messages,
+                    hasPendingAttachments: !pendingAttachments.isEmpty || hasInsertedMCPPrompt
+                )
+                if hasPrivateContext {
+                    pendingToolWeb = ToolWebApproval(query: q, payload: payload, depth: depth)
+                    return
+                }
                 await runToolWebAndFollowUp(query: q, payload: payload, depth: depth)
                 return
             case .off:
@@ -3304,7 +3607,50 @@ struct CodingAssistantView: View {
                 return
             }
         }
+        if let mcpInfo = ToolRegistry.shared.mcpInfo(forAlias: call.name) {
+            let isTainted = AssistantActivity.hasTaintedOrPrivateContext(
+                messages,
+                hasPendingAttachments: !pendingAttachments.isEmpty || hasInsertedMCPPrompt
+            )
+            let serverConfig = mcpManager.server(for: mcpInfo.serverID)
+            let autoAllowed = mcpManager.settings.hasAcceptedPrivacyDisclosure
+                && serverConfig?.approvalPolicy == .allowReadOnly
+                && !mcpInfo.rugPulled
+                && mcpInfo.annotations?.readOnlyHint == true
+                && mcpInfo.annotations?.destructiveHint != true
+                && mcpInfo.annotations?.openWorldHint == false
+                && !isTainted
+            if autoAllowed {
+                runMCPToolAndFollowUp(call: call, info: mcpInfo, depth: depth)
+                return
+            }
+            let argsSummary = Self.formatMCPArgumentsSummary(call.args)
+            pendingToolMCP = ToolMCPApproval(
+                call: call,
+                info: mcpInfo,
+                argumentsSummary: argsSummary,
+                isTainted: isTainted,
+                depth: depth
+            )
+            return
+        }
+        if PersonalDataTool.names.contains(call.name) {
+            do {
+                pendingToolPersonal = ToolPersonalApproval(name: call.name, action: try PersonalDataTool.parse(call), depth: depth)
+            } catch let invalid as PersonalDataTool.Invalid {
+                feedToolResultAndFollowUp(name: call.name, result: invalid.message, depth: depth)
+            } catch {}
+            return   // resumed by the approval card
+        }
         if call.name == "file_read" {
+            // "Create an index.html" has nothing to read: answer with the code.
+            if let request = AssistantActivity.latestUserRequest(messages),
+               AssistantActivity.isAuthoringRequestWithoutFile(request) {
+                feedToolResultAndFollowUp(name: "file_read",
+                                          result: AssistantActivity.skippedToolResult,
+                                          depth: depth)
+                return
+            }
             let prompt = ((call.args["prompt"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines))
             pendingToolFile = ToolFileRequest(
@@ -3314,59 +3660,184 @@ struct CodingAssistantView: View {
             return
         }
 
-        ToastCenter.shared.info("Running tool: \(call.name)")
+        runningToolName = call.name
         let result = await ToolRunner.run(call)
+        runningToolName = nil
+        guard !Task.isCancelled,
+              currentConversationID == conversationID,
+              AssistantActivity.shouldFollowUpAfterTool(aborted: userAbortedToolTurn) else {
+            return
+        }
+        if call.name == "describe_image",
+           assistant.activeExecutionLocation == .localDownloaded,
+           !assistant.isSelectedLocalModelResident {
+            await assistant.load(reselectFromSettings: false)
+        }
+        guard !Task.isCancelled,
+              currentConversationID == conversationID,
+              AssistantActivity.shouldFollowUpAfterTool(aborted: userAbortedToolTurn) else {
+            return
+        }
+        guard result != ToolRunner.cancelledWebResult else { return }
         if call.name == "web_search" {
             lastWebCitations = []
         }
         // generate_image is fire-and-forget — the diffusion result lands on
-        // ImageGenerationService asynchronously. Start a bounded waiter that
-        // drops the finished image into the chat inline, in addition to the
-        // textual status the model synthesises from below.
+        // ImageGenerationService asynchronously. Start a waiter that drops the
+        // finished image into the chat inline.
         if call.name == "generate_image", result.hasPrefix("Started generating") {
-            appendGeneratedImageWhenReady()
+            appendGeneratedImageWhenReady(prompt: (call.args["prompt"] as? String) ?? "")
+            // Diffusion unloads the assistant at once, so a synthesis turn would
+            // be cancelled and leave the request unanswered — the model then
+            // re-calls generate_image on the next prompt. The image message
+            // answers the turn instead.
+            feedToolResultAndFollowUp(name: call.name, result: result, depth: depth, followUp: false)
+            return
         }
         feedToolResultAndFollowUp(name: call.name, result: result, depth: depth)
+    }
+
+    private func runPersonalToolAndFollowUp(_ req: ToolPersonalApproval) async {
+        let conversationID = currentConversationID
+        runningToolName = req.name
+        let result = await PersonalDataTool.run(req.action)
+        runningToolName = nil
+        guard !Task.isCancelled,
+              currentConversationID == conversationID,
+              AssistantActivity.shouldFollowUpAfterTool(aborted: userAbortedToolTurn) else {
+            return
+        }
+        feedToolResultAndFollowUp(name: req.name, result: result, depth: req.depth)
+    }
+
+    private static func formatMCPArgumentsSummary(_ args: [String: Any]) -> String {
+        guard !args.isEmpty,
+              JSONSerialization.isValidJSONObject(args),
+              let data = try? JSONSerialization.data(withJSONObject: args, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else {
+            return "{}"
+        }
+        let raw = String(decoding: data, as: UTF8.self)
+        let limit = 1_500
+        guard raw.count > limit else { return raw }
+        return String(raw.prefix(limit)) + "\n… (+\(raw.count - limit) chars)"
+    }
+
+    private func runMCPToolAndFollowUp(call: ToolCall, info: RegisteredMCPTool, depth: Int) {
+        activeMCPToolTask?.cancel()
+        let runID = UUID()
+        let conversationID = currentConversationID
+        activeMCPToolRunID = runID
+        runningToolName = call.name
+        mcpToolProgress = nil
+        if mcpManager.hostsLinuxVM(serverID: info.serverID) {
+            vmPreview.begin(
+                id: runID, serverID: info.serverID, tool: info.originalName, args: call.args, startsTurn: depth == 0
+            )
+        }
+        activeMCPToolTask = Task { @MainActor in
+            let outcome = await mcpManager.callTool(
+                serverID: info.serverID,
+                originalToolName: info.originalName,
+                expectedPinnedHash: info.pinnedHash.isEmpty ? nil : info.pinnedHash,
+                arguments: call.args
+            ) { progress in
+                guard self.activeMCPToolRunID == runID else { return }
+                self.mcpToolProgress = progress
+            }
+            self.vmPreview.finish(id: runID)
+            guard self.activeMCPToolRunID == runID else { return }
+            self.activeMCPToolTask = nil
+            self.activeMCPToolRunID = nil
+            self.mcpToolProgress = nil
+            self.runningToolName = nil
+            guard !Task.isCancelled,
+                  self.currentConversationID == conversationID,
+                  UIApplication.shared.applicationState != .background,
+                  AssistantActivity.shouldFollowUpAfterTool(aborted: self.userAbortedToolTurn) else {
+                return
+            }
+            self.feedToolResultAndFollowUp(name: call.name, result: outcome.text, depth: depth)
+        }
+    }
+
+    /// Leaves an answer in the chat when leaving the app stops a tool, so the
+    /// person doesn't come back to a question with nothing under it.
+    private func noteInterruptedMCPTool() {
+        guard let name = activeMCPToolTask != nil ? runningToolName : pendingToolMCP?.call.name else { return }
+        feedToolResultAndFollowUp(
+            name: name,
+            result: "The app went to the background before this tool finished. Its result is unknown.",
+            followUp: false
+        )
+        messages.append(ChatMessage(
+            role: .assistant,
+            content: loc.t("The tool stopped because the app went to the background. Ask again to continue.")
+        ))
+        persistCurrentConversation()
     }
 
     /// Polls `ImageGenerationService` (bounded) for the image produced by a
     /// `generate_image` tool call and appends it to the conversation as an
     /// assistant image message, so the result is visible inline rather than
-    /// only in the Image tab. No-ops on timeout or generation failure.
-    private func appendGeneratedImageWhenReady() {
+    /// only in the Image tab. A failure or cancel appends a short notice, then
+    /// the assistant model is reloaded. The image lands in the conversation that asked for it, however long the
+    /// image model takes to load. A 3-minute cap used to drop it: SDXL Turbo
+    /// can take longer.
+    private func appendGeneratedImageWhenReady(prompt: String) {
         let service = ImageGenerationService.shared
+        guard let conversationID = currentConversationID else { return }
         let baseline = service.image   // any image already present, for identity diff
-        Task { @MainActor in
-            let deadline = Date().addingTimeInterval(180)   // 3-minute safety cap
-            while Date() < deadline {
-                if case .failed = service.state { return }
-                // A fresh, fully-decoded image is a different instance than
-                // whatever was there when the tool fired.
-                if let img = service.image, img !== baseline {
-                    if case .generating = service.state {
-                        // a later denoise step is still publishing — keep waiting
-                    } else if let data = Self.makeThumbnailJPEG(img) {
-                        self.messages.append(ChatMessage(role: .assistant,
-                                                         content: "",
-                                                         imageThumbnailData: data))
-                        self.persistCurrentConversation()
-                        return
-                    } else {
-                        return
-                    }
-                }
+        activeImageGenTask?.cancel()
+        activeImageGenTask = Task { @MainActor in
+            defer { self.activeImageGenTask = nil }
+            // Generation ends in a result, a failure or a cancellation.
+            while !Task.isCancelled && service.isRunning {
                 try? await Task.sleep(nanoseconds: 400_000_000)   // 0.4s
             }
+            guard !Task.isCancelled else { return }
+            // This message is the assistant's answer to the tool turn, so the
+            // model sees the request as done (see executeToolCallAndFollowUp).
+            let message: ChatMessage
+            if let img = service.image, img !== baseline,
+               let data = Self.makeThumbnailJPEG(img) {
+                message = ChatMessage(role: .assistant, content: "",
+                                      modelContent: "I generated the image for: \"\(prompt)\".",
+                                      imageThumbnailData: data)
+            } else {
+                message = ChatMessage(role: .assistant, content: self.loc.t("Image generation didn't finish."))
+            }
+            if conversationID == self.currentConversationID {
+                self.messages.append(message)
+                self.persistCurrentConversation()
+            } else {
+                self.store.update(id: conversationID, messages: self.store.messages(for: conversationID) + [message])
+            }
+            // Diffusion unloaded the assistant to fit its weights. Reload the
+            // conversation's model (success, failure or cancel) so chat resumes.
+            guard !Task.isCancelled, self.isActive else { return }
+            await self.ensureModelReady()
         }
     }
 
     /// Runs a consented web_search (bypassing the runner's mode gate, since
     /// the user just approved it in the sheet) and continues the follow-up.
     private func runToolWebAndFollowUp(query: String, payload: QueryOrURL, depth: Int) async {
-        ToastCenter.shared.info("Running tool: web_search")
+        let conversationID = currentConversationID
+        guard !Task.isCancelled,
+              AssistantActivity.shouldFollowUpAfterTool(aborted: userAbortedToolTurn) else {
+            runningToolName = nil
+            return
+        }
+        runningToolName = "web_search"
         let result = await WebToolService.shared.runWebTool(
             for: payload, originalMessage: query
         )
+        runningToolName = nil
+        guard !Task.isCancelled,
+              currentConversationID == conversationID,
+              AssistantActivity.shouldFollowUpAfterTool(aborted: userAbortedToolTurn) else {
+            return
+        }
         let block: String
         switch result {
         case .success(let pkg):
@@ -3374,6 +3845,8 @@ struct CodingAssistantView: View {
             block = pkg.renderedBlock.isEmpty
                 ? "Web search returned no usable content."
                 : pkg.renderedBlock
+        case .failure(.cancelled):
+            return
         case .failure(let err):
             lastWebCitations = []
             block = "Web search failed: \(err.localizedDescription)"
@@ -3422,12 +3895,15 @@ struct CodingAssistantView: View {
             """
         ))
 
+        let didFail = OSAllocatedUnfairLock(initialState: false)
         assistant.generate(
             messages: recoveryContext,
+            owner: replyOwner,
             maxTokensOverride: 768,
             temperatureOverride: 0.2,
             topPOverride: 0.9,
             forceNoThinking: true,
+            batchesText: true,
             onToken: { token in
                 Task { @MainActor in
                     if let idx = self.messages.firstIndex(where: { $0.id == messageID }) {
@@ -3436,6 +3912,7 @@ struct CodingAssistantView: View {
                 }
             },
             onComplete: { rate in
+                if didFail.withLock({ $0 }) { return }
                 Task { @MainActor in
                     if let idx = self.messages.firstIndex(where: { $0.id == messageID }) {
                         if self.messages[idx].content
@@ -3453,6 +3930,12 @@ struct CodingAssistantView: View {
                     self.persistCurrentConversation()
                     HapticManager.analysisComplete()
                 }
+            },
+            onError: { errMsg in
+                didFail.withLock { $0 = true }
+                Task { @MainActor in
+                    self.handleGenerationError(messageID: messageID, errorMessage: errMsg)
+                }
             }
         )
         return true
@@ -3460,10 +3943,23 @@ struct CodingAssistantView: View {
 
     /// Appends a `tool_result` block as a user turn and asks the model for the
     /// natural-language follow-up. Shared by every tool path.
-    private func feedToolResultAndFollowUp(name: String, result: String, depth: Int = 0) {
+    /// `didRun: false`: the app answered for the tool, which never ran.
+    private func feedToolResultAndFollowUp(name: String, result: String, depth: Int = 0, followUp: Bool = true, didRun: Bool = true) {
+        runningToolName = nil
+        activeToolTurnDepth = depth
         let resultBlock = ToolRunner.resultBlock(name: name, result: result)
-        let resultMessage = ChatMessage(role: .user, content: resultBlock)
+        var resultMessage = ChatMessage(role: .user, content: resultBlock)
+        if let call = pendingToolCall, call.name == name {
+            resultMessage.toolCallJSON = call.json
+        }
+        pendingToolCall = nil
         messages.append(resultMessage)
+        guard followUp,
+              UIApplication.shared.applicationState != .background,
+              AssistantActivity.shouldFollowUpAfterTool(aborted: userAbortedToolTurn) else {
+            persistCurrentConversation()
+            return
+        }
 
         let followUpMsg = assistantStreamingMessage()
         messages.append(followUpMsg)
@@ -3471,24 +3967,36 @@ struct CodingAssistantView: View {
         let validCitations: Set<Int> = name == "web_search"
             ? Set(lastWebCitations.map(\.index))
             : []
+        // After a declined tool the rest of the turn answers without tools.
+        let declined = AssistantActivity.userDeclinedToolThisTurn(messages)
         let followUpContext = preparedRuntimeContext(toolFollowUpContext(
             name: name,
             result: result,
+            didRun: didRun,
             resultMessageID: resultMessage.id,
             followID: followID
-        ))
+        )).map { message -> ChatMessage in
+            guard declined, message.role == .system else { return message }
+            var withoutTools = message
+            withoutTools.content = ToolRunner.removingSystemPromptAddendum(from: message.content)
+            return withoutTools
+        }
 
+        let didFail = OSAllocatedUnfairLock(initialState: false)
         assistant.generate(
             messages: followUpContext,
+            owner: replyOwner,
+            batchesText: true,
             onToken: { token in
                 Task { @MainActor in
                     if let idx = self.messages.firstIndex(where: { $0.id == followID }) {
                         self.messages[idx].content += token
-                        self.stopAfterCompleteToolCallIfNeeded(messageID: followID)
+                        self.stopAfterCompleteToolCallIfNeeded(messageID: followID, token: token)
                     }
                 }
             },
             onComplete: { rate in
+                if didFail.withLock({ $0 }) { return }
                 Task { @MainActor in
                     if let idx = self.messages.firstIndex(where: { $0.id == followID }) {
                         self.messages[idx].isStreaming = false
@@ -3500,32 +4008,46 @@ struct CodingAssistantView: View {
                     let streamedCall = self.detectedStreamingToolCalls.removeValue(
                         forKey: followID
                     )
-                    let nextCall = AppSettings.shared.toolsEnabled && depth + 1 < Self.maxToolDepth
+                    let nextCall = AppSettings.shared.toolsEnabled && !declined && depth + 1 < Self.maxToolDepth
                         ? streamedCall ?? self.messages
                             .first(where: { $0.id == followID })
-                            .flatMap({ ToolRunner.extractCall(from: $0.content) })
+                            .flatMap({ ToolRunner.extractCall(
+                                from: $0.content,
+                                reasoningPrefilled: self.assistant.promptOpensReasoning(),
+                                includingUnusable: true
+                            ) })
                         : nil
                     if let next = nextCall {
                         self.messages.removeAll { $0.id == followID }
                         self.persistCurrentConversation()
-                        await self.executeToolCallAndFollowUp(next, depth: depth + 1)
+                        self.launchActiveTurnTask {
+                            await self.executeToolCallAndFollowUp(next, depth: depth + 1)
+                        }
                         return
                     }
                     if self.recoverUnfinishedReasoningIfNeeded(
                         messageID: followID,
                         contextMessages: followUpContext,
-                        validCitations: validCitations
+                        validCitations: validCitations,
+                        depth: depth + 1
                     ) {
                         return
                     }
                     if let idx = self.messages.firstIndex(where: { $0.id == followID }),
                        !validCitations.isEmpty {
-                        let raw = self.messages[idx].content
-                        let cited = WebToolPromptBuilder.citedIndices(in: raw)
-                        self.lastUsedCitedIndices = cited.intersection(validCitations)
-                        self.messages[idx].content = WebToolPromptBuilder.filterFakeCitations(
-                            answer: raw,
-                            validIndices: validCitations
+                        let final = WebToolPromptBuilder.finalizedAnswer(
+                            self.messages[idx].content, validIndices: validCitations
+                        )
+                        self.lastUsedCitedIndices = final.shownIndices
+                        self.messages[idx].content = final.answer
+                    }
+                    // Out of tool rounds, or a tool was declined: this call
+                    // won't run, so its markup must not stand as the answer.
+                    if AppSettings.shared.toolsEnabled,
+                       let idx = self.messages.firstIndex(where: { $0.id == followID }) {
+                        self.messages[idx].content = AssistantActivity.replacingLeftoverToolCall(
+                            in: self.messages[idx].content,
+                            with: self.loc.t("I couldn't finish this with the tools available. Try asking in a different way.")
                         )
                     }
                     // Multi-step agent loop: if the model asked for ANOTHER
@@ -3533,6 +4055,12 @@ struct CodingAssistantView: View {
                     // so it can chain (e.g. knowledge_base → web_search →
                     // answer) instead of being limited to a single tool call.
                     self.persistCurrentConversation()
+                }
+            },
+            onError: { errMsg in
+                didFail.withLock { $0 = true }
+                Task { @MainActor in
+                    self.handleGenerationError(messageID: followID, errorMessage: errMsg)
                 }
             }
         )
@@ -3545,12 +4073,13 @@ struct CodingAssistantView: View {
     private func toolFollowUpContext(
         name: String,
         result: String,
+        didRun: Bool,
         resultMessageID: UUID,
         followID: UUID
     ) -> [ChatMessage] {
         var context = messages.filter { $0.id != followID }
         if let idx = context.firstIndex(where: { $0.id == resultMessageID }) {
-            context[idx].content = ToolRunner.resultForModelContext(name: name, result: result)
+            context[idx].content = ToolRunner.resultForModelContext(name: name, result: result, didRun: didRun)
         }
         guard name == "web_search" else { return context }
 
@@ -3579,26 +4108,15 @@ struct CodingAssistantView: View {
 
     // MARK: - Sampler override status (computed for the toggle pill)
 
-    /// True when either the temperature or top-p override is set. Used
-    /// to color the disclosure pill (accent vs muted) so the user can
-    /// tell at a glance that the next send will deviate from defaults.
+    /// True when any per-send sampler override is set. Used to color the
+    /// disclosure indicator and report VoiceOver value accurately so the user
+    /// can tell at a glance that the next send deviates from defaults.
     private var samplerOverrideActive: Bool {
-        nextSendTemperature != nil || nextSendTopP != nil
-    }
-
-    /// Short label inside the disclosure pill. Either "sampling" (no
-    /// override) or "T 0.42 · P 0.85" so the active override values are
-    /// visible without expanding the row.
-    private var samplerStatusLabel: String {
-        guard samplerOverrideActive else { return "sampling" }
-        var parts: [String] = []
-        if let t = nextSendTemperature {
-            parts.append(String(format: "T %.2f", t))
-        }
-        if let p = nextSendTopP {
-            parts.append(String(format: "P %.2f", p))
-        }
-        return parts.joined(separator: " · ")
+        nextSendTemperature != nil
+            || nextSendTopP != nil
+            || nextSendTopK != nil
+            || nextSendRepetitionPenalty != nil
+            || nextSendSeed != nil
     }
 
     // MARK: - Quick actions
@@ -3609,6 +4127,11 @@ struct CodingAssistantView: View {
     /// state machinery (streaming message append, web tool decision,
     /// stop-button toolbar, etc.) keeps working unchanged.
     private func sendQuickAction(_ kind: QuickActionKind) {
+        if kind == .continueReply,
+           AssistantActivity.continuationMessageIndex(in: messages) != nil {
+            continueTruncatedReply()
+            return
+        }
         let prompt: String = {
             switch kind {
             case .continueReply:
@@ -3622,17 +4145,123 @@ struct CodingAssistantView: View {
             }
         }()
         HapticManager.impact(.light)
-        // Route through sendOffline rather than mutating inputText so the
-        // composer field stays untouched — the user might already have
-        // typed a draft they don't want overwritten. sendOffline is the
-        // same code path the Send button uses below the web-tool gate.
         sendOffline(text: prompt)
+    }
+
+    /// A reply that stopped at its token limit mid-answer continues once on
+    /// its own, so answers aren't cut at the cap. After that the Continue
+    /// button stays available. A user Stop marks the turn interrupted, which
+    /// `continuationMessageIndex` refuses.
+    @MainActor
+    private func autoContinueTruncatedReplyIfNeeded(messageID: UUID, depth: Int = 0) -> Bool {
+        guard !autoContinuedMessageIDs.contains(messageID),
+              assistant.state == .ready,
+              let idx = AssistantActivity.continuationMessageIndex(in: messages),
+              messages[idx].id == messageID else { return false }
+        autoContinuedMessageIDs.insert(messageID)
+        continueTruncatedReply(depth: depth)
+        return true
+    }
+
+    /// Resume the last truncated assistant turn in the same bubble.
+    /// Standard GGUFs keep the native KV when possible; otherwise this
+    /// re-prefills an open assistant turn (still no fake "continue" user message).
+    private func continueTruncatedReply(depth: Int? = nil) {
+        guard assistant.state == .ready,
+              let idx = AssistantActivity.continuationMessageIndex(in: messages)
+        else { return }
+        let currentDepth = depth ?? activeToolTurnDepth
+        activeToolTurnDepth = currentDepth
+        userAbortedToolTurn = false
+        cancelActiveTurnTasks()
+        pendingToolWeb = nil
+        pendingToolFile = nil
+        pendingToolPersonal = nil
+        pendingToolMCP = nil
+        showToolFilePicker = false
+        runningToolName = nil
+        messages[idx].isStreaming = true
+        messages[idx].hitTokenLimit = false
+        messages[idx].wasInterrupted = false
+        let msgID = messages[idx].id
+        beginFollowingConversationTurn()
+        let context = preparedRuntimeContext(messages)
+        HapticManager.impact(.light)
+        let didFail = OSAllocatedUnfairLock(initialState: false)
+        assistant.generate(
+            messages: context,
+            owner: replyOwner,
+            resumeTruncatedReply: true,
+            batchesText: true,
+            onToken: { token in
+                Task { @MainActor in
+                    if let i = self.messages.firstIndex(where: { $0.id == msgID }) {
+                        self.messages[i].content += token
+                        self.stopAfterCompleteToolCallIfNeeded(messageID: msgID, token: token)
+                    }
+                }
+            },
+            onComplete: { rate in
+                if didFail.withLock({ $0 }) { return }
+                Task { @MainActor in
+                    if let i = self.messages.firstIndex(where: { $0.id == msgID }) {
+                        self.messages[i].isStreaming = false
+                        self.recordGenerationMetrics(
+                            messageID: msgID,
+                            tokensPerSecond: rate
+                        )
+                    }
+                    let streamedCall = self.detectedStreamingToolCalls.removeValue(forKey: msgID)
+                    let toolCall = AppSettings.shared.toolsEnabled && currentDepth < Self.maxToolDepth
+                        ? streamedCall ?? self.messages
+                            .first(where: { $0.id == msgID })
+                            .flatMap({ ToolRunner.extractCall(
+                                from: $0.content,
+                                reasoningPrefilled: self.assistant.promptOpensReasoning(),
+                                includingUnusable: true
+                            ) })
+                        : nil
+                    if let call = toolCall {
+                        self.messages.removeAll { $0.id == msgID }
+                        self.persistCurrentConversation()
+                        self.launchActiveTurnTask {
+                            await self.executeToolCallAndFollowUp(call, depth: currentDepth)
+                        }
+                        return
+                    }
+                    if self.recoverUnfinishedReasoningIfNeeded(
+                        messageID: msgID,
+                        contextMessages: context,
+                        depth: currentDepth
+                    ) {
+                        return
+                    }
+                    self.persistCurrentConversation()
+                    HapticManager.analysisComplete()
+                }
+            },
+            onError: { errMsg in
+                didFail.withLock { $0 = true }
+                Task { @MainActor in
+                    self.handleGenerationError(messageID: msgID, errorMessage: errMsg)
+                }
+            }
+        )
     }
 
     // MARK: - Regenerate
 
     private func regenerateLastResponse() {
-        assistant.stopGeneration()
+        userAbortedToolTurn = false
+        activeToolTurnDepth = 0
+        cancelActiveTurnTasks()
+        pendingToolWeb = nil
+        pendingToolFile = nil
+        pendingToolPersonal = nil
+        pendingToolMCP = nil
+        showToolFilePicker = false
+        runningToolName = nil
+        assistant.stopGeneration(owner: replyOwner)
         // Remove all trailing assistant messages to replay from the last user turn.
         while let last = messages.last, last.role == .assistant {
             messages.removeLast()
@@ -3642,20 +4271,26 @@ struct CodingAssistantView: View {
         let assistantMsg = assistantStreamingMessage()
         messages.append(assistantMsg)
         let msgID = assistantMsg.id
+        beginFollowingConversationTurn()
         let regenerateContext = preparedRuntimeContext(
             messages.filter { $0.id != msgID }
         )
 
+        let didFail = OSAllocatedUnfairLock(initialState: false)
         assistant.generate(
             messages: regenerateContext,
+            owner: replyOwner,
+            batchesText: true,
             onToken: { token in
                 Task { @MainActor in
                     if let idx = self.messages.firstIndex(where: { $0.id == msgID }) {
                         self.messages[idx].content += token
+                        self.stopAfterCompleteToolCallIfNeeded(messageID: msgID, token: token)
                     }
                 }
             },
             onComplete: { rate in
+                if didFail.withLock({ $0 }) { return }
                 Task { @MainActor in
                     if let idx = self.messages.firstIndex(where: { $0.id == msgID }) {
                         self.messages[idx].isStreaming = false
@@ -3663,6 +4298,24 @@ struct CodingAssistantView: View {
                             messageID: msgID,
                             tokensPerSecond: rate
                         )
+                    }
+                    let streamedCall = self.detectedStreamingToolCalls.removeValue(forKey: msgID)
+                    let toolCall = AppSettings.shared.toolsEnabled
+                        ? streamedCall ?? self.messages
+                            .first(where: { $0.id == msgID })
+                            .flatMap({ ToolRunner.extractCall(
+                                from: $0.content,
+                                reasoningPrefilled: self.assistant.promptOpensReasoning(),
+                                includingUnusable: true
+                            ) })
+                        : nil
+                    if let call = toolCall {
+                        self.messages.removeAll { $0.id == msgID }
+                        self.persistCurrentConversation()
+                        self.launchActiveTurnTask {
+                            await self.executeToolCallAndFollowUp(call, depth: 0)
+                        }
+                        return
                     }
                     if self.recoverUnfinishedReasoningIfNeeded(
                         messageID: msgID,
@@ -3673,21 +4326,77 @@ struct CodingAssistantView: View {
                     self.persistCurrentConversation()
                     HapticManager.analysisComplete()
                 }
+            },
+            onError: { errMsg in
+                didFail.withLock { $0 = true }
+                Task { @MainActor in
+                    self.handleGenerationError(messageID: msgID, errorMessage: errMsg)
+                }
             }
         )
     }
 
     // MARK: - Chat image grounding
 
-    /// Gives text-only assistant models real image understanding without
-    /// keeping two large runtimes resident at once. The visual model runs
-    /// first, is released by `assistant.load()`, and its factual output is
-    /// injected only into the model-facing copy of the user turn.
+    /// Loads an unloaded local vision-capable assistant before deciding whether
+    /// external visual grounding is needed. If the model loads with a live
+    /// vision runtime, the turn is sent natively without touching SmolVLM2.
+    @MainActor
+    private func loadVisionAssistantOrGround(displayText: String) async {
+        let conversationID = currentConversationID
+        await assistant.load(reselectFromSettings: false)
+        guard !Task.isCancelled,
+              !userAbortedToolTurn,
+              currentConversationID == conversationID else {
+            isPreparingImageContext = false
+            return
+        }
+        if assistant.isVisionChatCapable, assistant.canGenerateSelectedTarget {
+            isPreparingImageContext = false
+            sendOffline(text: displayText, cardCommand: Self.cardSlashCommand(in: displayText))
+            return
+        }
+        ToastCenter.shared.info(
+            "Analyzing image on device",
+            detail: "The visual model will hand its description to \(assistant.activeDisplayName)."
+        )
+        await sendWithVisualGrounding(displayText: displayText)
+    }
+
+    /// Gives text-only assistant models (or vision models loaded in bounded
+    /// text-only mode due to device memory limits) real image understanding
+    /// without keeping two large runtimes resident at once. The local assistant
+    /// is drained first so memory admission sees the real headroom for the
+    /// visual model, then reloaded after grounding completes.
     @MainActor
     private func sendWithVisualGrounding(displayText: String) async {
+        let conversationID = currentConversationID
+        defer { isPreparingImageContext = false }
+
         var attachments = pendingImageThumbnails
         if attachments.isEmpty, let data = pendingImageThumbnail {
             attachments = [ChatMessage.ImageAttachment(data: data, caption: nil)]
+        }
+
+        // If the active local model itself supports vision yet still reached
+        // external grounding, its vision envelope didn't fit on this device —
+        // exclude it so grounding doesn't waste time retrying the same repo.
+        let excludedRepoID = assistant.activeExecutionLocation == .localDownloaded
+            && assistant.activeModelSupportsVision
+            ? assistant.activeModel.repoID
+            : nil
+
+        // Drain the local chat runtime up front so `availableMemoryForModel`
+        // reflects the true headroom available to the grounding VLM instead of
+        // rejecting capable 2B–4B VLMs and falling through to SmolVLM2.
+        if assistant.activeExecutionLocation == .localDownloaded,
+           assistant.isSelectedLocalModelResident {
+            await assistant.unloadAndWaitForCleanup()
+        }
+        guard !Task.isCancelled,
+              !userAbortedToolTurn,
+              currentConversationID == conversationID else {
+            return
         }
 
         let visualPrompt = """
@@ -3698,11 +4407,22 @@ struct CodingAssistantView: View {
         var grounded: [String] = []
 
         for (index, attachment) in attachments.enumerated() {
+            guard !Task.isCancelled,
+                  !userAbortedToolTurn,
+                  currentConversationID == conversationID else {
+                return
+            }
             guard let image = UIImage(data: attachment.data) else { continue }
             let rawDescription = await describeForChatGrounding(
                 image: image,
-                prompt: visualPrompt
+                prompt: visualPrompt,
+                excludedRepoID: excludedRepoID
             )
+            guard !Task.isCancelled,
+                  !userAbortedToolTurn,
+                  currentConversationID == conversationID else {
+                return
+            }
             let description = ImageGroundingSanitizer.clean(rawDescription)
             if !description.isEmpty {
                 grounded.append("Image \(index + 1):\n\(description)")
@@ -3714,9 +4434,16 @@ struct CodingAssistantView: View {
 
         // A local assistant load drains whichever visual backend was selected.
         // PCC has no resident weights, so it only refreshes availability.
-        await assistant.load()
+        // Preserve the conversation's active model: reloading with
+        // reselectFromSettings would revert a per-chat LFM3 pick to the
+        // saved default (often Qwen2.5-Coder) after image grounding.
+        await assistant.load(reselectFromSettings: false)
+        guard !Task.isCancelled,
+              !userAbortedToolTurn,
+              currentConversationID == conversationID else {
+            return
+        }
         guard assistant.canGenerateSelectedTarget else {
-            isPreparingImageContext = false
             inputText = displayText
             ToastCenter.shared.error(
                 "Couldn't resume the selected assistant",
@@ -3726,11 +4453,24 @@ struct CodingAssistantView: View {
         }
 
         guard !grounded.isEmpty else {
-            isPreparingImageContext = false
             inputText = displayText
+            let hasReadyVisionModel = !LlamaCppVLMService.discoveredGGUFVLMDirectories().isEmpty
+                || ModelDownloadCenter.shared.models.contains { model in
+                    model.supportsCategory(.vlm)
+                        && !model.isRequired
+                        && VisualModelInstallStatus.runStatus(for: model).isReady
+                }
+            if !hasReadyVisionModel,
+               let candidate = ModelDownloadCenter.shared.models.first(where: {
+                   $0.sourceRepoID == "LiquidAI/LFM3-VL-2B-GGUF"
+                       && VisualModelInstallStatus.runStatus(for: $0) != .ready
+               }) {
+                visionDownloadPrompt = candidate
+                return
+            }
             ToastCenter.shared.error(
                 "Image analysis unavailable",
-                detail: "Download or select a visual model in Models, then try again. The image remains attached."
+                detail: loc.t("Download this model in the Model Center to enable it.")
             )
             return
         }
@@ -3740,48 +4480,126 @@ struct CodingAssistantView: View {
     }
 
     @MainActor
-    private func describeForChatGrounding(image: UIImage, prompt: String) async -> String {
-        // SmolVLM2-500M Q8 is the smallest compatible visual runtime shipped
-        // by the app (~520 MB on disk / ~850 MB working set). Prefer it for
-        // text-model handoffs regardless of the heavier Lens model the user
-        // may have selected. The llama.cpp + mtmd path also avoids the known
-        // upstream MLX SmolVLM2 tiling crash.
-        if BundledVLMInstaller.isInstalled {
-            let smol = LlamaCppVLMService.shared
-            if smol.activeRepoID != BundledVLMInstaller.bundledRepoID {
-                await smol.switchTo(repoID: BundledVLMInstaller.bundledRepoID)
+    private func describeForChatGrounding(
+        image: UIImage,
+        prompt: String,
+        excludedRepoID: String? = nil
+    ) async -> String {
+        let availableBytes = UInt64(max(0, MemoryAdvisor.availableMemoryForModel))
+        let ordered = VisionRoutingPolicy.orderedGroundingCandidates(
+            candidates: VisionRoutingPolicy.installedCandidates(includeFastVLMDefault: true),
+            availableBytes: availableBytes,
+            excludedRepoID: excludedRepoID
+        )
+
+        for candidate in ordered {
+            guard !Task.isCancelled else { return "" }
+            let output: String
+            if candidate.isFastVLMDefault {
+                output = await describeWithVisualSelection(
+                    image: image,
+                    prompt: prompt,
+                    storedSelection: LocalModelRegistry.defaultVisionSelectionID
+                )
+            } else if candidate.runtime == .llamaCpp {
+                output = await describeWithGGUF(
+                    repoID: candidate.repoID,
+                    image: image,
+                    prompt: prompt
+                )
+            } else {
+                output = await describeWithMLX(
+                    repoID: candidate.repoID,
+                    image: image,
+                    prompt: prompt
+                )
             }
-            if case .ready = smol.state {
-                let accumulator = OSAllocatedUnfairLock(initialState: "")
-                let output: String = await withCheckedContinuation { continuation in
-                    smol.describe(
-                        image: image,
-                        prompt: prompt,
-                        maxTokens: 320,
-                        onToken: { token in
-                            accumulator.withLock { text in
-                                if text.count < 1_800 { text += token }
-                            }
-                        },
-                        onComplete: { _ in
-                            continuation.resume(returning: accumulator.withLock { $0 })
-                        }
-                    )
-                }
-                if !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Diagnostics.shared.breadcrumb(
-                        "chat image grounded with bundled SmolVLM2-500M",
-                        category: "assistant"
-                    )
-                    return output
-                }
+            guard !Task.isCancelled else { return "" }
+            if !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Diagnostics.shared.breadcrumb(
+                    "chat image grounded with \(candidate.repoID) (\(candidate.runtime.label))",
+                    category: "assistant"
+                )
+                return output
             }
         }
 
-        // Compatibility fallbacks: FastVLM when it is the configured default,
-        // then the user's installed Lens model. Every backend still runs
-        // sequentially and is drained before the chat model reloads.
-        let storedSelection = AppSettings.shared.cameraVisualModelID
+        return ""
+    }
+
+    /// Runs an MLX vision model by canonical repo ID and returns its output.
+    @MainActor
+    private func describeWithMLX(
+        repoID: String,
+        image: UIImage,
+        prompt: String
+    ) async -> String {
+        let service = MLXVisionService.shared
+        let isReady: Bool
+        if case .ready = service.state { isReady = true } else { isReady = false }
+        if service.activeRepoID != repoID || !isReady {
+            await service.switchTo(repoID: repoID)
+        }
+        guard service.activeRepoID == repoID, case .ready = service.state else { return "" }
+        let accumulator = OSAllocatedUnfairLock(initialState: "")
+        return await withCheckedContinuation { continuation in
+            service.describe(
+                image: image,
+                prompt: prompt,
+                maxTokens: 320,
+                onToken: { token in
+                    accumulator.withLock { text in
+                        if text.count < 1_800 { text += token }
+                    }
+                },
+                onComplete: { _ in
+                    continuation.resume(returning: accumulator.withLock { $0 })
+                }
+            )
+        }
+    }
+
+    /// Runs an explicitly discovered GGUF vision pair without relying on the
+    /// product catalog/runtime descriptor.
+    @MainActor
+    private func describeWithGGUF(
+        repoID: String,
+        image: UIImage,
+        prompt: String
+    ) async -> String {
+        let service = LlamaCppVLMService.shared
+        let isReady: Bool
+        if case .ready = service.state { isReady = true } else { isReady = false }
+        if service.activeRepoID != repoID || !isReady {
+            await service.switchTo(repoID: repoID)
+        }
+        guard service.activeRepoID == repoID, case .ready = service.state else { return "" }
+        let accumulator = OSAllocatedUnfairLock(initialState: "")
+        return await withCheckedContinuation { continuation in
+            service.describe(
+                image: image,
+                prompt: prompt,
+                maxTokens: 320,
+                onToken: { token in
+                    accumulator.withLock { text in
+                        if text.count < 1_800 { text += token }
+                    }
+                },
+                onComplete: { _ in
+                    continuation.resume(returning: accumulator.withLock { $0 })
+                }
+            )
+        }
+    }
+
+    /// Runs the currently selected visual backend. Returns an empty string
+    /// when the backend is unavailable so the caller can try a fallback.
+    @MainActor
+    private func describeWithVisualSelection(
+        image: UIImage,
+        prompt: String,
+        storedSelection: String
+    ) async -> String {
         let selectionID = LocalModelRegistry.storedVisionSelectionID(storedSelection)
 
         if LocalModelRegistry.isDefaultVisionSelection(selectionID) {
@@ -3880,24 +4698,17 @@ struct CodingAssistantView: View {
     // MARK: - Local VLM description
 
     private func analyzeImageWithVLM(imageData: Data) {
+        guard !isGenerating else { return }
         guard let uiImage = UIImage(data: imageData) else { return }
 
-        let desiredRepoID: String = {
-            let visionDescriptor = LocalModelRegistry.visualDescriptor(
-                forStoredSelectionID: AppSettings.shared.cameraVisualModelID,
-                catalog: ModelDownloadCenter.shared.models
-            )
-            return visionDescriptor.repoID
-        }()
+        userAbortedToolTurn = false
+        isAnalyzingImageWithVLM = true
 
-        guard !desiredRepoID.isEmpty else {
-            ToastCenter.shared.error("No VLM model selected", detail: "Please select a visual model first.")
-            return
-        }
-
-        let runtime = LocalModelRegistry.visionRuntime(
-            forStoredSelectionID: AppSettings.shared.cameraVisualModelID,
-            catalog: ModelDownloadCenter.shared.models
+        let route = VisionRoutingPolicy.chatImageRoute(
+            isVisionChatCapable: assistant.isVisionChatCapable,
+            isLocalDownloaded: assistant.activeExecutionLocation == .localDownloaded,
+            isResident: assistant.isSelectedLocalModelResident,
+            activeModelSupportsVision: assistant.activeModelSupportsVision
         )
 
         // Add user turn
@@ -3909,115 +4720,243 @@ struct CodingAssistantView: View {
         )
         messages.append(userMsg)
 
-        let assistantMsg = ChatMessage(role: .assistant, content: "", isStreaming: true)
+        let assistantMsg = assistantStreamingMessage()
         messages.append(assistantMsg)
         let assistantMsgID = assistantMsg.id
+        beginFollowingConversationTurn()
+        checkpointConversation()
+        let conversationID = currentConversationID
 
-        Task {
-            if runtime == .llamaCpp {
-                let llama = LlamaCppVLMService.shared
-                if llama.activeRepoID != desiredRepoID {
-                    ToastCenter.shared.info("Loading VLM...", detail: "Preparing \(desiredRepoID.components(separatedBy: "/").last ?? desiredRepoID)")
-                    await llama.switchTo(repoID: desiredRepoID)
-                }
-                guard case .ready = llama.state else {
-                    await MainActor.run {
-                        if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
-                            self.messages[idx].content = "Failed to load VLM model \(desiredRepoID)."
-                            self.messages[idx].isStreaming = false
-                        }
-                    }
-                    return
-                }
+        launchActiveTurnTask {
+            defer { self.isAnalyzingImageWithVLM = false }
 
-                llama.describe(
-                    image: uiImage,
-                    prompt: "Describe what's in this image. Be concise.",
-                    maxTokens: 256,
-                    onToken: { token in
-                        Task { @MainActor in
-                            if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
-                                self.messages[idx].content += token
+            if route == .loadActiveModelFirst {
+                await self.assistant.load(reselectFromSettings: false)
+                guard !Task.isCancelled,
+                      !self.userAbortedToolTurn,
+                      self.currentConversationID == conversationID else { return }
+            }
+            if self.assistant.isVisionChatCapable, self.assistant.canGenerateSelectedTarget {
+                let context = self.preparedRuntimeContext(self.messages.filter { $0.id != assistantMsgID })
+                let didFail = OSAllocatedUnfairLock(initialState: false)
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        self.assistant.generate(
+                            messages: context,
+                            owner: replyOwner,
+                            batchesText: true,
+                            onToken: { token in
+                                Task { @MainActor in
+                                    guard self.currentConversationID == conversationID,
+                                          let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) else { return }
+                                    self.messages[idx].content += token
+                                }
+                            },
+                            onComplete: { rate in
+                                if didFail.withLock({ $0 }) {
+                                    cont.resume()
+                                    return
+                                }
+                                Task { @MainActor in
+                                    if self.currentConversationID == conversationID,
+                                       let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
+                                        self.messages[idx].isStreaming = false
+                                        self.recordGenerationMetrics(
+                                            messageID: assistantMsgID,
+                                            tokensPerSecond: rate
+                                        )
+                                        self.persistCurrentConversation()
+                                        HapticManager.analysisComplete()
+                                    }
+                                    cont.resume()
+                                }
+                            },
+                            onError: { errMsg in
+                                didFail.withLock { $0 = true }
+                                Task { @MainActor in
+                                    if self.currentConversationID == conversationID {
+                                        self.handleGenerationError(messageID: assistantMsgID, errorMessage: errMsg)
+                                    }
+                                }
                             }
-                        }
-                    },
-                    onComplete: { _ in
-                        Task { @MainActor in
-                            if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
-                                self.messages[idx].isStreaming = false
-                                self.recordGenerationMetrics(
-                                    messageID: assistantMsgID,
-                                    tokensPerSecond: 0
-                                )
-                                self.persistCurrentConversation()
-                                HapticManager.analysisComplete()
-                            }
-                        }
+                        )
                     }
-                )
-            } else {
-                let vision = MLXVisionService.shared
-                if vision.activeRepoID != desiredRepoID {
-                    ToastCenter.shared.info("Loading VLM...", detail: "Preparing \(desiredRepoID.components(separatedBy: "/").last ?? desiredRepoID)")
-                    await vision.switchTo(repoID: desiredRepoID)
-                }
-                guard case .ready = vision.state else {
-                    await MainActor.run {
-                        if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
-                            self.messages[idx].content = "Failed to load VLM model \(desiredRepoID)."
-                            self.messages[idx].isStreaming = false
-                        }
+                } onCancel: {
+                    Task { @MainActor in
+                        CodingAssistantService.shared.stopGeneration()
                     }
-                    return
                 }
+                return
+            }
 
-                vision.describe(
-                    image: uiImage,
-                    prompt: "Describe what's in this image. Be concise.",
-                    maxTokens: 256,
-                    onToken: { token in
-                        Task { @MainActor in
-                            if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
-                                self.messages[idx].content += token
-                            }
+            // Active assistant cannot consume images directly — drain it first
+            // so `VisionRoutingPolicy` sees real headroom and picks the best
+            // fitting non-SmolVLM VLM before falling back to bundled SmolVLM2.
+            let excludedRepoID = self.assistant.activeExecutionLocation == .localDownloaded
+                && self.assistant.activeModelSupportsVision
+                ? self.assistant.activeModel.repoID
+                : nil
+            let shouldReloadAssistantAfterVLM = self.assistant.activeExecutionLocation == .localDownloaded
+            if shouldReloadAssistantAfterVLM,
+               self.assistant.isSelectedLocalModelResident {
+                await self.assistant.unloadAndWaitForCleanup()
+            }
+            guard !Task.isCancelled,
+                  !self.userAbortedToolTurn,
+                  self.currentConversationID == conversationID else { return }
+
+            let availableBytes = UInt64(max(0, MemoryAdvisor.availableMemoryForModel))
+            let candidates = VisionRoutingPolicy.orderedGroundingCandidates(
+                candidates: VisionRoutingPolicy.installedCandidates(includeFastVLMDefault: false),
+                availableBytes: availableBytes,
+                excludedRepoID: excludedRepoID
+            )
+            guard !candidates.isEmpty else {
+                if self.currentConversationID == conversationID,
+                   let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
+                    self.messages[idx].content = "No compatible vision model is installed. Download a vision model in Models first."
+                    self.messages[idx].isStreaming = false
+                    self.messages[idx].wasInterrupted = true
+                    self.persistCurrentConversation()
+                }
+                ToastCenter.shared.error("No VLM model selected", detail: "Please select a visual model first.")
+                if shouldReloadAssistantAfterVLM, !Task.isCancelled, self.isActive {
+                    await self.assistant.load(reselectFromSettings: false)
+                }
+                return
+            }
+
+            var described = false
+            for candidate in candidates {
+                guard !Task.isCancelled,
+                      !self.userAbortedToolTurn,
+                      self.currentConversationID == conversationID else { break }
+                let shortName = candidate.repoID.components(separatedBy: "/").last ?? candidate.repoID
+                if candidate.runtime == .llamaCpp {
+                    let llama = LlamaCppVLMService.shared
+                    let isReady: Bool
+                    if case .ready = llama.state { isReady = true } else { isReady = false }
+                    if llama.activeRepoID != candidate.repoID || !isReady {
+                        ToastCenter.shared.info("Loading VLM...", detail: "Preparing \(shortName)")
+                        await llama.switchTo(repoID: candidate.repoID)
+                    }
+                    guard !Task.isCancelled,
+                          !self.userAbortedToolTurn,
+                          self.currentConversationID == conversationID else { break }
+                    guard llama.activeRepoID == candidate.repoID, case .ready = llama.state else {
+                        continue
+                    }
+                    await withTaskCancellationHandler {
+                        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                            llama.describe(
+                                image: uiImage,
+                                prompt: "Describe what's in this image. Be concise.",
+                                maxTokens: 256,
+                                onToken: { token in
+                                    Task { @MainActor in
+                                        guard self.currentConversationID == conversationID,
+                                              let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) else { return }
+                                        self.messages[idx].content += token
+                                    }
+                                },
+                                onComplete: { rate in
+                                    Task { @MainActor in
+                                        if self.currentConversationID == conversationID,
+                                           let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
+                                            self.messages[idx].isStreaming = false
+                                            self.recordGenerationMetrics(
+                                                messageID: assistantMsgID,
+                                                tokensPerSecond: rate
+                                            )
+                                            self.persistCurrentConversation()
+                                            HapticManager.analysisComplete()
+                                        }
+                                        cont.resume()
+                                    }
+                                }
+                            )
                         }
-                    },
-                    onComplete: { _ in
+                    } onCancel: {
                         Task { @MainActor in
-                            if let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
-                                self.messages[idx].isStreaming = false
-                                self.recordGenerationMetrics(
-                                    messageID: assistantMsgID,
-                                    tokensPerSecond: 0
-                                )
-                                self.persistCurrentConversation()
-                                HapticManager.analysisComplete()
-                            }
+                            LlamaCppVLMService.shared.cancelCurrentInference()
                         }
                     }
-                )
+                    described = true
+                    break
+                } else {
+                    let vision = MLXVisionService.shared
+                    let isReady: Bool
+                    if case .ready = vision.state { isReady = true } else { isReady = false }
+                    if vision.activeRepoID != candidate.repoID || !isReady {
+                        ToastCenter.shared.info("Loading VLM...", detail: "Preparing \(shortName)")
+                        await vision.switchTo(repoID: candidate.repoID)
+                    }
+                    guard !Task.isCancelled,
+                          !self.userAbortedToolTurn,
+                          self.currentConversationID == conversationID else { break }
+                    guard vision.activeRepoID == candidate.repoID, case .ready = vision.state else {
+                        continue
+                    }
+                    await withTaskCancellationHandler {
+                        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                            vision.describe(
+                                image: uiImage,
+                                prompt: "Describe what's in this image. Be concise.",
+                                maxTokens: 256,
+                                onToken: { token in
+                                    Task { @MainActor in
+                                        guard self.currentConversationID == conversationID,
+                                              let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) else { return }
+                                        self.messages[idx].content += token
+                                    }
+                                },
+                                onComplete: { rate in
+                                    Task { @MainActor in
+                                        if self.currentConversationID == conversationID,
+                                           let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
+                                            self.messages[idx].isStreaming = false
+                                            self.recordGenerationMetrics(
+                                                messageID: assistantMsgID,
+                                                tokensPerSecond: rate
+                                            )
+                                            self.persistCurrentConversation()
+                                            HapticManager.analysisComplete()
+                                        }
+                                        cont.resume()
+                                    }
+                                }
+                            )
+                        }
+                    } onCancel: {
+                        Task { @MainActor in
+                            MLXVisionService.shared.cancelCurrentInference()
+                        }
+                    }
+                    described = true
+                    break
+                }
+            }
+
+            if !described,
+               !Task.isCancelled,
+               !self.userAbortedToolTurn,
+               self.currentConversationID == conversationID,
+               let idx = self.messages.firstIndex(where: { $0.id == assistantMsgID }) {
+                self.messages[idx].content = "Failed to load a compatible vision model."
+                self.messages[idx].isStreaming = false
+                self.messages[idx].wasInterrupted = true
+                self.persistCurrentConversation()
+            }
+
+            // Reload the chat assistant after VLM fallback so the user isn't
+            // left with an unloaded chat model after analyzing a photo.
+            if shouldReloadAssistantAfterVLM, !Task.isCancelled, self.isActive {
+                await self.assistant.load(reselectFromSettings: false)
             }
         }
     }
 
     // MARK: - Context window bar
-
-    @ViewBuilder
-    private var contextWindowBar: some View {
-        if assistant.estimatedInputTokens > 0 {
-            let used = Double(assistant.estimatedInputTokens)
-            let total = Double(max(1, assistant.selectedContextWindowTokens))
-            let fraction = min(used / total, 1.0)
-            GeometryReader { geo in
-                Rectangle()
-                    .fill(fraction > 0.85 ? T.warn : T.accent.opacity(0.55))
-                    .frame(width: geo.size.width * fraction, height: 2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .animation(.easeInOut(duration: 0.3), value: fraction)
-            }
-            .frame(height: 2)
-        }
-    }
 
     // MARK: - Loading-banner helpers
 
@@ -4051,74 +4990,16 @@ struct CodingAssistantView: View {
             return
         }
         switch assistant.state {
-        case .unloaded, .failed: await assistant.load()
-        default: break
-        }
-    }
-}
-
-private struct ApplePrivateCloudLandingStatusPill: View {
-    let status: ApplePCCStatus
-    let generationState: ApplePCCGenerationState
-    let onRefresh: () -> Void
-
-    @Environment(\.koduTheme) private var T
-
-    var body: some View {
-        Button(action: onRefresh) {
-            HStack(spacing: 8) {
-                if generationState == .generating {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(T.accent)
-                } else {
-                    Image(systemName: symbol)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(color)
-                }
-                Text(label)
-                    .font(T.sans(12, .semibold))
-                    .foregroundStyle(T.ink2)
-                Text("cloud")
-                    .font(T.mono(9, .semibold))
-                    .foregroundStyle(T.ink3)
+        case .unloaded, .failed:
+            // Sync any default-model change made in Models while unloaded.
+            if !assistant.isActiveModelConversationScoped {
+                assistant.syncDefaultSelectionFromSettings()
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .kGlass(cornerRadius: 16, fallbackFill: T.surface)
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("Refreshes Apple Private Cloud availability")
-    }
-
-    private var label: String {
-        if generationState == .generating { return "Generating" }
-        if case .failed = generationState { return "Request failed" }
-        switch status {
-        case .ready: return "Available"
-        case .approachingLimit: return "Nearing daily limit"
-        case .limitReached: return "Daily limit reached"
-        case .offline: return "Offline"
-        default: return "Unavailable"
-        }
-    }
-
-    private var symbol: String {
-        switch status {
-        case .ready: return "checkmark.circle.fill"
-        case .approachingLimit: return "exclamationmark.circle.fill"
-        case .limitReached: return "hourglass.circle.fill"
-        case .offline: return "wifi.slash"
-        default: return "info.circle.fill"
-        }
-    }
-
-    private var color: Color {
-        switch status {
-        case .ready: return T.good
-        case .approachingLimit: return T.warn
-        case .limitReached: return T.bad
-        default: return T.ink3
+            // Preparing an installed model is local. Missing weights need an
+            // explicit choice/download in the model picker before we load.
+            guard assistant.selectedModelIsInstalled else { return }
+            await assistant.load(reselectFromSettings: false, allowDownload: false)
+        default: break
         }
     }
 }
@@ -4129,6 +5010,8 @@ private struct ChatThreadEmptyState: View {
     let isFiltering: Bool
     let modelName: String
     let modelStatus: String
+    let isPreparing: Bool
+    let needsModelDownload: Bool
     let loadFailure: String?
     let failureCanRetry: Bool
     let onRetry: () -> Void
@@ -4145,17 +5028,17 @@ private struct ChatThreadEmptyState: View {
     ]
 
     var body: some View {
-        VStack(spacing: AssistantSpacing.medium) {
+        VStack(spacing: Space.m) {
             Image(systemName: emptyStateSymbol)
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(loadFailure == nil ? T.accent : T.bad)
-                .frame(width: 48, height: 48)
+                .frame(width: Size.feature, height: Size.feature)
                 .kClearGlass(in: Circle(),
                              tint: loadFailure == nil ? T.accentSoft : T.bad.opacity(0.12),
                              fallbackFill: T.surface2, fallbackStroke: T.rule2)
                 .shadow(color: T.accent.opacity(0.10), radius: 10, y: 4)
 
-            VStack(spacing: AppSpacing.small) {
+            VStack(spacing: Space.s) {
                 Text(emptyStateTitle)
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(T.ink)
@@ -4168,7 +5051,7 @@ private struct ChatThreadEmptyState: View {
             }
 
             if !isFiltering, let loadFailure {
-                VStack(spacing: AppSpacing.medium) {
+                VStack(spacing: Space.s) {
                     Text(loadFailure)
                         .font(.callout)
                         .foregroundStyle(T.ink2)
@@ -4176,35 +5059,43 @@ private struct ChatThreadEmptyState: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: AssistantSpacing.xxSmall) {
+                        HStack(spacing: Space.s) {
                             recoveryButtons
                         }
-                        VStack(spacing: AssistantSpacing.xxSmall) {
+                        VStack(spacing: Space.s) {
                             recoveryButtons
                         }
                     }
                 }
                 .frame(maxWidth: 440)
-                .padding(AssistantSpacing.medium)
+                .padding(Space.m)
                 .kGlass(
-                    cornerRadius: 18,
+                    cornerRadius: Radius.card,
                     tint: T.bad.opacity(T.isDark ? 0.10 : 0.05),
                     fallbackFill: T.surface2,
                     fallbackStroke: T.bad.opacity(0.25)
                 )
+            } else if !isFiltering, needsModelDownload || modelStatus == "Not loaded" {
+                Button(action: needsModelDownload ? onSwitchModel : onRetry) {
+                    Label(
+                        needsModelDownload ? "Choose a model" : "Load model",
+                        systemImage: needsModelDownload ? "square.stack.3d.up" : "play.fill"
+                    )
+                    .font(.body.weight(.semibold))
+                }
+                .glassButton(prominent: true)
+                .controlSize(.large)
+                .accessibilityIdentifier("assistant.model.setup")
             } else if !isFiltering {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 148), spacing: AssistantSpacing.xxSmall)],
-                          spacing: AssistantSpacing.xxSmall) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 148), spacing: Space.s)],
+                          spacing: Space.s) {
                     suggestionButtons
                 }
                 .frame(maxWidth: 440)
             }
         }
-        .padding(.horizontal, AssistantSpacing.small)
-        .padding(.vertical, AssistantSpacing.large)
-        .containerRelativeFrame(.vertical, alignment: .center) { length, _ in
-            max(320, length * 0.72)
-        }
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.l)
         .frame(maxWidth: .infinity, alignment: .center)
         .accessibilityElement(children: .contain)
     }
@@ -4216,14 +5107,16 @@ private struct ChatThreadEmptyState: View {
     }
 
     private var emptyStateTitle: String {
-        if isFiltering { return "No matching messages" }
-        if loadFailure != nil { return "Choose a model that fits" }
-        return "What can I help you build?"
+        if isFiltering { return LocalizationService.shared.t("No matching messages") }
+        if loadFailure != nil { return LocalizationService.shared.t("Choose a model that fits") }
+        if needsModelDownload { return LocalizationService.shared.t("Choose a model to get started") }
+        if modelStatus == "Not loaded" { return LocalizationService.shared.t("Load your model to start") }
+        return LocalizationService.shared.t("What can I help you build?")
     }
 
     private var emptyStateSubtitle: String {
         if isFiltering {
-            return "Try another word or close search to return to the conversation."
+            return LocalizationService.shared.t("Try another word or close search to return to the conversation.")
         }
         if loadFailure != nil {
             return failureCanRetry
@@ -4231,12 +5124,19 @@ private struct ChatThreadEmptyState: View {
                 : "\(modelName) exceeds this device's app memory limit."
         }
         if modelStatus == "Ready" {
-            return "Private, on-device assistance with \(modelName)."
+            return LocalizationService.shared.t("Private, on-device assistance with \(modelName).")
         }
         if modelStatus.lowercased().contains("fail") || modelStatus.lowercased().contains("unavailable") {
-            return "The on-device model needs attention before you can start."
+            return LocalizationService.shared.t("The on-device model needs attention before you can start.")
         }
-        return "Your on-device model is getting ready."
+        if isPreparing { return LocalizationService.shared.t("Your on-device model is getting ready.") }
+        if needsModelDownload {
+            return LocalizationService.shared.t("Choose and download a model before starting a local chat.")
+        }
+        if modelStatus == "Not loaded" {
+            return LocalizationService.shared.t("\(modelName) is installed. Load it to start an on-device conversation.")
+        }
+        return LocalizationService.shared.t("Check the model status or choose another model to continue.")
     }
 
     @ViewBuilder
@@ -4282,11 +5182,11 @@ private struct ChatThreadEmptyState: View {
             Label(title, systemImage: symbol)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(foreground)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
                 .frame(maxWidth: .infinity)
                 .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                         .fill(background)
                 )
         }
@@ -4300,7 +5200,7 @@ private struct ChatThreadEmptyState: View {
                 onSuggestion(suggestion)
                 HapticManager.impact(.light)
             } label: {
-                HStack(spacing: AssistantSpacing.xxSmall) {
+                HStack(spacing: Space.s) {
                     Image(systemName: symbol(for: suggestion))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(T.accent)
@@ -4311,21 +5211,21 @@ private struct ChatThreadEmptyState: View {
                         .lineLimit(2)
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, AssistantSpacing.xSmall)
+                .padding(.horizontal, Space.s)
                 .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                .kClearGlass(in: RoundedRectangle(cornerRadius: AssistantRadius.small),
+                .kClearGlass(in: RoundedRectangle(cornerRadius: Radius.control),
                              interactive: true, fallbackFill: T.surface,
                              fallbackStroke: T.rule2)
             }
-            .buttonStyle(AssistantSuggestionButtonStyle())
+            .buttonStyle(KTactileButtonStyle())
             .accessibilityHint("Inserts this prompt so you can edit it")
         }
     }
 
     private func shortLabel(for suggestion: String) -> String {
-        if suggestion.hasPrefix("Explain") { return "Explain code" }
-        if suggestion.hasPrefix("Review") { return "Review a file" }
-        return "Plan a feature"
+        if suggestion.hasPrefix("Explain") { return LocalizationService.shared.t("Explain code") }
+        if suggestion.hasPrefix("Review") { return LocalizationService.shared.t("Review a file") }
+        return LocalizationService.shared.t("Plan a feature")
     }
 
     private func symbol(for suggestion: String) -> String {
@@ -4335,7 +5235,7 @@ private struct ChatThreadEmptyState: View {
     }
 }
 
-private struct UnsafeModelLoadConfirmationSheet: View {
+private struct TightModelLoadConfirmationSheet: View {
     let modelName: String
     let onConfirm: () -> Void
 
@@ -4346,33 +5246,33 @@ private struct UnsafeModelLoadConfirmationSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    Label("Experimental load", systemImage: "exclamationmark.triangle.fill")
+                VStack(alignment: .leading, spacing: Space.l) {
+                    Label("Try a smaller memory margin", systemImage: "memorychip")
                         .font(.title2.weight(.semibold))
                         .foregroundStyle(T.bad)
 
-                    Text("\(modelName) is estimated to exceed this device's app memory limit. This one-time attempt bypasses the memory preflight checks.")
+                    Text("This one-time attempt gives \(modelName) a smaller memory margin. The app will still refuse the load if the model exceeds available memory, the device is too hot, or memory recovery is in progress.")
                         .font(.body)
                         .foregroundStyle(T.ink)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: Space.m) {
                         riskRow(
                             symbol: "xmark.app.fill",
-                            text: "iOS may terminate iOS Local LLM while the model loads or generates."
+                            text: "Memory estimates vary with context length and other active apps. Choose a smaller model if loading is refused."
                         )
                         riskRow(
                             symbol: "doc.badge.clock",
-                            text: "Unsaved or in-progress work may be lost."
+                            text: "Save your work before loading a model with less spare memory."
                         )
                         riskRow(
                             symbol: "thermometer.high",
-                            text: "The device may become hot and battery use may increase."
+                            text: "Cancellation, memory-pressure cleanup and thermal protection remain active."
                         )
                     }
 
                     Toggle(isOn: $hasAcknowledgedRisk) {
-                        Text("I understand these risks and want to try this model once.")
+                        Text("Use the smaller memory margin for this attempt.")
                             .font(.body.weight(.medium))
                             .foregroundStyle(T.ink)
                             .fixedSize(horizontal: false, vertical: true)
@@ -4383,27 +5283,27 @@ private struct UnsafeModelLoadConfirmationSheet: View {
                         onConfirm()
                         dismiss()
                     } label: {
-                        Label("I understand — try once", systemImage: "flask.fill")
+                        Label("Try with safety checks", systemImage: "checkmark.shield")
                             .font(.headline)
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 13)
+                            .padding(.vertical, Space.m)
                             .background(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                                     .fill(hasAcknowledgedRisk ? T.bad : T.ink3)
                             )
                     }
                     .buttonStyle(.plain)
                     .disabled(!hasAcknowledgedRisk)
                 }
-                .padding(22)
+                .padding(Space.l)
             }
             .background(T.bg)
-            .navigationTitle("Use at your own risk")
+            .navigationTitle("Memory margin")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel", systemImage: "xmark") { dismiss() }
                 }
             }
         }
@@ -4424,17 +5324,6 @@ private struct UnsafeModelLoadConfirmationSheet: View {
     }
 }
 
-private struct AssistantSuggestionButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
-            .opacity(configuration.isPressed ? 0.82 : 1)
-            .animation(reduceMotion ? nil : AppAnimation.quick, value: configuration.isPressed)
-    }
-}
-
 struct ConversationPickerView: View {
     @ObservedObject var store: ConversationStore
     let onSelect: (StoredConversation) -> Void
@@ -4443,21 +5332,24 @@ struct ConversationPickerView: View {
 
     @State private var searchText: String = ""
     @State private var shareItems: [Any] = []
+    @State private var tempExportURLs: [URL] = []
     @State private var showShare = false
+    @State private var pendingDeleteConversation: StoredConversation?
 
     private var filtered: [StoredConversation] {
         store.conversations.filter { $0.matches(searchText) }
     }
 
     var body: some View {
+        let filtered = filtered
         NavigationStack {
             Group {
                 if store.conversations.isEmpty {
                     emptyState
                 } else if filtered.isEmpty {
-                    VStack(spacing: 8) {
+                    VStack(spacing: Space.s) {
                         Image(systemName: "magnifyingglass")
-                            .font(.system(size: 28))
+                            .font(.system(.title))
                             .foregroundColor(T.ink3)
                         KMono(text: "no matches", size: 12, color: T.ink2)
                     }
@@ -4468,9 +5360,7 @@ struct ConversationPickerView: View {
                             row(for: conv)
                                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                     Button(role: .destructive) {
-                                        if let idx = store.conversations.firstIndex(where: { $0.id == conv.id }) {
-                                            store.deleteConversations(at: IndexSet(integer: idx))
-                                        }
+                                        pendingDeleteConversation = conv
                                     } label: {
                                         Label("Delete", systemImage: "trash")
                                     }
@@ -4502,9 +5392,7 @@ struct ConversationPickerView: View {
                                     }
                                     Divider()
                                     Button(role: .destructive) {
-                                        if let idx = store.conversations.firstIndex(where: { $0.id == conv.id }) {
-                                            store.deleteConversations(at: IndexSet(integer: idx))
-                                        }
+                                        pendingDeleteConversation = conv
                                     } label: {
                                         Label("Delete", systemImage: "trash")
                                     }
@@ -4523,13 +5411,36 @@ struct ConversationPickerView: View {
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
+                    Button("Done", systemImage: "checkmark") { dismiss() }
                         .foregroundColor(T.ink)
                 }
             }
             .scrollContentBackground(.hidden)
-            .sheet(isPresented: $showShare) {
+            .confirmationDialog(
+                "Delete \(pendingDeleteConversation?.title ?? "conversation")?",
+                isPresented: Binding(
+                    get: { pendingDeleteConversation != nil },
+                    set: { if !$0 { pendingDeleteConversation = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Delete", role: .destructive) {
+                    if let conv = pendingDeleteConversation,
+                       let idx = store.conversations.firstIndex(where: { $0.id == conv.id }) {
+                        store.deleteConversations(at: IndexSet(integer: idx))
+                    }
+                    pendingDeleteConversation = nil
+                }
+            } message: {
+                Text("This chat is removed from this device. This can't be undone.")
+            }
+            .sheet(isPresented: $showShare, onDismiss: {
+                cleanupTempExports()
+            }) {
                 ShareSheet(items: shareItems)
+            }
+            .onDisappear {
+                cleanupTempExports()
             }
         }
     }
@@ -4541,28 +5452,29 @@ struct ConversationPickerView: View {
         Button {
             onSelect(conv)
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: Space.xxs) {
                 Text(conv.title)
                     .font(T.sans(14, .medium))
                     .foregroundColor(T.ink)
-                HStack(spacing: 8) {
+                HStack(spacing: Space.s) {
                     KMono(text: conv.updatedAt.relativeShort, size: 10, color: T.ink3)
                     KMono(text: "·", size: 10, color: T.ink4)
+                        .accessibilityHidden(true)
                     KMono(text: "\(conv.messages.filter { $0.role != "system" }.count) msgs",
                            size: 10, color: T.ink3)
                 }
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, Space.xxs)
         }
         .listRowBackground(T.surface)
     }
 
     private var emptyState: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: Space.m) {
             Image(systemName: "bubble.left.and.bubble.right")
-                .font(.system(size: 40))
+                .font(.system(size: Space.xl))
                 .foregroundColor(T.ink3)
-            VStack(spacing: 4) {
+            VStack(spacing: Space.xxs) {
                 Text("no saved conversations yet")
                     .font(T.mono(13, .semibold))
                     .foregroundColor(T.ink2)
@@ -4570,51 +5482,85 @@ struct ConversationPickerView: View {
                     .font(T.sans(12))
                     .foregroundColor(T.ink3)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
+                    .padding(.horizontal, Space.l)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Button {
                 dismiss()
                 HapticManager.impact(.light)
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: Space.xs) {
                     Image(systemName: "plus")
-                        .font(.system(size: 11))
+                        .font(.system(.caption2))
                     Text("start a new chat")
                         .font(T.mono(11, .semibold))
                 }
-                .foregroundColor(T.bg)
-                .padding(.horizontal, 14).padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 6).fill(T.ink))
             }
-            .buttonStyle(.plain)
-            .padding(.top, 4)
+            .glassButton(prominent: true)
+            .padding(.top, Space.xxs)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Export
 
+    private func sanitizedExportFilename(_ title: String) -> String {
+        let stripped = title
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "..", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = String(stripped.prefix(80))
+        return prefix.isEmpty ? "conversation" : prefix
+    }
+
+    private func cleanupTempExports() {
+        let fm = FileManager.default
+        for url in tempExportURLs {
+            try? fm.removeItem(at: url)
+        }
+        tempExportURLs.removeAll()
+        shareItems = []
+    }
+
     private func exportMarkdown(_ conv: StoredConversation) {
         let md = conv.markdownExport
-        let safeTitle = conv.title.replacingOccurrences(
-            of: "/", with: "-").prefix(80)
+        let safeTitle = sanitizedExportFilename(conv.title)
         let tmpURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(safeTitle).md")
-        try? md.write(to: tmpURL, atomically: true, encoding: .utf8)
-        shareItems = [tmpURL]
-        showShare = true
+            .appendingPathComponent("\(safeTitle)-\(UUID().uuidString.prefix(8)).md")
+        do {
+            try Data(md.utf8).write(
+                to: tmpURL,
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            )
+            tempExportURLs.append(tmpURL)
+            shareItems = [tmpURL]
+            showShare = true
+        } catch {
+            ToastCenter.shared.error("Export failed", detail: error.localizedDescription)
+        }
     }
 
     private func exportJSON(_ conv: StoredConversation) {
-        guard let data = conv.jsonExport else { return }
-        let safeTitle = conv.title.replacingOccurrences(
-            of: "/", with: "-").prefix(80)
+        guard let data = conv.jsonExport else {
+            ToastCenter.shared.error("Export failed",
+                                     detail: "Couldn't encode this conversation.")
+            return
+        }
+        let safeTitle = sanitizedExportFilename(conv.title)
         let tmpURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(safeTitle).json")
-        try? data.write(to: tmpURL)
-        shareItems = [tmpURL]
-        showShare = true
+            .appendingPathComponent("\(safeTitle)-\(UUID().uuidString.prefix(8)).json")
+        do {
+            try data.write(
+                to: tmpURL,
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            )
+            tempExportURLs.append(tmpURL)
+            shareItems = [tmpURL]
+            showShare = true
+        } catch {
+            ToastCenter.shared.error("Export failed", detail: error.localizedDescription)
+        }
     }
 }
 
@@ -4622,7 +5568,11 @@ struct ConversationPickerView: View {
 
 struct MessageBubble: View, Equatable {
     let message: ChatMessage
+    var isAnalyzeDisabled: Bool = false
     var onAnalyzeImage: ((Data) -> Void)? = nil
+    /// A tapped card choice / option action / sent form arrives as the
+    /// user's next message — this is the send channel from cards.
+    var onSendFromUser: ((String) -> Void)? = nil
     @Environment(\.koduTheme) private var T
 
     /// Skip re-render unless content, role, or streaming state changed.
@@ -4636,7 +5586,9 @@ struct MessageBubble: View, Equatable {
         lhs.message.imageThumbnailData == rhs.message.imageThumbnailData &&
         lhs.message.imageThumbnails == rhs.message.imageThumbnails &&
         lhs.message.generationTokensPerSecond == rhs.message.generationTokensPerSecond &&
-        lhs.message.generationDuration == rhs.message.generationDuration
+        lhs.message.generationDuration == rhs.message.generationDuration &&
+        lhs.message.hitTokenLimit == rhs.message.hitTokenLimit &&
+        lhs.isAnalyzeDisabled == rhs.isAnalyzeDisabled
     }
 
     var body: some View {
@@ -4644,7 +5596,11 @@ struct MessageBubble: View, Equatable {
             EmptyView()
         } else if message.role == .user {
             if let tr = toolResultPayload {
-                toolResultChip(tr)
+                // A tool call the app skipped isn't worth a card.
+                if tr.result != AssistantActivity.skippedToolResult,
+                   !tr.result.hasPrefix(ToolRunner.unusableCallPrefix) {
+                    toolResultChip(tr)
+                }
             } else {
                 userBubble
             }
@@ -4657,81 +5613,82 @@ struct MessageBubble: View, Equatable {
     /// ```` ```tool_result … ```` ```` block — parse it so we can render a
     /// compact chip instead of a raw JSON pink bubble.
     private var toolResultPayload: (name: String, result: String)? {
-        let t = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard t.hasPrefix("```tool_result") else { return nil }
-        let inner = t
-            .replacingOccurrences(of: "```tool_result", with: "")
-            .replacingOccurrences(of: "```", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let data = inner.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
-        let name = (obj["name"] as? String) ?? "tool"
-        let result: String = {
-            if let s = obj["result"] as? String { return s }
-            if let r = obj["result"] { return String(describing: r) }
-            return ""
-        }()
-        return (name, result)
+        guard let parsed = AssistantActivity.parseToolResult(message.content) else { return nil }
+        return (parsed.name, parsed.result)
     }
 
     private func toolResultChip(_ tr: (name: String, result: String)) -> some View {
         AssistantToolResultCard(name: tr.name, result: tr.result)
             .frame(maxWidth: 520, alignment: .leading)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 6)
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.xs)
     }
 
     // User turn — right-aligned neutral bubble.
     private var userBubble: some View {
         HStack(alignment: .bottom, spacing: 0) {
             Spacer(minLength: 48)
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Space.s) {
                 if message.imageThumbnails.count > 1 {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: Space.s) {
                             ForEach(Array(message.imageThumbnails.enumerated()), id: \.offset) { _, att in
                                 imageCard(data: att.data, isCarousel: true)
                             }
                         }
                     }
-                } else if let imgData = message.imageThumbnailData {
+                } else if let imgData = message.imageThumbnails.first?.data ?? message.imageThumbnailData {
                     imageCard(data: imgData, isCarousel: false)
                 }
                 if !message.content.isEmpty {
                     Text(message.content)
-                        .font(.system(size: 17))
+                        .font(T.conversationBody)
                         .foregroundColor(T.ink)
                         .lineSpacing(2)
                         .textSelection(.enabled)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .kClearGlass(
-                in: UnevenRoundedRectangle(topLeadingRadius: 14, bottomLeadingRadius: 14,
-                                           bottomTrailingRadius: 5, topTrailingRadius: 14,
-                                           style: .continuous),
-                fallbackFill: T.surface2
-            )
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.s)
+            // Solid system colours: the light theme's surfaces are see-through.
+            .background(Color(.systemGray5), in: UnevenRoundedRectangle(
+                topLeadingRadius: Radius.card, bottomLeadingRadius: Radius.card,
+                bottomTrailingRadius: Radius.inner, topTrailingRadius: Radius.card, style: .continuous))
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.horizontal, 18)
-        .padding(.vertical, 6)
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.xs)
     }
+
+    private static let assistantShape = UnevenRoundedRectangle(
+        topLeadingRadius: Radius.card, bottomLeadingRadius: Radius.inner,
+        bottomTrailingRadius: Radius.card, topTrailingRadius: Radius.card, style: .continuous)
 
     // Assistant turn — left-aligned white bubble + on-device meta footer.
     private var assistantBubble: some View {
         HStack(alignment: .bottom, spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Space.xs) {
+                VStack(alignment: .leading, spacing: Space.s) {
+                    // An image from a generate_image call.
+                    if let imgData = message.imageThumbnailData {
+                        imageCard(data: imgData, isCarousel: false)
+                    }
                     // .equatable() wires AssistantMarkdownView's `==` into
                     // SwiftUI diffing so parseBlocks only re-runs when this
                     // bubble's own content / streaming state changes.
-                    AssistantMarkdownView(content: message.content, isStreaming: message.isStreaming)
-                        .equatable()
-                    if message.isStreaming && message.content.isEmpty {
-                        HStack(spacing: 10) {
+                    AssistantMarkdownView(
+                        content: message.content,
+                        isStreaming: message.isStreaming,
+                        onSendFromUser: onSendFromUser,
+                        messageID: message.id.uuidString,
+                        isJSONMode: message.isJSONMode
+                    )
+                    .equatable()
+                    // Also while the model writes a tool call, whose markup
+                    // the streaming view hides.
+                    if message.isStreaming,
+                       !AssistantActivity.hasVisibleText(message.content) {
+                        HStack(spacing: Space.s) {
                             StreamingDots(color: T.ink3)
                             Capsule()
                                 .fill(T.surface2)
@@ -4739,23 +5696,26 @@ struct MessageBubble: View, Equatable {
                                 .frame(maxWidth: 120)
                                 .shimmer(isActive: true, duration: 1.2)
                         }
-                        .padding(.leading, 2)
+                        .padding(.leading, Space.hair)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
-                .kClearGlass(
-                    in: UnevenRoundedRectangle(topLeadingRadius: 14, bottomLeadingRadius: 5,
-                                               bottomTrailingRadius: 14, topTrailingRadius: 14,
-                                               style: .continuous),
-                    fallbackFill: T.surface
-                )
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.m)
+                .background(WS.surface, in: Self.assistantShape)
+                .overlay(Self.assistantShape.stroke(T.rule, lineWidth: 0.5))
 
                 // On-device meta footer (replaces the old speaker divider).
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Image(systemName: assistantMetaIcon)
-                            .font(.system(size: 10, weight: .semibold))
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    HStack(spacing: Space.xs) {
+                        if message.isStreaming {
+                            Circle()
+                                .fill(T.accent)
+                                .frame(width: 6, height: 6)
+                                .opacity(0.85)
+                        } else {
+                            Image(systemName: assistantMetaIcon)
+                                .font(.system(.caption2, weight: .semibold))
+                        }
                         Text(assistantMeta)
                             .font(T.sans(11.5, .medium))
                             .lineLimit(2)
@@ -4763,8 +5723,9 @@ struct MessageBubble: View, Equatable {
                     .foregroundColor(T.ink3)
 
                     if message.generationTokensPerSecond != nil
-                        || message.generationDuration != nil {
-                        HStack(spacing: 10) {
+                        || message.generationDuration != nil
+                        || message.hitTokenLimit == true {
+                        HStack(spacing: Space.s) {
                             if let rate = message.generationTokensPerSecond, rate > 0 {
                                 generationMetric(
                                     icon: "speedometer",
@@ -4777,15 +5738,22 @@ struct MessageBubble: View, Equatable {
                                     text: formattedDuration(duration)
                                 )
                             }
+                            if message.hitTokenLimit == true {
+                                generationMetric(
+                                    icon: "text.append",
+                                    text: "cut off at limit"
+                                )
+                            }
                         }
                     }
                 }
-                .padding(.leading, 4)
+                .padding(.leading, Space.xxs)
             }
-            Spacer(minLength: 48)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: 12)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 6)
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.xs)
     }
 
     private var assistantMeta: String {
@@ -4803,7 +5771,12 @@ struct MessageBubble: View, Equatable {
                 ?? id.components(separatedBy: "/").last
                 ?? id
         }()
-        if message.isStreaming { return "On-device · \(model) · generating…" }
+        if message.isStreaming {
+            if AssistantActivity.isOpenReasoning(message.content) {
+                return "On-device · \(model) · thinking…"
+            }
+            return "On-device · \(model) · generating…"
+        }
         if message.wasInterrupted { return "On-device · \(model) · stopped · \(time)" }
         return "On-device · \(model) · \(time)"
     }
@@ -4815,9 +5788,9 @@ struct MessageBubble: View, Equatable {
     }
 
     private func generationMetric(icon: String, text: String) -> some View {
-        HStack(spacing: 3) {
+        HStack(spacing: Space.xxs) {
             Image(systemName: icon)
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(.caption2, weight: .semibold))
             Text(text)
                 .font(T.sans(10.5, .medium))
         }
@@ -4838,28 +5811,32 @@ struct MessageBubble: View, Equatable {
 
     @ViewBuilder
     private func imageCard(data: Data, isCarousel: Bool) -> some View {
-        if let ui = UIImage(data: data) {
+        if let ui = ThumbnailImageCache.shared.image(for: data) {
             ZStack(alignment: .bottomTrailing) {
                 if isCarousel {
                     Image(uiImage: ui)
                         .resizable()
                         .scaledToFill()
                         .frame(width: 140, height: 140)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                                 .stroke(T.glassBorder, lineWidth: 0.5)
                         )
+                        .accessibilityLabel(LocalizationService.shared.t("Attached image"))
                 } else {
+                    // Sized to the image so the Analyze pill sits on it, not
+                    // in the empty space of a full-width frame.
                     Image(uiImage: ui)
                         .resizable()
                         .scaledToFit()
-                        .frame(maxWidth: .infinity, maxHeight: 240, alignment: .leading)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .frame(maxHeight: 240)
+                        .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                                 .stroke(T.glassBorder, lineWidth: 0.5)
                         )
+                        .accessibilityLabel(LocalizationService.shared.t("Attached image"))
                 }
 
                 // "Analyze with VLM" button overlay
@@ -4867,27 +5844,34 @@ struct MessageBubble: View, Equatable {
                     onAnalyzeImage?(data)
                     HapticManager.impact(.medium)
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: Space.xxs) {
                         Image(systemName: "eye.fill")
-                            .font(.system(size: 10, weight: .bold))
-                        Text("Analyze")
+                            .font(.system(.caption2, weight: .bold))
+                            .accessibilityHidden(true)
+                        Text(LocalizationService.shared.t("Analyze"))
                             .font(T.mono(9, .bold))
                     }
                     .foregroundColor(T.ink)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(T.surface2.opacity(0.9))
-                    )
+                    .padding(.horizontal, Space.s)
+                    .padding(.vertical, Space.xxs)
+                    // Material, not the theme's translucent surface: the pill
+                    // sits on a photo and has to stay legible.
+                    .background(.regularMaterial,
+                                in: RoundedRectangle(cornerRadius: Radius.inner, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        RoundedRectangle(cornerRadius: Radius.inner, style: .continuous)
                             .stroke(T.glassBorder, lineWidth: 0.5)
                     )
+                    .minimumInteractiveSize(alignment: .bottomTrailing)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(KTactileButtonStyle())
-                .padding(8)
+                .disabled(isAnalyzeDisabled || onAnalyzeImage == nil)
+                .opacity((isAnalyzeDisabled || onAnalyzeImage == nil) ? 0.45 : 1.0)
+                .accessibilityLabel(LocalizationService.shared.t("Analyze image"))
+                .padding(Space.xs)
             }
+            .frame(maxWidth: isCarousel ? nil : .infinity, alignment: .leading)
         }
     }
 }
@@ -4901,7 +5885,7 @@ private struct AssistantToolResultCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: isExpanded ? 12 : 0) {
+        VStack(alignment: .leading, spacing: isExpanded ? Space.s : 0) {
             Button {
                 // Keep the surrounding LazyVStack's scroll anchor stable.
                 // Animating a large web-result height change could move the
@@ -4909,17 +5893,17 @@ private struct AssistantToolResultCard: View {
                 isExpanded.toggle()
                 HapticManager.selection()
             } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: Space.s) {
                     Image(systemName: symbol)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(T.accent)
-                        .frame(width: 28, height: 28)
+                        .frame(width: Size.tile, height: Size.tile)
                         .background(T.accent.opacity(0.10), in: Circle())
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: Space.hair) {
                         Text(title)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(T.ink)
-                        Text("Completed on device")
+                        Text(AssistantActivity.toolResultSummary(name: name, result: result))
                             .font(.caption)
                             .foregroundStyle(T.ink3)
                     }
@@ -4952,10 +5936,10 @@ private struct AssistantToolResultCard: View {
                 .frame(maxHeight: 220)
             }
         }
-        .padding(12)
-        .glassSurface(.card, cornerRadius: 16)
+        .padding(Space.s)
+        .glassSurface(.card, cornerRadius: Radius.card)
         .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
                 .stroke(T.rule.opacity(0.7), lineWidth: 0.5)
         }
         .shadow(color: .black.opacity(T.isDark ? 0.14 : 0.05), radius: 10, y: 4)
@@ -4963,16 +5947,11 @@ private struct AssistantToolResultCard: View {
     }
 
     private var title: String {
-        name.replacingOccurrences(of: "_", with: " ").capitalized
+        AssistantActivity.displayName(forTool: name)
     }
 
     private var symbol: String {
-        let lower = name.lowercased()
-        if lower.contains("web") || lower.contains("search") { return "globe" }
-        if lower.contains("file") { return "doc.text" }
-        if lower.contains("vision") || lower.contains("image") { return "eye" }
-        if lower.contains("memory") { return "brain.head.profile" }
-        return "wrench.and.screwdriver"
+        AssistantActivity.symbol(forTool: name)
     }
 }
 
@@ -4998,7 +5977,7 @@ struct SamplerControlsRow: View {
     private let topPDefault: Double = 0.95
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Space.s) {
             sliderRow(
                 label: "temp",
                 value: $temperature,
@@ -5016,13 +5995,13 @@ struct SamplerControlsRow: View {
                 format: "%.2f"
             )
         }
-        .padding(10)
+        .padding(Space.s)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                 .fill(T.surface2.opacity(0.85))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                 .stroke(T.rule.opacity(0.6), lineWidth: 0.5)
         )
     }
@@ -5036,7 +6015,7 @@ struct SamplerControlsRow: View {
         step: Double,
         format: String
     ) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: Space.s) {
             KMono(text: label, size: 10, weight: .semibold, color: T.ink2)
                 .frame(width: 36, alignment: .leading)
             if let v = value.wrappedValue {
@@ -5054,6 +6033,7 @@ struct SamplerControlsRow: View {
                     step: step
                 )
                 .tint(T.accent)
+                .accessibilityLabel(LocalizationService.shared.t(label))
                 Text(String(format: format, v))
                     .font(T.mono(10, .semibold))
                     .foregroundColor(T.ink)
@@ -5065,9 +6045,9 @@ struct SamplerControlsRow: View {
                     HapticManager.selection()
                 } label: {
                     Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(.caption2, weight: .semibold))
                         .foregroundColor(T.ink3)
-                        .frame(width: 22, height: 22)
+                        .frame(width: Size.control, height: Size.control)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Reset \(label) to default")
@@ -5076,9 +6056,9 @@ struct SamplerControlsRow: View {
                     value.wrappedValue = fallback
                     HapticManager.selection()
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: Space.xxs) {
                         Image(systemName: "plus.circle")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(.caption2, weight: .semibold))
                         Text("override (default \(String(format: format, fallback)))")
                             .font(T.mono(10))
                     }
@@ -5104,10 +6084,10 @@ enum QuickActionKind: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .continueReply: return "Continue"
-        case .shorter:       return "Shorter"
-        case .moreFormal:    return "More formal"
-        case .explain:       return "Explain"
+        case .continueReply: return LocalizationService.shared.t("Continue")
+        case .shorter:       return LocalizationService.shared.t("Shorter")
+        case .moreFormal:    return LocalizationService.shared.t("More formal")
+        case .explain:       return LocalizationService.shared.t("Explain")
         }
     }
 
@@ -5131,29 +6111,31 @@ struct AssistantQuickActions: View {
         // devices without truncating chip labels. Native iOS pattern
         // (mirrors the model picker bar across cloud-AI competitors).
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            HStack(spacing: Space.xs) {
                 ForEach(QuickActionKind.allCases) { kind in
                     Button {
                         onAction(kind)
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: Space.xxs) {
                             Image(systemName: kind.systemImage)
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(.caption2, weight: .semibold))
                             Text(kind.label)
                                 .font(.caption.weight(.semibold))
                         }
                         .foregroundColor(T.ink2)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, Space.s)
+                        .padding(.vertical, Space.xs)
                         .kClearGlass(in: Capsule(), interactive: true,
                                      fallbackFill: T.surface2, fallbackStroke: T.rule)
+                        .frame(minHeight: Size.control)
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .disabled(disabled)
                     .opacity(disabled ? 0.45 : 1.0)
                 }
             }
-            .padding(.trailing, 8)
+            .padding(.trailing, Space.s)
         }
         // Don't let the inner ScrollView eat the parent's gesture
         // (chat ScrollView scroll/tap dismiss). showsIndicators false
@@ -5162,43 +6144,12 @@ struct AssistantQuickActions: View {
     }
 }
 
-// MARK: - FocusBreatheHalo
-//
-// Soft rose glow that breathes behind the chat input while focused. The
-// stroked border above it stays crisp at full opacity; this layer is
-// the ambient "active" signal. When `active` is false, the halo opacity
-// is zero and the animation isn't running — no perf cost while idle.
-
-private struct FocusBreatheHalo: View {
-    let active: Bool
-    @Environment(\.koduTheme) private var T
-    @State private var phase = false
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: 22, style: .continuous)
-            .strokeBorder(T.accent.opacity(active ? (phase ? 0.22 : 0.10) : 0),
-                          lineWidth: 4)
-            .blur(radius: 6)
-            .animation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true),
-                       value: phase)
-            .onAppear { phase = true }
-            .allowsHitTesting(false)
-    }
-}
-
-// MARK: - StreamingDots
-//
-// Three-dot pulse while an assistant reply is streaming but the first
-// token hasn't arrived yet. Lives in its own subview so SwiftUI doesn't
-// reinstall the repeat-forever animation on every MessageBubble re-
-// render — the previous inline implementation passed three `.animation`
-// modifiers with no animated property, producing zero motion.
-
 private struct StreamingDots: View {
     let color: Color
     var dotSize: CGFloat = 5
     var spacing: CGFloat = 4
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var animating = false
 
     var body: some View {
@@ -5207,17 +6158,17 @@ private struct StreamingDots: View {
                 Circle()
                     .fill(color.opacity(0.85))
                     .frame(width: dotSize, height: dotSize)
-                    .scaleEffect(animating ? 1.0 : 0.55)
-                    .opacity(animating ? 1.0 : 0.4)
+                    .scaleEffect(reduceMotion ? 0.85 : (animating ? 1.0 : 0.55))
+                    .opacity(reduceMotion ? 0.85 : (animating ? 1.0 : 0.4))
                     .animation(
-                        .easeInOut(duration: 0.45)
+                        reduceMotion ? nil : .easeInOut(duration: 0.45)
                             .repeatForever(autoreverses: true)
                             .delay(Double(i) * 0.15),
                         value: animating
                     )
             }
         }
-        .onAppear { animating = true }
+        .onAppear { if !reduceMotion { animating = true } }
     }
 }
 
@@ -5226,6 +6177,17 @@ private struct StreamingDots: View {
 struct AssistantMarkdownView: View, Equatable {
     let content: String
     let isStreaming: Bool
+    /// Delivers a tapped choice, an option's action, or a sent form as the
+    /// user's next message, word for word. nil in surfaces without a send
+    /// channel — interactive cards then render read-only.
+    var onSendFromUser: ((String) -> Void)? = nil
+    /// Backing message id, for checklist tick persistence (nil = ephemeral).
+    var messageID: String? = nil
+    /// True when the reply was produced in JSON Mode — its ```json block is
+    /// the payload, not a card. Card-tagged fences render either way; a
+    /// ```json fence renders as a card only when this is false, because
+    /// models habitually tag card JSON as json even outside JSON Mode.
+    var isJSONMode: Bool = false
     @Environment(\.koduTheme) private var T
 
     /// SwiftUI uses this to skip re-rendering when content + streaming state
@@ -5233,33 +6195,52 @@ struct AssistantMarkdownView: View, Equatable {
     /// markdown.
     static func == (lhs: AssistantMarkdownView, rhs: AssistantMarkdownView) -> Bool {
         lhs.content == rhs.content && lhs.isStreaming == rhs.isStreaming
+            && lhs.messageID == rhs.messageID && lhs.isJSONMode == rhs.isJSONMode
     }
 
     var body: some View {
+        renderedBody
+            // The chat column animates `isGenerating`, which flips with
+            // `isStreaming`; that cross-faded the raw stream over the parsed
+            // blocks. Swap them instantly instead.
+            .transaction(value: isStreaming) { $0.animation = nil }
+    }
+
+    @ViewBuilder private var renderedBody: some View {
         // During streaming the body changes on every token — parseBlocks runs
         // 30-50× per second which tanks scroll perf. Render as a lightweight
         // streaming view; re-parse fully only once generation finishes.
         if isStreaming {
             streamingBody
         } else {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Space.s) {
                 ForEach(
-                    Array(parseBlocks(AssistantOutputSanitizer.clean(content)).enumerated()),
+                    Array(parseBlocks(AssistantOutputSanitizer.clean(
+                        // Bare component JSON (models that skip the fence)
+                        // gets wrapped so the .code branch renders cards.
+                        AnswerComponents.fencingBareComponents(AnswerComponents.fencingNativeCalls(content))
+                    )).enumerated()),
                     id: \.offset
-                ) { _, block in
+                ) { index, block in
                     switch block {
                     case .text(let t):
-                        Text(renderedMarkdown(t))
-                            // Match the lighter live-stream typography after
-                            // Markdown parsing completes so the reply does not
-                            // jump to a larger, less refined body style.
-                            .font(T.sans(14))
-                            .foregroundColor(T.ink)
-                            .lineSpacing(3)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
+                        markdownText(t)
                     case .code(let lang, let code):
-                        if lang.lowercased() == "diff" {
+                        // A complete ```cards fence holding readable components
+                        // renders as native cards; anything else (including an
+                        // unparsable cards block) stays a plain code fence. A
+                        // ```json fence counts as a card too unless this reply
+                        // came from JSON Mode, where json IS the payload.
+                        let isCardFence = lang.lowercased() == AnswerComponent.tag
+                            || (lang.lowercased() == "json" && !isJSONMode)
+                        let components = isCardFence ? AnswerComponent.parse(code) : []
+                        if !components.isEmpty {
+                            AnswerComponentCardsView(
+                                components: components,
+                                onSendFromUser: onSendFromUser,
+                                checklistStorageKey: messageID.map { ($0, index) }
+                            )
+                        } else if lang.lowercased() == "diff" {
                             DiffView(diffText: code)
                         } else {
                             CodeBlock(language: lang, code: code)
@@ -5286,15 +6267,11 @@ struct AssistantMarkdownView: View, Equatable {
         // SIGABRTs at `createNewLineseg`) over its capacity on long
         // streaming replies. The non-streaming branch above re-enables
         // selection once generation finishes.
-        let expectsImplicitThinking =
-            (AssistantModelSettingsStore.shared.settings(
-                for: CodingAssistantService.shared.activeModel.repoID
-            )?.thinkingEnabled ?? AppSettings.shared.assistantThinking)
-            && CodingAssistantService.shared.activeModel.supportsThinking
-        let c = normalizedThink(content)
+        let expectsImplicitThinking = CodingAssistantService.shared.thinkingEnabled()
+        let c = normalizedThink(AssistantActivity.hidingToolCallMarkup(content))
         if expectsImplicitThinking
-            && !c.contains("<think>")
-            && !c.contains("</think>") {
+            && c.rangeOfMarker("<think>") == nil
+            && c.rangeOfMarker("</think>") == nil {
             // Qwen thinking templates prefill the opening tag, so the token
             // stream contains raw reasoning until the model emits </think>.
             // Show a bounded live tail: users can follow the reasoning again,
@@ -5302,20 +6279,20 @@ struct AssistantMarkdownView: View, Equatable {
             // CoreText/Futhark layout churn that motivated the old placeholder.
             ThinkingBlock(content: liveReasoningTail(c), isOpen: true)
         } else if c.hasPrefix("<think>") {
-            if let closeRange = c.range(of: "</think>") {
+            if let closeRange = c.rangeOfMarker("</think>") {
                 // Reasoning phase complete — show collapsed think block +
                 // whatever the model has generated after it so far.
                 let thinkContent = String(c[c.index(c.startIndex, offsetBy: 7)..<closeRange.lowerBound])
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let afterThink = String(c[closeRange.upperBound...])
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: Space.s) {
                     ThinkingBlock(content: thinkContent, isOpen: false)
                     if !afterThink.isEmpty {
                         Text(afterThink)
-                            .font(T.sans(14))
+                            .font(T.conversationBody)
                             .foregroundColor(T.ink)
-                            .lineSpacing(3)
+                            .lineSpacing(4)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.disabled)
                     }
@@ -5325,14 +6302,20 @@ struct AssistantMarkdownView: View, Equatable {
                 let reasoning = String(c.dropFirst(7))
                 ThinkingBlock(content: liveReasoningTail(reasoning), isOpen: true)
             }
-        } else {
-            // No think block — plain streaming text.
-            Text(c)
-                .font(T.sans(14))
-                .foregroundColor(T.ink)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.disabled)
+        } else if c.contains(where: { !$0.isWhitespace }) {
+            // No think block — plain streaming text. Before the first visible
+            // token the bubble's dots show instead of a lone caret.
+            HStack(alignment: .lastTextBaseline, spacing: Space.hair) {
+                // Without the line breaks at the end, which left the caret
+                // alone on an empty line.
+                Text(c[...(c.lastIndex { !$0.isNewline } ?? c.startIndex)])
+                    .font(T.conversationBody)
+                    .foregroundColor(T.ink)
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.disabled)
+                StreamingCaret()
+            }
         }
     }
 
@@ -5340,111 +6323,721 @@ struct AssistantMarkdownView: View, Equatable {
     /// template pre-fills the opening <think>). Synthesize the opening tag so
     /// the parser collapses the reasoning instead of leaking a stray </think>.
     private func normalizedThink(_ s: String) -> String {
-        if !s.contains("<think>"), s.contains("</think>") { return "<think>" + s }
+        if s.rangeOfMarker("</think>") != nil, s.rangeOfMarker("<think>") == nil { return "<think>" + s }
         return s
     }
 
     private func liveReasoningTail(_ source: String) -> String {
         let limit = 1_200
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > limit else { return trimmed }
-        return "…\n" + String(trimmed.suffix(limit))
+        let tail = trimmed.suffix(limit)
+        return tail.startIndex > trimmed.startIndex ? "…\n" + tail : trimmed
     }
 
     /// Completed replies can afford Foundation's Markdown parse. Streaming
     /// stays plain text above to avoid reparsing the whole answer per token.
-    private func renderedMarkdown(_ source: String) -> AttributedString {
-        let source = AssistantOutputSanitizer.preservingLineBreaksForMarkdown(source)
-        return (try? AttributedString(
-            markdown: source,
-            options: .init(
-                interpretedSyntax: .full,
-                failurePolicy: .returnPartiallyParsedIfPossible
-            )
-        )) ?? AttributedString(source)
+    /// `Text` ignores block structure, so headings, paragraphs and list items
+    /// are laid out one block at a time here.
+    @ViewBuilder
+    private func markdownText(_ source: String) -> some View {
+        let blocks = AssistantMarkdownBlocks.parse(
+            AssistantOutputSanitizer.preservingLineBreaksForMarkdown(source)
+        )
+        VStack(alignment: .leading, spacing: Space.xs) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                markdownBlock(block)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private enum Block {
+    @ViewBuilder
+    private func markdownBlock(_ block: AssistantMarkdownBlock) -> some View {
+        switch block.kind {
+        case .header(let level):
+            Text(block.text)
+                .font(T.display(level <= 1 ? 22 : (level == 2 ? 20 : 18), .semibold))
+                .foregroundColor(T.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .padding(.top, Space.xs)
+        case .paragraph:
+            markdownBody(Text(block.text))
+                .padding(.vertical, Space.hair)
+        case .listItem(let ordered, let ordinal, let depth):
+            HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+                Text(ordered ? "\(ordinal)." : "•")
+                    .font(T.conversationBody)
+                    .foregroundColor(T.ink2)
+                markdownBody(Text(block.text))
+            }
+            .padding(.leading, CGFloat(max(depth - 1, 0)) * 16)
+        case .quote:
+            markdownBody(Text(block.text))
+                .foregroundColor(T.ink2)
+                .padding(.leading, Space.s)
+                .overlay(Rectangle().fill(T.rule2).frame(width: 3), alignment: .leading)
+        case .code:
+            Text(String(block.text.characters)
+                    .replacingOccurrences(of: "  \n", with: "\n")
+                    .trimmingCharacters(in: .whitespacesAndNewlines))
+                .font(T.mono(13))
+                .foregroundColor(T.ink)
+                .padding(Space.s)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: Radius.inner).fill(T.surface))
+                .textSelection(.enabled)
+        }
+    }
+
+    /// Conversation body style: same Dynamic Type size as the composer and
+    /// user messages.
+    private func markdownBody(_ text: Text) -> some View {
+        text
+            .font(T.conversationBody)
+            .foregroundColor(T.ink)
+            .lineSpacing(4)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
+
+    private func parseBlocks(_ text: String) -> [AssistantMarkdownBlockParser.Block] {
+        AssistantMarkdownBlockParser.parse(text)
+    }
+}
+
+/// Evaluates chat scroll geometry to detect bottom-tracking, overflow,
+/// distance from bottom, and stranded-past-bottom states (when a tall
+/// streaming message collapses into a shorter rendered CodeBlock and leaves
+/// the viewport over an empty canvas).
+struct ConversationScrollMetrics: Equatable, Sendable {
+    let contentOffsetY: CGFloat
+    let containerHeight: CGFloat
+    let contentHeight: CGFloat
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+    let maxOffsetY: CGFloat
+    let distanceFromBottom: CGFloat
+    let hasOverflow: Bool
+    let isNearBottom: Bool
+    let isStrandedPastBottom: Bool
+
+    static let nearBottomThreshold: CGFloat = 96
+    static let strandedTolerance: CGFloat = 64
+
+    static func evaluate(
+        contentOffsetY: CGFloat,
+        containerHeight: CGFloat,
+        contentHeight: CGFloat,
+        topInset: CGFloat = 0,
+        bottomInset: CGFloat = 0
+    ) -> ConversationScrollMetrics {
+        guard containerHeight > 0 else {
+            return ConversationScrollMetrics(
+                contentOffsetY: contentOffsetY,
+                containerHeight: containerHeight,
+                contentHeight: contentHeight,
+                topInset: topInset,
+                bottomInset: bottomInset,
+                maxOffsetY: -topInset,
+                distanceFromBottom: 0,
+                hasOverflow: false,
+                isNearBottom: true,
+                isStrandedPastBottom: false
+            )
+        }
+        // In SwiftUI `ScrollGeometry`, `containerSize.height` is already the
+        // inset-adjusted viewport height (`bounds.height - topInset - bottomInset`),
+        // while `contentOffset.y` starts at `-topInset` at the top of the content.
+        // Therefore the visible bottom in content coordinates is
+        // `contentOffsetY + topInset + containerHeight`, and the exact bottom
+        // scroll offset is `max(-topInset, contentHeight - containerHeight - topInset)`.
+        let maxOffsetY = max(-topInset, contentHeight - containerHeight - topInset)
+        let distanceFromBottom = max(0, maxOffsetY - contentOffsetY)
+        let hasOverflow = maxOffsetY > -topInset + 1
+        let visibleBottom = contentOffsetY + topInset + containerHeight
+        let nearBottom = visibleBottom >= contentHeight - nearBottomThreshold
+        let stranded = contentHeight > 0 && contentOffsetY > maxOffsetY + strandedTolerance
+        return ConversationScrollMetrics(
+            contentOffsetY: contentOffsetY,
+            containerHeight: containerHeight,
+            contentHeight: contentHeight,
+            topInset: topInset,
+            bottomInset: bottomInset,
+            maxOffsetY: maxOffsetY,
+            distanceFromBottom: distanceFromBottom,
+            hasOverflow: hasOverflow,
+            isNearBottom: nearBottom,
+            isStrandedPastBottom: stranded
+        )
+    }
+
+    /// Scroll target in SwiftUI `ScrollPosition.scrollTo(y:)` coordinates
+    /// (content-origin relative, where 0 is the top of content under `topInset`).
+    var bottomScrollPositionY: CGFloat {
+        max(0, contentHeight - containerHeight)
+    }
+}
+
+/// Platform-independent scroll phase mirror so auto-follow state transitions
+/// can be driven and unit-tested deterministically.
+enum ConversationScrollPhase: Equatable, Sendable {
+    case idle
+    case tracking
+    case interacting
+    case decelerating
+    case animating
+
+    init(_ phase: ScrollPhase) {
+        switch phase {
+        case .idle: self = .idle
+        case .tracking: self = .tracking
+        case .interacting: self = .interacting
+        case .decelerating: self = .decelerating
+        case .animating: self = .animating
+        }
+    }
+
+    var isUserTouching: Bool {
+        self == .tracking || self == .interacting
+    }
+
+    var isUserDriven: Bool {
+        self == .tracking || self == .interacting || self == .decelerating
+    }
+}
+
+/// Scroll command produced by `ConversationAutoFollowState`.
+enum ConversationScrollAction: Equatable, Sendable {
+    case none
+    case followBottom(targetOffsetY: CGFloat, animated: Bool)
+    case snapToBottom(targetOffsetY: CGFloat)
+}
+
+/// Pure, deterministic state machine for live streaming transcript auto-follow.
+///
+/// Key invariants:
+/// 1. Content growth (new messages, streamed lines, code blocks, composer/keyboard
+///    layout changes) NEVER disables `isFollowing`. Only user-initiated upward
+///    scrolling disables it.
+/// 2. Programmatic scroll commands NEVER fire while the user is touching,
+///    dragging, or decelerating the scroll view.
+/// 3. Mid-animation `contentOffsetY` ticks do not re-trigger `followBottom`
+///    unless `maxOffsetY` itself advances (preventing animation feedback loops).
+/// 4. Scrolling back down to the bottom, tapping Jump to Latest, or starting
+///    a new turn cleanly re-engages `isFollowing`.
+struct ConversationAutoFollowState: Equatable, Sendable {
+    var isFollowing: Bool = true
+    var phase: ConversationScrollPhase = .idle
+    var userDraggedUpInCurrentGesture: Bool = false
+    var userDraggedDownInCurrentGesture: Bool = false
+    var isNearBottom: Bool = true
+    var lastMetrics: ConversationScrollMetrics? = nil
+    var lastRequestedTargetOffsetY: CGFloat? = nil
+    var idleCatchupsForCurrentTarget: Int = 0
+    /// When true, the next layout pass with content should snap immediately
+    /// without animation (used when loading a saved conversation).
+    var pendingImmediateSnap: Bool = false
+
+    static let followEpsilon: CGFloat = 1.5
+    static let targetChangeEpsilon: CGFloat = 1.0
+    static let upwardDragDistanceThreshold: CGFloat = 12
+    static let upwardDragDeltaThreshold: CGFloat = 2
+    static let strictReengageThreshold: CGFloat = 16
+    static let downwardReengageThreshold: CGFloat = 48
+    static let maxIdleCatchupsPerTarget: Int = 2
+
+    /// Whether the floating Jump-to-Latest button should be shown.
+    /// Hidden while actively following so fast streaming never makes it flicker.
+    var showsJumpToLatest: Bool {
+        !isFollowing && !isNearBottom && (lastMetrics?.hasOverflow ?? false)
+    }
+
+    /// Re-engages auto-follow for a user-initiated action (sending a prompt,
+    /// regenerating, quick action, focusing the composer, or tool approval).
+    mutating func beginFollowingTurn(hasMessages: Bool) -> ConversationScrollAction {
+        isFollowing = true
+        userDraggedUpInCurrentGesture = false
+        userDraggedDownInCurrentGesture = false
+        pendingImmediateSnap = false
+        lastRequestedTargetOffsetY = nil
+        idleCatchupsForCurrentTarget = 0
+        guard hasMessages, !phase.isUserDriven, let metrics = lastMetrics else {
+            return .none
+        }
+        if metrics.distanceFromBottom > Self.followEpsilon {
+            lastRequestedTargetOffsetY = metrics.maxOffsetY
+            return .followBottom(targetOffsetY: metrics.maxOffsetY, animated: true)
+        }
+        return .none
+    }
+
+    /// Re-engages auto-follow when the user taps the Jump-to-Latest button.
+    mutating func jumpToLatest(hasMessages: Bool) -> ConversationScrollAction {
+        isFollowing = true
+        isNearBottom = true
+        userDraggedUpInCurrentGesture = false
+        userDraggedDownInCurrentGesture = false
+        pendingImmediateSnap = false
+        idleCatchupsForCurrentTarget = 0
+        guard hasMessages else { return .none }
+        let target = lastMetrics?.maxOffsetY ?? 0
+        lastRequestedTargetOffsetY = target
+        return .followBottom(targetOffsetY: target, animated: true)
+    }
+
+    /// Resets state for a cleared or freshly loaded conversation.
+    mutating func reset(snapImmediatelyOnNextLayout: Bool) {
+        isFollowing = true
+        userDraggedUpInCurrentGesture = false
+        userDraggedDownInCurrentGesture = false
+        isNearBottom = true
+        lastRequestedTargetOffsetY = nil
+        idleCatchupsForCurrentTarget = 0
+        pendingImmediateSnap = snapImmediatelyOnNextLayout
+    }
+
+    /// Handles a SwiftUI `ScrollPhase` transition.
+    mutating func scrollPhaseChanged(
+        from oldPhase: ConversationScrollPhase,
+        to newPhase: ConversationScrollPhase,
+        metrics: ConversationScrollMetrics?,
+        hasMessages: Bool
+    ) -> ConversationScrollAction {
+        phase = newPhase
+        if let metrics {
+            lastMetrics = metrics
+            isNearBottom = metrics.isNearBottom
+        }
+
+        switch newPhase {
+        case .tracking:
+            // Finger touched down — pause programmatic scrolls immediately
+            // without prematurely discarding `isFollowing` for a simple tap.
+            if !oldPhase.isUserTouching {
+                userDraggedUpInCurrentGesture = false
+                userDraggedDownInCurrentGesture = false
+            }
+            return .none
+
+        case .interacting:
+            if !oldPhase.isUserTouching {
+                userDraggedUpInCurrentGesture = false
+                userDraggedDownInCurrentGesture = false
+            }
+            if let metrics, !metrics.isNearBottom {
+                isFollowing = false
+            }
+            return .none
+
+        case .decelerating:
+            if userDraggedUpInCurrentGesture {
+                isFollowing = false
+            } else if let metrics, !metrics.isNearBottom, !userDraggedDownInCurrentGesture {
+                isFollowing = false
+            }
+            return .none
+
+        case .animating:
+            return .none
+
+        case .idle:
+            let draggedUp = userDraggedUpInCurrentGesture
+            let draggedDown = userDraggedDownInCurrentGesture
+            userDraggedUpInCurrentGesture = false
+            userDraggedDownInCurrentGesture = false
+
+            guard let metrics else { return .none }
+
+            if oldPhase == .interacting || oldPhase == .decelerating {
+                // User finished dragging or coasting: re-engage only if they
+                // returned to the bottom; otherwise respect their reading spot.
+                if metrics.distanceFromBottom <= Self.strictReengageThreshold {
+                    isFollowing = true
+                } else if !draggedUp,
+                          (draggedDown || oldPhase == .decelerating),
+                          metrics.distanceFromBottom <= Self.downwardReengageThreshold {
+                    isFollowing = true
+                } else {
+                    isFollowing = false
+                }
+            }
+
+            if metrics.isStrandedPastBottom, hasMessages {
+                lastRequestedTargetOffsetY = metrics.maxOffsetY
+                idleCatchupsForCurrentTarget = 0
+                return .snapToBottom(targetOffsetY: metrics.maxOffsetY)
+            }
+
+            // Catch up if content grew while the user rested a finger
+            // (.tracking -> .idle), or if a scroll animation settled short of
+            // the latest bottom target (e.g., LazyVStack refined height).
+            if isFollowing, hasMessages, metrics.distanceFromBottom > Self.followEpsilon {
+                let targetChanged = lastRequestedTargetOffsetY.map {
+                    abs(metrics.maxOffsetY - $0) > Self.targetChangeEpsilon
+                } ?? true
+                if targetChanged {
+                    lastRequestedTargetOffsetY = metrics.maxOffsetY
+                    idleCatchupsForCurrentTarget = 0
+                    return .followBottom(targetOffsetY: metrics.maxOffsetY, animated: true)
+                } else if metrics.distanceFromBottom > 4,
+                          idleCatchupsForCurrentTarget < Self.maxIdleCatchupsPerTarget {
+                    idleCatchupsForCurrentTarget += 1
+                    return .followBottom(targetOffsetY: metrics.maxOffsetY, animated: true)
+                }
+            }
+            return .none
+        }
+    }
+
+    /// Handles a post-layout `ScrollGeometry` update.
+    mutating func scrollGeometryChanged(
+        to metrics: ConversationScrollMetrics,
+        hasMessages: Bool
+    ) -> ConversationScrollAction {
+        let previous = lastMetrics
+        lastMetrics = metrics
+        isNearBottom = metrics.isNearBottom
+
+        // Never fight user gestures. Detect upward/downward intent directly
+        // from offset movement while the user is dragging or coasting.
+        if phase.isUserDriven {
+            if let previous {
+                let wasOverscrolledPastBottom = previous.contentOffsetY > previous.maxOffsetY + 2
+                let offsetDelta = metrics.contentOffsetY - previous.contentOffsetY
+                if phase == .interacting {
+                    if offsetDelta < -Self.upwardDragDeltaThreshold,
+                       !wasOverscrolledPastBottom,
+                       metrics.distanceFromBottom > Self.upwardDragDistanceThreshold {
+                        userDraggedUpInCurrentGesture = true
+                        userDraggedDownInCurrentGesture = false
+                        isFollowing = false
+                    } else if offsetDelta > Self.upwardDragDeltaThreshold {
+                        userDraggedDownInCurrentGesture = true
+                        if metrics.distanceFromBottom <= Self.strictReengageThreshold {
+                            userDraggedUpInCurrentGesture = false
+                        }
+                    }
+                }
+            }
+            if !metrics.isNearBottom && !userDraggedDownInCurrentGesture {
+                isFollowing = false
+            }
+            return .none
+        }
+
+        // Guard against a stranded scroll offset when a tall streamed reply
+        // collapses into a shorter rendered CodeBlock or collapsed ThinkBlock.
+        if metrics.isStrandedPastBottom, hasMessages {
+            pendingImmediateSnap = false
+            lastRequestedTargetOffsetY = metrics.maxOffsetY
+            idleCatchupsForCurrentTarget = 0
+            return .snapToBottom(targetOffsetY: metrics.maxOffsetY)
+        }
+
+        guard isFollowing, hasMessages else { return .none }
+
+        if pendingImmediateSnap {
+            pendingImmediateSnap = false
+            lastRequestedTargetOffsetY = metrics.maxOffsetY
+            idleCatchupsForCurrentTarget = 0
+            if metrics.distanceFromBottom > Self.followEpsilon {
+                return .snapToBottom(targetOffsetY: metrics.maxOffsetY)
+            }
+            return .none
+        }
+
+        guard metrics.distanceFromBottom > Self.followEpsilon else {
+            lastRequestedTargetOffsetY = metrics.maxOffsetY
+            idleCatchupsForCurrentTarget = 0
+            return .none
+        }
+
+        let targetChanged = lastRequestedTargetOffsetY.map {
+            abs(metrics.maxOffsetY - $0) > Self.targetChangeEpsilon
+        } ?? true
+
+        if targetChanged {
+            lastRequestedTargetOffsetY = metrics.maxOffsetY
+            idleCatchupsForCurrentTarget = 0
+            return .followBottom(targetOffsetY: metrics.maxOffsetY, animated: true)
+        }
+
+        return .none
+    }
+}
+
+/// Reference-type holder so high-frequency scroll geometry updates mutate
+/// tracking state without invalidating `CodingAssistantView.body` on every frame,
+/// and coalesce `ScrollPosition` writes outside `onScrollGeometryChange`.
+@MainActor
+final class ConversationScrollTracker {
+    var state = ConversationAutoFollowState()
+    private var scheduledFlush: Task<Void, Never>?
+    private var pendingAction: ConversationScrollAction = .none
+    private var pendingLargeJump = false
+
+    func cancelPendingFlush() {
+        scheduledFlush?.cancel()
+        scheduledFlush = nil
+        pendingAction = .none
+        pendingLargeJump = false
+    }
+
+    /// Coalesces scroll mutations to run right after the current SwiftUI layout
+    /// pass, preventing same-frame `OnScrollGeometryChange` re-entrancy warnings
+    /// and ensuring every follow step targets the newest post-layout metrics.
+    func enqueue(
+        _ action: ConversationScrollAction,
+        largeJump: Bool = false,
+        perform: @escaping @MainActor (ConversationScrollAction, ConversationScrollMetrics?, Bool) -> Void
+    ) {
+        if action != .none {
+            switch (pendingAction, action) {
+            case (_, .snapToBottom):
+                pendingAction = action
+                pendingLargeJump = false
+            case (.snapToBottom, _):
+                break
+            default:
+                pendingAction = action
+                pendingLargeJump = pendingLargeJump || largeJump
+            }
+        }
+        guard scheduledFlush == nil else { return }
+        scheduledFlush = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self, !Task.isCancelled else { return }
+            self.scheduledFlush = nil
+            let actionToRun = self.pendingAction
+            let isLargeJump = self.pendingLargeJump
+            self.pendingAction = .none
+            self.pendingLargeJump = false
+            guard !self.state.phase.isUserDriven else {
+                perform(.none, self.state.lastMetrics, false)
+                return
+            }
+            perform(actionToRun, self.state.lastMetrics, isLargeJump)
+        }
+    }
+}
+
+/// Attaches smooth, interruptible streaming auto-follow to a `ScrollView`
+/// that normally begins at the top and follows incoming streamed output.
+struct StreamingAutoFollowModifier<Trigger: Equatable>: ViewModifier {
+    let isActive: Bool
+    let followTrigger: Trigger
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var scrollPosition = ScrollPosition()
+    @State private var tracker = ConversationScrollTracker()
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($scrollPosition)
+            .onAppear {
+                tracker.state.isFollowing = isActive
+            }
+            .onDisappear {
+                tracker.cancelPendingFlush()
+            }
+            .onChange(of: followTrigger) { _, _ in
+                guard isActive else { return }
+                let action = tracker.state.beginFollowingTurn(hasMessages: true)
+                schedule(action, largeJump: true)
+            }
+            .onScrollPhaseChange { oldPhase, newPhase, context in
+                let metrics = ConversationScrollMetrics.evaluate(
+                    contentOffsetY: context.geometry.contentOffset.y,
+                    containerHeight: context.geometry.containerSize.height,
+                    contentHeight: context.geometry.contentSize.height,
+                    topInset: context.geometry.contentInsets.top,
+                    bottomInset: context.geometry.contentInsets.bottom
+                )
+                let action = tracker.state.scrollPhaseChanged(
+                    from: ConversationScrollPhase(oldPhase),
+                    to: ConversationScrollPhase(newPhase),
+                    metrics: metrics,
+                    hasMessages: isActive
+                )
+                if tracker.state.phase.isUserDriven {
+                    tracker.cancelPendingFlush()
+                }
+                schedule(action, largeJump: false)
+            }
+            .onScrollGeometryChange(for: ConversationScrollMetrics.self) { geometry in
+                ConversationScrollMetrics.evaluate(
+                    contentOffsetY: geometry.contentOffset.y,
+                    containerHeight: geometry.containerSize.height,
+                    contentHeight: geometry.contentSize.height,
+                    topInset: geometry.contentInsets.top,
+                    bottomInset: geometry.contentInsets.bottom
+                )
+            } action: { _, metrics in
+                let action = tracker.state.scrollGeometryChanged(
+                    to: metrics,
+                    hasMessages: isActive
+                )
+                schedule(action, largeJump: false)
+            }
+    }
+
+    private func schedule(_ action: ConversationScrollAction, largeJump: Bool) {
+        guard action != .none else { return }
+        tracker.enqueue(action, largeJump: largeJump) { queuedAction, latestMetrics, isLargeJump in
+            apply(queuedAction, metrics: latestMetrics, largeJump: isLargeJump)
+        }
+    }
+
+    private func apply(
+        _ action: ConversationScrollAction,
+        metrics: ConversationScrollMetrics?,
+        largeJump: Bool
+    ) {
+        switch action {
+        case .none:
+            return
+        case .snapToBottom:
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                if let metrics {
+                    scrollPosition.scrollTo(y: metrics.bottomScrollPositionY)
+                } else {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
+            }
+        case .followBottom(_, let animated):
+            let performScroll = {
+                if let metrics {
+                    scrollPosition.scrollTo(y: metrics.bottomScrollPositionY)
+                } else {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
+            }
+            if !animated || reduceMotion {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) { performScroll() }
+            } else {
+                withAnimation(largeJump ? AppAnimation.state : .smooth(duration: 0.2)) {
+                    performScroll()
+                }
+            }
+        }
+    }
+}
+
+extension View {
+    func streamingAutoFollow<Trigger: Equatable>(
+        isActive: Bool,
+        followTrigger: Trigger
+    ) -> some View {
+        modifier(StreamingAutoFollowModifier(isActive: isActive, followTrigger: followTrigger))
+    }
+}
+
+/// Splits a completed assistant reply into ordered prose, fenced code,
+/// `<think>` reasoning, and `$$` display-math blocks by always taking whichever
+/// delimiter appears earliest in the remaining text.
+///
+/// Checking delimiters in source order (rather than fixed priority) prevents a
+/// `$$` or `<think>` substring inside a fenced HTML/JS block from splitting the
+/// fence and dumping raw source code into the Markdown prose parser.
+enum AssistantMarkdownBlockParser {
+    enum Block: Equatable, Sendable {
         case text(String)
         case code(String, String)
         case thinking(String, Bool)
         case math(String)
     }
 
-    private func parseBlocks(_ text: String) -> [Block] {
+    private enum DelimiterKind {
+        case think, math, fence
+    }
+
+    static func parse(_ text: String) -> [Block] {
         var blocks: [Block] = []
-        var remaining = normalizedThink(text)
+        let normalized = (!text.contains("<think>") && text.contains("</think>"))
+            ? "<think>" + text
+            : text
+        var remaining = normalized[...]
+
         while !remaining.isEmpty {
-            // 1. Think blocks take priority over code fences.
-            if let thinkStart = remaining.range(of: "<think>") {
-                let before = String(remaining[..<thinkStart.lowerBound])
+            let candidates: [(DelimiterKind, Range<Substring.Index>)] = [
+                remaining.range(of: "<think>").map { (.think, $0) },
+                remaining.range(of: "$$").map { (.math, $0) },
+                remaining.range(of: "```").map { (.fence, $0) },
+            ].compactMap { $0 }
+
+            guard let (kind, range) = candidates.min(by: { $0.1.lowerBound < $1.1.lowerBound }) else {
+                blocks.append(.text(String(remaining)))
+                break
+            }
+
+            switch kind {
+            case .think:
+                let before = String(remaining[..<range.lowerBound])
                 if !before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     blocks.append(.text(before))
                 }
-                remaining = String(remaining[thinkStart.upperBound...])
+                remaining = remaining[range.upperBound...]
                 if let thinkEnd = remaining.range(of: "</think>") {
                     let tc = String(remaining[..<thinkEnd.lowerBound])
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     blocks.append(.thinking(tc, false))
-                    remaining = String(remaining[thinkEnd.upperBound...])
-                    if remaining.hasPrefix("\n") { remaining = String(remaining.dropFirst()) }
+                    remaining = remaining[thinkEnd.upperBound...]
+                    if remaining.hasPrefix("\n") { remaining = remaining.dropFirst() }
                 } else {
                     // Still open — model is mid-reasoning.
-                    blocks.append(.thinking(remaining.trimmingCharacters(in: .whitespacesAndNewlines), true))
+                    blocks.append(.thinking(
+                        String(remaining).trimmingCharacters(in: .whitespacesAndNewlines),
+                        true
+                    ))
                     remaining = ""
                 }
-            } else if let mathStart = remaining.range(of: "$$") {
-                // Display math: $$ ... $$. Inline math ($x$) is left as
-                // text because $ collides with shell prompts in code and
-                // gets mis-detected too often. $$ is unambiguous in
-                // practice — models never emit it for non-math.
-                //
-                // We render the LaTeX SOURCE in a math-styled block. Real
-                // KaTeX/MathJax rendering would need a WKWebView per
-                // block, which is too expensive in a LazyVStack (each
-                // WebView is ~MB of resident memory). That's deferred to
-                // a follow-up that shares a single WKWebView via a
-                // request queue; for now the user at least gets the
-                // expression in a clearly-marked, copy-able surface
-                // instead of inline as broken prose.
-                let before = String(remaining[..<mathStart.lowerBound])
-                if !before.isEmpty { blocks.append(.text(before)) }
-                let afterOpen = String(remaining[mathStart.upperBound...])
+
+            case .math:
+                // Display math: $$ ... $$. Inline math ($x$) is left as text
+                // because $ collides with shell prompts and JS template strings.
+                let before = String(remaining[..<range.lowerBound])
+                let afterOpen = remaining[range.upperBound...]
                 if let mathEnd = afterOpen.range(of: "$$") {
+                    if !before.isEmpty { blocks.append(.text(before)) }
                     let latex = String(afterOpen[..<mathEnd.lowerBound])
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     blocks.append(.math(latex))
-                    remaining = String(afterOpen[mathEnd.upperBound...])
-                    if remaining.hasPrefix("\n") { remaining = String(remaining.dropFirst()) }
+                    remaining = afterOpen[mathEnd.upperBound...]
+                    if remaining.hasPrefix("\n") { remaining = remaining.dropFirst() }
                 } else {
-                    // Unterminated — treat as text so we don't eat the
-                    // rest of the message into a math block.
-                    blocks.append(.text("$$" + afterOpen))
-                    remaining = ""
+                    // Unterminated $$ — keep as literal prose and continue
+                    // scanning so any fenced code block after it still parses.
+                    blocks.append(.text(before + "$$"))
+                    remaining = afterOpen
                 }
-            } else if let fenceStart = remaining.range(of: "```") {
-                let before = String(remaining[remaining.startIndex..<fenceStart.lowerBound])
+
+            case .fence:
+                let before = String(remaining[..<range.lowerBound])
                 if !before.isEmpty { blocks.append(.text(before)) }
-                remaining = String(remaining[fenceStart.upperBound...])
+                remaining = remaining[range.upperBound...]
 
                 let langEnd = remaining.firstIndex(of: "\n") ?? remaining.endIndex
-                let lang = String(remaining[remaining.startIndex..<langEnd]).trimmingCharacters(in: .whitespaces)
+                let lang = String(remaining[..<langEnd]).trimmingCharacters(in: .whitespaces)
                 if langEnd < remaining.endIndex {
-                    remaining = String(remaining[remaining.index(after: langEnd)...])
+                    remaining = remaining[remaining.index(after: langEnd)...]
+                } else {
+                    remaining = ""
                 }
 
                 if let fenceEnd = remaining.range(of: "```") {
-                    let code = String(remaining[remaining.startIndex..<fenceEnd.lowerBound])
+                    let code = String(remaining[..<fenceEnd.lowerBound])
                     blocks.append(.code(lang, code))
-                    remaining = String(remaining[fenceEnd.upperBound...])
-                    if remaining.hasPrefix("\n") { remaining = String(remaining.dropFirst()) }
+                    remaining = remaining[fenceEnd.upperBound...]
+                    if remaining.hasPrefix("\n") { remaining = remaining.dropFirst() }
                 } else {
-                    blocks.append(.code(lang, remaining))
+                    blocks.append(.code(lang, String(remaining)))
                     remaining = ""
                 }
-            } else {
-                blocks.append(.text(remaining))
-                break
             }
         }
         return blocks
@@ -5453,43 +7046,96 @@ struct AssistantMarkdownView: View, Equatable {
 
 // MARK: - CodeBlock
 
+/// File naming and HTML detection for the code box's save / preview actions.
+enum CodeBlockFile {
+    private static let extensions = [
+        "javascript": "js", "typescript": "ts", "python": "py", "bash": "sh",
+        "shell": "sh", "zsh": "sh", "markdown": "md", "kotlin": "kt", "ruby": "rb",
+        "rust": "rs", "csharp": "cs", "c#": "cs", "c++": "cpp", "objective-c": "m",
+        "objc": "m", "yaml": "yml", "htm": "html", "text": "txt", "plaintext": "txt"
+    ]
+
+    private static func tag(_ language: String) -> String {
+        language.split(separator: " ").first.map { $0.lowercased() } ?? ""
+    }
+
+    /// Models often drop the fence tag on a full page, so an untagged block
+    /// that opens like an HTML document counts too.
+    static func isHTML(language: String, code: String) -> Bool {
+        let tag = tag(language)
+        if tag == "html" || tag == "htm" { return true }
+        guard tag.isEmpty else { return false }
+        let head = code.prefix(200).lowercased()
+        return head.contains("<!doctype html") || head.contains("<html")
+    }
+
+    /// Tags such as `swift`, `json` or `css` already are the extension.
+    /// Anything else that isn't a plain short word saves as text, which also
+    /// keeps model-written tags from steering the file name.
+    static func filename(language: String, code: String) -> String {
+        if isHTML(language: language, code: code) { return "code.html" }
+        let tag = tag(language)
+        let ext = extensions[tag]
+            ?? (tag.range(of: "^[a-z0-9]{1,8}$", options: .regularExpression) != nil ? tag : "txt")
+        return "code.\(ext)"
+    }
+}
+
+/// Export-only document: the code exactly as shown in the box.
+private struct CodeFileDocument: FileDocument {
+    static let readableContentTypes: [UTType] = [.data]
+    let text: String
+    init(text: String) { self.text = text }
+    init(configuration: ReadConfiguration) throws { text = "" }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(text.utf8))
+    }
+}
+
 struct CodeBlock: View {
     let language: String
     let code: String
     @State private var copied = false
+    @State private var saved = false
+    @State private var showPreview = false
+    @State private var showExporter = false
     @Environment(\.koduTheme) private var T
+
+    private var filename: String { CodeBlockFile.filename(language: language, code: code) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Header: lang label + copy
-            HStack {
+            // Header: lang label + preview (HTML only) / save / copy
+            HStack(spacing: Space.hair) {
                 Text((language.isEmpty ? "code" : language).lowercased())
                     .font(T.mono(9, .regular))
-                    .tracking(0.4)
                     .foregroundColor(T.ink2)
                 Spacer()
-                Button {
-                    UIPasteboard.general.string = code
-                    withAnimation { copied = true }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        withAnimation { copied = false }
+                if CodeBlockFile.isHTML(language: language, code: code) {
+                    headerButton(label: "preview", icon: "play.fill", tint: T.accent) {
+                        showPreview = true
                     }
+                    .accessibilityIdentifier("code.preview")
+                }
+                headerButton(label: saved ? "saved" : "save",
+                             icon: saved ? "checkmark" : "square.and.arrow.down",
+                             tint: saved ? T.good : T.ink2) {
+                    showExporter = true
+                }
+                .accessibilityIdentifier("code.save")
+                headerButton(label: copied ? "copied" : "copy",
+                             icon: copied ? "checkmark" : "doc.on.doc",
+                             tint: copied ? T.good : T.ink2) {
+                    UIPasteboard.general.string = code
+                    flash($copied)
                     // One-time AI-generated-code reminder — shown only on the
                     // first copy ever. Subsequent copies are silent.
                     LegalAcceptanceManager.shared.markCodeCopiedAndWarnIfNeeded()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 9))
-                        Text(copied ? "copied" : "copy")
-                            .font(T.mono(9))
-                    }
-                    .foregroundColor(copied ? T.good : T.ink2)
                 }
-                .buttonStyle(.plain)
+                .accessibilityIdentifier("code.copy")
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+            .padding(.leading, Space.s)
+            .padding(.trailing, Space.xxs)
             .background(T.surface2)
             .overlay(alignment: .bottom) {
                 Rectangle().fill(T.rule).frame(height: 1)
@@ -5499,13 +7145,159 @@ struct CodeBlock: View {
                 Text(code)
                     .font(T.mono(11))
                     .foregroundColor(T.ink)
-                    .padding(12)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(Space.s)
                     .textSelection(.enabled)
             }
         }
         .background(T.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(T.rule, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.inner))
+        .overlay(RoundedRectangle(cornerRadius: Radius.inner).stroke(T.rule, lineWidth: 1))
+        .sheet(isPresented: $showPreview) {
+            HTMLPreviewSheet(html: code)
+        }
+        .fileExporter(
+            isPresented: $showExporter,
+            document: CodeFileDocument(text: code),
+            contentType: UTType(filenameExtension: (filename as NSString).pathExtension) ?? .plainText,
+            defaultFilename: filename
+        ) { result in
+            switch result {
+            case .success: flash($saved)
+            case .failure: ToastCenter.shared.error("Your content could not be saved.")
+            }
+        }
+    }
+
+    /// The buttons carry at least Apple's 44 pt minimum touch target.
+    private func headerButton(label: LocalizedStringKey, icon: String, tint: Color,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: Space.xxs) {
+                Image(systemName: icon)
+                    .font(.system(.caption2))
+                Text(label)
+                    .font(T.mono(9))
+            }
+            .foregroundColor(tint)
+            .padding(.horizontal, Space.xs)
+            .padding(.vertical, Space.xs)
+            .frame(minWidth: Size.control, minHeight: Size.control)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func flash(_ flag: Binding<Bool>) {
+        withAnimation { flag.wrappedValue = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            withAnimation { flag.wrappedValue = false }
+        }
+    }
+}
+
+// MARK: - HTML preview
+//
+// Runs a model-written page in a throwaway web view. Local inference must
+// never turn into silent network traffic, so the page gets no network at
+// all: a Content-Security-Policy placed ahead of the model's markup blocks
+// every remote load (scripts, styles, images, fonts, fetch, WebSocket) and
+// the navigation delegate refuses to leave the page.
+
+struct HTMLPreviewSheet: View {
+    let html: String
+    @State private var reload = 0
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.koduTheme) private var T
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HTMLPreviewWebView(html: html)
+                    .id(reload)
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                            .stroke(T.rule, lineWidth: 1)
+                    )
+                    .padding(.horizontal, Space.s)
+                    .padding(.top, Space.s)
+                    .accessibilityIdentifier("code.preview.web")
+                Label("sandboxed preview · network blocked", systemImage: "lock.fill")
+                    .font(T.mono(10))
+                    .foregroundColor(T.ink3)
+                    .padding(.vertical, Space.s)
+            }
+            .background(T.bg)
+            .navigationTitle("Preview")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close", systemImage: "xmark") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("refresh", systemImage: "arrow.clockwise") { reload += 1 }
+                }
+            }
+        }
+    }
+}
+
+private struct HTMLPreviewWebView: UIViewRepresentable {
+    let html: String
+
+    /// A real (never-resolving) origin instead of `about:blank`, so pages
+    /// that use localStorage work; the store itself is in-memory only.
+    static let origin = URL(string: "https://preview.invalid/")!
+    static let policy = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; "
+        + "style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; "
+        + "font-src data:; form-action 'none'; base-uri 'none'"
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        // ponytail: CSP has no WebRTC directive in WebKit, so drop the API
+        // instead. Covers the page's own scripts; use a WKContentRuleList +
+        // custom scheme if previews ever host untrusted third-party pages.
+        config.userContentController.addUserScript(WKUserScript(
+            source: "delete window.RTCPeerConnection; delete window.webkitRTCPeerConnection;",
+            injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
+        // The parser keeps these in <head> and folds the model's own
+        // <!doctype>/<html>/<head> into the same document.
+        let head = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"\(Self.policy)\">"
+            + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        view.loadHTMLString(head + html, baseURL: Self.origin)
+        return view
+    }
+
+    func updateUIView(_ view: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        private var started = false
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            let allowed = navigationAction.navigationType != .reload
+                && allows(navigationAction.request.url)
+            decisionHandler(allowed ? .allow : .cancel)
+        }
+
+        /// The first load of the page, then only its own #anchors. A reload
+        /// or link would hit the network, so those are refused.
+        private func allows(_ url: URL?) -> Bool {
+            guard var parts = url.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) })
+            else { return false }
+            let isAnchor = parts.fragment != nil
+            parts.fragment = nil
+            guard parts.url == HTMLPreviewWebView.origin else { return false }
+            if isAnchor { return true }
+            defer { started = true }
+            return !started
+        }
     }
 }
 
@@ -5533,14 +7325,14 @@ struct MathBlock: View {
     @Environment(\.koduTheme) private var T
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: Space.xs) {
+            HStack(spacing: Space.xs) {
                 Image(systemName: "function")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(.caption2, weight: .semibold))
                     .foregroundColor(T.accent)
                 Text("MATH · LATEX")
-                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                    .tracking(0.8)
+                    .scaledFont(size: 9, weight: .semibold, design: .monospaced)
+                    .tracking(TextScale.capsTracking)
                     .foregroundColor(T.accent)
                 Spacer(minLength: 0)
                 Button {
@@ -5552,29 +7344,33 @@ struct MathBlock: View {
                     }
                 } label: {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(.caption2, weight: .semibold))
                         .foregroundColor(copied ? T.good : T.ink3)
                         .symbolEffect(.bounce, value: copied)
+                        .minimumInteractiveSize()
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(LocalizationService.shared.t(copied ? "Copied" : "Copy"))
+                .padding(.vertical, -Space.s)
             }
             Text(latex)
-                .font(.system(size: 14, weight: .regular, design: .serif).italic())
+                .font(.system(.subheadline, design: .serif, weight: .regular).italic())
                 .foregroundColor(T.ink)
                 .lineSpacing(2)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 4)
+                .padding(.vertical, Space.xxs)
         }
-        .padding(12)
+        .padding(Space.s)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                 .fill(T.accent.opacity(T.isDark ? 0.06 : 0.04))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                 .stroke(T.accent.opacity(0.25), lineWidth: 0.6)
         )
     }
@@ -5591,25 +7387,28 @@ struct ThinkingBlock: View {
 
     @State private var expanded = false
     @Environment(\.koduTheme) private var T
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Header row
             Button {
                 guard !isOpen else { return }
-                withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { expanded.toggle() }
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: Space.xs) {
                     if isOpen {
                         // Pulsing dot while the model is still reasoning
                         Circle()
                             .fill(T.accent)
                             .frame(width: 5, height: 5)
                             .opacity(0.9)
+                            .accessibilityHidden(true)
                     } else {
-                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 8, weight: .semibold))
+                        Image(systemName: expanded ? "chevron.down" : "chevron.forward")
+                            .font(.system(.caption2, weight: .semibold))
                             .foregroundColor(T.ink3)
+                            .accessibilityHidden(true)
                     }
                     Text(isOpen ? "reasoning…" : "reasoning")
                         .font(T.mono(10, .semibold))
@@ -5626,11 +7425,16 @@ struct ThinkingBlock: View {
                             .foregroundColor(T.ink3)
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
+                .padding(.horizontal, Space.s)
+                .padding(.vertical, Space.xs)
+                .frame(minHeight: Size.control)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(isOpen)
+            .accessibilityLabel(isOpen ? "Reasoning in progress" : "Reasoning, \(wordCount) words")
+            .accessibilityValue(isOpen ? "Thinking" : (expanded ? "Expanded" : "Collapsed"))
+            .accessibilityHint(isOpen ? "" : (expanded ? "Collapses reasoning" : "Shows reasoning"))
 
             if (expanded && !isOpen) || (isOpen && !content.isEmpty) {
                 Rectangle().fill(T.rule).frame(height: 1)
@@ -5644,9 +7448,9 @@ struct ThinkingBlock: View {
             }
         }
         .background(T.surface2.opacity(0.85))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                 .stroke(T.glassBorder, lineWidth: 0.5)
         )
     }
@@ -5657,8 +7461,8 @@ struct ThinkingBlock: View {
             .foregroundColor(T.ink3)
             .lineSpacing(2)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(8)
-            .transition(.opacity.combined(with: .move(edge: .top)))
+            .padding(Space.s)
+            .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
     }
 
     private var wordCount: Int { content.split(separator: " ").count }
@@ -5671,231 +7475,4 @@ extension Int {
     /// Used to throttle SwiftUI redraws on rapidly-changing values like the
     /// streaming chat token count — only buckets-of-24 changes fire `onChange`.
     func bucketed(by step: Int) -> Int { (self / step) * step }
-}
-
-// MARK: - LandingStatusPillView
-//
-// Polished model-state indicator shown under the "Meet [Model]" hero
-// on the Assistant landing. Reads `CodingAssistantService.State` and
-// renders:
-//
-//   • Pulsing concentric dot — leading glyph that "pings" outward
-//     when loading or generating. Stays static (no ring) when ready
-//     so the landing feels calm once the model is warm.
-//   • Label — "Tap to start" / "Preparing 47%" / "Ready" / "Failed".
-//     We strip the model display name from `.loading` messages
-//     because the hero already shows it.
-//   • Thin progress arc — appears as a subtle bar under the pill
-//     when a numeric percentage is in the loading message. Gives
-//     the eye something to track while weights are decoding.
-//
-// Lives as a dedicated View so the @State for the pulse animation
-// is scoped here, not on the parent CodingAssistantView (which
-// already has plenty of state of its own).
-
-private struct LandingStatusPillView: View {
-    let state: CodingAssistantService.ServiceState
-    let modelName: String
-    let theme: KoduTheme
-    /// Invoked by the Repair/Retry button shown only in the `.failed` state.
-    var onRepair: (() -> Void)? = nil
-
-    @State private var pulseOn = false
-
-    var body: some View {
-        let (label, badge, color, percent) = unpack()
-        let isActive = isActiveState
-
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                pulseDot(color: color, active: isActive)
-                Text(label)
-                    .font(theme.mono(10.5, .semibold))
-                    .tracking(0.5)
-                    .foregroundColor(color)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if let badge {
-                    Text(badge)
-                        .font(theme.mono(8.5, .semibold))
-                        .foregroundColor(color)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule()
-                                .fill(color.opacity(theme.isDark ? 0.22 : 0.12))
-                        )
-                        .overlay(
-                            Capsule()
-                                .stroke(color.opacity(0.25), lineWidth: 0.5)
-                        )
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .kGlassCapsule(tint: color.opacity(theme.isDark ? 0.20 : 0.12))
-
-            // Thin progress arc — only visible when we have a numeric
-            // percent. 1.5pt tall, slightly inset, accent-colored.
-            if let percent {
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(color.opacity(0.15))
-                        .frame(height: 2)
-                    GeometryReader { geo in
-                        Capsule()
-                            .fill(color)
-                            .frame(width: max(8, geo.size.width * CGFloat(percent / 100)),
-                                   height: 2)
-                            .animation(.easeOut(duration: 0.4), value: percent)
-                    }
-                    .frame(height: 2)
-                }
-                .frame(width: 140)
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-
-            // Failed loads strand the user on the landing with no action — give
-            // them a one-tap recovery. The reload self-heals an incomplete
-            // install: a tokenizer-less staged dir is now rejected, so load()
-            // falls back to the repo-id config and HubApi re-fetches the
-            // missing files (e.g. tokenizer.json).
-            if case .failed = state, let onRepair {
-                Button {
-                    HapticManager.impact(.light)
-                    onRepair()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("Repair & retry")
-                            .font(theme.mono(10.5, .semibold))
-                            .tracking(0.3)
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(Capsule().fill(theme.accent))
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 2)
-            }
-        }
-        .animation(.easeOut(duration: 0.25), value: label)
-        .onAppear { startPulse(active: isActive) }
-        .onChange(of: isActive) { _, nowActive in
-            startPulse(active: nowActive)
-        }
-    }
-
-    // MARK: - Pulse dot
-
-    @ViewBuilder
-    private func pulseDot(color: Color, active: Bool) -> some View {
-        ZStack {
-            // Outer "ping" ring — only animates while active.
-            if active {
-                Circle()
-                    .stroke(color, lineWidth: 1.2)
-                    .frame(width: 9, height: 9)
-                    .scaleEffect(pulseOn ? 2.4 : 1.0)
-                    .opacity(pulseOn ? 0 : 0.65)
-            }
-            // Solid core.
-            Circle()
-                .fill(color)
-                .frame(width: 7, height: 7)
-        }
-        .frame(width: 16, height: 16)
-    }
-
-    private func startPulse(active: Bool) {
-        guard active else {
-            pulseOn = false
-            return
-        }
-        // Reset then drive a 1.4s outward "ping" on repeat.
-        pulseOn = false
-        withAnimation(.easeOut(duration: 1.4).repeatForever(autoreverses: false)) {
-            pulseOn = true
-        }
-    }
-
-    // MARK: - State → label/color/percent
-
-    /// True when the model is actively doing something — used to gate
-    /// the pulse animation. Generating + loading both pulse; ready /
-    /// failed / unloaded stay still.
-    private var isActiveState: Bool {
-        switch state {
-        case .loading, .generating: return true
-        default:                    return false
-        }
-    }
-
-    /// Maps the assistant state to display values:
-    ///   • label — short, human-readable, with the model name stripped
-    ///     out of loading messages so we don't dup it under the hero.
-    ///   • color — semantic; matches Kodu palette.
-    ///   • percent — 0..100 numeric percent when extractable from a
-    ///     `Preparing 47%` / `Downloading 12%` style message. nil when
-    ///     not present, which hides the progress arc.
-    private func unpack() -> (String, String?, Color, Double?) {
-        switch state {
-        case .unloaded:
-            return ("Tap to start", nil, theme.ink3, nil)
-
-        case .loading(let raw):
-            // Strip "[Model Name]" so the pill stays compact.
-            let stripped = raw
-                .replacingOccurrences(of: " \(modelName)", with: "")
-                .replacingOccurrences(of: modelName, with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let percent = parsePercent(from: stripped)
-            let title = compactTitle(from: stripped)
-            // Use rose accent for "Preparing" (cache warmup), warn
-            // amber for "Downloading" (network).
-            let isDownloading = stripped.lowercased().hasPrefix("downloading")
-            let color = isDownloading ? theme.warn : theme.accent
-            let badge = percent.map { "\(Int($0))%" }
-            return (title.isEmpty ? (isDownloading ? "Downloading" : "Preparing") : title,
-                    badge, color, percent)
-
-        case .ready:
-            return ("Ready", nil, theme.good, nil)
-
-        case .generating:
-            return ("Generating", nil, theme.accent, nil)
-
-        case .failed:
-            return ("Failed to load", nil, theme.bad, nil)
-        }
-    }
-
-    /// Extracts a numeric percent from "Preparing 47%" / "Downloading 12%".
-    /// Returns nil when the message has no `<digits>%` pattern (e.g.
-    /// the opening "Preparing X…" tick before HubApi reports a rate).
-    private func parsePercent(from msg: String) -> Double? {
-        guard let pctIdx = msg.firstIndex(of: "%") else { return nil }
-        let pre = msg[..<pctIdx]
-        // Walk backwards to find the digits.
-        var digits = ""
-        for c in pre.reversed() {
-            if c.isNumber {
-                digits = String(c) + digits
-            } else if !digits.isEmpty {
-                break
-            }
-        }
-        return Double(digits)
-    }
-
-    private func compactTitle(from msg: String) -> String {
-        let trimmed = msg
-            .replacingOccurrences(of: #"\s+\d+%$"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: "…", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let first = trimmed.first else { return "" }
-        return first.uppercased() + trimmed.dropFirst()
-    }
 }

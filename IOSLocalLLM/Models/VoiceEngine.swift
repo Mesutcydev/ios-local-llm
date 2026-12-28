@@ -7,8 +7,25 @@ enum VoiceEngineKind: String, CaseIterable, Identifiable, Codable {
     case appleSystem = "apple_system"   // AVSpeechSynthesizer — always available
     case kittenTTS   = "kitten_tts"     // KittenTTS CoreML — requires download
     case kokoro      = "kokoro"         // Kokoro-82M CoreML — experimental
+    case paradee     = "paradee"        // Paradee-8M ONNX — requires download
+    case supertonic  = "supertonic"     // Supertonic 3 ONNX, 31 languages — requires download
 
     var id: String { rawValue }
+
+    /// KittenTTS 0.8, Paradee and Supertonic are ONNX Runtime models, and ONNX
+    /// Runtime ships no Mac Catalyst slice — the Mac build links none of it
+    /// (see Podfile). Offering them on Mac would be a dead end. Kokoro is
+    /// Core ML, so it runs everywhere.
+    var isSupportedOnThisPlatform: Bool {
+        #if targetEnvironment(macCatalyst)
+        switch self {
+        case .kittenTTS, .paradee, .supertonic: return false
+        case .appleSystem, .kokoro:             return true
+        }
+        #else
+        return true
+        #endif
+    }
 
     /// Engines the user can pick from the settings UI. Kokoro lands
     /// here once its CoreML bundle is on disk — the catalog now ships
@@ -19,8 +36,12 @@ enum VoiceEngineKind: String, CaseIterable, Identifiable, Codable {
     /// found" failure when they tap a row that can't be loaded.
     static var userSelectableCases: [VoiceEngineKind] {
         allCases.filter { kind in
+            guard kind.isSupportedOnThisPlatform else { return false }
             switch kind {
-            case .appleSystem, .kittenTTS, .kokoro: return true
+            case .appleSystem, .kittenTTS: return true
+            case .kokoro:                   return VoiceModelBundleValidator.isKokoroAvailable()
+            case .paradee:                  return ParadeeTTSService.isAvailable
+            case .supertonic:               return SupertonicTTSService.isAvailable
             }
         }
     }
@@ -30,6 +51,8 @@ enum VoiceEngineKind: String, CaseIterable, Identifiable, Codable {
         case .appleSystem: return "Apple System Voice"
         case .kittenTTS:   return "KittenTTS — Tiny Neural"
         case .kokoro:      return "Kokoro — Neural"
+        case .paradee:     return "Paradee — Tiny Neural"
+        case .supertonic:  return "Supertonic — Multilingual"
         }
     }
 
@@ -38,12 +61,14 @@ enum VoiceEngineKind: String, CaseIterable, Identifiable, Codable {
         case .appleSystem: return "System"
         case .kittenTTS:   return "KittenTTS"
         case .kokoro:      return "Kokoro"
+        case .paradee:     return "Paradee"
+        case .supertonic:  return "Supertonic"
         }
     }
 
     /// Whether this engine requires a model download before first use.
     var requiresDownload: Bool {
-        self == .kittenTTS || self == .kokoro
+        self != .appleSystem
     }
 
     /// Whether this engine is labelled experimental in the UI.
@@ -70,6 +95,8 @@ enum VoiceEngineKind: String, CaseIterable, Identifiable, Codable {
         case .appleSystem: return 22050
         case .kittenTTS:   return 24000
         case .kokoro:      return 24000
+        case .paradee:     return 24000
+        case .supertonic:  return 44100
         }
     }
 }

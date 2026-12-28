@@ -98,6 +98,7 @@ or supported devices, stop and ask me instead of guessing.
 | Add an MLX backend | `MLX language/vision runtime adapter` | Inference backends |
 | Add a GGUF backend | `llama.cpp GGUF runtime adapter` | Inference backends |
 | Expose a local client API | `authenticated OpenAI-compatible local API` | Local APIs and agent tools |
+| Connect to external MCP servers | `Packages/MCPCore` MCP client (Streamable HTTP, SSE, OAuth 2.1 + PKCE) | Quick selection |
 | Index and retrieve local documents | `local embeddings and RAG pipeline` | Retrieval and embeddings |
 | Add voice turn-taking | `voice activity and turn-end pipeline` | Voice pipeline utilities |
 

@@ -38,6 +38,7 @@ final class RecoveryManager: Sendable {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Recovery", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        FileManager.excludeFromBackup(dir)
         return dir.appendingPathComponent("recovery.json")
     }()
 
@@ -64,7 +65,11 @@ final class RecoveryManager: Sendable {
     func flush() {
         let snapshot = state
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        let dir = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        FileManager.excludeFromBackup(dir)
         try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUnlessOpen])
+        FileManager.excludeFromBackup(fileURL)
     }
 
     // MARK: - Lifecycle hooks (called by LifecycleController)
@@ -89,14 +94,20 @@ final class RecoveryManager: Sendable {
         flush()
     }
 
-    /// True when the previous session ended uncleanly with a heavy model
-    /// (≥ 8 GB estimated weights) active. Used to decide whether to enter
-    /// safe recovery mode.
+    /// Clears the persisted recovery breadcrumbs and in-memory state.
+    /// Called by the full-data wipe so operation history does not survive.
+    func reset() {
+        state = RecoveryState()
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    /// True when the previous session ended uncleanly with a model recorded
+    /// as active. Intentionally conservative: any model loaded at an unclean
+    /// exit is treated as potentially dangerous to auto-reload. Used to
+    /// decide whether to enter safe recovery mode.
     var shouldEnterRecoveryMode: Bool {
         guard state.uncleanExit else { return false }
         guard state.lastModelID != nil else { return false }
-        // Conservative: any model that was loaded during an unclean exit
-        // is treated as potentially dangerous to auto-reload.
         return true
     }
 }

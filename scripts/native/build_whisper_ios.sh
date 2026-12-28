@@ -42,8 +42,6 @@ common_cmake_args=(
   -DWHISPER_BUILD_EXAMPLES=${WHISPER_BUILD_EXAMPLES}
   -DWHISPER_BUILD_TESTS=${WHISPER_BUILD_TESTS}
   -DWHISPER_BUILD_SERVER=${WHISPER_BUILD_SERVER}
-  -DWHISPER_COREML=ON
-  -DWHISPER_COREML_ALLOW_FALLBACK=ON
   -DGGML_METAL_EMBED_LIBRARY=${GGML_METAL_EMBED_LIBRARY}
   -DGGML_BLAS_DEFAULT=${GGML_BLAS_DEFAULT}
   -DGGML_METAL=${GGML_METAL}
@@ -51,8 +49,9 @@ common_cmake_args=(
   -DGGML_OPENMP=${GGML_OPENMP}
 )
 
-# Materialize the two upstream packaging helpers before sourcing them. Process
-# substitution is unreliable when CodeQL's macOS build tracer is injected.
+# Copy the two upstream packaging helpers to a file before sourcing them.
+# macOS's bash 3.2 can't reliably source a process substitution, and the
+# helpers contain a here-document whose own `}` ends the function early for sed.
 helper_file="$(mktemp "${TMPDIR:-/tmp}/ios-local-llm-whisper-helpers.XXXXXX")"
 trap 'unlink "$helper_file" 2>/dev/null || true' EXIT
 awk '

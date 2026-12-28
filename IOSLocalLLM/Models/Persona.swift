@@ -198,7 +198,7 @@ final class PersonaStore: ObservableObject {
             brings a problem or theme, generate a wide range of ideas —
             quantity over polish. Group ideas by angle, mark the most
             promising one, and end with a single question that pushes
-            the thinking further. Never self-censor early.
+            the thinking further. Explore unexpected angles before narrowing down.
             """,
             icon: "lightbulb.max",
             accentName: "warn",
@@ -295,6 +295,12 @@ final class PersonaStore: ObservableObject {
         personas.removeAll { $0.id == id }
         if activeID == id { activeID = "general" }
         persistUserPersonas()
+    }
+
+    func clearAllForWipe() {
+        personas = Self.builtIns
+        activeID = "general"
+        UserDefaults.standard.removeObject(forKey: Self.userPersonasKey)
     }
 
     private func persistUserPersonas() {

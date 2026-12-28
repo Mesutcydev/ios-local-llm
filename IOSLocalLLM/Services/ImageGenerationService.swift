@@ -43,6 +43,14 @@ final class ImageGenerationService: ObservableObject {
         let preset: StableDiffusionConfiguration.Preset
 
         var config: StableDiffusionConfiguration { preset.configuration }
+        /// Keep future Turbo downloads on the versions whose terms we ship.
+        var revision: String {
+            switch id {
+            case "stabilityai/sd-turbo": return "b261bac6fd2cf515557d5d0707481eafa0485ec2"
+            case "stabilityai/sdxl-turbo": return "71153311d3dbb46851df1931d3ca6e939de83304"
+            default: return "main"
+            }
+        }
         /// 8× the latent edge — the pixel dimension of the generated image.
         var pixelEdge: Int { latentEdge * 8 }
 
@@ -153,6 +161,7 @@ final class ImageGenerationService: ObservableObject {
         case loading
         case ready
         case generating(Double)         // 0–1 over denoise steps
+        case checking                   // local content check, before publication
         case failed(String)
     }
 
@@ -165,6 +174,16 @@ final class ImageGenerationService: ObservableObject {
 
     var selectedModel: Model {
         Self.model(forID: selectedModelID) ?? Self.catalog[0]
+    }
+
+    /// True from generate() until its task ends; set before any state is.
+    var isRunning: Bool { genTask != nil }
+
+    var isBusy: Bool {
+        switch state {
+        case .downloading, .loading, .generating, .checking: return true
+        default: return false
+        }
     }
 
     // MARK: - Private
@@ -180,15 +199,37 @@ final class ImageGenerationService: ObservableObject {
     }
     private var genTask: Task<Void, Never>?
     private var directDownloadTasks: [String: Task<Void, Never>] = [:]
+    typealias FileDownloader = (URL, URL, @escaping (Int64, Int64) -> Void) async throws -> URL
+    private let downloadFile: FileDownloader
+    private let repositoryRoot: URL?
+    private let parentalControls: ImageGenerationParentalControls
+    private let allowsImageGenerationByAge: @MainActor () -> Bool
 
-    private init() {}
+    var canGenerateInCurrentPolicy: Bool {
+        parentalControls.canGenerate && allowsImageGenerationByAge()
+    }
+
+    init(repositoryRoot: URL? = nil,
+         parentalControls: ImageGenerationParentalControls = .shared,
+         allowsImageGenerationByAge: @escaping @MainActor () -> Bool = { AgeAssuranceService.shared.allowsImageGeneration },
+         downloadFile: @escaping FileDownloader = { url, destination, progress in
+             try await BackgroundDownloadCoordinator.shared.download(
+                 from: url, to: destination, expectedSize: 0, progress: progress
+             )
+         }) {
+        self.repositoryRoot = repositoryRoot
+        self.parentalControls = parentalControls
+        self.allowsImageGenerationByAge = allowsImageGenerationByAge
+        self.downloadFile = downloadFile
+    }
 
     // MARK: - Installed-state helpers
 
     /// Local directory HubApi downloads this repo into
     /// (`Documents/huggingface/models/<repo>`).
     func repoDirectory(_ repoID: String) -> URL {
-        hub.localRepoLocation(Hub.Repo(id: repoID))
+        if let repositoryRoot { return repositoryRoot.appendingPathComponent(repoID) }
+        return hub.localRepoLocation(Hub.Repo(id: repoID))
     }
 
     /// True when every file the StableDiffusion preset needs is present.
@@ -232,11 +273,9 @@ final class ImageGenerationService: ObservableObject {
     // MARK: - Selection
 
     func select(_ id: String) {
-        guard id != selectedModelID else { return }
+        guard genTask == nil, Self.model(forID: id) != nil, id != selectedModelID else { return }
         selectedModelID = id
-        if case .generating = state { } else {
-            state = isInstalled(selectedModel) ? .ready : .idle
-        }
+        state = isInstalled(selectedModel) ? .ready : .idle
     }
 
     // MARK: - Download
@@ -245,7 +284,15 @@ final class ImageGenerationService: ObservableObject {
     /// an image. The Models screen uses this for setup cards, where "Get"
     /// should mean exactly that and should not require a prompt.
     func startDownload(_ model: Model) {
-        guard !isInstalled(model), directDownloadProgress[model.id] == nil else { return }
+        guard allowsImageGenerationByAge() else {
+            ToastCenter.shared.info("Unavailable in Local Safe Mode", detail: "Image generation is paused in Local Safe Mode.")
+            return
+        }
+        guard parentalControls.canGenerate else {
+            ToastCenter.shared.info("Image generation is locked", detail: "Ask a parent or guardian to enter the parental PIN.")
+            return
+        }
+        guard genTask == nil, !isInstalled(model), directDownloadTasks[model.id] == nil else { return }
 
         directDownloadErrors[model.id] = nil
         directDownloadProgress[model.id] = 0
@@ -264,17 +311,23 @@ final class ImageGenerationService: ObservableObject {
         directDownloadProgress[model.id] ?? 0
     }
 
+    func cancelDownload(_ model: Model) {
+        directDownloadTasks[model.id]?.cancel()
+    }
+
     private func downloadOnly(_ model: Model) async {
+        defer { directDownloadProgress[model.id] = nil }
         do {
             try await downloadViaCoordinator(model) { [weak self] fraction in
                 self?.directDownloadProgress[model.id] = fraction
             }
-            directDownloadProgress[model.id] = nil
+            try Task.checkCancellation()
             directDownloadErrors[model.id] = nil
+            if model.id == selectedModelID && genTask == nil { state = .ready }
             objectWillChange.send()
             ToastCenter.shared.success("Downloaded \(model.displayName)")
         } catch {
-            directDownloadProgress[model.id] = nil
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
             directDownloadErrors[model.id] = Self.downloadFailureMessage(for: model, error: error)
             ToastCenter.shared.error(
                 "Download failed",
@@ -284,6 +337,7 @@ final class ImageGenerationService: ObservableObject {
     }
 
     func deleteModel(_ model: Model) {
+        guard genTask == nil, !isDownloading(model) else { return }
         let dir = repoDirectory(model.id)
         try? FileManager.default.removeItem(at: dir)
         if model.id == selectedModelID { state = .idle }
@@ -292,12 +346,41 @@ final class ImageGenerationService: ObservableObject {
 
     // MARK: - Generation
 
+    func enforceAgeRestriction() {
+        guard !allowsImageGenerationByAge() else { return }
+        cancel()
+        for task in directDownloadTasks.values { task.cancel() }
+        image = nil
+    }
+
+    func clearForParentalLock() {
+        cancel()
+        if !parentalControls.canGenerate {
+            for task in directDownloadTasks.values { task.cancel() }
+        }
+        image = nil
+    }
+
+    /// Clears in-memory generated output and cancels any in-flight tasks/downloads
+    /// during a full-data privacy wipe.
+    func clearForWipe() {
+        cancel()
+        for task in directDownloadTasks.values { task.cancel() }
+        directDownloadTasks.removeAll()
+        directDownloadProgress.removeAll()
+        directDownloadErrors.removeAll()
+        image = nil
+        statusMessage = ""
+        state = .idle
+    }
+
     func cancel() {
         genTask?.cancel()
         genTask = nil
         Task { await MLXGenerationGate.shared.cancelAll() }
         if case .generating = state { state = isInstalled(selectedModel) ? .ready : .idle }
         if case .loading = state { state = isInstalled(selectedModel) ? .ready : .idle }
+        if case .checking = state { state = isInstalled(selectedModel) ? .ready : .idle }
         if case .downloading = state { state = .idle }
     }
 
@@ -306,13 +389,38 @@ final class ImageGenerationService: ObservableObject {
                   negativePrompt: String = "",
                   steps: Int? = nil,
                   seed: UInt64? = nil) {
+        guard allowsImageGenerationByAge() else {
+            enforceAgeRestriction()
+            ToastCenter.shared.info("Unavailable in Local Safe Mode", detail: "Image generation is paused in Local Safe Mode.")
+            return
+        }
+        guard parentalControls.canGenerate else {
+            clearForParentalLock()
+            ToastCenter.shared.info("Image generation is locked", detail: "Ask a parent or guardian to enter the parental PIN.")
+            return
+        }
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             ToastCenter.shared.info("Enter a prompt first")
             return
         }
         guard genTask == nil else { return }
+        guard !ConsumerContentPolicy.blocksImagePrompt(trimmed) else {
+            image = nil
+            state = .failed(ConsumerContentPolicy.imageRefusal)
+            ToastCenter.shared.info("Prompt not supported", detail: ConsumerContentPolicy.imageRefusal)
+            return
+        }
+        guard GeneratedImageSafety.modelURL != nil else {
+            image = nil
+            state = .failed(GeneratedImageSafety.Failure.unavailable.localizedDescription)
+            return
+        }
         let model = selectedModel
+        guard !isDownloading(model) else {
+            ToastCenter.shared.info("Model is downloading", detail: "Wait for the download to finish, then tap Generate.")
+            return
+        }
         genTask = Task { [weak self] in
             await self?.runGeneration(model: model,
                                        prompt: trimmed,
@@ -348,6 +456,11 @@ final class ImageGenerationService: ObservableObject {
             state = .failed(Self.crashBlockedMessage(for: model))
             return
         }
+        if let remaining = MemoryAdvisor.pressureCooldownRemaining {
+            let secs = max(1, Int(remaining.rounded(.up)))
+            state = .failed("iOS just reported a memory-pressure spike. Wait ~\(secs)s for it to recover memory, then retry.")
+            return
+        }
         // 1. Free RAM/GPU held by OTHER models — and any previous diffusion
         //    run's pooled buffers — BEFORE measuring. This must happen first:
         //    otherwise a model that just ran (e.g. SDXL-Turbo) leaves weights
@@ -360,10 +473,20 @@ final class ImageGenerationService: ObservableObject {
         // before its deferred cache clear runs when a generation is in flight,
         // leaving multi-GB weights resident when the gate measures below —
         // exactly the "smaller model wrongly refused" case this block exists
+        // 0. Check safety stop BEFORE unloading competing models or starting a
+        //    download so a critically hot device never drops the user's loaded
+        //    chat/vision model only to fail right after.
+        if let reason = DeviceSafetyMonitor.shared.stopReason {
+            state = .failed(reason.detail)
+            return
+        }
+
         // to prevent. The VLM unloads stay synchronous (no awaitable variant),
         // but the explicit gated clear + the assistant await reclaim the
         // bulk of the memory before measurement.
         await CodingAssistantService.shared.unloadAndWaitForCleanup()
+        // Also the Lens's GGUF: a shared LFM3 Omni would otherwise stay resident.
+        await LlamaCppVLMService.shared.unloadAndWaitForCleanup()
         MLXVisionService.shared.unload()
         FastVLMService.shared.unload()
         // Flush MLX's idle buffer pool now. The clear shares the global gate,
@@ -416,9 +539,15 @@ final class ImageGenerationService: ObservableObject {
             do {
                 try await downloadViaCoordinator(model) { [weak self] frac in
                     guard let self else { return }
-                    if case .downloading = self.state { self.state = .downloading(frac) }
+                    if case .downloading(let shown) = self.state, Int(frac * 100) != Int(shown * 100) {
+                        self.state = .downloading(frac)
+                    }
                 }
             } catch {
+                if Task.isCancelled || error is CancellationError {
+                    state = isInstalled(model) ? .ready : .idle
+                    return
+                }
                 let ns = error as NSError
                 if ns.domain == NSURLErrorDomain,
                    ns.code == NSURLErrorNotConnectedToInternet,
@@ -480,8 +609,8 @@ final class ImageGenerationService: ObservableObject {
         // reaches neither, leaving the marker for recovery).
         let effectiveLatentEdge = min(model.latentEdge,
                                       learnedSafeCap(for: model.id) ?? model.latentEdge)
-        markGenerationInFlight(model: model.id, cap: effectiveLatentEdge)
-        defer { clearGenerationInFlight() }
+        let inFlightMarker = markGenerationInFlight(model: model.id, cap: effectiveLatentEdge)
+        defer { clearGenerationInFlight(inFlightMarker) }
         if effectiveLatentEdge != model.latentEdge {
             Diagnostics.shared.breadcrumb(
                 "imagegen downsized after prior crash · \(model.id) · latent=\(effectiveLatentEdge) (was \(model.latentEdge))",
@@ -491,11 +620,33 @@ final class ImageGenerationService: ObservableObject {
         // 4. Load + generate, serialized against all other MLX work.
         state = .loading
         statusMessage = "Loading \(model.displayName)…"
+        // Request an iOS 26+ Background GPU lease when eligible (never when
+        // parental controls are restricted — those lock immediately on background).
+        let backgroundLease = BackgroundGPULeaseCoordinator.shared.beginLease(
+            kind: .imageGeneration,
+            subtitle: model.displayName
+        ) { [weak self] in
+            self?.cancel()
+        }
+        var leaseSucceeded = false
         do {
             // Return PNG Data (Sendable) from the gate — CGImage / UIImage are
             // not reliably Sendable across the actor boundary.
-            let availForCap = avail
-            let pngData = try await MLXGenerationGate.shared.run { () -> Data in
+            // Re-measure live memory right before loading diffusion weights:
+            // multi-minute downloads can shift system memory significantly.
+            let freshAvail = MemoryAdvisor.availableMemoryForModel
+            let availForCap = freshAvail > 0 ? freshAvail : avail
+            if freshAvail > 0 && freshAvail < needed {
+                let needGB = Double(needed) / 1_000_000_000
+                let haveGB = Double(freshAvail) / 1_000_000_000
+                throw NSError(domain: "ImageGen", code: -2, userInfo: [
+                    NSLocalizedDescriptionKey: String(
+                        format: "Not enough memory for %@ (~%.1f GB needed, ~%.1f GB free). Close other apps and retry.",
+                        model.displayName, needGB, haveGB
+                    )
+                ])
+            }
+            let pngData = try await MLXGenerationGate.shared.run { [self] () -> Data in
                 // Bound MLX's allocator for the duration of THIS generation only.
                 // IOSLocalLLMApp deliberately leaves the cache unbounded globally —
                 // a low global cap starves the resident LLM and triggers Metal
@@ -584,6 +735,14 @@ final class ImageGenerationService: ObservableObject {
                         var i = 0
                         for xt in generator.generateLatents(parameters: params) {
                             if Task.isCancelled { break }
+                            if ProcessInfo.processInfo.thermalState == .critical {
+                                Task { @MainActor in
+                                    await BackgroundGPULeaseCoordinator.shared.revokeAllForSafety(reason: "critical_thermal")
+                                }
+                                throw NSError(domain: "ImageGen", code: -3, userInfo: [
+                                    NSLocalizedDescriptionKey: "Stopped image generation because the device reached critical temperature. Let it cool down and retry."
+                                ])
+                            }
                             // Release the prior step's array before building the
                             // next so per-step memory doesn't accumulate (the
                             // mlx-swift-examples reference does the same).
@@ -592,10 +751,22 @@ final class ImageGenerationService: ObservableObject {
                             lastXt = xt
                             i += 1
                             let frac = Double(i) / Double(max(totalSteps, 1))
+                            let stepIndex = Int64(i)
+                            let stepTotal = Int64(max(totalSteps, 1))
                             Task { @MainActor [weak self] in
                                 self?.state = .generating(frac)
+                                backgroundLease.updateProgress(
+                                    completed: stepIndex,
+                                    total: stepTotal,
+                                    subtitle: "step \(stepIndex)/\(stepTotal): \(model.displayName)"
+                                )
                             }
                         }
+                        // A cancelled run (Stop, or the app going to the
+                        // background) must not go on to the decode: iOS aborts
+                        // a backgrounded app that submits GPU work, and the
+                        // crash guard would count that as a failed run.
+                        if Task.isCancelled { throw MLXGenerationGate.Cancelled() }
                         guard let lastXt else { throw MLXGenerationGate.Cancelled() }
                         eval(lastXt)
                         return (decoder, lastXt)
@@ -619,12 +790,22 @@ final class ImageGenerationService: ObservableObject {
                 return data
             }
 
+            try Task.checkCancellation()
+            guard parentalControls.canGenerate else { throw CancellationError() }
+            state = .checking
+            statusMessage = "Checking image locally"
+            await MLXGenerationGate.shared.clearCacheWhenIdle()
+            try await GeneratedImageSafety.shared.check(pngData: pngData)
+            try Task.checkCancellation()
+            guard parentalControls.canGenerate else { throw CancellationError() }
             image = UIImage(data: pngData)
             state = .ready
             statusMessage = ""
             Diagnostics.shared.breadcrumb("imagegen done · \(model.id)", category: "imagegen")
+            // No toast: the Image screen and the chat both show the image
+            // where it was asked for, and a banner covered the chat's top bubble.
             HapticManager.impact(.medium)
-            ToastCenter.shared.success("Image generated")
+            leaseSucceeded = true
 
         } catch is MLXGenerationGate.Cancelled {
             Diagnostics.shared.breadcrumb("imagegen cancelled", category: "imagegen")
@@ -633,11 +814,13 @@ final class ImageGenerationService: ObservableObject {
             Diagnostics.shared.breadcrumb("imagegen cancelled", category: "imagegen")
             state = isInstalled(model) ? .ready : .idle
         } catch {
+            image = nil
             Diagnostics.shared.error("imagegen failed · \(error.localizedDescription)", category: "imagegen")
             state = .failed(error.localizedDescription)
             ToastCenter.shared.error("Image generation failed",
                                      detail: error.localizedDescription)
         }
+        await backgroundLease.finish(success: leaseSucceeded)
     }
 
     // MARK: - Resilient download
@@ -669,6 +852,19 @@ final class ImageGenerationService: ObservableObject {
         _ model: Model,
         progress: @escaping (Double) -> Void
     ) async throws {
+        let requiredFreeBytes = max(model.approxRAMBytes, 500_000_000) + 500_000_000
+        if let free = HFModelDownloadManager.freeDiskBytes(), free < requiredFreeBytes {
+            throw NSError(
+                domain: "ImageGeneration",
+                code: -10,
+                userInfo: [NSLocalizedDescriptionKey: String(
+                    format: "Not enough free storage for %@ (needs ~%.1f GB free, %.1f GB available).",
+                    model.displayName,
+                    Double(requiredFreeBytes) / 1_000_000_000,
+                    Double(free) / 1_000_000_000
+                )]
+            )
+        }
         let dir = repoDirectory(model.id)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
@@ -692,10 +888,9 @@ final class ImageGenerationService: ObservableObject {
         }
 
         for rel in relPaths {
-            // A user cancel returns between files (the in-flight URLSession
-            // transfer keeps going in the background and is reused next time);
-            // the caller's `Task.isCancelled` check then takes the cancel path.
-            if Task.isCancelled { return }
+            // Cancellation also reaches the coordinator's current transfer.
+            // Completed files stay available for the next download attempt.
+            try Task.checkCancellation()
 
             let dest = dir.appendingPathComponent(rel)
             // Already on disk → count and skip. The coordinator only writes to
@@ -709,7 +904,7 @@ final class ImageGenerationService: ObservableObject {
             }
 
             let encoded = rel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? rel
-            guard let url = URL(string: "https://huggingface.co/\(model.id)/resolve/main/\(encoded)") else {
+            guard let url = URL(string: "https://huggingface.co/\(model.id)/resolve/\(model.revision)/\(encoded)") else {
                 throw URLError(.badURL)
             }
 
@@ -718,23 +913,23 @@ final class ImageGenerationService: ObservableObject {
             var attempt = 0
             while true {
                 do {
-                    _ = try await BackgroundDownloadCoordinator.shared.download(
-                        from: url, to: dest, expectedSize: 0
-                    ) { written, expected in
+                    _ = try await downloadFile(url, dest) { written, expected in
                         let inFile = expected > 0 ? min(Double(written) / Double(expected), 1) : 0
                         report((Double(fileIndex) + inFile) / Double(total))
                     }
                     break
                 } catch {
-                    if Task.isCancelled { return }
+                    try Task.checkCancellation()
+                    if error is CancellationError { throw error }
                     attempt += 1
                     guard attempt < maxAttempts, Self.isRetryableDownloadError(error) else { throw error }
                     Diagnostics.shared.breadcrumb(
                         "imagegen download retry \(attempt)/\(maxAttempts - 1) · \(model.id) · \(rel) · \(error.localizedDescription)",
                         category: "imagegen")
-                    try? await Task.sleep(nanoseconds: Self.downloadRetryDelayNs(attempt: attempt))
+                    try await Task.sleep(nanoseconds: Self.downloadRetryDelayNs(attempt: attempt))
                 }
             }
+            try Task.checkCancellation()
             done += 1
             report(Double(done) / Double(total))
         }
@@ -820,6 +1015,8 @@ final class ImageGenerationService: ObservableObject {
     /// single-use and never held past a generation, so there's nothing to
     /// release here beyond draining the gate.
     func unload() {
+        genTask?.cancel()
+        genTask = nil
         Task { await MLXGenerationGate.shared.cancelAll() }
         if case .generating = state { state = isInstalled(selectedModel) ? .ready : .idle }
     }
@@ -838,9 +1035,9 @@ final class ImageGenerationService: ObservableObject {
     // keys, only read/written on this path) and is inert until an actual crash
     // occurs — so it changes no other feature and no first-run behaviour.
 
-    private static let inFlightKey = "ioslocalllmImgGenInFlight"            // "<modelID>|<latentEdge>"
-    private static func safeLatentKey(_ id: String) -> String { "ioslocalllmImgSafeLatent_\(id)" }
-    private static func blockedKey(_ id: String) -> String { "ioslocalllmImgBlocked_\(id)" }
+    private static let inFlightKey = "codelensImgGenInFlight"            // "<modelID>|<latentEdge>"
+    private static func safeLatentKey(_ id: String) -> String { "codelensImgSafeLatent_\(id)" }
+    private static func blockedKey(_ id: String) -> String { "codelensImgBlocked_\(id)" }
 
     /// Descending latent rungs (all multiples of 8 — the VAE upsamples 8×, so
     /// the output edge is 8× these: 512², 320², 192²). A crash at one rung drops
@@ -854,7 +1051,7 @@ final class ImageGenerationService: ObservableObject {
         guard let marker = d.string(forKey: Self.inFlightKey) else { return }
         d.removeObject(forKey: Self.inFlightKey)
         let parts = marker.split(separator: "|")
-        guard parts.count == 2, let crashedCap = Int(parts[1]) else { return }
+        guard parts.count >= 2, let crashedCap = Int(parts[1]) else { return }
         let id = String(parts[0])
         if let next = Self.latentLadder.first(where: { $0 < crashedCap }) {
             let prior = d.integer(forKey: Self.safeLatentKey(id))
@@ -876,16 +1073,23 @@ final class ImageGenerationService: ObservableObject {
         return v > 0 ? v : nil
     }
 
-    private func isCrashBlocked(_ id: String) -> Bool {
+    func isCrashBlocked(_ id: String) -> Bool {
         UserDefaults.standard.bool(forKey: Self.blockedKey(id))
     }
 
-    private func markGenerationInFlight(model id: String, cap: Int) {
-        UserDefaults.standard.set("\(id)|\(cap)", forKey: Self.inFlightKey)
+    /// Marks a run in flight and returns the exact marker it wrote. Clearing
+    /// compares against that marker so a superseded run's `defer` cannot erase
+    /// the marker of the run that replaced it.
+    @discardableResult
+    private func markGenerationInFlight(model id: String, cap: Int) -> String {
+        let marker = "\(id)|\(cap)|\(UUID().uuidString)"
+        UserDefaults.standard.set(marker, forKey: Self.inFlightKey)
         UserDefaults.standard.synchronize()   // a crash/jetsam kill runs no cleanup
+        return marker
     }
 
-    private func clearGenerationInFlight() {
+    private func clearGenerationInFlight(_ marker: String) {
+        guard UserDefaults.standard.string(forKey: Self.inFlightKey) == marker else { return }
         UserDefaults.standard.removeObject(forKey: Self.inFlightKey)
     }
 
@@ -903,9 +1107,10 @@ final class ImageGenerationService: ObservableObject {
     }
 
     /// Forget everything learned from prior crashes (safe caps + blocks) so every
-    /// model gets a clean retry — e.g. after the user frees up the device. Not
-    /// called automatically; wire to a Settings affordance if desired.
+    /// model gets a clean retry — e.g. after the user frees up the device.
+    /// Offered by the "Try Again" button under a crash-blocked message.
     func resetImageModelLimits() {
+        if case .failed = state { state = .idle }
         let d = UserDefaults.standard
         d.removeObject(forKey: Self.inFlightKey)
         for model in Self.catalog {

@@ -95,6 +95,16 @@ final class LoRAAdapterStore: ObservableObject {
         save()
     }
 
+    /// Clears in-memory adapter state and removes UserDefaults keys during wipe.
+    func clearForWipe() {
+        adapters.removeAll()
+        activeAdapterID = nil
+        activeAdapterIDs.removeAll()
+        UserDefaults.standard.removeObject(forKey: Self.adaptersKey)
+        UserDefaults.standard.removeObject(forKey: Self.activeKey)
+        UserDefaults.standard.removeObject(forKey: Self.stackKey)
+    }
+
     func adapter(for id: String) -> LoRAAdapter? {
         adapters.first { $0.id == id }
     }

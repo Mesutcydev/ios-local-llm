@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import os
 
 // MARK: - WhisperService
 //
@@ -42,6 +43,23 @@ enum WhisperError: Error, LocalizedError {
 }
 
 /// One loaded whisper model, ready for transcription of 16 kHz mono
+/// Thread-safe abort flag bridged into `whisper_full_params.abort_callback`
+/// so background transitions and memory pressure can stop a long Metal
+/// transcription promptly without blocking `@MainActor`.
+final class WhisperAbortFlag: @unchecked Sendable {
+    private let state = OSAllocatedUnfairLock(initialState: false)
+
+    func reset() { state.withLock { $0 = false } }
+    func requestAbort() { state.withLock { $0 = true } }
+    var isAborted: Bool { state.withLock { $0 } }
+}
+
+private func whisperAbortCallback(_ userData: UnsafeMutableRawPointer?) -> Bool {
+    guard let userData else { return false }
+    let flag = Unmanaged<WhisperAbortFlag>.fromOpaque(userData).takeUnretainedValue()
+    return flag.isAborted
+}
+
 /// Float32 PCM.
 final class WhisperContext: @unchecked Sendable {
 
@@ -74,7 +92,8 @@ final class WhisperContext: @unchecked Sendable {
         samples: [Float],
         language: String = "auto",
         translateToEnglish: Bool = false,
-        threadCount: Int32 = Int32(ProcessInfo.processInfo.activeProcessorCount)
+        threadCount: Int32 = Int32(ProcessInfo.processInfo.activeProcessorCount),
+        abortFlag: WhisperAbortFlag? = nil
     ) throws -> String {
         guard let c = ctx else { throw WhisperError.modelLoadFailed("ctx is nil") }
 
@@ -88,6 +107,10 @@ final class WhisperContext: @unchecked Sendable {
         params.n_threads         = threadCount
         params.suppress_blank    = true
         params.suppress_nst      = true
+        if let abortFlag {
+            params.abort_callback = whisperAbortCallback
+            params.abort_callback_user_data = Unmanaged.passUnretained(abortFlag).toOpaque()
+        }
 
         // language must be set via a C string that outlives the call.
         // Strdup-style copies in withCString are scoped to the closure,
@@ -132,6 +155,10 @@ enum WhisperModelCatalog {
     /// Multilingual variant — populated by the second catalog row in
     /// ModelDownloadCenter.buildCatalog. Same repo, different file.
     static let baseMultiFilename = "ggml-base.bin"
+    /// Larger opt-in multilingual models, same repo. Preferred over base when
+    /// installed and the current memory headroom can take their load spike.
+    static let turboFilename = "ggml-large-v3-turbo-q5_0.bin"
+    static let smallMultiFilename = "ggml-small-q5_1.bin"
 
     /// Resolve the first installed whisper model on disk. Returns nil
     /// if the user hasn't downloaded one yet — SpeechProvider must
@@ -147,7 +174,7 @@ enum WhisperModelCatalog {
     ///   3. The pre-HFModels `WhisperModels/<file>.bin` layout.
     static func installedModelPath() -> String? {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let names = [baseEnFilename, baseMultiFilename]
+        let names = [turboFilename, smallMultiFilename, baseEnFilename, baseMultiFilename]
         var candidates: [URL] = []
         for name in names {
             candidates.append(
@@ -165,7 +192,16 @@ enum WhisperModelCatalog {
                     .appendingPathComponent(name)
             )
         }
-        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }?.path
+        let installed = candidates.filter { FileManager.default.fileExists(atPath: $0.path) }
+        // Base models load as before; larger ones only with headroom for
+        // their load spike, else fall back to an installed base model.
+        let isBase = { (url: URL) in [baseEnFilename, baseMultiFilename].contains(url.lastPathComponent) }
+        let fits = { (url: URL) -> Bool in
+            let bytes = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            return Int64(Double(bytes) * MemoryAdvisor.loadSpikeMultiplier) + MemoryAdvisor.loadHeadroomReserve
+                <= MemoryAdvisor.availableMemoryForModel
+        }
+        return installed.first { isBase($0) || fits($0) }?.path
     }
 
     /// True when at least one whisper model is on disk. Cheap — single
@@ -199,6 +235,7 @@ final class WhisperRuntime: @unchecked Sendable {
 
     private var cached: (path: String, ctx: WhisperContext)?
     private let lock = NSLock()
+    private let abortFlag = WhisperAbortFlag()
 
     /// Return a `WhisperContext` for the given on-disk model path,
     /// reusing the previously loaded context when the path matches.
@@ -216,13 +253,45 @@ final class WhisperRuntime: @unchecked Sendable {
         return ctx
     }
 
-    /// Drop the cached context. Useful after the user wipes data or
-    /// deletes the model file, when the cached pointer would otherwise
-    /// reference a freed/now-invalid file handle.
-    func unload() {
+    /// Serialized transcription entry point. Holds `lock` across context lookup
+    /// and `whisper_full`, preventing concurrent calls on the single-threaded
+    /// `whisper_context *` and preventing `unload()` from freeing the context
+    /// while an inference is in flight.
+    func transcribe(modelPath: String, samples: [Float], language: String = "auto") throws -> String {
+        abortFlag.reset()
         lock.lock()
-        defer { lock.unlock() }
-        cached = nil
+        defer {
+            if abortFlag.isAborted { cached = nil }
+            lock.unlock()
+        }
+        let ctx: WhisperContext
+        if let cached, cached.path == modelPath {
+            ctx = cached.ctx
+        } else {
+            cached = nil
+            let loaded = try WhisperContext(modelPath: modelPath)
+            cached = (modelPath, loaded)
+            ctx = loaded
+        }
+        return try ctx.transcribe(samples: samples, language: language, abortFlag: abortFlag)
+    }
+
+    /// Drop the cached context without blocking `@MainActor` behind an
+    /// in-flight `whisper_full()` Metal transcription. Signals abort first,
+    /// frees immediately if idle, or completes the unload off-main as soon as
+    /// `transcribe()` releases the lock.
+    func unload() {
+        abortFlag.requestAbort()
+        if lock.try() {
+            cached = nil
+            lock.unlock()
+            return
+        }
+        Task.detached(priority: .utility) { [self] in
+            self.lock.lock()
+            self.cached = nil
+            self.lock.unlock()
+        }
     }
 }
 
