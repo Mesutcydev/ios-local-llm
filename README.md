@@ -2,14 +2,16 @@
 
 **Run open-source LLMs on iPhone offline** — chat, vision, voice, RAG, and an
 authenticated local API. Built in SwiftUI with MLX, llama.cpp, whisper.cpp, and
-Core ML. No account. No telemetry. No cloud inference by default.
+Core ML. Local chat works without an OnDevice account. See the
+[privacy policy](PRIVACY_POLICY.md) for optional network features.
 
 [![Validate](https://github.com/Mesutcydev/ios-local-llm/actions/workflows/validate.yml/badge.svg)](https://github.com/Mesutcydev/ios-local-llm/actions/workflows/validate.yml)
+[![CodeQL](https://github.com/Mesutcydev/ios-local-llm/actions/workflows/codeql.yml/badge.svg)](https://github.com/Mesutcydev/ios-local-llm/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Mesutcydev/ios-local-llm/badge)](https://scorecard.dev/viewer/?uri=github.com/Mesutcydev/ios-local-llm)
 [![License: MIT](https://img.shields.io/badge/original%20code-MIT-2ea44f.svg)](LICENSE)
 [![Swift](https://img.shields.io/badge/Swift-5.10-F05138.svg)](https://www.swift.org/)
 [![Platform](https://img.shields.io/badge/platform-iOS%2018%2B%20%7C%20Mac%20Catalyst-blue.svg)](SETUP_INSTRUCTIONS.md)
-[![Website](https://img.shields.io/badge/website-GitHub%20Pages-0A66C2.svg)](https://mesutcydev.github.io/ios-local-llm/)
+[![Website](https://img.shields.io/badge/website-ondevice.fun-0A66C2.svg)](https://ondevice.fun/local-ai-studio/)
 
 > Part of the **OnDevice** product line. Independent open-source project — not
 > affiliated with or endorsed by Apple Inc.
@@ -22,12 +24,15 @@ agent channel.
 
 | Product | Status | What it is |
 | --- | --- | --- |
-| **OnDevice LLM** | Main · open source | Full iOS/macCatalyst workbench (this repository) |
-| [**OnDevice Local API Server**](https://mesutcydev.github.io/ios-local-llm/ondevice.html) | Beta | Dedicated local API surface for agents and LAN clients — [project page](https://mesutcydev.github.io/ios-local-llm/ondevice.html) |
-| **OnDevice CoreAI Local API Server** | Beta | CoreAI-backed local API server variant |
+| [**OnDevice LLM**](https://ondevice.fun/local-ai-studio/) | App Store · open source | Full iOS/macCatalyst workbench (this repository) |
+| [**OnDevice Local API Server**](https://ondevice.fun/iphone-local-api/) | Separate branch | Dedicated local API surface for agents and LAN clients |
+| **OnDevice CoreAI Local API Server** | Separate branch | CoreAI-backed local API server variant |
 
 Repository slug remains `ios-local-llm` for stable links. Product name is
-**OnDevice LLM**. Site: [mesutcydev.github.io/ios-local-llm](https://mesutcydev.github.io/ios-local-llm/).
+**OnDevice LLM**. See the [app website](https://ondevice.fun/local-ai-studio/).
+
+The source of the two server-only apps is on the
+[`ondevice-las`](https://github.com/Mesutcydev/ios-local-llm/tree/ondevice-las) branch.
 
 The app is available on the
 [App Store](https://apps.apple.com/app/ondevice-local-ai-studio/id6770114399).
