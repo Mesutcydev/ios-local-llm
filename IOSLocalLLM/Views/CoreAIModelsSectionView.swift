@@ -124,8 +124,10 @@ private struct CoreAIInstalledPackRow: View {
     private func remove() {
         Task {
             if isInUse { await assistant.unloadAndWaitForCleanup() }
-            do { try store.removeModel(id: installed.id) }
-            catch { ToastCenter.shared.error("Could not remove pack", detail: error.localizedDescription) }
+            do {
+                try store.removeModel(id: installed.id)
+                await ModelDownloadCenter.resetAssistantSelections { $0 == installed.assistantSelectionID }
+            } catch { ToastCenter.shared.error("Could not remove pack", detail: error.localizedDescription) }
         }
     }
 }

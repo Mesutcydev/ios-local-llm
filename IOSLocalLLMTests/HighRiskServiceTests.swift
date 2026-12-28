@@ -38,6 +38,229 @@ final class ModelDownloadCenterServiceTests: XCTestCase {
         XCTAssertEqual(model.progress, 0)
         XCTAssertFalse(model.isReady)
     }
+
+    // MARK: Deleting a model that is in use
+
+    @MainActor
+    func testDeletingTheChatModelResetsItEverywhere() async throws {
+        let model = try makeModelOnDisk()
+        try await withRestoredSelections {
+            // The default is another model; only the open chat uses this one.
+            AppSettings.shared.assistantModelID = Self.otherDefault.id
+            AppSettings.shared.voiceConversationModelID = "custom:\(model.id)"
+            await CodingAssistantService.shared.adoptSelectionWithoutLoading(Self.chatModel(model.id))
+
+            await ModelDownloadCenter.shared.handleDeletion(of: model).value
+
+            XCTAssertFalse(FileManager.default.fileExists(atPath: self.directory(of: model).path))
+            XCTAssertEqual(CodingAssistantService.shared.activeSelectionID, Self.otherDefault.id)
+            XCTAssertEqual(AppSettings.shared.assistantModelID, Self.otherDefault.id)
+            XCTAssertEqual(AppSettings.shared.voiceConversationModelID, "")
+        }
+    }
+
+    @MainActor
+    func testDeletingAnUnusedModelLeavesTheSelectionsAlone() async throws {
+        let model = try makeModelOnDisk()
+        try await withRestoredSelections {
+            AppSettings.shared.assistantModelID = Self.otherDefault.id
+            AppSettings.shared.voiceConversationModelID = "custom:example/voice"
+            await CodingAssistantService.shared.adoptSelectionWithoutLoading(Self.chatModel("example/chat"))
+
+            await ModelDownloadCenter.shared.handleDeletion(of: model).value
+
+            XCTAssertEqual(CodingAssistantService.shared.activeSelectionID, "custom:example/chat")
+            XCTAssertEqual(AppSettings.shared.assistantModelID, Self.otherDefault.id)
+            XCTAssertEqual(AppSettings.shared.voiceConversationModelID, "custom:example/voice")
+        }
+    }
+
+    @MainActor
+    func testFailedDeleteKeepsTheSelections() async throws {
+        for batch in [false, true] {
+            let model = try makeModelOnDisk(removable: false)
+            let selection = "custom:\(model.id)"
+            try await withRestoredSelections {
+                AppSettings.shared.assistantModelID = selection
+                AppSettings.shared.hasPickedAssistantModel = true
+                AppSettings.shared.voiceConversationModelID = selection
+                await CodingAssistantService.shared.adoptSelectionWithoutLoading(Self.chatModel(model.id))
+
+                if batch {
+                    let result = await ModelDownloadCenter.shared.deleteModelsBatch([model])
+                    XCTAssertEqual(result.failures, [model.displayName])
+                } else {
+                    await ModelDownloadCenter.shared.handleDeletion(of: model).value
+                }
+
+                XCTAssertTrue(FileManager.default.fileExists(atPath: self.directory(of: model).path), "batch \(batch)")
+                XCTAssertEqual(AppSettings.shared.assistantModelID, selection, "batch \(batch)")
+                XCTAssertTrue(AppSettings.shared.hasPickedAssistantModel, "batch \(batch)")
+                XCTAssertEqual(AppSettings.shared.voiceConversationModelID, selection, "batch \(batch)")
+                XCTAssertEqual(CodingAssistantService.shared.activeSelectionID, selection, "batch \(batch)")
+            }
+        }
+    }
+
+    private static let otherDefault = AssistantModelCatalog.presets[1]
+
+    private static func chatModel(_ repoID: String) -> AssistantModel {
+        AssistantModel(
+            id: "custom:\(repoID)", repoID: repoID, displayName: "Test", subtitle: "",
+            approxRAMBytes: 1, tags: [], contextWindowTokens: 4096
+        )
+    }
+
+    @MainActor
+    private func directory(of model: DownloadableModel) -> URL {
+        model.downloader!.destination
+    }
+
+    /// A model folder in its own temporary parent. With `removable` false the
+    /// parent is read-only, so deleting the folder fails.
+    @MainActor
+    private func makeModelOnDisk(removable: Bool = true) throws -> DownloadableModel {
+        let fm = FileManager.default
+        let repoID = "example/delete-\(UUID().uuidString)"
+        let parent = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let destination = parent.appendingPathComponent("model")
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        try Data("weights".utf8).write(to: destination.appendingPathComponent("model.safetensors"))
+        if !removable { try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: parent.path) }
+        addTeardownBlock {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path)
+            try? fm.removeItem(at: parent)
+        }
+        return DownloadableModel(
+            id: repoID, displayName: "Delete Test", subtitle: repoID, sizeLabel: "1 GB",
+            category: .assistant,
+            downloader: HFModelDownloadManager(repoID: repoID, destination: destination)
+        )
+    }
+
+    @MainActor
+    private func withRestoredSelections(_ body: @MainActor () async throws -> Void) async throws {
+        let settings = AppSettings.shared
+        let saved = (settings.assistantModelID, settings.hasPickedAssistantModel, settings.voiceConversationModelID)
+        let active = CodingAssistantService.shared.activeModel
+        defer {
+            (settings.assistantModelID, settings.hasPickedAssistantModel, settings.voiceConversationModelID) = saved
+        }
+        try await body()
+        await CodingAssistantService.shared.adoptSelectionWithoutLoading(active)
+    }
+}
+
+/// Stop has to reach a reply that is still waiting for its model, and nobody
+/// else's. The models here are refused before anything is downloaded.
+final class WaitingReplyTests: XCTestCase {
+    @MainActor
+    func testStopDropsTheCallersWaitingReply() async {
+        let owner = UUID()
+        let result = await reply(owner: owner) { $0.stopGeneration(owner: owner) }
+        XCTAssertNil(result.error, "A stopped reply is a cancellation, not a failure.")
+        XCTAssertEqual(result.state, .unloaded, "Nothing should load for a reply nobody wants.")
+    }
+
+    @MainActor
+    func testStopLeavesOtherWaitingRepliesAlone() async {
+        let someoneElse = await reply(owner: UUID()) { $0.stopGeneration(owner: UUID()) }
+        XCTAssertNotNil(someoneElse.error, "The reply should have gone on to load its model.")
+
+        let internalStop = await reply(owner: UUID()) { $0.stopGeneration() }
+        XCTAssertNotNil(internalStop.error, "A stop by the app itself must not drop a waiting reply.")
+
+        let unowned = await reply(owner: nil) { $0.stopGeneration(owner: UUID()) }
+        XCTAssertNotNil(unowned.error)
+    }
+
+    /// Loads a real GGUF and queues a second reply behind a running one.
+    /// Skipped unless `GGUF_PREWARM_TEST_MODEL` names a local GGUF.
+    @MainActor
+    func testStopWithARealModelKeepsOnlyTheOtherCallersReply() async throws {
+        let path = ProcessInfo.processInfo.environment["GGUF_PREWARM_TEST_MODEL"] ?? ""
+        guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
+            throw XCTSkip("Set GGUF_PREWARM_TEST_MODEL to a local GGUF to run this test.")
+        }
+        let fm = FileManager.default
+        let folder = "waiting-reply-test-\(UUID().uuidString)"
+        let directory = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("LLMModels").appendingPathComponent(folder)
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: directory) }
+        try fm.copyItem(atPath: path, toPath: directory.appendingPathComponent("model.gguf").path)
+
+        let assistant = CodingAssistantService.shared
+        let original = assistant.activeModel
+        await assistant.adoptSelectionWithoutLoading(AssistantModel(
+            id: "custom:test/\(folder)", repoID: "test/\(folder)", displayName: "Test", subtitle: "",
+            approxRAMBytes: 1, tags: [], contextWindowTokens: 2048, runtime: .llamaCpp
+        ))
+
+        for sameOwner in [true, false] {
+            let owner = UUID()
+            let running = expectation(description: "first reply is writing")
+            running.assertForOverFulfill = false
+            let firstDone = expectation(description: "first reply ended")
+            let secondDone = expectation(description: "second reply ended")
+            let secondText = TextBox()
+            assistant.generate(
+                messages: [ChatMessage(role: .user, content: "Count from one to five hundred in words.")],
+                owner: owner, maxTokensOverride: 400,
+                onToken: { _ in running.fulfill() },
+                onComplete: { _ in firstDone.fulfill() }
+            )
+            await fulfillment(of: [running], timeout: 120)
+            assistant.generate(
+                messages: [ChatMessage(role: .user, content: "Say hello.")],
+                owner: sameOwner ? owner : UUID(), maxTokensOverride: 8,
+                onToken: { secondText.append($0) },
+                onComplete: { _ in secondDone.fulfill() }
+            )
+            assistant.stopGeneration(owner: owner)
+            await fulfillment(of: [firstDone, secondDone], timeout: 120)
+            XCTAssertEqual(secondText.value.isEmpty, sameOwner, "same owner: \(sameOwner)")
+            XCTAssertEqual(assistant.state, .ready)
+        }
+        await assistant.adoptSelectionWithoutLoading(original)
+    }
+
+    private final class TextBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var text = ""
+        func append(_ piece: String) { lock.withLock { text += piece } }
+        var value: String { lock.withLock { text } }
+    }
+
+    /// Asks for a reply from a model that isn't loaded, runs `stop` while it
+    /// waits, and returns how the reply and the model ended up.
+    @MainActor
+    private func reply(
+        owner: UUID?,
+        stop: (CodingAssistantService) -> Void
+    ) async -> (error: String?, state: CodingAssistantService.ServiceState) {
+        let assistant = CodingAssistantService.shared
+        let original = assistant.activeModel
+        await assistant.adoptSelectionWithoutLoading(AssistantModel(
+            id: "waiting-reply-test", repoID: "test/waiting-reply", displayName: "Test", subtitle: "",
+            approxRAMBytes: 1, tags: [], contextWindowTokens: 4096,
+            platformCompatibility: .macOnly, runtime: .llamaCpp
+        ))
+        let done = expectation(description: "reply ended")
+        let error = TextBox()
+        assistant.generate(
+            messages: [ChatMessage(role: .user, content: "Hello")],
+            owner: owner,
+            onToken: { _ in XCTFail("The model can't write anything.") },
+            onComplete: { _ in done.fulfill() },
+            onError: { error.append($0) }
+        )
+        stop(assistant)
+        await fulfillment(of: [done], timeout: 30)
+        let state = assistant.state
+        await assistant.adoptSelectionWithoutLoading(original)
+        return (error.value.isEmpty ? nil : error.value, state)
+    }
 }
 
 final class CodingAssistantServicePolicyTests: XCTestCase {

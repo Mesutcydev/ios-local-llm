@@ -154,11 +154,10 @@ actor BridgeServer {
 
     private static func requestPresentsValidBearer(_ buffer: Data) -> Bool {
         guard let headers = HTTPRequest.parseHeaders(buffer),
-              let val = headers["authorization"],
-              val.hasPrefix("Bearer ") else {
+              let token = HTTPRequest.bearerToken(in: headers) else {
             return false
         }
-        return BridgePairingStore.shared.isValid(token: String(val.dropFirst(7)))
+        return BridgePairingStore.shared.isValid(token: token)
     }
 
     private func recv(_ conn: NWConnection, timeout: TimeInterval) async throws -> Data {
@@ -346,13 +345,14 @@ actor BridgeServer {
             Task { @MainActor in
                 CodingAssistantService.shared.generate(
                     messages: messages,
+                    owner: inferenceID,
                     onToken: { token in
                         if budget.isOverflowed { return }
                         if budget.noteYield() {
                             signal.fail("The client stopped reading; streaming was cancelled.")
                             connection.cancel()
                             Task { @MainActor in
-                                CodingAssistantService.shared.stopGeneration()
+                                CodingAssistantService.shared.stopGeneration(owner: inferenceID)
                             }
                             return
                         }
@@ -370,7 +370,7 @@ actor BridgeServer {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     guard await self.activeInference?.id == inferenceID else { return }
-                    CodingAssistantService.shared.stopGeneration()
+                    CodingAssistantService.shared.stopGeneration(owner: inferenceID)
                 }
             }
         }
@@ -390,7 +390,7 @@ actor BridgeServer {
             activeInference?.connection.cancel()
         }
         await MainActor.run {
-            CodingAssistantService.shared.stopGeneration()
+            CodingAssistantService.shared.stopGeneration(owner: inferenceID)
         }
     }
 
@@ -492,9 +492,8 @@ actor BridgeServer {
     }
 
     private func bearerValid(_ req: HTTPRequest) -> Bool {
-        guard let auth = req.headers["authorization"],
-              auth.hasPrefix("Bearer ") else { return false }
-        return BridgePairingStore.shared.isValid(token: String(auth.dropFirst(7)))
+        guard let token = HTTPRequest.bearerToken(in: req.headers) else { return false }
+        return BridgePairingStore.shared.isValid(token: token)
     }
 
     private func httpStatusLine(_ code: Int) -> String {
@@ -651,6 +650,13 @@ struct HTTPRequest {
     init?(data: Data) {
         guard case .complete(let request) = Self.parse(data) else { return nil }
         self = request
+    }
+
+    /// The token of an `Authorization: Bearer` header. The scheme's case doesn't
+    /// matter (RFC 9110), and some clients send `bearer`.
+    static func bearerToken(in headers: [String: String]) -> String? {
+        guard let value = headers["authorization"], value.prefix(7).lowercased() == "bearer " else { return nil }
+        return value.dropFirst(7).trimmingCharacters(in: .whitespaces)
     }
 
     /// Parses only the header block (everything before `\r\n\r\n`) into

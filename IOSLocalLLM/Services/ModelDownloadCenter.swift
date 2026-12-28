@@ -1428,15 +1428,15 @@ final class ModelDownloadCenter: ObservableObject {
 
     // MARK: - Deletion
 
-    /// Single funnel for deleting a model from the UI. Guards against
-    /// dangling "active model" selections: when the model is the active
-    /// assistant / camera / voice pick, the owning service is unloaded and
-    /// the selection reset to its default before files are removed, so no
-    /// stale id survives the delete. Failures surface as a toast instead
-    /// of being swallowed by `try?`.
-    func handleDeletion(of model: DownloadableModel) {
+    /// Single funnel for deleting a model from the UI. The services using it
+    /// are unloaded before the files go. Its selections are reset only once
+    /// they are gone, so no stale id survives and a failed delete keeps the
+    /// user's pick. Failures surface as a toast instead of being swallowed by
+    /// `try?`.
+    @discardableResult
+    func handleDeletion(of model: DownloadableModel) -> Task<Void, Never> {
         Task { @MainActor in
-            resetActiveSelections(for: model)
+            await unloadServices(using: model)
             do {
                 try await model.delete()
             } catch {
@@ -1444,6 +1444,7 @@ final class ModelDownloadCenter: ObservableObject {
                                           detail: error.localizedDescription)
                 return
             }
+            await resetActiveSelections(for: model)
             // Custom (HF-searched / imported) models also leave the catalog —
             // built-in curated entries stay so the user can re-download.
             if !model.isCurated {
@@ -1511,7 +1512,7 @@ final class ModelDownloadCenter: ObservableObject {
 
         for model in uniqueModels {
             if syncGlobalState {
-                resetActiveSelections(for: model)
+                await unloadServices(using: model)
             }
             do {
                 try await model.delete(
@@ -1521,6 +1522,9 @@ final class ModelDownloadCenter: ObservableObject {
                 )
                 deletedCount += 1
                 deletedModels.append(model)
+                if syncGlobalState {
+                    await resetActiveSelections(for: model)
+                }
                 if syncGlobalState, !model.isCurated {
                     unregisterCustom(repoID: model.id)
                 }
@@ -1599,44 +1603,81 @@ final class ModelDownloadCenter: ObservableObject {
         }.value
     }
 
-    /// Clears any active selection pointing at `model` (back to its default)
-    /// and unloads the matching service so deleted weights aren't left
-    /// mapped in memory.
-    private func resetActiveSelections(for model: DownloadableModel) {
-        let settings = AppSettings.shared
-
+    /// Whether an assistant selection, saved or live, points at `model`.
+    private static func isAssistantSelection(_ stored: String, of model: DownloadableModel) -> Bool {
+        let selection = LocalModelRegistry.unwrapAssistantSelectionID(stored)
+        if selection == model.id { return true }
         let isCuratedPreset = AssistantModelCatalog.model(forID: model.id) != nil
-        let matchesAssistant: (String) -> Bool = { selection in
-            if selection == model.id { return true }
-            if !isCuratedPreset || AssistantModelCatalog.presets(forRepoID: model.sourceRepoID).count <= 1 {
-                return selection == model.sourceRepoID
-            }
-            return false
+        if !isCuratedPreset || AssistantModelCatalog.presets(forRepoID: model.sourceRepoID).count <= 1 {
+            return selection == model.sourceRepoID
         }
+        return false
+    }
 
-        let assistantSelection = LocalModelRegistry.unwrapAssistantSelectionID(settings.assistantModelID)
-        if matchesAssistant(assistantSelection) {
-            CodingAssistantService.shared.unload()
+    /// The model the assistant itself is on, which a conversation or voice mode
+    /// can point away from the saved default. Private Cloud isn't using one.
+    private static func isLiveAssistantModel(where matches: (String) -> Bool) -> Bool {
+        let assistant = CodingAssistantService.shared
+        if let loaded = assistant.loadedModelID, matches(loaded) { return true }
+        return assistant.activeExecutionLocation != .applePrivateCloud && matches(assistant.activeModel.id)
+    }
+
+    /// Points the assistant selections of a removed model back at the default.
+    static func resetAssistantSelections(where matches: (String) -> Bool) async {
+        let settings = AppSettings.shared
+        if matches(settings.assistantModelID) {
             settings.assistantModelID = AssistantModelCatalog.presets.first?.id ?? ""
             settings.hasPickedAssistantModel = false
         }
-        let voiceConversationSelection = LocalModelRegistry.unwrapAssistantSelectionID(settings.voiceConversationModelID)
-        if matchesAssistant(voiceConversationSelection) {
+        if matches(settings.voiceConversationModelID) {
             settings.voiceConversationModelID = ""
         }
+        // Otherwise the open chat's next message would load the deleted files.
+        if isLiveAssistantModel(where: matches) {
+            await CodingAssistantService.shared.adoptSelectionWithoutLoading(
+                AssistantModelCatalog.currentSelection()
+            )
+        }
+    }
 
-        // Camera / visual persists the canonical source repo, which can differ
-        // from the catalog preset id for one-package, dual-role models.
-        let visualSelection = LocalModelRegistry.storedVisionSelectionID(settings.cameraVisualModelID)
-        if visualSelection == model.id
-            || visualSelection == model.sourceRepoID
-            || visualSelection == model.subtitle {
+    /// Camera / visual persists the canonical source repo, which can differ
+    /// from the catalog preset id for one-package, dual-role models.
+    private static func isVisualSelection(_ model: DownloadableModel) -> Bool {
+        let selection = LocalModelRegistry.storedVisionSelectionID(AppSettings.shared.cameraVisualModelID)
+        return selection == model.id || selection == model.sourceRepoID || selection == model.subtitle
+    }
+
+    private static func selectedKittenVariant(of model: DownloadableModel) -> KittenVariant? {
+        KittenVariant(rawValue: model.id).flatMap {
+            VoiceSettingsStore.shared.selectedKittenVariant == $0 ? $0 : nil
+        }
+    }
+
+    /// Unloads every service holding `model`, so its weights aren't left mapped
+    /// in memory once the files are deleted.
+    private func unloadServices(using model: DownloadableModel) async {
+        if Self.isLiveAssistantModel(where: { Self.isAssistantSelection($0, of: model) }) {
+            await CodingAssistantService.shared.unloadAndWaitForCleanup()
+        }
+        if Self.isVisualSelection(model) {
             if model.id == FastVLMService.modelID {
                 FastVLMService.shared.unload()
             } else {
                 MLXVisionService.shared.unload()
                 LlamaCppVLMService.shared.unload()   // GGUF (e.g. LFM3 Omni)
             }
+        }
+        if Self.selectedKittenVariant(of: model) != nil {
+            VoiceService.shared.kittenEngine.unload()
+        }
+    }
+
+    /// Points every selection of the deleted `model` back at its default.
+    private func resetActiveSelections(for model: DownloadableModel) async {
+        let settings = AppSettings.shared
+
+        await Self.resetAssistantSelections { Self.isAssistantSelection($0, of: model) }
+        if Self.isVisualSelection(model) {
             settings.cameraVisualModelID = ""        // default = FastVLM
             settings.hasPickedCameraVisualModel = false
         }
@@ -1645,10 +1686,7 @@ final class ModelDownloadCenter: ObservableObject {
            settings.voiceEngine == engine.rawValue {
             settings.voiceEngine = VoiceEngineKind.appleSystem.rawValue
         }
-
-        if let variant = KittenVariant(rawValue: model.id),
-           VoiceSettingsStore.shared.selectedKittenVariant == variant {
-            VoiceService.shared.kittenEngine.unload()
+        if Self.selectedKittenVariant(of: model) != nil {
             VoiceSettingsStore.shared.selectEngine(.appleSystem)
         }
     }

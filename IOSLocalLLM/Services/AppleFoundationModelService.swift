@@ -107,6 +107,7 @@ final class SafeOnDeviceAnalysisCoordinator {
     private static let defaultFallbackID = "qwen2.5-1.5b"
 
     private var task: Task<Void, Never>?
+    private let replyOwner = UUID()
 
     private init() {}
 
@@ -203,6 +204,7 @@ final class SafeOnDeviceAnalysisCoordinator {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 assistant.generate(
                     messages: messages,
+                    owner: replyOwner,
                     maxTokensOverride: maxTokens,
                     forceNoThinking: true,
                     onToken: onToken,
@@ -223,7 +225,7 @@ final class SafeOnDeviceAnalysisCoordinator {
 
     func cancel() {
         task?.cancel()
-        CodingAssistantService.shared.stopGeneration()
+        CodingAssistantService.shared.stopGeneration(owner: replyOwner)
     }
 
     private func finish(

@@ -494,10 +494,12 @@ struct CompareView: View {
             ChatMessage(role: .system, content: "You are concise. No filler."),
             ChatMessage(role: .user, content: prompt)
         ]
+        let replyOwner = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 assistant.generate(
                     messages: messages,
+                    owner: replyOwner,
                     onToken: { token in
                         if b.ttft == 0 { b.ttft = Date().timeIntervalSince(start) * 1000 }
                         b.text += token
@@ -511,7 +513,7 @@ struct CompareView: View {
             }
         } onCancel: {
             Task { @MainActor in
-                CodingAssistantService.shared.stopGeneration()
+                CodingAssistantService.shared.stopGeneration(owner: replyOwner)
             }
         }
         guard !Task.isCancelled else { return nil }

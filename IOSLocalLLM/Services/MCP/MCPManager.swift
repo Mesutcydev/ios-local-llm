@@ -2227,10 +2227,12 @@ final class MCPManager: ObservableObject {
         }
 
         let box = OutputBox()
+        let replyOwner = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 assistant.generate(
                     messages: messages,
+                    owner: replyOwner,
                     maxTokensOverride: maxTokens,
                     temperatureOverride: temperature,
                     forceNoThinking: true,
@@ -2251,7 +2253,7 @@ final class MCPManager: ObservableObject {
             }
         } onCancel: {
             Task { @MainActor in
-                assistant.stopGeneration()
+                assistant.stopGeneration(owner: replyOwner)
             }
         }
     }

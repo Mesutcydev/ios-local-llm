@@ -115,6 +115,7 @@ final class BenchmarkService: ObservableObject {
     /// Set by `cancel()`. Checked between prompt runs so an in-flight
     /// benchmark stops without recording a partial, misleading result.
     private var cancelRequested = false
+    private let replyOwner = UUID()
 
     /// Request cancellation of the running benchmark. Stops the current
     /// prompt's generation (resuming its continuation) and bails before the
@@ -123,7 +124,7 @@ final class BenchmarkService: ObservableObject {
         switch phase {
         case .preparing, .running:
             cancelRequested = true
-            CodingAssistantService.shared.stopGeneration()
+            CodingAssistantService.shared.stopGeneration(owner: replyOwner)
         default:
             break
         }
@@ -198,6 +199,7 @@ final class BenchmarkService: ObservableObject {
             ]
             assistant.generate(
                 messages: messages,
+                owner: replyOwner,
                 onToken: { token in
                     let now = Date()
                     Task {

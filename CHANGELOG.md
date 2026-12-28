@@ -5,6 +5,27 @@ and intends to use semantic version tags for source releases.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Stop also reaches a reply that is still waiting for its model.** Leaving or
+  clearing a chat, regenerating, or interrupting voice mode while the model was
+  loading or finishing another reply used to let the waiting reply start
+  anyway. The same goes for Compare, Benchmark, macros, MCP sampling, and local
+  API and Mac bridge requests that time out or disconnect. The chat now shows
+  Stop while a reply waits for its model.
+- **Stopping a reply no longer cancels LFM3 · DFlash2's own loading**, which
+  left it on the slower engine.
+- **Deleting a model that is in use.** The open chat, voice mode and Core AI
+  packs no longer stay on a model whose files are gone, and a delete that fails
+  keeps your selection.
+- A failed MLX reply no longer marks a model that was unloaded meanwhile as
+  failed.
+- The local API and Mac bridge accept `Authorization: bearer` in any case, as
+  HTTP requires. The key itself is still compared exactly.
+- Pasting a Hugging Face model link into model search finds that model.
+- `scripts/native/build_whisper_ios.sh` loads whisper.cpp's packaging helpers in
+  full, so a clean checkout builds the whisper framework again.
+
 ## [3.11.5] - Build 258 (LFM3 · DFlash2 cards, black screen fix)
 
 ### Changed

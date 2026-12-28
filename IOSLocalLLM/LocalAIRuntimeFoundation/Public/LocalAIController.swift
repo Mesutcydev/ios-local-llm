@@ -19,6 +19,7 @@ public final class LocalAIController {
     @ObservationIgnored private let config: LocalAIFoundationConfig
     @ObservationIgnored private let session = InferenceSessionActor()
     @ObservationIgnored private let assistant = CodingAssistantService.shared
+    @ObservationIgnored private var replyOwner: UUID?
 
     public init(
         config: LocalAIFoundationConfig = .default,
@@ -68,6 +69,7 @@ public final class LocalAIController {
     ) -> AsyncThrowingStream<TokenEvent, Error> {
         AsyncThrowingStream { continuation in
             let completionBox = LocalAICompletionBox()
+            let owner = UUID()
             let task = Task { [weak self] in
                 guard let self else {
                     continuation.finish(throwing: RuntimeError.noActiveModel)
@@ -110,8 +112,10 @@ public final class LocalAIController {
                                     completion.fire()
                                     return
                                 }
+                                self.replyOwner = owner
                                 self.assistant.generate(
                                     messages: messages,
+                                    owner: owner,
                                     maxTokensOverride: options.maxTokens,
                                     temperatureOverride: options.temperature,
                                     topPOverride: options.topP,
@@ -167,7 +171,7 @@ public final class LocalAIController {
             continuation.onTermination = { @Sendable [self] _ in
                 task.cancel()
                 Task { @MainActor [weak self] in
-                    self?.cancelGeneration()
+                    self?.cancelGeneration(owner: owner)
                 }
                 // Bound the teardown: if the backend never invokes
                 // onComplete after cancellation, resume anyway so the
@@ -359,8 +363,12 @@ public final class LocalAIController {
     }
 
     public func cancelGeneration() {
+        cancelGeneration(owner: replyOwner)
+    }
+
+    private func cancelGeneration(owner: UUID?) {
         generationState = .cancelling
-        assistant.stopGeneration()
+        assistant.stopGeneration(owner: owner)
         MLXVisionService.shared.cancelCurrentInference()
         LlamaCppVLMService.shared.cancelCurrentInference()
         Task {

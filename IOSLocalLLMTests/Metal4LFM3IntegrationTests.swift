@@ -951,6 +951,51 @@ final class Metal4LFM3IntegrationTests: XCTestCase {
         XCTAssertFalse(coordinator.hasResidentSession)
     }
 
+    /// Stopping a reply that waits for LFM3 used to cancel LFM3's own loading,
+    /// which left the model on llama.cpp.
+    /// Leaving the app still has to cancel it: no GPU work in the background.
+    @MainActor
+    func test_stopDuringInFlightLoadCancelsItOnlyWhenLeavingTheApp() async throws {
+        for keepingLoad in [true, false] {
+            try await checkStopDuringLoad(keepingLoad: keepingLoad)
+        }
+    }
+
+    @MainActor
+    private func checkStopDuringLoad(keepingLoad: Bool) async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let targetGGUF = dir.appendingPathComponent("LFM3-1.7B-Q4_0.gguf")
+        try Self.writeMinimalLFM3GGUF(to: targetGGUF, extraByte: 0x0D)
+        let session = MockMetal4Session(supportsPartialStateRollback: true, scriptedReplies: ["ok"])
+        let slowProvider = MockMetal4Provider(session: session, openDelayNanoseconds: 400_000_000)
+        let coordinator = makeCoordinator(safety: makeHealthySafety(), provider: slowProvider)
+
+        let loadTask = Task {
+            await coordinator.prepareOrFallback(
+                request: .init(
+                    modelID: "LiquidAI/LFM3-1.7B-GGUF",
+                    repoID: "LiquidAI/LFM3-1.7B-GGUF",
+                    modelDirectory: dir,
+                    targetGGUF: targetGGUF,
+                    draftGGUF: nil,
+                    visionGGUF: nil,
+                    contextSize: 4096,
+                    maxPromptTokens: 2048,
+                    speculativeNodes: 15
+                )
+            )
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(coordinator.isLoaded, "Stop has to arrive while LFM3 is still loading.")
+        coordinator.stopGeneration(keepingLoad: keepingLoad)
+        let outcome = await loadTask.value
+
+        XCTAssertEqual(outcome.usesMetal4, keepingLoad)
+        XCTAssertEqual(coordinator.isLoaded, keepingLoad)
+        await coordinator.unloadAndWaitForCleanup()
+    }
+
     // MARK: - Test Helpers
 
     private func makeTempDirectory() throws -> URL {

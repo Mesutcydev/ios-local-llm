@@ -1,3 +1,4 @@
+import os
 import XCTest
 @testable import IOSLocalLLM
 
@@ -66,6 +67,31 @@ final class HFHubMetadataTests: XCTestCase {
                 "/test/model/resolve/\(revision)/weights.bin",
             ])
         }
+    }
+
+    func testPastedModelLinksSearchForTheRepo() async {
+        let expected = [
+            "https://huggingface.co/mlx-community/Qwen3-4B/tree/main": "mlx-community/Qwen3-4B",
+            "huggingface.co/owner/model.git/resolve/main": "owner/model",
+            "https://hf.co/owner/model?library=mlx": "owner/model",
+            "  mlx-community/Qwen3-4B ": "mlx-community/Qwen3-4B",
+            "  Qwen3 coder  ": "Qwen3 coder",
+            "": "",
+            "https://huggingface.co/owner": "https://huggingface.co/owner",
+            "https://huggingface.co/datasets/owner/data": "https://huggingface.co/datasets/owner/data",
+            "https://example.com/owner/model": "https://example.com/owner/model",
+        ]
+        for (typed, query) in expected {
+            XCTAssertEqual(HFSearchService.normalizedQuery(typed), query)
+        }
+        let sent = OSAllocatedUnfairLock<URL?>(initialState: nil)
+        let service = await HFSearchService { request in
+            sent.withLock { $0 = request.url }
+            throw URLError(.cancelled)
+        }
+        await service.search(query: "https://huggingface.co/owner/model")
+        let items = sent.withLock { $0 }.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems }
+        XCTAssertEqual(items?.first { $0.name == "search" }?.value, "owner/model")
     }
 
     func testLFSChecksumNormalization() {

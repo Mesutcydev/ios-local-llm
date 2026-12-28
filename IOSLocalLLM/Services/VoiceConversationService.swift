@@ -103,6 +103,7 @@ final class VoiceConversationService: ObservableObject {
     /// playback and left the barge-in branch unreachable. Cancelled by
     /// interrupt() / stop().
     private var replyTask: Task<Void, Never>?
+    private let replyOwner = UUID()
     private var nativePreRoll: [Float] = []
     private var nativeTurnFrames: [Float] = []
     private var nativeTurnActive = false
@@ -358,7 +359,7 @@ final class VoiceConversationService: ObservableObject {
         dictation.stop()
         voice.stop()
         AudioPlaybackService.shared.stop()
-        assistant.stopGeneration()
+        assistant.stopGeneration(owner: replyOwner)
         continuousTranscriptHandler = nil
         pendingTranscript = ""
         liveTranscript = ""
@@ -387,7 +388,7 @@ final class VoiceConversationService: ObservableObject {
         removeSessionObservers()
         voice.stop()
         AudioPlaybackService.shared.stop()
-        assistant.stopGeneration()
+        assistant.stopGeneration(owner: replyOwner)
         dictation.stop()
         clearNativeAudio()
         pendingTranscript = ""
@@ -444,7 +445,7 @@ final class VoiceConversationService: ObservableObject {
         SpeechPlaybackCoordinator.shared.interruptImmediately()
         replyTask?.cancel()
         replyTask = nil
-        assistant.stopGeneration()
+        assistant.stopGeneration(owner: replyOwner)
         // Return to listening cleanly: reset accumulators, restart recogniser.
         pendingTranscript = ""
         liveTranscript = ""
@@ -1018,6 +1019,7 @@ final class VoiceConversationService: ObservableObject {
 
         assistant.generate(
             messages: history,
+            owner: replyOwner,
             maxTokensOverride: Self.voiceMaxTokens,
             // Thinking adds a long silent decode before the first spoken
             // word (the stripper hides it from TTS anyway) — the wrong
@@ -1296,6 +1298,7 @@ final class VoiceConversationService: ObservableObject {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     assistant.generate(
                         messages: history,
+                        owner: replyOwner,
                         // The native-audio path used to leak reasoning tokens
                         // into the transcript and the pre-speech wait — the
                         // text path forced no-thinking while this one didn't.
@@ -1502,7 +1505,7 @@ final class VoiceConversationService: ObservableObject {
             replyTask = nil
             voice.stop()
             AudioPlaybackService.shared.stop()
-            assistant.stopGeneration()
+            assistant.stopGeneration(owner: replyOwner)
             dictation.pauseEngineForTTS()
             clearNativeAudio()
             pendingTranscript = ""
@@ -1578,7 +1581,7 @@ final class VoiceConversationService: ObservableObject {
         replyTask = nil
         voice.stop()
         AudioPlaybackService.shared.stop()
-        assistant.stopGeneration()
+        assistant.stopGeneration(owner: replyOwner)
         dictation.stop()
         clearNativeAudio()
         pendingTranscript = ""

@@ -770,8 +770,11 @@ final class Metal4LFM3Coordinator: ObservableObject {
 
     /// Signals cooperative cancellation immediately without blocking the main actor
     /// or touching the GPU session while the worker thread is still active.
-    func stopGeneration() {
-        activeCancellation?.cancel()
+    /// `keepingLoad` is for stopping a reply: while LFM3 loads, the token belongs
+    /// to the load, and cancelling that would leave the model on llama.cpp.
+    /// Leaving the app has to cancel the load too.
+    func stopGeneration(keepingLoad: Bool = false) {
+        if !(keepingLoad && activeLoadTask != nil) { activeCancellation?.cancel() }
         activeGenerateTask?.cancel()
         invalidatePrefixCache()
     }

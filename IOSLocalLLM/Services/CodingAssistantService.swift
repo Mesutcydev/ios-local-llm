@@ -276,6 +276,9 @@ final class CodingAssistantService: ObservableObject {
             ?? ggufProfile.contextTokens
     }
     private var generateTask: Task<Void, Never>?
+    /// Replies waiting for a busy or loading model, and who asked for each.
+    /// `stopGeneration(owner:)` removes them, and a removed reply never starts.
+    private var waitingReplies: [UUID: UUID] = [:]
     private var coreAIGenerateTask: Task<Void, Never>?
     private var pccGenerateTask: Task<Void, Never>?
     private var activePCCRequestID: UUID?
@@ -1892,6 +1895,9 @@ final class CodingAssistantService: ObservableObject {
 
     func generate(
         messages: [ChatMessage],
+        // Who asked. Pass the same value to `stopGeneration(owner:)` so a stop
+        // also drops this reply if it is still waiting for the model.
+        owner: UUID? = nil,
         maxTokensOverride: Int? = nil,
         temperatureOverride: Double? = nil,
         topPOverride: Double? = nil,
@@ -1983,6 +1989,7 @@ final class CodingAssistantService: ObservableObject {
         // briefly onto the main actor so a just-finished decode can flip
         // back to `.ready`, then retry once.
         if case .generating = state {
+            let waitID = beginWaiting(owner: owner)
             Task { @MainActor [weak self] in
                 guard let self else {
                     onError?("Service unavailable")
@@ -1990,9 +1997,13 @@ final class CodingAssistantService: ObservableObject {
                     return
                 }
                 var waited = 0
-                while case .generating = self.state, waited < 40 {
+                while case .generating = self.state, waited < 40, self.isWaiting(waitID) {
                     try? await Task.sleep(nanoseconds: 50_000_000)
                     waited += 1
+                }
+                guard self.endWaiting(waitID) else {
+                    onComplete(0)
+                    return
                 }
                 guard case .ready = self.state else {
                     onError?("The model stayed busy; retry shortly")
@@ -2001,6 +2012,7 @@ final class CodingAssistantService: ObservableObject {
                 }
                 self.generate(
                     messages: messages,
+                    owner: owner,
                     maxTokensOverride: maxTokensOverride,
                     temperatureOverride: temperatureOverride,
                     topPOverride: topPOverride,
@@ -2032,6 +2044,7 @@ final class CodingAssistantService: ObservableObject {
             ? hasGGUFRuntime
             : resolvedMLXContainer != nil
         if state != .ready || !hasRuntimeModel {
+            let waitID = beginWaiting(owner: owner)
             Task { [weak self] in
                 guard let self else {
                     onError?("Service unavailable")
@@ -2043,19 +2056,25 @@ final class CodingAssistantService: ObservableObject {
                     // deadline so a wedged load (network stall, HubApi hang)
                     // can't spin this poll forever and freeze the send.
                     let deadline = Date().addingTimeInterval(60)
-                    while case .loading = self.state {
+                    while case .loading = self.state, self.isWaiting(waitID) {
                         if Date() >= deadline {
+                            _ = self.endWaiting(waitID)
                             onError?("Timed out waiting for the model to load")
                             onComplete(0)
                             return
                         }
                         try? await Task.sleep(nanoseconds: 100_000_000)
                     }
-                } else if state != .ready {
+                } else if state != .ready, self.isWaiting(waitID) {
                     // Keep the conversation's chosen model. Reloading through
                     // the saved default would revert a per-chat LFM3 selection
                     // after a vision tool or Lens handoff unloaded it.
                     await self.load(reselectFromSettings: false)
+                }
+                // The model stays loaded for the next message.
+                guard self.endWaiting(waitID) else {
+                    onComplete(0)
+                    return
                 }
                 let isLoaded = self.activeModel.runtime == .llamaCpp
                     ? self.hasGGUFRuntime
@@ -2063,6 +2082,7 @@ final class CodingAssistantService: ObservableObject {
                 if case .ready = self.state, isLoaded {
                     self.generate(
                         messages: messages,
+                        owner: owner,
                         maxTokensOverride: maxTokensOverride,
                         temperatureOverride: temperatureOverride,
                         topPOverride: topPOverride,
@@ -2880,7 +2900,9 @@ final class CodingAssistantService: ObservableObject {
 
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.state = .failed(error.localizedDescription)
+                    // Like the exits above: an unload or a new load may own the
+                    // state by now, and must not turn into this reply's error.
+                    if case .generating = self?.state { self?.state = .failed(error.localizedDescription) }
                     onError?(error.localizedDescription)
                     onComplete(0)
                 }
@@ -3676,11 +3698,32 @@ final class CodingAssistantService: ObservableObject {
 
     // MARK: - Stop
 
-    func stopGeneration() {
+    private func beginWaiting(owner: UUID?) -> UUID {
+        let id = UUID()
+        waitingReplies[id] = owner ?? id   // no owner: nobody else can drop it
+        return id
+    }
+
+    private func isWaiting(_ id: UUID) -> Bool { waitingReplies[id] != nil }
+
+    /// False when the reply was stopped while it waited, so it must not start.
+    private func endWaiting(_ id: UUID) -> Bool {
+        if waitingReplies.removeValue(forKey: id) != nil { return true }
+        // Still set by the reply before it, and read by the caller's onComplete.
+        lastGenerationHitTokenLimit = false
+        return false
+    }
+
+    /// Stops the reply being written. With `owner`, also drops that caller's
+    /// replies still waiting for the model. Leave `owner` out when the app stops
+    /// by itself (a complete tool call, heat) or from a delayed cancel handler:
+    /// a reply waiting then may be a newer one, or someone else's.
+    func stopGeneration(owner: UUID? = nil) {
+        if let owner { waitingReplies = waitingReplies.filter { $0.value != owner } }
         CoreAIInferenceService.shared.cancel()
         coreAIGenerateTask?.cancel()
         if Metal4LFM3Coordinator.shared.hasActiveWork {
-            Metal4LFM3Coordinator.shared.stopGeneration()
+            Metal4LFM3Coordinator.shared.stopGeneration(keepingLoad: true)
         }
         if let activePCCRequestID {
             ApplePrivateCloud.cancel(activePCCRequestID)

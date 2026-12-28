@@ -758,6 +758,12 @@ final class LocalAPIServerTests: XCTestCase {
         }
         XCTAssertTrue(LocalAPIServer.requestPresentsKey(request("Authorization: Bearer sk-test"), key: "sk-test"))
         XCTAssertTrue(LocalAPIServer.requestPresentsKey(request("X-API-Key: sk-test"), key: "sk-test"))
+        // The scheme's case doesn't matter; the key's does.
+        XCTAssertTrue(LocalAPIServer.requestPresentsKey(request("Authorization: bearer sk-test"), key: "sk-test"))
+        XCTAssertTrue(LocalAPIServer.requestPresentsKey(request("authorization: BEARER  sk-test"), key: "sk-test"))
+        XCTAssertFalse(LocalAPIServer.requestPresentsKey(request("Authorization: bearer SK-TEST"), key: "sk-test"))
+        XCTAssertFalse(LocalAPIServer.requestPresentsKey(request("Authorization: Basic sk-test"), key: "sk-test"))
+        XCTAssertFalse(LocalAPIServer.requestPresentsKey(request("Authorization: Bearer"), key: "sk-test"))
         XCTAssertFalse(LocalAPIServer.requestPresentsKey(request("Authorization: Bearer wrong"), key: "sk-test"))
         XCTAssertFalse(LocalAPIServer.requestPresentsKey(request("Content-Length: 5"), key: "sk-test"))
         // A key smuggled into the body, or headers that never end, do not count.

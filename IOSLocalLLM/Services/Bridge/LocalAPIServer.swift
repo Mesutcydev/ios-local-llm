@@ -1597,8 +1597,7 @@ actor LocalAPIServer {
     static func requestPresentsKey(_ data: Data, key: String) -> Bool {
         guard let headers = HTTPRequest.parseHeaders(data) else { return false }
         if let apiKey = headers["x-api-key"], tokensMatch(apiKey, key) { return true }
-        if let auth = headers["authorization"], auth.hasPrefix("Bearer "),
-           tokensMatch(String(auth.dropFirst(7)), key) { return true }
+        if let token = HTTPRequest.bearerToken(in: headers), tokensMatch(token, key) { return true }
         return false
     }
 
@@ -1647,9 +1646,7 @@ actor LocalAPIServer {
             return
         }
         let key = LocalAPIKeyStore.key()
-        let presentedBearer = request.headers["authorization"].flatMap {
-            $0.hasPrefix("Bearer ") ? String($0.dropFirst(7)) : nil
-        }
+        let presentedBearer = HTTPRequest.bearerToken(in: request.headers)
         let authorized = (presentedBearer.map { Self.tokensMatch($0, key) } ?? false)
             || (request.headers["x-api-key"].map { Self.tokensMatch($0, key) } ?? false)
         guard authorized else {
@@ -2370,6 +2367,7 @@ actor LocalAPIServer {
             Task { @MainActor in
                 CodingAssistantService.shared.generate(
                     messages: messages,
+                    owner: inferenceID,
                     maxTokensOverride: maxTokens,
                     temperatureOverride: temperature,
                     topPOverride: topP,
@@ -2384,7 +2382,7 @@ actor LocalAPIServer {
                             signal.fail("The client stopped reading; streaming was cancelled.")
                             connection.cancel()
                             Task { @MainActor in
-                                CodingAssistantService.shared.stopGeneration()
+                                CodingAssistantService.shared.stopGeneration(owner: inferenceID)
                             }
                             return
                         }
@@ -2417,7 +2415,7 @@ actor LocalAPIServer {
                     // Only stop the generation this request owns — a late
                     // termination callback must not cancel a newer request.
                     guard await self.activeInference?.id == inferenceID else { return }
-                    CodingAssistantService.shared.stopGeneration()
+                    CodingAssistantService.shared.stopGeneration(owner: inferenceID)
                 }
             }
         }
@@ -2463,7 +2461,8 @@ actor LocalAPIServer {
     }
 
     private func cancelInference() async {
-        await MainActor.run { CodingAssistantService.shared.stopGeneration() }
+        let owner = activeInference?.id
+        await MainActor.run { CodingAssistantService.shared.stopGeneration(owner: owner) }
     }
 
     private func cancelInference(

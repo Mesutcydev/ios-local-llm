@@ -67,10 +67,26 @@ final class HFSearchService: ObservableObject {
 
     // MARK: - Search
 
+    /// Turns a pasted model link into the `owner/repo` the search API expects.
+    /// Anything else is only trimmed.
+    nonisolated static func normalizedQuery(_ raw: String) -> String {
+        let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let link = query.contains("://") ? query : "https://" + query
+        guard let url = URL(string: link),
+              let host = url.host?.lowercased(),
+              ["huggingface.co", "www.huggingface.co", "hf.co"].contains(host) else { return query }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        // Two-part paths that aren't models, such as /datasets/name.
+        let sections = ["datasets", "spaces", "collections", "docs", "papers", "blog", "api", "learn"]
+        guard parts.count >= 2, !sections.contains(parts[0].lowercased()) else { return query }
+        let repo = parts[1].hasSuffix(".git") ? String(parts[1].dropLast(4)) : parts[1]
+        return "\(parts[0])/\(repo)"
+    }
+
     func search(query: String, filter: Filter = .all, limit: Int = 30) async {
         let searchID = UUID()
         activeSearchID = searchID
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.normalizedQuery(query)
         lastError = nil
         lastErrorKind = .none
         lastQuery = trimmed

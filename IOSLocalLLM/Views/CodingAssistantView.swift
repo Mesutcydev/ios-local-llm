@@ -330,6 +330,8 @@ struct CodingAssistantView: View {
     /// Set by Stop. Late tool completions still persist their result card
     /// but must not start another generate.
     @State private var userAbortedToolTurn = false
+    /// Marks this chat's replies, so its Stop never drops another screen's.
+    @State private var replyOwner = UUID()
     /// Assistant message ids that already tried the "final answer only"
     /// recovery pass after ending inside an open reasoning block.
     @State private var reasoningRecoveryMessageIDs: Set<UUID> = []
@@ -2545,6 +2547,8 @@ struct CodingAssistantView: View {
         if pendingToolWeb != nil || pendingToolFile != nil || pendingToolPersonal != nil || pendingToolMCP != nil || runningToolName != nil {
             return true
         }
+        // A reply waiting for its model to load can be stopped as well.
+        if case .loading = assistant.state, messages.last?.isStreaming == true { return true }
         return assistant.isGeneratingSelectedTarget
     }
 
@@ -2586,7 +2590,7 @@ struct CodingAssistantView: View {
             messages[idx].wasInterrupted = true
             messages[idx].isStreaming = false
         }
-        assistant.stopGeneration()
+        assistant.stopGeneration(owner: replyOwner)
         HapticManager.impact(.medium)
     }
 
@@ -2880,6 +2884,7 @@ struct CodingAssistantView: View {
         let didFail = OSAllocatedUnfairLock(initialState: false)
         assistant.generate(
             messages: runtimeMessages,
+            owner: replyOwner,
             temperatureOverride: tempOverride,
             topPOverride: topPOverride,
             samplerConfig: sc,
@@ -2973,6 +2978,7 @@ struct CodingAssistantView: View {
         let didFail = OSAllocatedUnfairLock(initialState: false)
         assistant.generate(
             messages: recoveryContext,
+            owner: replyOwner,
             maxTokensOverride: 768,
             temperatureOverride: 0.2,
             topPOverride: 0.9,
@@ -3415,6 +3421,7 @@ struct CodingAssistantView: View {
             let didFail = OSAllocatedUnfairLock(initialState: false)
             self.assistant.generate(
                 messages: finalMessages,
+                owner: replyOwner,
                 temperatureOverride: tempOverride,
                 topPOverride: topPOverride,
                 samplerConfig: samplerCfg,
@@ -3891,6 +3898,7 @@ struct CodingAssistantView: View {
         let didFail = OSAllocatedUnfairLock(initialState: false)
         assistant.generate(
             messages: recoveryContext,
+            owner: replyOwner,
             maxTokensOverride: 768,
             temperatureOverride: 0.2,
             topPOverride: 0.9,
@@ -3977,6 +3985,7 @@ struct CodingAssistantView: View {
         let didFail = OSAllocatedUnfairLock(initialState: false)
         assistant.generate(
             messages: followUpContext,
+            owner: replyOwner,
             batchesText: true,
             onToken: { token in
                 Task { @MainActor in
@@ -4181,6 +4190,7 @@ struct CodingAssistantView: View {
         let didFail = OSAllocatedUnfairLock(initialState: false)
         assistant.generate(
             messages: context,
+            owner: replyOwner,
             resumeTruncatedReply: true,
             batchesText: true,
             onToken: { token in
@@ -4251,7 +4261,7 @@ struct CodingAssistantView: View {
         pendingToolMCP = nil
         showToolFilePicker = false
         runningToolName = nil
-        assistant.stopGeneration()
+        assistant.stopGeneration(owner: replyOwner)
         // Remove all trailing assistant messages to replay from the last user turn.
         while let last = messages.last, last.role == .assistant {
             messages.removeLast()
@@ -4269,6 +4279,7 @@ struct CodingAssistantView: View {
         let didFail = OSAllocatedUnfairLock(initialState: false)
         assistant.generate(
             messages: regenerateContext,
+            owner: replyOwner,
             batchesText: true,
             onToken: { token in
                 Task { @MainActor in
@@ -4732,6 +4743,7 @@ struct CodingAssistantView: View {
                     await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                         self.assistant.generate(
                             messages: context,
+                            owner: replyOwner,
                             batchesText: true,
                             onToken: { token in
                                 Task { @MainActor in
